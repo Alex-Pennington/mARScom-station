@@ -1,0 +1,31 @@
+# The live 110A decoder on the FT-897D's RTP stream, on Alpha (docs/live-110a.md). A system
+# unit, written to /etc/systemd/system/ by hand. It needs build/m110-lan/bin/m110_lan in the checkout (cmake --build build/m110-lan --target m110_lan),
+# gale-rtp-send-ft897d running, and live-socket = /run/gale-rx/live.sock in gale-rx.conf. Nothing
+# in it keys or opens a sound card.
+[Unit]
+Description=live 110A decoder on the FT-897D's RTP stream (greybeard-ale docs/live-110a.md)
+After=network-online.target gale-rtp-send-ft897d.service gale-rx.service
+Wants=network-online.target gale-live-110d-ft897d.service
+
+[Service]
+Type=simple
+User=operatora
+Group=operatora
+RuntimeDirectory=gale-live-110a-ft897d
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=HOME=/home/operatora
+Environment=GALE_APPC_RX=/home/operatora/.local/lib/greybeard-ale/rx-sched/bin/appc_rx
+ExecStartPre=/usr/bin/mkdir -p /home/operatora/greybeard-ale/local/live-110a/ft897d
+ExecStart=/usr/bin/python3 -I /home/operatora/greybeard-ale/tools/live_110a.py run --no-110d \
+  --modem /home/operatora/greybeard-ale/build/m110-lan/bin/m110_lan \
+  --out-dir /home/operatora/greybeard-ale/local/live-110a/ft897d \
+  --group 239.192.85.9 --port 5008 --iface lo --status /run/gale-live-110a-ft897d/status.json \
+  --feed /run/gale-rx/live.sock --radio ft897d \
+  --check-bin-dir /home/operatora/.local/lib/greybeard-ale/rx-sched/bin
+Restart=on-failure
+RestartSec=5
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

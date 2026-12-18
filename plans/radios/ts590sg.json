@@ -1,0 +1,52 @@
+{
+ "version": 1,
+ "model": "Kenwood TS-590SG",
+ "family": "kenwood-ascii",
+ "tested": false,
+ "tested_on": null,
+ "address": null,
+ "baud": 9600,
+ "stop_bits": 1,
+ "modes": {
+  "DIG": {
+   "code": "2",
+   "data": [
+    {
+     "set": "DA1",
+     "read": "DA",
+     "expect": "DA1"
+    }
+   ]
+  }
+ },
+ "read_modes": {
+  "1": "LSB",
+  "2": "USB",
+  "3": "CW",
+  "4": "FM",
+  "5": "AM",
+  "6": "FSK",
+  "7": "CW-R",
+  "9": "FSK-R"
+ },
+ "tune_order": [
+  "freq",
+  "mode",
+  "data"
+ ],
+ "settle_s": {
+  "resync_idle": 0.1,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0.05
+ },
+ "quirks": {
+  "freq_digits": 11
+ },
+ "sources": [
+  "FA and MD command shapes and mode numbers: PC-ALE-PAL include/pal/radios/kenwood.h, Alex Pennington, MIT, https://github.com/Alex-Pennington/PC-ALE-PAL (reference only)",
+  "Untested: baud and the data mode command DA, to be confirmed against the Kenwood TS-590SG PC Control Command reference (not held here)"
+ ]
+}

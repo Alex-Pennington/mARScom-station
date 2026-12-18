@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The Yaesu SCU-17's USB audio CODEC on Gangleri: group scu17-audio's alone, no seat user's.
+#
+# gale-rx (docs/rx-scheduler.md) records the CODEC with arecord, by its ALSA card id CODEC, never
+# an index; gale-key plays into it. Both run as mint with SupplementaryGroups=scu17-audio in their
+# units; mint itself is not in the group. Gangleri's sound nodes are otherwise root:audio 0660
+# with a uaccess ACL for the user on seat0 (gale-kiosk). This rule takes the CODEC's nodes out of
+# uaccess and gives them to root:scu17-audio, mode 0660:
+#   - gale-rx and gale-key reach it through their units' group, with no change to mint's own groups
+#     (which would need mint's user manager restarted, and the scanner with it);
+#   - the seat user's PipeWire, and mint's own desktop session, cannot open it, so desktop audio
+#     can never play into the radio's data jack. Every WirePlumber session also disables the device
+#     (tools/wireplumber/51-greybeard-scu17-off.lua, system-wide and for gale-kiosk), and the
+#     internal card is the default sink. Nothing is ever silenced: the route is taken away.
+# scripts/install_rx_root_gangleri.sh makes the group (groupadd --system scu17-audio).
+#
+# The CODEC is matched by its USB ids, 08bb:29b3 (Burr-Brown from TI, USB Audio CODEC; by-id
+# usb-Burr-Brown_from_TI_USB_Audio_CODEC-00), read on Gangleri 2026-11-26 with udevadm info -a.
+# Its manufacturer and product strings end in padding spaces, so they are not matched. Gangleri
+# has one such device, the SCU-17's (behind the SCU-17's own hub, 0424:2512).
+#
+# This file must sort after 70-uaccess.rules, which tags every sound node uaccess, and before
+# 73-seat-late.rules, which applies the ACL for every node still tagged. A 99- file would be too
+# late: the ACL is queued at 73. Hence 71-.
+#
+# Install: scripts/install_rx_root_gangleri.sh (sudo install -m 644 ... /etc/udev/rules.d/ and
+# sudo udevadm control --reload). Never "udevadm trigger" with the radio connected. The rule takes
+# effect at the next uevent for the CODEC: the next plug-in of the SCU-17.
+
+ACTION=="remove", GOTO="greybeard_scu17_audio_end"
+SUBSYSTEM!="sound", GOTO="greybeard_scu17_audio_end"
+
+KERNEL=="controlC[0-9]*|pcmC[0-9]*|hwC[0-9]*", ATTRS{idVendor}=="08bb", ATTRS{idProduct}=="29b3", TAG-="uaccess", OWNER="root", GROUP="scu17-audio", MODE="0660"
+
+LABEL="greybeard_scu17_audio_end"

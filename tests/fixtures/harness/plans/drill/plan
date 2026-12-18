@@ -1,0 +1,8 @@
+# The drill service's scan plan (made up, test only): both channels of its channel table.
+service drill
+rate 8000000
+bw_khz 7000
+dwell 2.0
+window 12349000 12346000 12352000
+chan 12346000 DRL1 drill auto
+chan 12352000 DRL2 drill

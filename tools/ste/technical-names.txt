@@ -1,0 +1,53 @@
+# Names the STE sheet keeps as they are: a word here is a technical name, not an everyday word, so the STE check
+# does not count it in the words to review and does not flag its -ing form. One name per line, lowercase; text after #
+# is a note. Words in capitals (screen ids, ALE, ARQ, ROUTINE) are names already and need no line.
+esc
+alt
+ctrl
+shift
+tab
+enter
+escape
+backspace
+delete
+home
+end
+insert
+space
+pageup
+pagedown
+arrowup
+arrowdown
+arrowleft
+arrowright
+f1
+qsl
+dtg
+utc
+alias
+slot
+slots
+allcall
+anycall
+anycalls
+# Product terms that end in -ing or read as a verb form: the keying service, a routing rule, a standing grant,
+# a sounding (an ALE call that names no one), the missing stations of a net, a pending message, an incoming
+# call, a setting, a recording.
+routing
+keying
+standing
+sounding
+missing
+pending
+incoming
+setting
+settings
+recording
+recordings
+string
+crossing
+engineering
+sitting
+naming
+warning
+heading

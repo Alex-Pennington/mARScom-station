@@ -1,0 +1,113 @@
+{
+   "blockdevices": [
+      {
+         "name": "nvme0n1",
+         "path": "/dev/nvme0n1",
+         "type": "disk",
+         "size": 256060514304,
+         "serial": "69SPC2EDPQEN",
+         "model": "KBG40ZNS256G NVMe TOSHIBA 256GB",
+         "tran": "nvme",
+         "fstype": null,
+         "label": null,
+         "uuid": null,
+         "mountpoints": [
+            null
+         ],
+         "children": [
+            {
+               "name": "nvme0n1p1",
+               "path": "/dev/nvme0n1p1",
+               "type": "part",
+               "size": 536870912,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "vfat",
+               "label": null,
+               "uuid": "1A2B-3C4D",
+               "mountpoints": [
+                  "/boot/efi"
+               ]
+            },
+            {
+               "name": "nvme0n1p2",
+               "path": "/dev/nvme0n1p2",
+               "type": "part",
+               "size": 255521554432,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "ext4",
+               "label": null,
+               "uuid": "11111111-2222-3333-4444-555555555555",
+               "mountpoints": [
+                  "/"
+               ]
+            }
+         ]
+      },
+      {
+         "name": "sda",
+         "path": "/dev/sda",
+         "type": "disk",
+         "size": 2000398934016,
+         "serial": "WD-WMC6N0J48614",
+         "model": "WDC WD2003FZEX-00SRLA0",
+         "tran": "sata",
+         "fstype": null,
+         "label": null,
+         "uuid": null,
+         "mountpoints": [
+            null
+         ],
+         "children": [
+            {
+               "name": "sda1",
+               "path": "/dev/sda1",
+               "type": "part",
+               "size": 104857600,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "ntfs",
+               "label": "System Reserved",
+               "uuid": "AAAA1111BBBB2222",
+               "mountpoints": [
+                  null
+               ]
+            },
+            {
+               "name": "sda2",
+               "path": "/dev/sda2",
+               "type": "part",
+               "size": 1000000000000,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "ntfs",
+               "label": "Data",
+               "uuid": "CCCC3333DDDD4444",
+               "mountpoints": [
+                  null
+               ]
+            },
+            {
+               "name": "sda3",
+               "path": "/dev/sda3",
+               "type": "part",
+               "size": 999000000000,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "ext4",
+               "label": "greybeard-store",
+               "uuid": "55555555-6666-7777-8888-999999999999",
+               "mountpoints": [
+                  null
+               ]
+            }
+         ]
+      }
+   ]
+}

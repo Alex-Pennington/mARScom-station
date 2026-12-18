@@ -1,0 +1,53 @@
+{
+ "version": 1,
+ "model": "Icom IC-7300",
+ "family": "icom-civ",
+ "tested": false,
+ "tested_on": null,
+ "address": "94",
+ "baud": 19200,
+ "stop_bits": 1,
+ "modes": {
+  "DIG": {
+   "code": "01",
+   "data": [
+    {
+     "set": "1A060101",
+     "read": "1A06",
+     "expect": "1A060101"
+    }
+   ]
+  }
+ },
+ "read_modes": {
+  "00": "LSB",
+  "01": "USB",
+  "02": "AM",
+  "03": "CW",
+  "04": "RTTY",
+  "05": "FM",
+  "07": "CW-R",
+  "08": "RTTY-R"
+ },
+ "tune_order": [
+  "freq",
+  "mode",
+  "data"
+ ],
+ "settle_s": {
+  "resync_idle": 0.1,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0
+ },
+ "quirks": {
+  "controller_address": "E0",
+  "freq_bytes": 5
+ },
+ "sources": [
+  "CI-V framing, address 94 and mode codes: PC-ALE-PAL include/pal/radios/icom_civ.h, Alex Pennington, MIT, https://github.com/Alex-Pennington/PC-ALE-PAL (reference only)",
+  "Untested: baud, the data mode command 1A 06 and its reply, to be confirmed against the Icom IC-7300 CI-V Reference Guide (not held here)"
+ ]
+}

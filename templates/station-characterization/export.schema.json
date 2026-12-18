@@ -1,0 +1,40 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "greybeard-ale/templates/station-characterization/export.schema.json",
+ "title": "A station's characterization export, for the marscom.app site",
+ "description": "One self-contained document per station, written by tools/station_char.py export as <CALL>-<YYYYMMDDTHHMMZ>.json, or with --public as <LABEL>-<YYYYMMDDTHHMMZ>.json with call null. One row per roadmap item, in the roadmap's order. Result values are strings: offsets and labels only, never a frequency or a serial.",
+ "type": "object",
+ "additionalProperties": false,
+ "required": ["schema_version", "generated_utc", "template_version", "label", "call", "approval_state", "grant", "rows"],
+ "properties": {
+  "schema_version": {"const": 1},
+  "generated_utc": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"},
+  "template_version": {"type": "string", "description": "The greybeard-ale commit the template and the tool were read at."},
+  "label": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,31}$"},
+  "call": {"type": ["string", "null"], "pattern": "^[A-Z0-9]{3,10}$",
+           "description": "The station's call; null in the copy for the repo (export --public), named by the label."},
+  "approval_state": {"enum": ["unknown", "pending", "approved", "declined"]},
+  "grant": {"type": "object", "additionalProperties": false, "required": ["status", "wording_version"],
+            "properties": {"status": {"enum": ["unknown", "accepted", "declined", "withdrawn"]},
+                           "wording_version": {"type": "string"}}},
+  "rows": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/row"}}
+ },
+ "$defs": {
+  "result": {"type": "object", "additionalProperties": false, "required": ["label", "value"],
+             "properties": {"label": {"type": "string"}, "value": {"type": "string"}}},
+  "row": {"type": "object", "additionalProperties": false,
+          "required": ["id", "title", "group", "status", "reason", "results", "date", "script", "commit"],
+          "properties": {
+           "id": {"type": "string", "pattern": "^[a-z0-9_]+$"},
+           "title": {"type": "string"},
+           "group": {"enum": ["PC", "radio read", "radio keyed"]},
+           "status": {"enum": ["pass", "fail", "not run", "not applicable", "blocked"]},
+           "reason": {"type": ["string", "null"]},
+           "waits_on": {"enum": ["station", "us", null],
+                        "description": "Optional, so an export made before it validates. For a blocked row: station when a profile fact is still unknown, us when no script measures it yet (the power-management primitive among them). null for any other status."},
+           "results": {"type": "array", "items": {"$ref": "#/$defs/result"}},
+           "date": {"type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+           "script": {"type": ["string", "null"]},
+           "commit": {"type": ["string", "null"]}}}
+ }
+}

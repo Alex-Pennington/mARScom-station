@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "service": "ars",
+  "display_name": "ARS",
+  "worked": true,
+  "transmit": true,
+  "radio": {
+    "bands_hz": null,
+    "data_segments_hz": [
+      [
+        7420000,
+        7440000
+      ],
+      [
+        8530000,
+        8550000
+      ]
+    ],
+    "auto_segments_hz": [],
+    "default_mode": "DIG",
+    "passband_hz": 3000,
+    "waveforms": [
+      "110a"
+    ]
+  },
+  "keying": {
+    "station_id": null,
+    "identity_file": "ars/own_address.txt",
+    "call_pattern": "^QQR[A-Z]{2}[0-9]$",
+    "listen_only_without_call": true
+  },
+  "priority": {
+    "radio": 15,
+    "operator": 70,
+    "automatic": 30
+  },
+  "messages": {
+    "encryption": false,
+    "key_source": null,
+    "acks": "none",
+    "automatic_modes": [],
+    "reference_old_s": 86400,
+    "names_private": true
+  },
+  "receive": {
+    "scan_plan": "plans/ars/plan",
+    "schedule_source": null,
+    "park_channel": "QRS2",
+    "overflow_engine": true,
+    "trim": null
+  },
+  "data": {
+    "word_log": "<terminal>/ars/words",
+    "captures": "<terminal>/ars/captures",
+    "spool": "<terminal>/ars/spool",
+    "store": "<terminal>/ars",
+    "fallback": "ars/fallback"
+  }
+}

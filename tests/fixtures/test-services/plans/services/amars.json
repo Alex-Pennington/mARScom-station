@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "service": "amars",
+  "display_name": "AMARS",
+  "worked": true,
+  "transmit": true,
+  "radio": {
+    "bands_hz": [
+      [
+        4200000,
+        4220000
+      ],
+      [
+        5310000,
+        5330000
+      ]
+    ],
+    "data_segments_hz": null,
+    "auto_segments_hz": [],
+    "default_mode": "DIG",
+    "passband_hz": 3000,
+    "waveforms": [
+      "110a"
+    ]
+  },
+  "keying": {
+    "station_id": null,
+    "identity_file": "amars/own_address.txt",
+    "call_pattern": "^QQM[A-Z]{2}[0-9]$",
+    "listen_only_without_call": false
+  },
+  "priority": {
+    "radio": 20,
+    "operator": 65,
+    "automatic": 25
+  },
+  "messages": {
+    "encryption": false,
+    "key_source": null,
+    "acks": "none",
+    "automatic_modes": [],
+    "reference_old_s": 172800,
+    "names_private": true
+  },
+  "receive": {
+    "scan_plan": "plans/amars/plan",
+    "schedule_source": null,
+    "park_channel": "QAM1",
+    "overflow_engine": true,
+    "trim": null
+  },
+  "data": {
+    "word_log": "<terminal>/amars/words",
+    "captures": "<terminal>/amars/captures",
+    "spool": "<terminal>/amars/spool",
+    "store": "<terminal>/amars",
+    "fallback": "amars/fallback"
+  }
+}

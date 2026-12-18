@@ -1,0 +1,32 @@
+[Unit]
+Description=gale-rx: the station controller, with the 857Draws unit as its radio (Bravo dev, from ~/greybeard-ale)
+After=sound.target network-online.target draws-rtprecv.service
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+User={{bravo_user}}
+Group={{bravo_user}}
+SupplementaryGroups=audio
+RuntimeDirectory=gale-rx
+RuntimeDirectoryMode=0700
+Environment=HOME=/home/{{bravo_user}} LANG=C.UTF-8
+Environment=GALE_RX_AUDIO_CARD=Draws857
+Environment=GALE_RX_TERMINAL=bravo
+Environment=GALE_RX_CONTROL_SOCKET=/run/gale-rx/control.sock
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+Environment=GALE_RX_PREFLIGHT=yes
+Environment=GALE_RX_BACKGROUND_UNITS=yes
+Environment=GALE_M110A_TX_FILE=/home/{{bravo_user}}/{{bravo_bin}}/m110a_tx_file
+ExecStartPre=/usr/bin/python3 -I /home/{{bravo_user}}/greybeard-ale/tools/channels.py draws-install
+ExecStart=/usr/bin/python3 -I /home/{{bravo_user}}/greybeard-ale/tools/gale_rx.py run
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+Nice=0
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

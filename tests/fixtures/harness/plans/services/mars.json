@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "service": "mars",
+  "display_name": "MARS (made up)",
+  "worked": true,
+  "transmit": true,
+  "radio": {
+    "bands_hz": [[4090000, 4110000], [5090000, 5110000]],
+    "data_segments_hz": null,
+    "auto_segments_hz": [],
+    "default_mode": "DIG",
+    "passband_hz": 3000,
+    "waveforms": ["110a"]
+  },
+  "keying": {
+    "station_id": null,
+    "identity_file": "mars/own_address.txt",
+    "call_pattern": "^[A-Z0-9]{4,8}$",
+    "listen_only_without_call": false
+  },
+  "priority": {"radio": 20, "operator": 65, "automatic": 25},
+  "messages": {
+    "encryption": false,
+    "key_source": null,
+    "acks": "none",
+    "automatic_modes": [],
+    "reference_old_s": 259200,
+    "names_private": true
+  },
+  "receive": {
+    "scan_plan": "plans/mars/plan",
+    "schedule_source": null,
+    "park_channel": "MTEST1",
+    "overflow_engine": true,
+    "trim": null
+  },
+  "data": {
+    "word_log": "<terminal>/mars/words",
+    "captures": "<terminal>/mars/captures",
+    "spool": "<terminal>/mars/spool",
+    "store": "<terminal>/mars",
+    "fallback": "mars/fallback"
+  }
+}

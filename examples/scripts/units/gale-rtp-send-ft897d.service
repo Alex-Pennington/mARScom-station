@@ -1,0 +1,28 @@
+# The FT-897D's receive audio as an RTP L16 stream on Alpha (docs/station-controller.md, "The
+# recorder on a stream"). A system unit, written to /etc/systemd/system/ by hand. It reads the
+# SCU-17's CODEC for capture only and sends to 239.192.85.9:5008 on lo with TTL 0, so the stream stays
+# on Alpha. gale-rx records it with audio-source = rtp:239.192.85.9:5008:lo, and
+# gale-live-110a-ft897d decodes it.
+[Unit]
+Description=FT-897D receive audio as RTP L16 (greybeard-ale tools/rtp_send.py)
+After=network-online.target sound.target
+Wants=network-online.target
+Before=gale-rx.service
+
+[Service]
+Type=simple
+User=operatora
+Group=operatora
+SupplementaryGroups=scu17-audio
+RuntimeDirectory=gale-rtp-ft897d
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStart=/usr/bin/python3 -I /home/operatora/greybeard-ale/tools/rtp_send.py --card CODEC \
+  --group 239.192.85.9 --port 5008 --iface lo --ttl 0 --status /run/gale-rtp-ft897d/status.json
+Restart=always
+RestartSec=1
+# The capture comes first (docs/rx-scheduler.md): above gale-rx's Nice=0.
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

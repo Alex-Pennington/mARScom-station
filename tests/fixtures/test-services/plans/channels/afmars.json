@@ -1,0 +1,21 @@
+{
+ "version": 1,
+ "service": "afmars",
+ "channels": [
+  {
+   "label": "QAF1",
+   "dial_hz": 6123000,
+   "mode": "USB"
+  },
+  {
+   "label": "QAF2",
+   "dial_hz": 9234000,
+   "mode": "USB"
+  },
+  {
+   "label": "QAF3",
+   "dial_hz": 11345000,
+   "mode": "USB"
+  }
+ ]
+}

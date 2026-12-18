@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The Yaesu SCU-17's two ports by fixed names, for the station (scripts/install_gale_key.sh).
+#
+# The SCU-17 is a Silicon Labs CP2105 dual UART, USB 10c4:ea70. This file is a TEMPLATE: the
+# installer renders it and installs the result. It replaces @STATION_USER@ with the station user,
+# and the serial placeholder line below with a match on the SCU-17's CP2105 serial number
+# (--scu17-serial, required: the CP2105 is a generic chip, and the stock 10c4:ea70 ID alone would
+# match any CP2105 device).
+#
+#   interface 00, the Enhanced COM Port, CAT: /dev/scu17-cat. The station user gets an ACL entry
+#     on it (gale-rx runs as that user, as a user unit, and cannot take a supplementary group).
+#     It keeps root:dialout 0660 otherwise.
+#   interface 01, the Standard COM Port, TX control (the radio keys from RTS or DTR there, as switch
+#     S1001 inside the SCU-17 picks): /dev/scu17-ptt, and the ttyUSB node itself root:gale-ptt
+#     0660. OWNER, GROUP and MODE are set on the device node (the symlink only points at it), and
+#     with ":=" so no later rule can hand the node back to dialout (the station user is in dialout). No user is in gale-ptt;
+#     gale-key.service has it as a supplementary group, so nothing else can open the port. Opening a
+#     Linux tty raises DTR and RTS inside open(2), so any other opener would key the radio on BOTH
+#     lines. The rule asks systemd for gale-key.service when the port is added, at boot and on every
+#     plug-in (on "add" only, never on a "change" or "bind" event). The service opens the port once, clears both lines at once, sets TIOCEXCL and holds
+#     the port open, both lines low, for its whole life: that held descriptor is the line hold. A
+#     oneshot would hold nothing, because a released port's lines are whatever HUPCL and the CP2105
+#     leave (docs/gale-tx.md, PTT).
+# The match uses the usb_id properties that 60-serial.rules imports for every USB tty.
+# 99-greybeard-scu17.rules keeps ModemManager off both ports; it is installed with this one.
+#
+# Never "udevadm trigger" with the radio connected (99-greybeard-scu17.rules says why). The rules
+# take effect at the next uevent for the ports: unplug and plug in the SCU-17's USB cable, or boot.
+
+ACTION=="remove", GOTO="greybeard_scu17_ports_end"
+SUBSYSTEM!="tty", GOTO="greybeard_scu17_ports_end"
+KERNEL!="ttyUSB[0-9]*", GOTO="greybeard_scu17_ports_end"
+ENV{ID_VENDOR_ID}!="10c4", GOTO="greybeard_scu17_ports_end"
+ENV{ID_MODEL_ID}!="ea70", GOTO="greybeard_scu17_ports_end"
+# @SERIAL_MATCH@
+
+ENV{ID_USB_INTERFACE_NUM}=="00", SYMLINK+="scu17-cat", RUN+="/usr/bin/setfacl -m u:@STATION_USER@:rw $devnode"
+ENV{ID_USB_INTERFACE_NUM}=="01", SYMLINK+="scu17-ptt", OWNER:="root", GROUP:="gale-ptt", MODE:="0660", TAG+="systemd"
+# The service is asked for on "add" only: a "change" or "bind" event for the port never starts it.
+ACTION=="add", ENV{ID_USB_INTERFACE_NUM}=="01", ENV{SYSTEMD_WANTS}+="gale-key.service"
+
+LABEL="greybeard_scu17_ports_end"

@@ -1,0 +1,11 @@
+# greybeard-health.service once a minute (tools/health_sample.py). The station maps copy it to
+# ~/.config/systemd/user/ and their enable line keeps it enabled and started.
+[Unit]
+Description=greybeard health sample once a minute
+
+[Timer]
+OnCalendar=*:*:00
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

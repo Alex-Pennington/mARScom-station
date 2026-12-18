@@ -1,0 +1,17 @@
+# The dev box's health sampler (tools/health_sample.py): one read-only sample of per-process and per-unit CPU,
+# memory, temperatures and fans, appended under ~/.local/state/greybeard-health/. A user unit; the station maps
+# copy it to ~/.config/systemd/user/ and greybeard-health.timer starts it once a minute. It runs from the checkout.
+# Read a window back with: python3 -I ~/greybeard-ale/tools/health_sample.py summary --since 3h --timeline
+[Unit]
+Description=greybeard health sample (read-only: CPU, memory, temperatures, fans)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/greybeard-ale/tools/health_sample.py sample --idle-cpu-settings %h/.config/greybeard-ale/idle-cpu.json --idle-cpu-output %h/.local/state/greybeard-health/idle-cpu.json
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=10%
+MemoryMax=64M
+TimeoutStartSec=30s
+StandardOutput=journal
+StandardError=journal

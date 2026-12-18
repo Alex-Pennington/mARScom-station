@@ -1,0 +1,25 @@
+# The round trip's T2, read only: deploy verify and the named preflight checks (agent_walk.py t2;
+# docs/deploy-station.md, "The round-trip units"). Installed on Alpha by scripts/deploy_station.sh,
+# never enabled: it runs only on `systemctl start gale-roundtrip-preflight`. t2 keys nothing, so it runs
+# outside gale-roundtrip.service; --summary-dir and --stem preflight keep its summary in the same state
+# directory, as /var/lib/gale-roundtrip/preflight.txt (t3 writes last.txt).
+# Exit: 0 pass, 1 fail, 2 refused, 3 driver error.
+[Unit]
+Description=gale round trip: T2, deploy verify and preflight, read only
+After=network-online.target appliance-core.service gale-rx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User={{alpha_user}}
+Group={{alpha_user}}
+WorkingDirectory=/home/{{alpha_user}}/greybeard-ale
+Environment=HOME=/home/{{alpha_user}}
+# the deploy-owned node first (deploy/runtimes/node-linux-x64.pin), then systemd's own search path
+Environment=PATH=/home/{{alpha_user}}/.local/lib/greybeard-ale/runtimes/node-v22.23.5-linux-x64/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+EnvironmentFile=/etc/greybeard-ale/gale-roundtrip.env
+StateDirectory=gale-roundtrip
+StateDirectoryMode=0755
+UMask=0022
+ExecStart=/usr/bin/python3 -I /home/{{alpha_user}}/greybeard-ale/tools/agent_walk.py t2 --summary-dir /var/lib/gale-roundtrip --stem preflight
+TimeoutStartSec=30min

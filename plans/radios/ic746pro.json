@@ -1,0 +1,49 @@
+{
+ "version": 1,
+ "model": "Icom IC-746PRO",
+ "family": "icom-civ",
+ "tested": false,
+ "tested_on": null,
+ "address": "66",
+ "baud": 19200,
+ "stop_bits": 1,
+ "modes": {
+  "DIG": {
+   "code": "01",
+   "data": []
+  }
+ },
+ "read_modes": {
+  "00": "LSB",
+  "01": "USB",
+  "02": "AM",
+  "03": "CW",
+  "04": "RTTY",
+  "05": "FM",
+  "07": "CW-R",
+  "08": "RTTY-R"
+ },
+ "tune_order": [
+  "freq",
+  "mode"
+ ],
+ "settle_s": {
+  "resync_idle": 0.1,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0
+ },
+ "quirks": {
+  "controller_address": "E0",
+  "freq_bytes": 5
+ },
+ "sources": [
+  "CI-V address 66 and the 5-byte frequency field: Hamlib rigs/icom/ic746.c, ic746pro_priv_caps (re_civ_addr 0x66, civ_731_mode 0), the Hamlib project, LGPL, https://github.com/Hamlib/Hamlib (reference only)",
+  "Mode codes LSB 00, USB 01, AM 02, CW 03, RTTY 04, FM 05, CW-R 07, RTTY-R 08: Hamlib rigs/icom/icom_defs.h, the Hamlib project, LGPL, https://github.com/Hamlib/Hamlib (reference only)",
+  "CI-V framing and controller address E0: PC-ALE-PAL include/pal/radios/icom_civ.h, Alex Pennington, MIT, https://github.com/Alex-Pennington/PC-ALE-PAL (reference only)",
+  "DIG is USB with no data command, as the FT-897D's DIG has none: whether the radio needs the data mode command 1A 06 is to be shown on the radio",
+  "Untested: the baud (this file's baud is unconfirmed as the radio's default), the data mode command 1A 06 and its reply, and whether a mode set needs a filter byte, to be confirmed against the Icom IC-746PRO CI-V reference in its manual (not held here)"
+ ]
+}

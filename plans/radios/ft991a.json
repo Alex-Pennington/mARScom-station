@@ -1,0 +1,51 @@
+{
+ "version": 1,
+ "model": "Yaesu FT-991A",
+ "family": "yaesu-ascii",
+ "tested": false,
+ "tested_on": null,
+ "address": null,
+ "baud": 4800,
+ "stop_bits": 1,
+ "modes": {
+  "DIG": {
+   "code": "C",
+   "data": []
+  }
+ },
+ "read_modes": {
+  "1": "LSB",
+  "2": "USB",
+  "3": "CW-U",
+  "4": "FM",
+  "5": "AM",
+  "6": "RTTY-L",
+  "7": "CW-L",
+  "8": "DATA-L",
+  "9": "RTTY-U",
+  "A": "DATA-FM",
+  "B": "FM-N",
+  "C": "DATA-U",
+  "D": "AM-N",
+  "E": "C4FM"
+ },
+ "tune_order": [
+  "freq",
+  "mode",
+  "freq"
+ ],
+ "settle_s": {
+  "resync_idle": 0.1,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0.05
+ },
+ "quirks": {
+  "freq_digits": 9
+ },
+ "sources": [
+  "Untested: every value here, to be confirmed against the Yaesu FT-991A CAT Operation Reference Manual (not held here). DATA-U (C) is the data mode; the DATA PORT menus are the operator's panel settings and no program writes them"
+ ]
+}

@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "service": "drill",
+ "channels": [
+  {"label": "DRL1", "dial_hz": 12346000, "mode": "USB"},
+  {"label": "DRL2", "dial_hz": 12352000, "mode": "USB"}
+ ]
+}

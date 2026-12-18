@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Keep ModemManager off the Yaesu SCU-17's serial ports.
+#
+# The SCU-17 is a Silicon Labs CP2105 dual UART, USB 10c4:ea70. ModemManager probes every
+# new tty (80-mm-candidate.rules sets ID_MM_CANDIDATE on SUBSYSTEM=="tty"), and a probe opens
+# the port. Opening a Linux tty raises DTR and RTS, and the SCU-17 can key the transmitter
+# from RTS or DTR on its Standard port, so a probe can key the radio. With
+# ID_MM_DEVICE_IGNORE ModemManager leaves the device and all of its ports alone.
+#
+# The match is on the USB parent (ATTRS walks up), so it covers both interfaces, both ttys and
+# the USB device itself. It covers any CP2105 with the stock 10c4:ea70 ID, not only the SCU-17.
+#
+# Install: sudo install -m 644 tools/udev/99-greybeard-scu17.rules /etc/udev/rules.d/
+#          sudo udevadm control --reload
+# Never "udevadm trigger" with the radio connected: a trigger re-runs the add/change events,
+# which is the re-probe this rule exists to stop. The rule takes effect at the next uevent for
+# the device (the next plug-in).
+# docs/m8-dummy-load.md says why, with the sources.
+
+ACTION=="remove", GOTO="greybeard_scu17_end"
+
+SUBSYSTEMS=="usb", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea70", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+LABEL="greybeard_scu17_end"

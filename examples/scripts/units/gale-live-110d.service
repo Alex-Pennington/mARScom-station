@@ -1,0 +1,21 @@
+[Unit]
+PartOf=gale-live-110a.service
+Description=live 110D decoder on the 857Draws unit's RTP stream (greybeard-ale docs/live-110d.md)
+After=network-online.target gale-rx.service draws-rtprecv.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=operatorb
+Group=operatorb
+RuntimeDirectory=gale-live-110d
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=HOME=/home/operatorb
+ExecStart=/usr/bin/python3 -I /home/operatorb/greybeard-ale/tools/live_110d.py \
+  --modem /home/operatorb/greybeard-ale/build/rx-bin/m110d_rx \
+  --iface eno1 --status /run/gale-live-110d/status.json \
+  --feed /run/gale-rx/live.sock --radio draws857
+Restart=on-failure
+RestartSec=5
+Nice=-5

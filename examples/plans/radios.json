@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "radios": [
+    {
+      "radio": "ft897d",
+      "hfPortDescr": "Yaesu FT-897D through the SCU-17",
+      "hfChannelType": "simplex",
+      "transmit": true,
+      "receive": true,
+      "freq_range_hz": [1800000, 29999990],
+      "modes": ["DIG"],
+      "driver": "gale-rx",
+      "ptt": "gale-key",
+      "driver_file": "ft897d.json",
+      "recordings_dir": "rx897",
+      "radioActiveAntenna": 1,
+      "radioScanSet": null
+    },
+    {
+      "radio": "rsp2",
+      "hfPortDescr": "SDRplay RSPdx-R2, the ALE scanner",
+      "hfChannelType": "listen",
+      "transmit": false,
+      "receive": true,
+      "freq_range_hz": [1000, 2000000000],
+      "modes": ["USB"],
+      "driver": "ale-scan",
+      "ptt": null,
+      "driver_file": null,
+      "sdrInput": "A",
+      "radioActiveAntenna": 2,
+      "radioScanSet": "each worked service's receive.scan_plan"
+    }
+  ],
+  "antennaTable": [
+    {"antennaIndex": 1, "antennaModel": "the FT-897D's HF antenna, through the LDG AT-200PC tuner", "antennaMode": "RxTx"},
+    {"antennaIndex": 2, "antennaModel": "the RSPdx-R2's receive antenna, on its input A", "antennaMode": "RxOnly"}
+  ],
+  "patchConnectionsTable": [
+    {"patchPortA": "ft897d:data", "patchPortB": "scu17:codec", "patchConnectionStatus": "seized"},
+    {"patchPortA": "ft897d:cat", "patchPortB": "scu17:if00", "patchConnectionStatus": "seized"},
+    {"patchPortA": "ft897d:ptt", "patchPortB": "scu17:if01", "patchConnectionStatus": "seized"},
+    {"patchPortA": "rsp2:usb", "patchPortB": "ale-scan", "patchConnectionStatus": "seized"}
+  ]
+}

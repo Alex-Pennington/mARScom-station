@@ -1,0 +1,13 @@
+# The kiosk's Run test start route (core #8): the core makes /run/gale-roundtrip/start, and this
+# path unit starts gale-roundtrip.service, which removes the trigger first (ExecStartPre). The
+# deploy enables it and starts it watching, and refuses to start it while the trigger is already
+# there (docs/deploy-station.md, "The round-trip units").
+[Unit]
+Description=gale round trip: start gale-roundtrip.service when the kiosk asks (/run/gale-roundtrip/start)
+
+[Path]
+PathExists=/run/gale-roundtrip/start
+Unit=gale-roundtrip.service
+
+[Install]
+WantedBy=paths.target

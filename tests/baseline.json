@@ -1,0 +1,348 @@
+{
+ "recorded": "2026-11-25",
+ "greybeard_ale": "1964fe3",
+ "modem": "c1ee4ca",
+ "note": "Recorded by tests/run_all.sh --record. Lower is better for *.false and losing rows; higher for the rest. T8 is scored by appc_rx: a file counts when it decodes clean with EOM.",
+ "remeasured": {
+  "date": "2026-11-26",
+  "greybeard_ale": "a4a437d",
+  "rows": [
+   "T8.decoded",
+   "appc.unit.pass"
+  ],
+  "note": "Only these rows were re-measured, with tests/run_all.py --only T8,appc after the App C receiver fixes (ad95468, a4a437d); every other row is as recorded at the commit above."
+ },
+ "added": {
+  "date": "2026-12-07",
+  "greybeard_ale": "7434e39",
+  "rows": [
+   "T3soft.-2dB.false",
+   "T3soft.-2dB.found",
+   "T3soft.-4dB.false",
+   "T3soft.-4dB.found",
+   "T3soft.-8dB.false",
+   "T3soft.-8dB.found",
+   "harness.tests_ok",
+   "scan_retune.pass"
+  ],
+  "note": "Rows added after the recording above, each measured on its own at greybeard-ale 7434e39: the soft-decision points of #3 (tests/snr_sweep.py through ale-rx --soft --max-fec 12, as #3 measured them: 0 false words at -2 and -4 dB, 452/480 at -8 dB against 100/480 hard) and the harness tests of #4 (tests/test_run_all_harness.py). scan_retune.pass was added on 2026-12-09 (tests/scan_retune_test.py, the scanner riding through a refused retune), measured on its own on branch fix/scan-exit-on-rx-restart."
+ },
+ "rows": {
+  "T1.false": {
+   "value": 0,
+   "of": 475
+  },
+  "T1.found": {
+   "value": 465,
+   "of": 475
+  },
+  "T10.cutter": {
+   "value": 3,
+   "of": 3
+  },
+  "T10.modes_bit_exact": {
+   "value": 3,
+   "of": 3
+  },
+  "T1soft.false": {
+   "value": 0,
+   "of": 475
+  },
+  "T1soft.found": {
+   "value": 475,
+   "of": 475
+  },
+  "T2.false": {
+   "value": 0,
+   "of": 67
+  },
+  "T2.found": {
+   "value": 67,
+   "of": 67
+  },
+  "T3.-6dB.false": {
+   "value": 0,
+   "of": 480
+  },
+  "T3.-6dB.found": {
+   "value": 462,
+   "of": 480
+  },
+  "T3.-7dB.false": {
+   "value": 0,
+   "of": 480
+  },
+  "T3.-7dB.found": {
+   "value": 331,
+   "of": 480
+  },
+  "T3.noise30min.false": {
+   "value": 0,
+   "of": 0
+  },
+  "T3soft.-2dB.false": {
+   "value": 0,
+   "of": 480
+  },
+  "T3soft.-2dB.found": {
+   "value": 480,
+   "of": 480
+  },
+  "T3soft.-4dB.false": {
+   "value": 0,
+   "of": 480
+  },
+  "T3soft.-4dB.found": {
+   "value": 480,
+   "of": 480
+  },
+  "T3soft.-8dB.false": {
+   "value": 0,
+   "of": 480
+  },
+  "T3soft.-8dB.found": {
+   "value": 452,
+   "of": 480
+  },
+  "T3soft.noise30min.false": {
+   "value": 0,
+   "of": 0
+  },
+  "T5.cutter": {
+   "value": 60,
+   "of": 60
+  },
+  "T5.pass": {
+   "value": 60,
+   "of": 60
+  },
+  "T7.bits": {
+   "value": 8,
+   "of": 8
+  },
+  "T7.speech": {
+   "value": 3,
+   "of": 8
+  },
+  "T8.decoded": {
+   "value": 2,
+   "of": 2
+  },
+  "T9.decoded": {
+   "value": 19,
+   "of": 39
+  },
+  "ale3g.T1.false": {
+   "value": 0,
+   "of": 42
+  },
+  "ale3g.T9.bw2_packets": {
+   "value": 22,
+   "of": 30
+  },
+  "ale3g.T9.false": {
+   "value": 0,
+   "of": 39
+  },
+  "ale3g.T9.found": {
+   "value": 39,
+   "of": 39
+  },
+  "ale3g.T9.interop_fields": {
+   "value": 20,
+   "of": 20
+  },
+  "ale3g.T9.interop_symbols": {
+   "value": 124787,
+   "of": 125696
+  },
+  "ale3g.gen.awgn.false": {
+   "value": 0,
+   "of": 242
+  },
+  "ale3g.gen.awgn.mistyped": {
+   "value": 0,
+   "of": 242
+  },
+  "ale3g.gen.awgn.wrong": {
+   "value": 0,
+   "of": 242
+  },
+  "ale3g.gen.awgn20dB.decoded": {
+   "value": 110,
+   "of": 110
+  },
+  "ale3g.gen.awgn6dB.decoded": {
+   "value": 95,
+   "of": 110
+  },
+  "ale3g.gen.clean.decoded": {
+   "value": 22,
+   "of": 22
+  },
+  "ale3g.gen.fading.wrong_or_false": {
+   "value": 0,
+   "of": 220
+  },
+  "ale3g.gen.good20dB.decoded": {
+   "value": 107,
+   "of": 110
+  },
+  "ale3g.gen.good20dB.wrong": {
+   "value": 0,
+   "of": 110
+  },
+  "ale3g.gen.moderate20dB.decoded": {
+   "value": 96,
+   "of": 110
+  },
+  "ale3g.gen.moderate20dB.mistyped": {
+   "value": 0,
+   "of": 110
+  },
+  "ale3g.gen.noise30min.decoded": {
+   "value": 187,
+   "of": 218
+  },
+  "ale3g.gen.noise30min.false": {
+   "value": 0,
+   "of": 218
+  },
+  "ale3g.gen.noise30min.found": {
+   "value": 218,
+   "of": 218
+  },
+  "ale3g.gen.noise30min.mistyped": {
+   "value": 0,
+   "of": 218
+  },
+  "ale3g.gen.noise30min.wrong": {
+   "value": 0,
+   "of": 218
+  },
+  "ale3g.gen.poor20dB.decoded": {
+   "value": 75,
+   "of": 110
+  },
+  "ale3g.gen.poor20dB.mistyped": {
+   "value": 0,
+   "of": 110
+  },
+  "ale3g.gen.retx.wrong_or_false": {
+   "value": 0,
+   "of": 90
+  },
+  "ale3g.gen.retx13dB.bw2_after2": {
+   "value": 15,
+   "of": 15
+  },
+  "ale3g.gen.retx_minus3dB.bw3_after4": {
+   "value": 26,
+   "of": 30
+  },
+  "ale3g.gen.silence": {
+   "value": 48,
+   "of": 48
+  },
+  "ale3g.gen.zero_pdus": {
+   "value": 4,
+   "of": 4
+  },
+  "ale3g.noise30min.false": {
+   "value": 0,
+   "of": 0
+  },
+  "appc.unit.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "clock_count_test.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "control_socket_test.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "e2e_replay.checks_ok": {
+   "value": 18,
+   "of": 18
+  },
+  "engine_hook.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "engine_reconnect.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "engine_stop.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "engine_tail.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "gale_tx.checks_ok": {
+   "value": 54,
+   "of": 54
+  },
+  "gap.call_amd.delays_losing_words": {
+   "value": 0,
+   "of": 64
+  },
+  "gap.call_lqa.delays_losing_words": {
+   "value": 0,
+   "of": 64
+  },
+  "gap.handshake.delays_losing_words": {
+   "value": 0,
+   "of": 64
+  },
+  "gap.link_terminate.delays_losing_words": {
+   "value": 0,
+   "of": 64
+  },
+  "gps_fw.tests_ok": {
+   "value": 25,
+   "of": 25
+  },
+  "gps_host.tests_ok": {
+   "value": 10,
+   "of": 10
+  },
+  "harness.tests_ok": {
+   "value": 15,
+   "of": 15
+  },
+  "ldg_tuner.tests_ok": {
+   "value": 106,
+   "of": 106
+  },
+  "m110a_check.tests_ok": {
+   "value": 8,
+   "of": 8
+  },
+  "proofs_guard.tests_ok": {
+   "value": 3,
+   "of": 3
+  },
+  "replay.cases_all_words": {
+   "value": 8,
+   "of": 8
+  },
+  "rsp2_stream_test.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "scan_retune.pass": {
+   "value": 1,
+   "of": 1
+  },
+  "wwv_block.pass": {
+   "value": 1,
+   "of": 1
+  }
+ }
+}

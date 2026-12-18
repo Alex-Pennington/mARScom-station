@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "service": "drill",
+  "display_name": "Drill",
+  "worked": true,
+  "transmit": true,
+  "radio": {
+    "bands_hz": [[12340000, 12360000]],
+    "data_segments_hz": null,
+    "auto_segments_hz": [[12345000, 12349500]],
+    "default_mode": "DIG",
+    "passband_hz": 3000,
+    "waveforms": ["110a"],
+    "payload_modes": ["600S", "75S", "75L"]
+  },
+  "keying": {
+    "station_id": null,
+    "identity_file": "drill/own_address.txt",
+    "call_pattern": "^DRL[0-9]{2}$",
+    "listen_only_without_call": true
+  },
+  "priority": {"radio": 15, "operator": 55, "automatic": 15},
+  "messages": {
+    "encryption": false,
+    "key_source": null,
+    "acks": "none",
+    "automatic_modes": [],
+    "reference_old_s": 86400,
+    "names_private": true
+  },
+  "receive": {
+    "scan_plan": "plans/drill/plan",
+    "schedule_source": null,
+    "park_channel": "DRL1",
+    "overflow_engine": false,
+    "trim": "auto_only"
+  },
+  "data": {
+    "word_log": "<terminal>/drill/words",
+    "captures": "<terminal>/drill/captures",
+    "spool": "<terminal>/drill/spool",
+    "store": "<terminal>/drill",
+    "fallback": "drill/fallback"
+  }
+}

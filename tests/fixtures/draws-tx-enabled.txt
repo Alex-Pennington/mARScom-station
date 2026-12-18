@@ -1,0 +1,8 @@
+marker = DUMMY_LOAD_CONFIRMED
+radio = draws857
+host = har
+date = 2026-11-30
+written = 2026-11-30T12:00:00Z
+attested = agent
+by = kiosk step
+antenna = 9b6d96903d5cccee9ce2bedc26ef97c67da93d4d87e226ffab9650889cb8fecb

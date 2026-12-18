@@ -1,0 +1,21 @@
+[Unit]
+PartOf=gale-live-110a-ft897d.service
+Description=live 110D decoder on the FT-897D's RTP stream (greybeard-ale docs/live-110d.md)
+After=network-online.target gale-rtp-send-ft897d.service gale-rx.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=operatora
+Group=operatora
+RuntimeDirectory=gale-live-110d-ft897d
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=HOME=/home/operatora
+ExecStart=/usr/bin/python3 -I /home/operatora/greybeard-ale/tools/live_110d.py \
+  --modem /home/operatora/.local/lib/greybeard-ale/rx-sched/bin/m110d_rx \
+  --group 239.192.85.9 --port 5008 --iface lo --status /run/gale-live-110d-ft897d/status.json \
+  --feed /run/gale-rx/live.sock --radio ft897d
+Restart=on-failure
+RestartSec=5
+Nice=-5

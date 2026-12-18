@@ -1,0 +1,22 @@
+{
+ "version": 1,
+ "model": "Icom IC-PCR2500",
+ "family": "icom-pcr",
+ "tested": true,
+ "tested_on": "alpha-01, an alpha tester's receiver: the receive-only walk (tools/radio_walk.py) over ssh, routes a and b; identify, set, audio and measure pass from auto update on and squelch closed",
+ "address": null,
+ "baud": 38400,
+ "stop_bits": 1,
+ "modes": {"DIG": {"code": "01", "data": []}},
+ "read_modes": {},
+ "tune_order": ["freq", "mode"],
+ "settle_s": {"resync_idle": 0.1, "ack": 0, "reply_quiet": 0.05, "reply": 0.4, "write": 0.5, "after_set": 0, "cat": 0.016, "handover": 0.0091},
+ "quirks": {},
+ "sources": [
+  "Measured on alpha-01 (receive-only walk, two hundred tunes): CAT from the K0 write to G000 p50 12 ms, p95 16 ms, max 16 ms. Audio settle after a set is indeterminate: p50 0 ms, but its p95 (140 to 360 ms over runs) followed band fades on the antenna, not the radio, so settle_s.cat takes the CAT p95 and settle_s.after_set stays 0, not a measured value (Alex's ruling).",
+  "Issue #180, alpha-01, 400 visits with 10 ms arecord periods. settle_s.handover is the p50 delay from capture to arrival. The fixed Td clock charges this delay to the next slot.",
+  "Set-only: the radio cannot report its frequency or mode, so read_modes is empty and its G000 (accepted) or G001 (rejected) answer stands in for a read back. Allowed on a receive-only row only.",
+  "Icom Inc., IC-PCR1500/PCR2500 Instruction Manual, pp. 136-137: the command list (H1 power, G0 check, G3 auto update, K0 main receiver frequency with mode and filter, J41 squelch, I0 squelch status, I1 signal strength), the serial link's speed, and the G000 and G001 answers.",
+  "Hamlib, rigs/pcr (pcr.c, pcr2500.c), The Hamlib Group, LGPL, https://github.com/Hamlib/Hamlib: the K0 frame (10-digit Hz, mode 01 USB, filter 00, the narrowest SSB filter, then 00) and the reply handling. Reference only: nothing is imported or vendored."
+ ]
+}

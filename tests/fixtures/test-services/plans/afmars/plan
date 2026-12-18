@@ -1,0 +1,10 @@
+# AFMARS: a made-up test plan; no dial of any real plan.
+service afmars
+rate 8000000
+bw_khz 7000
+dwell 1.125
+scan_rate 2
+window 8734000 6123000 9234000 11345000
+chan 6123000 QAF1 afmars auto
+chan 9234000 QAF2 afmars auto
+chan 11345000 QAF3 afmars auto

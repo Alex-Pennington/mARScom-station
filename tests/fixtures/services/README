@@ -1,0 +1,9 @@
+Fixture service tables (docs/services.md, contract rule 7). The loader's tests and the core's
+tests read these files.
+
+amateur.json   a copy of plans/services/amateur.json; tests/test_services.py fails if they differ
+test-svc.json  a fictional third service. Every value is a placeholder: the call pattern is
+               TEST<n>, the channel label is TEST1, and the one range is a made-up test value.
+
+The repo does not keep these files root-owned. A test copies them into a fresh directory and
+passes its own uid as the trusted owner.

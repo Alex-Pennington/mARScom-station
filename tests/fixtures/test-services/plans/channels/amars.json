@@ -1,0 +1,16 @@
+{
+ "version": 1,
+ "service": "amars",
+ "channels": [
+  {
+   "label": "QAM1",
+   "dial_hz": 4210000,
+   "mode": "USB"
+  },
+  {
+   "label": "QAM2",
+   "dial_hz": 5320000,
+   "mode": "USB"
+  }
+ ]
+}

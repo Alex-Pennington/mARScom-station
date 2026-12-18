@@ -1,0 +1,35 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# draws_ssh_held: ssh for the 857Draws unit's orders over one held-open connection (Alex, 2026-12-01:
+# "Held-open ssh"; docs/station-controller.md, "ALE on a radio head: the timing").
+#
+# gale-rx (tools/radio_head.py) sets DRAWS_SSH to this file for every order it gives the unit: the
+# tune (draws-setfreq), the DUMMY LOAD marker's read and write, and draws-send's copy and its send order.
+# draws-send runs "${DRAWS_SSH:-ssh}" with its own options after ours, so its orders ride the same
+# master. Nothing on the Pi changes, and the unit's settings file (upstream.env) is not edited.
+#
+#   DRAWS_SSH_CONTROL   the master's socket (ControlPath); empty: plain ssh
+#   DRAWS_SSH_PERSIST   how long the master stays after its last session, in seconds (ControlPersist)
+#   DRAWS_SSH_REAL      the ssh to run (tests: a fake); default ssh
+#
+# ControlMaster=auto: the first order opens the master, and the next ones reuse it; a socket left by a
+# master that died is replaced. A socket whose directory cannot be used makes ssh fail (exit 255), and
+# on draws-send's send order that reads as "may have gone out". So this file checks the directory first
+# and runs plain ssh when it cannot be used: never a refusal. gale-rx's status says which.
+real="${DRAWS_SSH_REAL:-ssh}"
+c="${DRAWS_SSH_CONTROL:-}"
+if [[ -n "$c" ]]; then
+    d=${c%/*}
+    [[ "$d" == "$c" ]] && d=.
+    d=${d:-/}
+    if [[ -d "$d" && -w "$d" && -x "$d" && -O "$d" ]]; then
+        set -- -o ControlMaster=auto -o "ControlPath=$c" -o "ControlPersist=${DRAWS_SSH_PERSIST:-900}" "$@"
+    fi
+fi
+# Only draws-send's upload reads the WAV on stdin. Keep its digest on stdout untouched.
+if [[ -f /dev/stdin && "${!#}" == *"cat >"* ]]; then
+    "$real" "$@" || exit $?
+    printf 'draws-copy-end %s\n' "$EPOCHREALTIME" >&2
+    exit 0
+fi
+exec "$real" "$@"

@@ -1,0 +1,108 @@
+{
+  "version": 1,
+  "service": "afmars",
+  "display_name": "AFMARS",
+  "worked": true,
+  "transmit": true,
+  "radio": {
+    "bands_hz": [
+      [
+        6100000,
+        6200000
+      ],
+      [
+        9200000,
+        9300000
+      ],
+      [
+        11300000,
+        11400000
+      ]
+    ],
+    "data_segments_hz": [
+      [
+        6110000,
+        6150000
+      ],
+      [
+        9220000,
+        9260000
+      ],
+      [
+        11330000,
+        11370000
+      ]
+    ],
+    "auto_segments_hz": [
+      [
+        6120000,
+        6130000
+      ],
+      [
+        9230000,
+        9240000
+      ],
+      [
+        11340000,
+        11350000
+      ]
+    ],
+    "default_mode": "DIG",
+    "passband_hz": 3000,
+    "waveforms": [
+      "110a",
+      "ale"
+    ],
+    "payload_modes": [
+      "600S",
+      "75S",
+      "75L",
+      "1200S"
+    ],
+    "voice_modes": [
+      "codec2-700c",
+      "melpe-600",
+      "melpe-1200",
+      "melpe-2400"
+    ]
+  },
+  "keying": {
+    "step0_bench": true,
+    "station_id": null,
+    "identity_file": "afmars/own_address.txt",
+    "call_pattern": "^QQ[0-9][A-Z]{3}[0-9]$",
+    "listen_only_without_call": true
+  },
+  "priority": {
+    "radio": 10,
+    "operator": 60,
+    "automatic": 20
+  },
+  "messages": {
+    "encryption": false,
+    "key_source": null,
+    "acks": "none",
+    "automatic_modes": [
+      "ale",
+      "routing",
+      "machine",
+      "auto_qsl"
+    ],
+    "reference_old_s": 259200,
+    "names_private": false
+  },
+  "receive": {
+    "scan_plan": "plans/afmars/plan",
+    "schedule_source": null,
+    "park_channel": "QAF2",
+    "overflow_engine": false,
+    "trim": "auto_only"
+  },
+  "data": {
+    "word_log": "<terminal>/afmars/words",
+    "captures": "<terminal>/afmars/captures",
+    "spool": "<terminal>/afmars/spool",
+    "store": "<terminal>/afmars",
+    "fallback": "afmars/fallback"
+  }
+}

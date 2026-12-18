@@ -1,0 +1,182 @@
+{
+ "version": 2,
+ "description": "Each item of the alpha onboarding roadmap (greybeard-marscomap docs/alpha-onboarding-roadmap.md: radio bandpass testing, and step 0 in three groups), in its order, mapped to the engineering kiosk choice (scripts/test-menu.sh eN) or the script that measures it today. A part's conditions name the profile fields it needs. A field still \"unknown\" blocks the part. A value in na makes it not applicable; a value outside in (and outside na) makes it else (no-script: nothing in the repo measures it for that profile; waits: a precondition of the owner's). no_script on a part: nothing measures it yet for any profile. instead on a part: when the field holds one of in, the part given there stands in its place (another receiver's own command). only on a part: the part is there only when the field holds one of in. tools/station_char.py plan evaluates this against one station's profile; the command each choice runs is read from scripts/test-menu.sh itself.",
+ "groups": {"pc": "PC", "radio_read": "radio read", "radio_keyed": "radio keyed"},
+ "conditions": {
+  "radio_cat": [
+   {"field": "radio.data_file",
+    "in": ["ft817.json", "ft857d.json", "ft897d.json", "ft991a.json", "ic7300.json", "ic746pro.json", "pcr2500.json", "ts590sg.json"],
+    "else": "no-script", "why": "no data file in plans/radios for this radio (tools/radio_drivers.py)"},
+   {"field": "cat.interface", "in": ["scu-17", "radio-usb", "usb-serial", "radio-head"],
+    "else": "no-script", "why": "no CAT interface the engineering kiosk reads through (the CAT port, opened directly in the take-over, or a radio head's rigctld)"}
+  ],
+  "keyed": [
+   {"field": "ptt.method", "in": ["rts", "dtr"], "na": ["none"], "na_why": "receive-only station (ptt.method none)",
+    "else": "no-script", "why": "the engineering kiosk keys an RTS or DTR line only (tools/eng_gates.py, through tools/gale_key.py PTT_LINES)"},
+   {"field": "grant.status", "in": ["accepted"], "else": "waits", "why": "the owner's grant of authority is not accepted"},
+   {"field": "dummy_load.present", "in": ["yes"], "else": "waits", "why": "no dummy load"}
+  ],
+  "own_sdr": [
+   {"field": "receiver.kind", "in": ["rsp2"],
+    "else": "no-script", "why": "the step captures the station's own SDR with rsp2-record at fixed gain (its receive-only ale-scan row in the radio table, tools/eng_direct.py), and rsp2-record drives the RSP2 only (SDRplay API)"}
+  ]
+ },
+ "items": [
+  {"id": "headroom", "group": "pc", "title": "Headroom",
+   "roadmap": "Headroom: CPU cores, memory, disk and the data store's free space; an idle baseline over a set time, plus a modem decode run, watching temperature and throttling",
+   "parts": [
+    {"name": "idle baseline, temperature and CPU clock (tools/health_sample.py's log)", "choice": "e1",
+     "requires": [{"field": "pc.kind"}]},
+    {"name": "the CPU, the temperature now and a Raspberry Pi's throttling (tools/m4_measure.py pc)", "choice": "e1",
+     "requires": [{"field": "pc.kind"}]},
+    {"name": "disk and the data store's free space (tools/m4_measure.py pc)", "choice": "e1",
+     "requires": [{"field": "pc.data_store"}]},
+    {"name": "modem decode run", "choice": null, "script": "scripts/m4_measure.sh (without --pc)",
+     "requires": [{"field": "pc.cpu_family", "in": ["x86"], "else": "no-script",
+                   "why": "the decode run's programs are built on munin for x86-64 Ubuntu 24.04 (glibc 2.39) and copied to the host measured; there is no build for this CPU"}]}
+   ]},
+  {"id": "time", "group": "pc", "title": "Time",
+   "roadmap": "Time: the clock is in sync, and the GPS PPS lock where a board is fitted.",
+   "parts": [
+    {"name": "the clock in sync (timedatectl NTPSynchronized)", "choice": "e1",
+     "requires": [{"field": "pc.kind"}]},
+    {"name": "GPS PPS lock", "choice": "e1",
+     "requires": [{"field": "time.gps_pps", "in": ["uno-r4-board", "radio-head"], "na": ["none"],
+                   "na_why": "no GPS board fitted", "else": "no-script",
+                   "why": "tools/m4_measure.py pc reads the UNO R4 board's tools/gps_pps.py or a radio head's announced time source only"}]},
+    {"name": "WWV heard on the station's RTL-SDR: carrier to noise and the second ticks (short rtl_sdr captures); its time code decoded on the station and the station's clock against it (an rtl_fm capture, tools/wwv_timecode.py)",
+     "only": {"field": "receiver.kind", "in": ["rtl-sdr"]}, "choice": null, "script": "tools/station_char.py record LABEL rx --ssh", "requires": [{"field": "access.ssh_host"}]}
+   ]},
+  {"id": "sound_card_clock", "group": "pc", "title": "The sound card's clock",
+   "roadmap": "The sound card's clock: its sample-rate drift from nominal (ppm), by audio loopback.",
+   "parts": [
+    {"name": "sample-rate error in ppm (tools/sound_card_ppm.py)", "choice": "e1",
+     "requires": [{"field": "sound_card.receive_stream", "in": ["rtp-send", "draws-rtp"], "na": ["none"],
+                   "na_why": "no receive audio", "else": "no-script",
+                   "why": "tools/sound_card_ppm.py measures the RTP receive stream only; a card gale-rx records with arecord directly is never opened"}]}
+   ]},
+  {"id": "devices", "group": "pc", "title": "The devices",
+   "roadmap": "The devices: the CAT serial port, the audio devices and the SDR are present and keep their names across a reboot.",
+   "parts": [
+    {"name": "the CAT serial port (tools/station_devices.py)", "choice": "e1",
+     "requires": [{"field": "cat.interface", "in": ["scu-17", "radio-usb", "usb-serial"], "na": ["none", "radio-head"],
+                   "na_why": "no CAT serial port on this PC", "else": "no-script",
+                   "why": "tools/station_devices.py resolves a serial port by its udev name only"}]},
+    {"name": "the audio devices (tools/station_devices.py)", "choice": "e1",
+     "requires": [{"field": "sound_card.kind", "in": ["scu-17", "usb-other", "built-in"], "na": ["none", "radio-head"],
+                   "na_why": "no sound card on this PC", "else": "no-script",
+                   "why": "tools/station_devices.py resolves an ALSA card by its card id only"}]},
+    {"name": "the SDR (tools/station_devices.py)", "choice": "e1",
+     "requires": [{"field": "receiver.kind", "in": ["rsp2"], "na": ["none"], "na_why": "no SDR fitted",
+                   "else": "no-script",
+                   "why": "tools/station_devices.py knows the RSP2's USB ids only (SDR_USB), from the radio table's ale-scan rows"}],
+     "instead": [{"field": "receiver.kind", "in": ["rtl-sdr"],
+                  "part": {"name": "the RTL-SDR answers, and its tuner (rtl_test -t on the station)", "choice": null, "script": "tools/station_char.py record LABEL rx --ssh", "requires": [{"field": "access.ssh_host"}]}}]}
+   ]},
+  {"id": "power", "group": "pc", "title": "Power",
+   "roadmap": "Power: a UPS present and on-battery detection, once the power-management primitive exists.",
+   "parts": [
+    {"name": "UPS present and on-battery detection", "choice": null,
+     "no_script": "the power-management primitive does not exist yet",
+     "requires": [{"field": "power.ups", "in": ["present"], "na": ["none"], "na_why": "no UPS"}]}
+   ]},
+  {"id": "radio_identify", "group": "radio_read", "title": "Identify the radio and read its frequency and mode over CAT",
+   "roadmap": "Identify the radio and read its frequency and mode over CAT.",
+   "parts": [
+    {"name": "the radio identified, and its frequency and mode read back", "choice": "e2", "use": ["radio_cat"],
+     "instead": [{"field": "cat.interface", "in": ["radio-usb", "usb-serial"],
+                  "part": {"name": "the radio identified at its data file's address, its frequency and mode read back, and DIG set and read back on two HF frequencies (the walk, on the station over ssh)", "choice": null, "script": "tools/station_char.py record LABEL walk --ssh", "use": ["radio_cat"], "requires": [{"field": "cat.port"}, {"field": "access.ssh_host"}]}}]}
+   ]},
+  {"id": "front_end", "group": "radio_read", "title": "Front-end settings",
+   "roadmap": "Front-end settings: IPO, ATT, AGC, NB and the filter settings (tools/radio_frontend.py in greybeard-ale, for the FT-857D and FT-897D only).",
+   "parts": [
+    {"name": "IPO, ATT, AGC, NB and the filters, read from the EEPROM", "choice": "e5", "use": ["radio_cat"],
+     "requires": [{"field": "radio.data_file", "in": ["ft857d.json", "ft897d.json"], "else": "no-script",
+                   "why": "tools/radio_frontend.py reads the FT-857D and FT-897D EEPROM only"}]}
+   ]},
+  {"id": "rx_passband", "group": "radio_read", "title": "Receive passband and noise floor",
+   "roadmap": "Receive passband and noise floor, from the noise in the station's own recordings.",
+   "parts": [
+    {"name": "the passband edges and the noise floor from the radio's recordings", "choice": "e4", "use": ["radio_cat"],
+     "requires": [
+      {"field": "sound_card.kind", "in": ["scu-17", "usb-other", "built-in", "radio-head"], "else": "no-script",
+       "why": "no receive audio for gale-rx to record"},
+      {"field": "pc.data_store", "in": ["yes"], "else": "no-script",
+       "why": "tools/rx_passband.py reads the recordings from the terminal's data store"}]}
+   ]},
+  {"id": "sdr_overload", "group": "radio_read", "title": "SDR overload",
+   "roadmap": "SDR overload: ADC overloads counted over a period (gale-rx logs them).",
+   "parts": [
+    {"name": "samples at full scale and the RSP2's overloads over an unkeyed capture", "choice": "e3",
+     "requires": [{"field": "receiver.kind", "in": ["rsp2"], "na": ["none"], "na_why": "no SDR fitted",
+                   "else": "no-script",
+                   "why": "the capture is rsp2-record's, and rsp2-record drives the RSP2 only (SDRplay API)"}],
+     "instead": [{"field": "receiver.kind", "in": ["rtl-sdr"],
+                  "part": {"name": "samples at full scale in a short rtl_sdr capture at a fixed HF frequency", "choice": null, "script": "tools/station_char.py record LABEL rx --ssh", "requires": [{"field": "access.ssh_host"}]}}]}
+   ]},
+  {"id": "ale_scan", "group": "radio_read", "title": "ALE scan",
+   "roadmap": "ALE scan (Alex, 2026-12-05): the station's receiver scans the ALE channels for a fixed time; the counts of what it heard (frames, stations), never a call or a frequency.",
+   "parts": [
+    {"name": "ale-scan on the station's RTL-SDR for ten minutes: frames and stations heard, as counts",
+     "choice": null, "script": "tools/station_char.py record LABEL scan --ssh",
+     "requires": [{"field": "receiver.kind", "in": ["rtl-sdr"], "na": ["none"], "na_why": "no SDR fitted",
+                   "else": "no-script",
+                   "why": "record scan runs the aarch64 ale-scan on an RTL-SDR station over ssh only; no script reads an RSP2 station's own scanner into this row"},
+                  {"field": "access.ssh_host"}]}
+   ]},
+  {"id": "tx_bandpass", "group": "radio_keyed", "title": "Transmit bandpass",
+   "roadmap": "Transmit bandpass (the radio bandpass testing above): tones swept out of the transmitter and measured through the station's own SDR, by the leakage from the dummy load.",
+   "parts": [
+    {"name": "the transmit transfer over a 110A burst", "choice": "e7", "use": ["keyed", "radio_cat", "own_sdr"]},
+    {"name": "the band edges and the top-edge loss from a 300-3000 Hz sweep", "choice": "e8", "use": ["keyed", "radio_cat", "own_sdr"]}
+   ]},
+  {"id": "ptt", "group": "radio_keyed", "title": "PTT",
+   "roadmap": "PTT: the hardware line keys and unkeys, with key-up and key-down time measured from the audio.",
+   "parts": [
+    {"name": "the hardware line keys and unkeys (tools/bench_steps.py, the PTT LINE step)", "choice": "e12",
+     "use": ["keyed", "radio_cat"],
+     "instead": [{"field": "cat.interface", "in": ["radio-usb", "usb-serial"],
+                  "part": {"name": "the hardware line keys a tone into the dummy load and unkeys, both lines read back low (the walk, on the station over ssh)", "choice": null, "script": "tools/station_char.py record LABEL walk --ssh", "use": ["keyed", "radio_cat"], "requires": [{"field": "ptt.port"}, {"field": "sound_card.device"}, {"field": "access.ssh_host"}]}}]},
+    {"name": "key-up and key-down time of a keyed 1000 Hz tone, from the station's own SDR", "choice": "e9",
+     "use": ["keyed", "radio_cat", "own_sdr"]}
+   ]},
+  {"id": "drive_level", "group": "radio_keyed", "title": "Drive level",
+   "roadmap": "Drive level: the transmit audio stepped up to find where ALC starts, on radios whose meters CAT can read.",
+   "parts": [
+    {"name": "ALC onset by the station's own SDR, the drive stepped up", "choice": "e10",
+     "use": ["keyed", "radio_cat", "own_sdr"]},
+    {"name": "ALC onset by the radio's meter over CAT, the drive stepped up", "choice": "e10",
+     "use": ["keyed", "radio_cat", "own_sdr"],
+     "requires": [{"field": "radio.data_file", "in": ["ft857d.json", "ft897d.json"], "else": "no-script",
+                   "why": "e10 reads the TX meter of an FT-857 or FT-897 only (tools/radio_drivers.py offers_tx_meter)"}]}
+   ]},
+  {"id": "whole_chain", "group": "radio_keyed", "title": "The whole chain",
+   "roadmap": "The whole chain: 110A and 3G ALE sent into the dummy load, decoded on the station's own receiver, with quality per mode logged. Uncoded 2400V shows the bandpass effect most.",
+   "parts": [
+    {"name": "each 110A payload mode the amateur table lists, decoded from the station's own SDR", "choice": "e11",
+     "use": ["keyed", "radio_cat", "own_sdr"]},
+    {"name": "uncoded 2400V", "choice": null,
+     "no_script": "e11 leaves 2400V out: tools/gale_melpe.py is a stdin-to-stdout MELPe codec and writes no modem file on its own",
+     "use": ["keyed", "radio_cat", "own_sdr"]},
+    {"name": "3G ALE", "choice": null,
+     "no_script": "a station sends 3G ALE only in choice 6's two-station RLSU step (docs/ale3g.md), so e11 leaves it out",
+     "use": ["keyed", "radio_cat", "own_sdr"]}
+   ]},
+  {"id": "tuner", "group": "radio_keyed", "title": "Tuner",
+   "roadmap": "Tuner: the tuner test protocol (ANT2 only in the receive-only step, keyed step at 20 W).",
+   "parts": [
+    {"name": "the tuner read back, nothing keyed", "choice": "e6",
+     "requires": [{"field": "tuner.kind", "in": ["ldg-at-200pc"], "na": ["none"], "na_why": "no tuner",
+                   "else": "no-script", "why": "the tuner tools drive the LDG AT-200PC only"}]},
+    {"name": "the RF path protocol (ANT2 receive-only step, keyed step)", "choice": null,
+     "script": "tools/ldg_tuner_protocol.py", "use": ["keyed", "radio_cat"],
+     "requires": [{"field": "tuner.kind", "in": ["ldg-at-200pc"], "na": ["none"], "na_why": "no tuner",
+                   "else": "no-script", "why": "the tuner tools drive the LDG AT-200PC only"},
+                  {"field": "radio.family", "in": ["yaesu-5byte"], "else": "no-script",
+                   "why": "the protocol's S-meter is the Yaesu 5-byte Read RX Status (E7) through gale-rx"}]},
+    {"name": "a tune walk into the dummy load", "choice": "e13", "use": ["keyed", "radio_cat"],
+     "requires": [{"field": "tuner.kind", "in": ["ldg-at-200pc"], "na": ["none"], "na_why": "no tuner",
+                   "else": "no-script", "why": "the tuner tools drive the LDG AT-200PC only"}]}
+   ]}
+ ]
+}

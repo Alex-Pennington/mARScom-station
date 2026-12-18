@@ -1,0 +1,9 @@
+# The amateur world's key: the public default, published here on purpose (design section 7,
+# docs/amateur-world.md, "Keys"). It is the only key the amateur world is given
+# (GALE_AMATEUR_KEY; scripts/ale_scan_gangleri.sh refuses any path outside plans/amateur/).
+#
+# The default is no linking protection and no encryption. US amateur rules forbid messages
+# encoded to obscure their meaning (47 CFR 97.113(a)(4)), so there is no secret here, and
+# none may be added. MARS keys and any crypto material never go in a repo and are never
+# loaded in the amateur world.
+lp none

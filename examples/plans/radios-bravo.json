@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "radios": [
+    {
+      "radio": "draws857",
+      "hfPortDescr": "the 857Draws unit: the FT-857D on the DRAWS hat of a Raspberry Pi 4, the radio head below the modem",
+      "hfChannelType": "simplex",
+      "transmit": true,
+      "receive": true,
+      "freq_range_hz": [1800000, 29999990],
+      "modes": ["DIG"],
+      "driver": "draws-unit",
+      "ptt": "draws-send",
+      "driver_file": null,
+      "recordings_dir": "rx857draws",
+      "radioActiveAntenna": 1,
+      "radioScanSet": null
+    },
+    {
+      "radio": "rsp2",
+      "hfPortDescr": "SDRplay RSP2, the ALE scanner",
+      "hfChannelType": "listen",
+      "transmit": false,
+      "receive": true,
+      "freq_range_hz": [1000, 2000000000],
+      "modes": ["USB"],
+      "driver": "ale-scan",
+      "ptt": null,
+      "driver_file": null,
+      "sdrInput": "H",
+      "radioActiveAntenna": 2,
+      "radioScanSet": "each worked service's receive.scan_plan"
+    }
+  ],
+  "antennaTable": [
+    {"antennaIndex": 1, "antennaModel": "the FT-857D's antenna jack (a dummy load for every test)", "antennaMode": "RxTx"},
+    {"antennaIndex": 2, "antennaModel": "the RSP2's receive antenna, on its Hi-Z input", "antennaMode": "RxOnly"}
+  ],
+  "patchConnectionsTable": [
+    {"patchPortA": "draws857:data", "patchPortB": "draws:port", "patchConnectionStatus": "seized"},
+    {"patchPortA": "draws857:cat", "patchPortB": "pi:usb-serial", "patchConnectionStatus": "seized"},
+    {"patchPortA": "draws:rx-audio", "patchPortB": "bravo:Draws857", "patchConnectionStatus": "seized"},
+    {"patchPortA": "rsp2:usb", "patchPortB": "ale-scan", "patchConnectionStatus": "seized"}
+  ]
+}

@@ -1,0 +1,12 @@
+# gale-recorded-decode@NAME.service two minutes after its last run ends (so never twice at once), and shortly after boot.
+# scripts/deploy_recorded_decode.sh copies it to ~/.config/systemd/user/ and enables it.
+[Unit]
+Description=greybeard recorded-decode worker for %i, two minutes after each run
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

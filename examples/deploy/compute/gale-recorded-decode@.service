@@ -1,0 +1,14 @@
+# One worker per stores.list entry. CPUQuota matches the worker's default --cpus=6.
+[Unit]
+Description=greybeard recorded-decode worker for %i
+
+[Service]
+Type=oneshot
+ExecStart=%h/recorded-decode/run.sh %i
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=600%
+MemoryMax=6G
+TimeoutStartSec=6h
+StandardOutput=journal
+StandardError=journal

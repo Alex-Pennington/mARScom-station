@@ -1,0 +1,29 @@
+{
+ "$schema": "https://json-schema.org/draft/2020-12/schema",
+ "$id": "greybeard-ale/templates/station-characterization/results.schema.json",
+ "title": "A station's step 0 results, kept in its private instance",
+ "description": "tools/station_char.py new writes it with one row per checklist item, every row not run. A row holds what a run measured: pass, fail or refused, its result values as label and value strings (offsets and labels only, never a frequency, a serial or a station value), the UTC date, the script and the commit it ran at.",
+ "type": "object",
+ "additionalProperties": false,
+ "required": ["schema_version", "label", "rows"],
+ "properties": {
+  "schema_version": {"const": 1},
+  "label": {"type": "string", "pattern": "^[a-z][a-z0-9-]{1,31}$"},
+  "rows": {"type": "object", "additionalProperties": {"$ref": "#/$defs/row"}},
+  "extras": {"type": "object", "additionalProperties": {"$ref": "#/$defs/row"},
+             "description": "Runs no checklist item holds, by name. Kept in the private instance only: the export leaves them out. An older record scan left its ALE scan here as ale_scan; it is now the checklist row ale_scan and the old entry is left as it was."}
+ },
+ "$defs": {
+  "result": {"type": "object", "additionalProperties": false, "required": ["label", "value"],
+             "properties": {"label": {"type": "string"}, "value": {"type": "string"}}},
+  "row": {"type": "object", "additionalProperties": false,
+          "required": ["status", "results", "date", "script", "commit"],
+          "properties": {
+           "status": {"enum": ["not run", "pass", "fail", "refused"],
+                      "description": "refused: the latest run of each choice on the row refused (record eng: eng_direct's status refused); the export shows such a row as the plan gives it, with the refusal in its results."},
+           "results": {"type": "array", "items": {"$ref": "#/$defs/result"}},
+           "date": {"type": ["string", "null"], "pattern": "^\\d{4}-\\d{2}-\\d{2}$"},
+           "script": {"type": ["string", "null"]},
+           "commit": {"type": ["string", "null"]}}}
+ }
+}

@@ -1,0 +1,31 @@
+# The live 110A decoder on the 857Draws unit's RTP receive stream, on Bravo (docs/live-110a.md).
+# A system unit, written to /etc/systemd/system/gale-live-110a.service by hand, as Bravo's other
+# units are (docs/bravo-dev-host.md). It needs build/rx-bin/m110_lan in the checkout, and
+# live-socket = /run/gale-rx/live.sock in gale-rx.conf. Nothing in it keys or opens a sound card.
+[Unit]
+Description=live 110A decoder on the 857Draws unit's RTP stream (greybeard-ale docs/live-110a.md)
+After=network-online.target gale-rx.service draws-rtprecv.service
+Wants=network-online.target gale-live-110d.service
+
+[Service]
+Type=simple
+User=operatorb
+Group=operatorb
+RuntimeDirectory=gale-live-110a
+RuntimeDirectoryMode=0700
+UMask=0077
+Environment=HOME=/home/operatorb
+Environment=GALE_APPC_RX=/home/operatorb/greybeard-ale/build/rx-bin/appc_rx
+ExecStartPre=/usr/bin/mkdir -p /home/operatorb/greybeard-ale/local/live-110a/draws857
+ExecStart=/usr/bin/python3 -I /home/operatorb/greybeard-ale/tools/live_110a.py run --no-110d \
+  --modem /home/operatorb/greybeard-ale/build/rx-bin/m110_lan \
+  --out-dir /home/operatorb/greybeard-ale/local/live-110a/draws857 \
+  --iface eno1 --status /run/gale-live-110a/status.json \
+  --feed /run/gale-rx/live.sock --radio draws857
+Restart=on-failure
+RestartSec=5
+# The live path comes before the recorded decode (docs/live-receive-plan.md 5.3).
+Nice=-5
+
+[Install]
+WantedBy=multi-user.target

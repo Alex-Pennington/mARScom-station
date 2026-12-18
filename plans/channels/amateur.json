@@ -1,0 +1,67 @@
+{
+ "version": 1,
+ "service": "amateur",
+ "channels": [
+  {
+   "label": "01BALE",
+   "dial_hz": 1843000,
+   "mode": "USB"
+  },
+  {
+   "label": "03DALE",
+   "dial_hz": 3596000,
+   "mode": "USB"
+  },
+  {
+   "label": "07DALE",
+   "dial_hz": 7102000,
+   "mode": "USB"
+  },
+  {
+   "label": "10DALE",
+   "dial_hz": 10145500,
+   "mode": "USB"
+  },
+  {
+   "label": "14BALE",
+   "dial_hz": 14109000,
+   "mode": "USB",
+   "ale_net": "HFN20",
+   "ale_role": "calling"
+  },
+  {
+   "label": "18AALE",
+   "dial_hz": 18106000,
+   "mode": "USB"
+  },
+  {
+   "label": "21BALE",
+   "dial_hz": 21096000,
+   "mode": "USB"
+  },
+  {
+   "label": "24BALE",
+   "dial_hz": 24926000,
+   "mode": "USB"
+  },
+  {
+   "label": "28BALE",
+   "dial_hz": 28146000,
+   "mode": "USB"
+  },
+  {
+   "label": "14ALE-DATA",
+   "dial_hz": 14103500,
+   "mode": "USB",
+   "ale_net": "HFN20",
+   "ale_role": "data"
+  },
+  {
+   "label": "14ALE-VOICE",
+   "dial_hz": 14283500,
+   "mode": "USB",
+   "ale_net": "HFN20",
+   "ale_role": "voice"
+  }
+ ]
+}

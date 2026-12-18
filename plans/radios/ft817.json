@@ -1,0 +1,46 @@
+{
+ "version": 1,
+ "model": "Yaesu FT-817",
+ "family": "yaesu-5byte",
+ "tested": false,
+ "tested_on": null,
+ "address": null,
+ "baud": 4800,
+ "stop_bits": 2,
+ "modes": {
+  "DIG": {
+   "code": "0A",
+   "data": []
+  }
+ },
+ "read_modes": {
+  "00": "LSB",
+  "01": "USB",
+  "02": "CW",
+  "03": "CWR",
+  "04": "AM",
+  "08": "FM",
+  "0A": "DIG",
+  "0C": "PKT"
+ },
+ "tune_order": [
+  "freq",
+  "mode",
+  "freq"
+ ],
+ "settle_s": {
+  "resync_idle": 0.3,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0
+ },
+ "quirks": {
+  "ack_byte": true,
+  "mode_mask": "7F"
+ },
+ "sources": [
+  "Untested: the 5-byte family as the FT-897D runs it; to be confirmed against the Yaesu FT-817 Operating Manual's CAT opcode chart (not held here)"
+ ]
+}

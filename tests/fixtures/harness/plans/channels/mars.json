@@ -1,0 +1,8 @@
+{
+ "version": 1,
+ "service": "mars",
+ "channels": [
+  {"label": "MTEST1", "dial_hz": 4100000, "mode": "USB"},
+  {"label": "MTEST2", "dial_hz": 5100000, "mode": "USB"}
+ ]
+}

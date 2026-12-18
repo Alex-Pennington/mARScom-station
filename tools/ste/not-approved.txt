@@ -1,0 +1,23 @@
+# Words the ASD-STE100 Specification is known to refuse, each with the approved word to use instead. This is the
+# project's own short list, written from the public writing rules. It is not the dictionary and does not replace it.
+# Format: word, then the word to use.
+utilize use
+utilise use
+perform do
+commence start
+begin start
+initiate start
+terminate stop
+ensure make sure
+attempt try
+indicate show
+require need
+additional more
+approximately about
+subsequently after
+prior before
+sufficient enough
+modify change
+inform tell
+obtain get
+provide give

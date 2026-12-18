@@ -1,0 +1,24 @@
+# ale-scan plan: HFN, USA column (automatic-control channels only), made by tools/qrg_plan.py --hflink plans/amateur/hflink-2019-hfn.txt
+# Public channels of service amateur, receive only (docs/services.md). From the source file:
+#   HFLINK Worldwide Channel Matrix 2019, version V2019MAY09D, effective 15 July 2019:
+#   the rows that carry the HFN net (High Frequency Network) in any column.
+#   Source: https://hflink.com/channels/ (fetched 2026-11-26). Public amateur channels.
+# 8 channels in 4 windows; cycle 4.0 s (2 channels per second)
+service amateur
+rate 8000000
+bw_khz 7000
+dwell 1.0
+scan_rate 2
+wwv auto 240.0 25.0
+window 6872250 3596000 7102000 10145500
+window 16109000 14109000 18106000
+window 23012500 21096000 24926000
+window 28167500 28146000
+chan 3596000 03DALE amateur plus auto
+chan 7102000 07DALE amateur plus auto
+chan 10145500 10DALE amateur plus auto
+chan 14109000 14BALE amateur plus auto
+chan 18106000 18AALE amateur plus auto
+chan 21096000 21BALE amateur auto
+chan 24926000 24BALE amateur auto
+chan 28146000 28BALE amateur plus auto

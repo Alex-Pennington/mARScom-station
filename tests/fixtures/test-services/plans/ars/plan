@@ -1,0 +1,9 @@
+# ARS: a made-up test plan; no dial of any real plan.
+service ars
+rate 8000000
+bw_khz 7000
+dwell 1.125
+scan_rate 2
+window 7985000 7430000 8540000
+chan 7430000 QRS1 ars
+chan 8540000 QRS2 ars

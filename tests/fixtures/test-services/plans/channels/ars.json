@@ -1,0 +1,16 @@
+{
+ "version": 1,
+ "service": "ars",
+ "channels": [
+  {
+   "label": "QRS1",
+   "dial_hz": 7430000,
+   "mode": "USB"
+  },
+  {
+   "label": "QRS2",
+   "dial_hz": 8540000,
+   "mode": "USB"
+  }
+ ]
+}

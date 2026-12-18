@@ -1,0 +1,9 @@
+# AMARS: a made-up test plan; no dial of any real plan.
+service amars
+rate 8000000
+bw_khz 7000
+dwell 1.125
+scan_rate 2
+window 4765000 4210000 5320000
+chan 4210000 QAM1 amars
+chan 5320000 QAM2 amars

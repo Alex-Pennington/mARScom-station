@@ -1,0 +1,35 @@
+[Unit]
+Description=gale-rx: the station controller, FT-897D scheduler and recorder (it keys through gale-key alone; docs/station-controller.md)
+After=sound.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+CPUQuota=50%
+User=operatora
+Group=operatora
+SupplementaryGroups=scu17-audio
+RuntimeDirectory=gale-rx
+RuntimeDirectoryMode=0700
+Environment=GALE_RX_CONTROL_SOCKET=/run/gale-rx/control.sock
+Environment=XDG_RUNTIME_DIR=/run/user/1001
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1001/bus
+Environment=GALE_RX_CAT_PORT=/dev/scu17-cat
+Environment=GALE_RX_AUDIO_CARD=CODEC
+Environment=GALE_RX_TERMINAL=alpha
+Environment=GALE_RX_SCHEDULE_HOST=local
+Environment=GALE_RX_SCHEDULE_PATH=greybeard-ale/local
+Environment=GALE_RX_DECODE_CPU_QUOTA=150%
+Environment=GALE_RX_DEFER_LOAD=5.5
+Environment=GALE_RX_PREFLIGHT=yes
+Environment=GALE_RX_CORE_PORT=4100
+Environment=GALE_M110A_TX_FILE=/home/operatora/operatora-bin/m110a_tx_file
+ExecStart=/usr/bin/python3 -I /home/operatora/greybeard-ale/tools/gale_rx.py run
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+Nice=0
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

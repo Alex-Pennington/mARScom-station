@@ -1,0 +1,36 @@
+{
+   "blockdevices": [
+      {
+         "name": "nvme1n1",
+         "path": "/dev/nvme1n1",
+         "type": "disk",
+         "size": 2000398934016,
+         "serial": "WD-WMC6N0J48614",
+         "model": "WDC WD2003FZEX-00SRLA0",
+         "tran": "nvme",
+         "fstype": null,
+         "label": null,
+         "uuid": null,
+         "mountpoints": [
+            null
+         ],
+         "children": [
+            {
+               "name": "nvme1n1p1",
+               "path": "/dev/nvme1n1p1",
+               "type": "part",
+               "size": 2000397795328,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "exfat",
+               "label": "Black",
+               "uuid": "8AFE-6AA3",
+               "mountpoints": [
+                  null
+               ]
+            }
+         ]
+      }
+   ]
+}

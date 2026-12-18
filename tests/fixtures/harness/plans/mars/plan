@@ -1,0 +1,8 @@
+# A made-up MARS scan plan (test only): no dial of any MARS plan.
+service mars
+rate 8000000
+bw_khz 7000
+dwell 2.0
+window 4600000 4100000 5100000
+chan 4100000 MTEST1 mars
+chan 5100000 MTEST2 mars

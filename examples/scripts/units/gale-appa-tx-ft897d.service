@@ -1,0 +1,30 @@
+# The Appendix A transmitter on Alpha, for the FT-897D (docs/appa-tx.md): m110_lan transmit-only,
+# 110A 600S behind MIL-STD-188-110D Appendix A, its TCP data socket on 127.0.0.1:3400 (3401 and 3402
+# for its control connection and UDP socket, unused). A system unit, which deploy/stations/*.map
+# copies and --fresh enables and starts. It needs m110_lan built in the checkout (the map's make line),
+# and in gale-rx.conf (the map's key lines): s5066-air = radio, appa-tx-spool = this unit's --spool (in the
+# RAM outbox, /run/greybeard/tx);
+# appa-tx is gale-rx's default, 127.0.0.1:3400.
+# gale-rx is its only DTE. It writes each transmission's audio to the spool and nothing else: it never
+# keys, never orders a key, opens no sound card and talks no CAT. The settings are appa_tx.modem_argv's.
+[Unit]
+Description=Appendix A transmitter, 110A 600S, for gale-rx (greybeard-ale docs/appa-tx.md)
+Before=gale-rx.service
+# its spool is in the RAM outbox (issue #98; docs/gale-tx.md, "Outgoing audio in RAM"), run-greybeard-tx.mount
+RequiresMountsFor=/run/greybeard/tx
+
+[Service]
+Type=simple
+User=operatora
+Group=operatora
+UMask=0077
+Environment=HOME=/home/operatora
+ExecStart=/usr/bin/python3 -I /home/operatora/greybeard-ale/tools/appa_tx.py serve \
+  --modem /home/operatora/greybeard-ale/build/m110-lan/bin/m110_lan \
+  --activity-feed /run/gale-rx/live.sock ft897d \
+  --port 3400 --spool /run/greybeard/tx/appa-tx/spool.wav
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

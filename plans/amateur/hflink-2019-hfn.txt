@@ -1,0 +1,24 @@
+# HFLINK Worldwide Channel Matrix 2019, version V2019MAY09D, effective 15 July 2019:
+# the rows that carry the HFN net (High Frequency Network) in any column.
+# Source: https://hflink.com/channels/ (fetched 2026-11-26). Public amateur channels.
+# Checked against openALE nets/USA.ale ("HFLINK Worldwide Channel Matrix 2019"),
+# NET:HFN 01B,03D,07D,10D,14B,18A,21B,24B,28B (sources/forks/dl3hc__openALE): the USA
+# column's HFN set, at the same frequencies.
+#
+# This is a public list and is in git on purpose (design section 7). MARS channels never
+# go in this file or in any plan made from it.
+#
+# One row per channel, the page's columns in its order, "-" for an empty cell. A "+" after
+# a net name is HFLINK's own mark: "Channels marked NET+ are important to scan in your
+# area." tools/qrg_plan.py --hflink reads this file (docs/amateur-world.md).
+#
+# KHZ     MODE ALE/SEL CHAN LABEL  USA  EUR  UK   JA   AUS  ITU1 ITU2 ITU3 TIME
+01843.0   USB  ALE     01B  01BALE HFN  HFL+ HFL+ -    HFL+ HFL+ HFL  HFL  15.0
+03596.0   USB  ALE     03D  03DALE HFN+ HFN+ HFN+ -    HFN+ HFN+ HFN+ HFN+ 15.0
+07102.0   USB  ALE     07D  07DALE HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ 15.0
+10145.5   USB  ALE     10D  10DALE HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ 15.0
+14109.0   USB  ALE     14B  14BALE HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ 15.0
+18106.0   USB  ALE     18A  18AALE HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ 15.0
+21096.0   USB  ALE     21B  21BALE HFN  HFN  HFN  HFN  HFN  HFN  HFN  HFN  15.0
+24926.0   USB  ALE     24B  24BALE HFN  HFN  HFN  HFN  HFN  HFN  HFN  HFN  15.0
+28146.0   USB  ALE     28B  28BALE HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ HFN+ 15.0

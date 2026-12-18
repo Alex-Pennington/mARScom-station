@@ -1,0 +1,83 @@
+{
+   "blockdevices": [
+      {
+         "name": "nvme0n1",
+         "path": "/dev/nvme0n1",
+         "type": "disk",
+         "size": 256060514304,
+         "serial": "69SPC2EDPQEN",
+         "model": "KBG40ZNS256G NVMe TOSHIBA 256GB",
+         "tran": "nvme",
+         "fstype": null,
+         "label": null,
+         "uuid": null,
+         "mountpoints": [
+            null
+         ],
+         "children": [
+            {
+               "name": "nvme0n1p1",
+               "path": "/dev/nvme0n1p1",
+               "type": "part",
+               "size": 536870912,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "vfat",
+               "label": null,
+               "uuid": "1A2B-3C4D",
+               "mountpoints": [
+                  "/boot/efi"
+               ]
+            },
+            {
+               "name": "nvme0n1p2",
+               "path": "/dev/nvme0n1p2",
+               "type": "part",
+               "size": 255521554432,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "ext4",
+               "label": null,
+               "uuid": "11111111-2222-3333-4444-555555555555",
+               "mountpoints": [
+                  "/"
+               ]
+            }
+         ]
+      },
+      {
+         "name": "sda",
+         "path": "/dev/sda",
+         "type": "disk",
+         "size": 2000398934016,
+         "serial": "WD-WMC6N0J48614",
+         "model": "WDC WD2003FZEX-00SRLA0",
+         "tran": "sata",
+         "fstype": null,
+         "label": null,
+         "uuid": null,
+         "mountpoints": [
+            null
+         ],
+         "children": [
+            {
+               "name": "sda1",
+               "path": "/dev/sda1",
+               "type": "part",
+               "size": 2000397795328,
+               "serial": null,
+               "model": null,
+               "tran": null,
+               "fstype": "ext4",
+               "label": "greybeard-store",
+               "uuid": "0f0e0d0c-0b0a-4908-8706-050403020100",
+               "mountpoints": [
+                  "/srv/greybeard-store"
+               ]
+            }
+         ]
+      }
+   ]
+}
