@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""tools/t6_video.py: a stage heading falls at its leg's true start, and a panel is the station the recorder tagged.
+
+  python3 -I tests/test_t6_video.py
+
+The fixtures are one real choice 6 run's timing and nothing else: leg-stamps.log is its leg.log with every line's
+text dropped but the menu's "== " headers (the stamps are the menu's print times), event-times.json is the
+seconds at which either station reported a state, and LEG_DIRS below are the start times the menu's own per-leg
+folders (local/<leg>/<UTC stamp>) carry, which are written when the leg begins.
+"""
+import json
+import os
+import re
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "tools"))
+
+import t6_video  # noqa: E402
+
+FIX = os.path.join(HERE, "fixtures", "t6_video")
+
+# (the leftover-service header and "--fresh gangleri" are one burst of output, so one heading.)
+# (heading pattern, which of the headings that match, the leg folder's UTC stamp)
+LEG_DIRS = [
+    (r"^Setup: leftover test service", 0, "20261218T124542Z"),
+    (r"^Setup: Har is updated", 0, "20261218T125030Z"),
+    (r"^Setup: both stations check themselves", 0, "20261218T125501Z"),
+    (r"^ALE call: Har calls Gangleri", 0, "20261218T125625Z"),
+    (r"^Stage 5", 0, "20261218T130846Z"),
+    (r"^EMCON: radio silence", 0, "20261218T131132Z"),
+    (r"^Stage 6", 0, "20261218T131448Z"),
+    (r"^Stage 7", 0, "20261218T132401Z"),
+    (r"^Services leave and rejoin", 0, "20261218T132451Z"),
+    (r"^Payload modes", 0, "20261218T132640Z"),
+    (r"^ALE call: Har calls Gangleri", 1, "20261218T132953Z"),
+    (r"^ALE call: Har calls Gangleri", 2, "20261218T133312Z"),
+    (r"^End of run: link quality", 0, "20261218T134107Z"),
+]
+
+
+def epoch(stamp):
+    return datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+
+class Timeline(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(FIX, "meta.json")) as f:
+            cls.meta = json.load(f)
+        cls.log = os.path.join(FIX, "leg-stamps.log")
+        cls.stages = t6_video.stage_timeline(FIX, cls.meta, cls.log)
+        with open(os.path.join(FIX, "event-times.json")) as f:
+            cls.events = json.load(f)
+
+    def heading(self, pat, n):
+        hits = [t for t, h in self.stages if re.search(pat, h)]
+        self.assertGreater(len(hits), n, pat)
+        return hits[n]
+
+    def test_each_heading_is_at_or_before_its_legs_first_event(self):
+        for pat, n, stamp in LEG_DIRS:
+            with self.subTest(pat=pat, leg=stamp):
+                t = self.heading(pat, n)
+                start = epoch(stamp) - self.meta["start"]
+                first = min(e for e in self.events if e >= start - 1.0)
+                self.assertLessEqual(t, first)
+                # the folder name is truncated to the second: the heading is at the leg's start, not a leg late
+                self.assertLessEqual(t, start + 1.0)
+                self.assertGreaterEqual(t, start - 9.0)
+
+    def test_stage_6_does_not_follow_its_own_calls(self):
+        # Har's fixed-channel link began about 1984 s into the run; Stage 6 was printed at 2104 s
+        self.assertLess(self.heading(r"^Stage 6", 0), 1984.0)
+
+    def test_the_payload_leg_is_not_one_instant(self):
+        spans = t6_video.stage_spans(FIX, self.meta, 3480.0, self.log)
+        for pat in (r"^Payload modes", r"^Stage 5", r"^EMCON", r"^Stage 6", r"^Stage 7"):
+            a, b, _ = next(s for s in spans if re.search(pat, s[2]))
+            self.assertGreater(b - a, 30.0, pat)
+
+    def test_headings_are_in_order_and_spans_meet(self):
+        spans = t6_video.stage_spans(FIX, self.meta, 3480.0, self.log)
+        for (a, b, _), (c, _, _) in zip(spans, spans[1:]):
+            self.assertLessEqual(a, b)
+            self.assertEqual(b, c)
+
+
+class Panels(unittest.TestCase):
+    def make_run(self, d):
+        from PIL import Image
+        os.makedirs(os.path.join(d, "frames", "gangleri"))
+        os.makedirs(os.path.join(d, "frames", "har"))
+        json.dump({"start": 1000.0, "end": 1010.0, "clock_before": {}, "clock_after": {}}, open(os.path.join(d, "meta.json"), "w"))
+        rows = []
+        # the tag says gangleri on a frame at Har's display size: the tag decides, the size is only counted
+        for st, size, name in (("gangleri", (1280, 1024), "a"), ("gangleri", (1920, 1080), "b"), ("har", (1920, 1080), "c")):
+            rel = f"{st}/{name}.jpg"
+            Image.new("RGB", size).save(os.path.join(d, "frames", rel))
+            rows.append({"station": st, "at": (1001 + len(rows)) * 1000, "file": rel})
+        rows.append({"station": "har", "at": 1005000, "error": "no frame"})
+        open(os.path.join(d, "frames", "frames.jsonl"), "w").write("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    def test_station_is_the_tag_and_size_is_only_a_check(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+            self.make_run(d)
+            out = os.path.join(d, "out")
+            os.makedirs(out)
+            plan = t6_video.frame_plan(d, out, 10.0)
+            self.assertEqual(plan["gangleri"]["captured"], 2)
+            self.assertEqual(plan["har"]["captured"], 1)
+            self.assertEqual(plan["gangleri"]["size_mismatch"], 1)
+            self.assertEqual(plan["har"]["size_mismatch"], 0)
+
+    def test_black_lead_in_matches_the_panels_first_picture(self):
+        from PIL import Image
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+            self.make_run(d)
+            out = os.path.join(d, "out")
+            os.makedirs(out)
+            plan = t6_video.frame_plan(d, out, 10.0)
+            for st in t6_video.STATIONS:
+                first = open(plan[st]["concat"]).read().split("'")[1]
+                self.assertEqual(Image.open(first).size, plan[st]["panel_size"])
+                real = [m for m in re.findall(r"file '([^']+)'", open(plan[st]["concat"]).read()) if "black-" not in m][0]
+                self.assertEqual(Image.open(real).size, plan[st]["panel_size"])
+
+
+if __name__ == "__main__":
+    unittest.main()

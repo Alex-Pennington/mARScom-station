@@ -2598,7 +2598,7 @@ def identity_refusal(table, local_dir):
         return f"service {svc}: its call_pattern does not compile"
     for ln in text.splitlines():
         for word in ln.split("#", 1)[0].replace(",", " ").split():
-            if services.matches_station(k, call_re, word.upper()):
+            if call_re.fullmatch(word.upper()):
                 return None
     return f"no ID call for service {svc} (no address in its identity file matches its call pattern): service {svc} listens only"
 

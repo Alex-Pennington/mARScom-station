@@ -25,12 +25,6 @@ import re
 import stat
 import sys
 
-
-def matches_station(keying, call_re, address):
-    """Check an upper-case identity entry against the service's station address rules."""
-    return address not in keying.get("net_addresses", ()) and bool(call_re.fullmatch(address))
-
-
 DEFAULT_DIR = "/etc/greybeard-ale/services"
 DIR_ENV = "GREYBEARD_SERVICES_DIR"
 VERSION = 1
@@ -112,7 +106,7 @@ SCHEMA = {
     },
     "keying": {
         "step0_bench": "bool", "station_id": "station_id?", "identity_file": "text?", "call_pattern": "regex",
-        "net_addresses": "addresses", "listen_only_without_call": "bool",
+        "listen_only_without_call": "bool",
     },
     "priority": {"radio": "int", "operator": "int", "automatic": "int"},
     "messages": {
@@ -130,7 +124,7 @@ SCHEMA = {
 
 
 # Columns a table may leave out. A value present is checked; null is not a value.
-OPTIONAL = ("originator_prefix", "channel_designator", "payload_modes", "voice_modes", "step0_bench", "net_addresses")
+OPTIONAL = ("originator_prefix", "channel_designator", "payload_modes", "voice_modes", "step0_bench")
 VOICE_MODES = ("codec2-700c", "melpe-600", "melpe-1200", "melpe-2400")
 _PAYLOAD_MODE_RE = re.compile(r"(?:75|150|300|600|1200|2400)[SL]|4800S|D(?:0[SML]|(?:[1-9]|1[0-3])[USML])"
                               r"|C(?:(?:3200|4800|6400|8000|9600)(?:US|VS|S|M|L|VL)|12800US)")
@@ -200,9 +194,6 @@ KINDS = {
     "payload_modes": (_payload_modes, "a list of distinct serial-tone data modes"),
     "voice_modes": (lambda v: isinstance(v, list) and all(mode in VOICE_MODES for mode in v)
                     and len(v) == len(set(v)), "a list of distinct voice profiles"),
-    "addresses": (lambda v: isinstance(v, list) and all(
-        isinstance(x, str) and re.fullmatch(r"[A-Z0-9@]{1,15}", x) for x in v),
-        "a list of identity addresses"),
     "regex": (_regex_ok, "a regular expression"),
     "ranges": (lambda v: isinstance(v, list) and all(_is_range(r) for r in v),
                "a list of whole-Hz [low, high] ranges within HF, low not above high"),

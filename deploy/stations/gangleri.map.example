@@ -1,0 +1,481 @@
+# Alpha's running files and where each comes from (docs/deploy-station.md).
+# Data only: scripts/deploy_station.sh reads it. Paths only, no values.
+#
+#   copy  RUNNING  REPO:PATH  USER:GROUP MODE   copied from the checkout's HEAD
+#   run   REPO:PATH                             runs in place from the checkout; must equal HEAD
+#   build RUNNING  REPO:PATH  USER:GROUP MODE   copied from the checkout's build output
+#   build =        REPO:PATH                    the checkout's build output, run in place
+#   tree  RUNNING  REPO:DIR   USER:GROUP MODE   a build output directory, copied whole
+#   tree  =        REPO:DIR                     a build output directory, served in place
+#   local RUNNING                               the station's own file: no checkout source; hash recorded
+#   key   RUNNING KEY VALUE                     --fresh sets KEY = VALUE in that local file (a path or a word)
+#   make  REPO npm DIR                          build step: npm ci && npm run build in DIR (output DIR/dist)
+#   make  REPO cmake SRC BUILD TARGET...        build step: cmake -S SRC -B BUILD, then those targets
+#   retire user|system UNIT                     a unit main no longer has: deploy disables it
+#   runtime NAME DIR REPO:PIN                   a runtime saga sends (the pin names it), in DIR/<version>
+#   node  REPO:DIR PACKAGE...                   what a unit runs from DIR's node_modules with that node
+#   when  REPO:DIR make ...|build ...           that make or build line, only while DIR is in the checkout
+# A deploy runs every make line, in order, at nice 19, before it copies anything.
+# ~ is the station user's home.
+
+station alpha
+repo greybeard-ale      ~/greybeard-ale
+repo phoenix_nest_mars  ~/phoenix_nest_mars
+repo greybeard-guide-agent ~/greybeard-guide-agent
+repo mars-suite ~/mars-suite
+
+# ---- build steps: every build output below is made here, from this checkout ------------------
+make  greybeard-ale cmake .                    build               ale-rx appc_rx appc_tx ale-engine ale-scan ale-link s5066-node ale3g-gen ale3g-decode rsp2-record
+make  greybeard-ale cmake third_party/m110-modem build/m110a-build m110a_rx m110d_rx m110d_tx modem_tx_wav
+make  greybeard-ale cmake third_party/m110-modem build/m110-lan    m110_lan
+# MELPe is side-loaded by MARS members only (Alex, 2026-12-05): these lines apply while the checkout holds it
+when greybeard-ale:third_party/melpe make  greybeard-ale cmake third_party/melpe  build/melpe-build  gale_melpe_stream
+make  greybeard-ale cmake tools/m110a_tx        build/m110a-tx      m110a_tx_file
+make  greybeard-ale npm   apps/gale-web
+# the core, from the phoenix_nest_mars checkout --fresh moves to saga's feat/appliance-core (what is merged)
+make  phoenix_nest_mars cmake src/appliance-core build/appliance-core-release appliance-core
+
+# ---- the round trip's node (docs/deploy-station.md, "The deploy-owned runtime") ----------------
+# Playwright 1.65.1 needs Node 20 or later and the station's apt gives 18, so the deploy supplies
+# node: a deploy from saga (--ssh) sends the pinned tarball and it is unpacked here, keyed by version.
+# The npm step above builds with it; gale-roundtrip*.service put its bin first on PATH.
+runtime node  ~/.local/lib/greybeard-ale/runtimes  greybeard-ale:deploy/runtimes/node-linux-x64.pin
+# what t3 runs from apps/gale-web (npx playwright test, e2e-roundtrip/station.ts imports ws)
+node  greybeard-ale:apps/gale-web  @playwright/test ws
+
+# ---- gale-key (gale-key.service, gale-key-approver.service): the installed copy (#34) ---------
+copy  /usr/local/lib/greybeard-ale/gale_key.py    greybeard-ale:tools/gale_key.py    root:root 0755
+copy  /usr/local/lib/greybeard-ale/services.py    greybeard-ale:tools/services.py    root:root 0644
+copy  /usr/local/lib/greybeard-ale/radio_mode.py  greybeard-ale:tools/radio_mode.py  root:root 0644
+copy  /usr/local/lib/greybeard-ale/cat_guard.py   greybeard-ale:tools/cat_guard.py   root:root 0644
+copy  /usr/local/lib/greybeard-ale/gale_msg.py    greybeard-ale:tools/gale_msg.py    root:root 0644
+bare  /etc/greybeard-ale/gale-key.conf  gale-key.conf  root:root 0644
+local /etc/systemd/system/gale-key.service
+local /etc/systemd/system/gale-key-approver.service
+
+# ---- the tables gale-key, gale-rx and the core load -------------------------------------------
+copy  /etc/greybeard-ale/services/amateur.json    greybeard-ale:plans/services/amateur.json  root:root 0644
+copy  /etc/greybeard-ale/channels/amateur.json    greybeard-ale:plans/channels/amateur.json  root:root 0644
+copy  /etc/greybeard-ale/radios.json              greybeard-ale:plans/radios.json            root:root 0644
+copy  /etc/greybeard-ale/radios/ft897d.json       greybeard-ale:plans/radios/ft897d.json     root:root 0644
+
+# ---- the station's setup, from its bare files (ROADMAP 4.1 rule 12; docs/deploy-station.md, "A fresh station") ----
+# bare RUNNING BARE-PATH OWNER MODE: written only by deploy_station.sh --fresh; recorded by name, never by content.
+# clear GLOB: a setup slot; --fresh moves aside any file there that no copy or bare line names (amateur only).
+bare  ~/greybeard-ale/local/amateur/own_address.txt  identity/amateur/own_address.txt  {{alpha_user}}:{{alpha_user}} 0600
+# the 5066 node address (docs/deploy-station.md, "The 5066 node address"): its own, from the bare files, and the
+# peer map --fresh builds from the other station's (never typed)
+bare  ~/greybeard-ale/local/amateur/own_5066_address.txt  identity/amateur/own_5066_address.txt  {{alpha_user}}:{{alpha_user}} 0600
+bare  ~/greybeard-ale/local/amateur/peer_5066_addresses.txt  peer/amateur/peer_5066_addresses.txt  {{alpha_user}}:{{alpha_user}} 0600
+bare  ~/greybeard-ale/local/core-names.plan          plans/core-names.plan             {{alpha_user}}:{{alpha_user}} 0600
+clear /etc/greybeard-ale/services/*.json
+clear /etc/greybeard-ale/channels/*.json
+clear /etc/greybeard-ale/radios/*.json
+clear ~/greybeard-ale/local/own_address.txt
+clear ~/greybeard-ale/local/*/own_address.txt
+clear ~/greybeard-ale/local/*/own_5066_address.txt
+clear ~/greybeard-ale/local/*/peer_5066_addresses.txt
+
+# ---- gale-rx.service: tools/gale_rx.py in place, the modules it imports and runs ---------------
+run   greybeard-ale:tools/gale_rx.py
+run   greybeard-ale:tools/burst_meta.py
+run   greybeard-ale:tools/gale_tx.py
+run   greybeard-ale:tools/gale_voice.py
+run   greybeard-ale:tools/gale_melpe.py
+# MELPe's streaming codec, where tools/gale_voice.py looks for it: beside itself in the checkout
+when greybeard-ale:third_party/melpe build ~/greybeard-ale/tools/libgale_melpe_stream.so  greybeard-ale:build/melpe-build/libgale_melpe_stream.so  {{alpha_user}}:{{alpha_user}} 0755
+run   greybeard-ale:tools/ale_schedule.py
+run   greybeard-ale:tools/cat_guard.py
+run   greybeard-ale:tools/channels.py
+run   greybeard-ale:tools/ale_ctl.py
+run   greybeard-ale:tools/ale_rlsu.py
+run   greybeard-ale:tools/alsa_inventory.py
+run   greybeard-ale:tools/arq_ctl.py
+run   greybeard-ale:tools/audio_setup.py
+run   greybeard-ale:tools/content_check.py
+run   greybeard-ale:tools/daylog.py
+run   greybeard-ale:tools/gale_flac.py
+run   greybeard-ale:tools/frontend_set.py
+run   greybeard-ale:tools/radio_frontend.py
+run   greybeard-ale:tools/eng_direct.py
+run   greybeard-ale:tools/ldg_tuner_walk.py
+run   greybeard-ale:tools/ldg_tuner_sim.py
+run   greybeard-ale:tools/ldg_tune_target.py
+run   greybeard-ale:tools/ldg_tuner.py
+run   greybeard-ale:tools/ldg_tune_walk.py
+run   greybeard-ale:tools/iq_floor.py
+run   greybeard-ale:tools/tx_passband.py
+run   greybeard-ale:tools/step0_keyed.py
+run   greybeard-ale:tools/radio_identify.py
+run   greybeard-ale:tools/ptt_timing.py
+run   greybeard-ale:tools/iq_leak.py
+run   greybeard-ale:tools/gale_key.py
+run   greybeard-ale:tools/eng_takeover.py
+run   greybeard-ale:tools/eng_gates.py
+run   greybeard-ale:tools/drive_level.py
+run   greybeard-ale:tools/m110a_check.py
+run   greybeard-ale:tools/merge_plan.py
+run   greybeard-ale:tools/qrg_plan.py
+run   greybeard-ale:tools/radio_drivers.py
+run   greybeard-ale:tools/radio_head.py
+run   greybeard-ale:tools/radio_mode.py
+run   greybeard-ale:tools/rx_events.py
+run   greybeard-ale:tools/scan_driver.py
+run   greybeard-ale:tools/scan_set.py
+run   greybeard-ale:tools/services.py
+run   greybeard-ale:tools/sis.py
+local ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
+copy  /etc/systemd/system/gale-rx.service  greybeard-ale:deploy/units/gale-rx-alpha.service  root:root 0644
+# the decoder's binaries (bin-dir, the default) and gale-tx's 110A writer (GALE_M110A_TX_FILE,
+# from tools/m110a_tx/CMakeLists.txt)
+build ~/{{alpha_bin}}/ale-rx             greybeard-ale:build/ale-rx            {{alpha_user}}:{{alpha_user}} 0755
+build ~/{{alpha_bin}}/appc_rx            greybeard-ale:build/appc_rx           {{alpha_user}}:{{alpha_user}} 0755
+build ~/{{alpha_bin}}/m110a_rx           greybeard-ale:build/m110a-build/bin/m110a_rx      {{alpha_user}}:{{alpha_user}} 0755
+build ~/{{alpha_bin}}/m110d_rx           greybeard-ale:build/m110a-build/bin/m110d_rx      {{alpha_user}}:{{alpha_user}} 0755
+build ~/{{alpha_bin}}/modem_tx_wav       greybeard-ale:build/m110a-build/bin/modem_tx_wav  {{alpha_user}}:{{alpha_user}} 0755
+copy  ~/{{alpha_bin}}/reencode_check.py  greybeard-ale:third_party/m110-modem/test/rx/reencode_check.py  {{alpha_user}}:{{alpha_user}} 0644
+build ~/{{alpha_bin}}/m110a_tx_file  greybeard-ale:build/m110a-tx/m110a_tx_file  {{alpha_user}}:{{alpha_user}} 0755
+build ~/{{alpha_bin}}/m110d_tx  greybeard-ale:build/m110a-build/bin/m110d_tx  {{alpha_user}}:{{alpha_user}} 0755
+build ~/{{alpha_bin}}/appc_tx  greybeard-ale:build/appc_tx  {{alpha_user}}:{{alpha_user}} 0755
+# ALE link control (docs/station-controller.md, "ALE link control"): gale-rx runs ale-link as its child for the
+# radio it keys through gale-key; --fresh sets gale-rx.conf's ale-link to this copy (the key line)
+build ~/{{alpha_bin}}/ale-link           greybeard-ale:build/ale-link          {{alpha_user}}:{{alpha_user}} 0755
+# The 5066 node (docs/station-controller.md, "The 5066 node"): gale-rx runs it beside ale-link once gale-rx.conf
+# names it (s5066-node), with the Appendix A transmitter (step 3 of the ARQ order)
+build ~/{{alpha_bin}}/s5066-node        greybeard-ale:build/s5066-node        {{alpha_user}}:{{alpha_user}} 0755
+# Fixed-channel RLSU (docs/ale3g.md, "Fixed-channel RLSU under the station controller"): gale-rx runs ale_rlsu.py
+# in place of ale-link once gale-rx.conf sets ale-rlsu-addresses; ale-rlsu-generator and ale-rlsu-decoder name these
+build ~/{{alpha_bin}}/ale3g-gen         greybeard-ale:build/ale3g-gen         {{alpha_user}}:{{alpha_user}} 0755
+build ~/{{alpha_bin}}/ale3g-decode      greybeard-ale:build/ale3g-decode      {{alpha_user}}:{{alpha_user}} 0755
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  ale-link  ~/{{alpha_bin}}/ale-link
+# the node and the radio it transmits on: the Appendix A transmitter (scripts/units/gale-appa-tx-ft897d.service, below), whose
+# spool this names (docs/appa-tx.md; its socket is gale-rx's default, the units' port); s5066-air radio
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  s5066-node  ~/{{alpha_bin}}/s5066-node
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  s5066-air  radio
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  appa-tx-spool  /run/greybeard/tx/appa-tx/spool.wav
+# The scanner's decode lag (docs/rx-scheduler.md, "The scanner's lag"): a decode waits while ale-scan trails its radio by more
+# than 30 s, the backlog at which the scanner itself starts handing work to its overflow engine (src/decode_route.h).
+# The path is the one deploy/units/60-greybeard-scan-lag.conf gives ale-scan (--fresh makes %t the station user's runtime dir).
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  defer-lag-s  30
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  scanner-lag-file  %t/ale-scan.lag.json
+{{alpha_recording}}
+
+# ---- outgoing audio in RAM (issue #98; docs/gale-tx.md, "Outgoing audio in RAM"; Alex, 2026-12-02: "Outgoing audio
+# only"): every outgoing burst is written and read in /run/greybeard/tx, a tmpfs, so no key reads or writes a disk.
+# The mount unit is a bare file: its size (capped, fresh_station.py TX_RAM_MAX_MB) and its owner's uid are station
+# values. --fresh writes it, starts it (or remounts it at a new size) and the enable line keeps it on at boot. In it:
+# gale-key.conf's outbox (the bursts the controller writes and gale-key keys) and keyed-dir (the 48 kHz copy it plays),
+# both in the bare gale-key.conf, and the Appendix A transmitter's spool (the key line below and its unit's --spool).
+# Recordings are not in it: the recording buffer stays on the disk.
+bare  /etc/systemd/system/run-greybeard-tx.mount  ram/run-greybeard-tx.mount  root:root 0644
+enable system run-greybeard-tx.mount
+copy  /etc/systemd/system/gale-rx.service.d/greybeard-tx.conf   greybeard-ale:deploy/units/greybeard-tx.conf  root:root 0644
+copy  /etc/systemd/system/gale-rx.service.d/60-greybeard-payload-tx.conf  greybeard-ale:deploy/units/gale-rx-payload-tx-alpha.conf  root:root 0644
+copy  /etc/systemd/system/gale-key.service.d/greybeard-tx.conf  greybeard-ale:deploy/units/greybeard-tx.conf  root:root 0644
+
+# ---- gale-live-110a-ft897d.service and gale-rtp-send-ft897d.service ---------------------------
+run   greybeard-ale:tools/live_110a.py
+run   greybeard-ale:tools/live_110d.py
+run   greybeard-ale:tools/rtp_send.py
+build =  greybeard-ale:build/m110-lan/bin/m110_lan
+copy  /etc/systemd/system/gale-live-110a-ft897d.service  greybeard-ale:scripts/units/gale-live-110a-ft897d.service  root:root 0644
+copy  /etc/systemd/system/gale-live-110d-ft897d.service  greybeard-ale:scripts/units/gale-live-110d-ft897d.service  root:root 0644
+copy  /etc/systemd/system/gale-rtp-send-ft897d.service   greybeard-ale:scripts/units/gale-rtp-send-ft897d.service   root:root 0644
+
+# ---- gale-appa-tx-ft897d.service: the Appendix A transmitter (docs/appa-tx.md), the 5066 node's transmit side -------
+# m110_lan transmit-only on the loopback, the build above; gale-rx is its only DTE. --fresh enables and starts it.
+run   greybeard-ale:tools/appa_tx.py
+copy  /etc/systemd/system/gale-appa-tx-ft897d.service  greybeard-ale:scripts/units/gale-appa-tx-ft897d.service  root:root 0644
+enable system gale-appa-tx-ft897d.service
+
+# ---- appliance-core.service: the core binary in place, its launcher and settings ---------------
+build =  phoenix_nest_mars:build/appliance-core-release/appliance-core
+check-services phoenix_nest_mars:build/appliance-core-release/appliance-core /etc/greybeard-ale/services
+local ~/.local/lib/greybeard-ale/appliance-core-launch
+bare  ~/greybeard-ale/local/appliance.conf  appliance.conf  {{alpha_user}}:{{alpha_user}} 0644
+local /etc/systemd/system/appliance-core.service
+
+# ---- gale-web (the core's --web-root) and the kiosk -------------------------------------------
+tree  /opt/gale/web                     greybeard-ale:apps/gale-web/dist                     {{alpha_user}}:{{alpha_user}} 0664
+copy  /opt/gale/web/references/NIFOG-2.02-2025-01.pdf  greybeard-ale:docs/references/cisa/NIFOG-2.02-2025-01.pdf  {{alpha_user}}:{{alpha_user}} 0644
+copy  /opt/gale/web/references/AUXFOG-1.1.pdf  greybeard-ale:docs/references/cisa/AUXFOG-1.1.pdf  {{alpha_user}}:{{alpha_user}} 0644
+copy  /opt/gale/kiosk/gale-kiosk-launch      greybeard-ale:apps/gale-web/kiosk/gale-kiosk-launch      root:root 0755
+copy  /opt/gale/kiosk/gale-kiosk-vt          greybeard-ale:apps/gale-web/kiosk/gale-kiosk-vt          root:root 0755
+copy  /opt/gale/kiosk/gale-kiosk-walk-relay  greybeard-ale:apps/gale-web/kiosk/gale-kiosk-walk-relay  root:root 0755
+copy  /opt/gale/kiosk/wait.html              greybeard-ale:apps/gale-web/kiosk/wait.html              root:root 0644
+copy  /opt/gale/kiosk/wait.css               greybeard-ale:apps/gale-web/kiosk/wait.css               root:root 0644
+copy  /opt/gale/kiosk/wait.js                greybeard-ale:apps/gale-web/kiosk/wait.js                root:root 0644
+copy  /etc/pam.d/gale-kiosk                  greybeard-ale:apps/gale-web/kiosk/gale-kiosk.pam         root:root 0644
+copy  /etc/chromium/policies/managed/gale-kiosk.json  greybeard-ale:apps/gale-web/kiosk/gale-kiosk-policy.json  root:root 0644
+local /etc/systemd/system/gale-kiosk.service
+local /etc/systemd/system/gale-kiosk.service.d/walk.conf
+local /etc/systemd/system/gale-kiosk-state.service
+local /etc/systemd/system/gale-kiosk-fallback.service
+
+# ---- user units: ale-engine, ale-scan, ale-lqa, ale-health, ale-catchup --------------------------
+run   greybeard-ale:scripts/ale_engine_station.sh
+run   greybeard-ale:scripts/ale_scan_alpha.sh
+run   greybeard-ale:tools/sdr_input.py
+run   greybeard-ale:scripts/ale_records_station.sh
+run   greybeard-ale:scripts/ale_catchup_station.sh
+run   greybeard-ale:scripts/lib_store.sh
+run   greybeard-ale:tools/modem_verdict.py
+run   greybeard-ale:tools/store_catchup.py
+run   greybeard-ale:tools/lqa_db.py
+run   greybeard-ale:tools/ale_health.py
+build =  greybeard-ale:build/ale-engine
+build =  greybeard-ale:build/ale-scan
+# the scanner's WWV reader, from its own build tree (not this checkout)
+local {{wwv}}
+# the engine's verdict hook reads the modem set in ~/greybeard-ale/bin (scripts/ale_engine_station.sh)
+build ~/greybeard-ale/bin/m110a_rx      greybeard-ale:build/m110a-build/bin/m110a_rx      {{alpha_user}}:{{alpha_user}} 0755
+build ~/greybeard-ale/bin/m110d_rx      greybeard-ale:build/m110a-build/bin/m110d_rx      {{alpha_user}}:{{alpha_user}} 0755
+build ~/greybeard-ale/bin/modem_tx_wav  greybeard-ale:build/m110a-build/bin/modem_tx_wav  {{alpha_user}}:{{alpha_user}} 0755
+copy  ~/greybeard-ale/bin/reencode_check.py  greybeard-ale:third_party/m110-modem/test/rx/reencode_check.py  {{alpha_user}}:{{alpha_user}} 0644
+local ~/.config/systemd/user/ale-engine.service
+local ~/.config/systemd/user/ale-engine.service.d/rx-events.conf
+local ~/.config/systemd/user/ale-scan.service
+local ~/.config/systemd/user/ale-lqa.service
+local ~/.config/systemd/user/ale-health.service
+local ~/.config/systemd/user/ale-health.service.d/journal-warn-exit.conf
+local ~/.config/systemd/user/ale-catchup.service
+# retired with scripts/ale_world_restart.sh and lib_world.sh (eae0299; scripts/install_scan_unit.sh)
+retire user ale-world.path
+retire user ale-world-restart.service
+
+# ---- greybeard-health (user units): the dev box's read-only health sampler, once a minute ---------
+# tools/health_sample.py runs in place; it writes only under ~/.local/state/greybeard-health/.
+run   greybeard-ale:tools/health_sample.py
+bare  ~/.config/greybeard-ale/idle-cpu.json  health/idle-cpu.json  {{alpha_user}}:{{alpha_user}} 0600
+copy  ~/.config/systemd/user/greybeard-health.service  greybeard-ale:deploy/units/greybeard-health.service  {{alpha_user}}:{{alpha_user}} 0644
+copy  ~/.config/systemd/user/greybeard-health.timer    greybeard-ale:deploy/units/greybeard-health.timer    {{alpha_user}}:{{alpha_user}} 0644
+enable user greybeard-health.timer
+
+# ---- gps-pps (user unit): the installed copy -------------------------------------------------
+copy  ~/gps-pps/gps_pps.py  greybeard-ale:tools/gps_pps.py  {{alpha_user}}:{{alpha_user}} 0644
+local ~/.config/systemd/user/gps-pps.service
+
+# ---- the long-running units and the mapped files each runs from (#35) --------------------------
+# verify refuses when one of these files changed after its unit started. Programs a unit starts
+# fresh for each job (gale-tx, the decoder's binaries, the verdict hook) are not listed.
+#   unit user|system UNIT FILE...   FILE: a running path, or REPO:PATH for a file run in the checkout
+unit system gale-key.service           /usr/local/lib/greybeard-ale/gale_key.py /usr/local/lib/greybeard-ale/services.py /usr/local/lib/greybeard-ale/radio_mode.py /usr/local/lib/greybeard-ale/cat_guard.py /usr/local/lib/greybeard-ale/gale_msg.py
+unit system gale-key.service           /etc/greybeard-ale/gale-key.conf /etc/greybeard-ale/services/amateur.json /etc/systemd/system/gale-key.service
+unit system gale-key.service           /etc/systemd/system/gale-key.service.d/greybeard-tx.conf
+unit system gale-key-approver.service  /usr/local/lib/greybeard-ale/gale_key.py /usr/local/lib/greybeard-ale/services.py /usr/local/lib/greybeard-ale/radio_mode.py /usr/local/lib/greybeard-ale/cat_guard.py /usr/local/lib/greybeard-ale/gale_msg.py
+unit system gale-key-approver.service  /etc/greybeard-ale/gale-key.conf /etc/systemd/system/gale-key-approver.service
+unit system gale-rx.service  greybeard-ale:tools/gale_rx.py greybeard-ale:tools/burst_meta.py greybeard-ale:tools/ale_ctl.py greybeard-ale:tools/ale_rlsu.py greybeard-ale:tools/arq_ctl.py greybeard-ale:tools/ale_schedule.py greybeard-ale:tools/cat_guard.py greybeard-ale:tools/channels.py greybeard-ale:tools/content_check.py greybeard-ale:tools/daylog.py
+unit system gale-rx.service  greybeard-ale:tools/alsa_inventory.py greybeard-ale:tools/audio_setup.py greybeard-ale:tools/eng_direct.py greybeard-ale:tools/frontend_set.py greybeard-ale:tools/gale_flac.py greybeard-ale:tools/m110a_check.py greybeard-ale:tools/merge_plan.py greybeard-ale:tools/qrg_plan.py greybeard-ale:tools/radio_drivers.py greybeard-ale:tools/radio_frontend.py greybeard-ale:tools/radio_head.py
+unit system gale-rx.service  greybeard-ale:tools/appa_tx.py greybeard-ale:tools/live_110a.py
+unit system gale-rx.service  greybeard-ale:tools/gale_voice.py greybeard-ale:tools/gale_melpe.py
+unit system gale-rx.service  greybeard-ale:tools/radio_mode.py greybeard-ale:tools/rx_events.py greybeard-ale:tools/scan_driver.py greybeard-ale:tools/scan_set.py greybeard-ale:tools/services.py greybeard-ale:tools/sis.py
+unit system gale-rx.service  ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios/ft897d.json /etc/greybeard-ale/services/amateur.json
+unit system gale-rx.service  /etc/greybeard-ale/channels/amateur.json /etc/systemd/system/gale-rx.service ~/{{alpha_bin}}/ale-link
+unit system gale-rx.service  ~/{{alpha_bin}}/ale3g-gen ~/{{alpha_bin}}/ale3g-decode
+unit system gale-rx.service  /etc/systemd/system/gale-rx.service.d/greybeard-tx.conf /etc/systemd/system/gale-rx.service.d/60-greybeard-payload-tx.conf
+# live-110a imports content_check.py once, for its content check; the check's tools (gale-rx's bin-dir, the unit's
+# --check-bin-dir) run anew for each burst
+unit system gale-live-110a-ft897d.service  greybeard-ale:tools/live_110a.py greybeard-ale:tools/content_check.py greybeard-ale:build/m110-lan/bin/m110_lan /etc/systemd/system/gale-live-110a-ft897d.service
+unit system gale-live-110d-ft897d.service  greybeard-ale:tools/live_110d.py greybeard-ale:tools/live_110a.py greybeard-ale:tools/gale_rx.py greybeard-ale:tools/burst_meta.py ~/{{alpha_bin}}/m110d_rx /etc/systemd/system/gale-live-110d-ft897d.service
+unit system gale-appa-tx-ft897d.service  greybeard-ale:tools/appa_tx.py greybeard-ale:tools/live_110a.py greybeard-ale:build/m110-lan/bin/m110_lan /etc/systemd/system/gale-appa-tx-ft897d.service
+unit system gale-rtp-send-ft897d.service   greybeard-ale:tools/rtp_send.py /etc/systemd/system/gale-rtp-send-ft897d.service
+unit system appliance-core.service  phoenix_nest_mars:build/appliance-core-release/appliance-core ~/.local/lib/greybeard-ale/appliance-core-launch ~/greybeard-ale/local/appliance.conf /etc/systemd/system/appliance-core.service
+unit system gale-kiosk.service  /opt/gale/kiosk/gale-kiosk-launch /opt/gale/kiosk/gale-kiosk-walk-relay /etc/chromium/policies/managed/gale-kiosk.json /etc/pam.d/gale-kiosk
+unit system gale-kiosk.service  /etc/systemd/system/gale-kiosk.service /etc/systemd/system/gale-kiosk.service.d/walk.conf
+# the gale-web its page loaded at the kiosk's start: a page never reloads itself, so a deploy that replaces it
+# leaves the kiosk on the old build until the kiosk restarts (choice 6, 2026-12-01: no ALE answers line)
+unit system gale-kiosk.service  /opt/gale/web
+unit system gale-kiosk-state.service  /opt/gale/kiosk/gale-kiosk-vt /etc/systemd/system/gale-kiosk-state.service
+unit user ale-engine.service  greybeard-ale:scripts/ale_engine_station.sh greybeard-ale:scripts/lib_store.sh greybeard-ale:build/ale-engine
+unit user ale-engine.service  ~/.config/systemd/user/ale-engine.service ~/.config/systemd/user/ale-engine.service.d/rx-events.conf
+unit user ale-scan.service    greybeard-ale:scripts/ale_scan_alpha.sh greybeard-ale:tools/sdr_input.py greybeard-ale:build/ale-scan greybeard-ale:tools/daylog.py {{wwv}} ~/.config/systemd/user/ale-scan.service ~/.config/systemd/user/ale-scan.service.d/60-greybeard-scan-lag.conf
+unit user ale-lqa.service     greybeard-ale:scripts/ale_records_station.sh greybeard-ale:scripts/lib_store.sh greybeard-ale:tools/lqa_db.py greybeard-ale:tools/ale_schedule.py greybeard-ale:tools/channels.py
+unit user ale-lqa.service     greybeard-ale:tools/merge_plan.py greybeard-ale:tools/qrg_plan.py greybeard-ale:tools/scan_set.py greybeard-ale:tools/services.py ~/.config/systemd/user/ale-lqa.service
+unit user gps-pps.service     ~/gps-pps/gps_pps.py ~/.config/systemd/user/gps-pps.service
+
+# ---- the round trip (test protocol item 9): two oneshot units, never enabled ------------------
+copy  /etc/systemd/system/gale-roundtrip.service            greybeard-ale:deploy/units/gale-roundtrip.service            root:root 0644
+copy  /etc/systemd/system/gale-roundtrip-preflight.service  greybeard-ale:deploy/units/gale-roundtrip-preflight.service  root:root 0644
+# their env file: a bare file (it holds addresses), written only by --fresh; never read, hashed or copied
+bare  /etc/greybeard-ale/gale-roundtrip.env  test/gale-roundtrip.env  root:{{alpha_user}} 0640
+# the kiosk's Run test start route (core #8): the core makes /run/gale-roundtrip/start, the path unit
+# starts gale-roundtrip.service, which removes it first. The path unit is enabled and watching; the
+# tmpfiles entry makes /run/gale-roundtrip ({{alpha_user}}:{{alpha_user}} 0770; the core runs as {{alpha_user}}) at boot and at deploy.
+copy  /etc/systemd/system/gale-roundtrip-start.path  greybeard-ale:deploy/units/gale-roundtrip-start.path  root:root 0644
+copy  /etc/tmpfiles.d/gale-roundtrip.conf            greybeard-ale:deploy/units/gale-roundtrip.tmpfiles    root:root 0644
+enable system gale-roundtrip-start.path
+present /run/gale-roundtrip  {{alpha_user}}:{{alpha_user}} 0770
+# the harness the round trip runs, from the checkout (#39): the runner (agent_walk.py t3 and t2) and the
+# modules it imports (t1_inputs.py, ale_leg.py and its fresh_station.py, standing_leg.py, rlsu_leg.py, emcon_leg.py, power_primitive.py), the
+# deploy check its preflight runs (deploy_station.sh --verify), and the Playwright round trip t3 runs
+# (playwright.roundtrip.config.ts over e2e-roundtrip/)
+run   greybeard-ale:tools/frontend_leg.py
+run   greybeard-ale:tools/agent_walk.py
+run   greybeard-ale:tools/frames_tap.py
+run   greybeard-ale:tools/load_guard.py
+run   greybeard-ale:tools/harness_preflight.py
+run   greybeard-ale:tools/station_read.py
+run   greybeard-ale:tools/prekey_check.py
+run   greybeard-ale:tools/test_service.py
+run   greybeard-ale:tools/test_slot.py
+run   greybeard-ale:tools/leg_stop.py
+run   greybeard-ale:tools/link_quality.py
+run   greybeard-ale:tools/mode_table.py
+run   greybeard-ale:tools/harness_paths.py
+run   greybeard-ale:tools/payload_modes_leg.py
+run   greybeard-ale:tools/modem_payload.py
+run   greybeard-ale:tools/voice_leg.py
+run   greybeard-ale:tools/t1_inputs.py
+run   greybeard-ale:tools/ale_leg.py
+run   greybeard-ale:tools/fresh_station.py
+run   greybeard-ale:tools/standing_leg.py
+run   greybeard-ale:tools/rlsu_leg.py
+run   greybeard-ale:tools/ale_off.py
+run   greybeard-ale:tools/emcon_leg.py
+run   greybeard-ale:tools/power_primitive.py
+run   greybeard-ale:tools/gale_sheet.py
+run   greybeard-ale:apps/gale-web/src/sheet.ts
+run   greybeard-ale:apps/gale-web/sheets/classic/bbs.json
+run   greybeard-ale:apps/gale-web/sheets/classic/compose.json
+run   greybeard-ale:apps/gale-web/sheets/classic/frame.json
+run   greybeard-ale:apps/gale-web/sheets/classic/msg.json
+run   greybeard-ale:apps/gale-web/sheets/classic/radio.json
+run   greybeard-ale:apps/gale-web/sheets/classic/settings.json
+run   greybeard-ale:apps/gale-web/sheets/new/bbs.json
+run   greybeard-ale:apps/gale-web/sheets/new/compose.json
+run   greybeard-ale:apps/gale-web/sheets/new/frame.json
+run   greybeard-ale:apps/gale-web/sheets/new/msg.json
+run   greybeard-ale:apps/gale-web/sheets/new/radio.json
+run   greybeard-ale:apps/gale-web/sheets/new/settings.json
+run   greybeard-ale:apps/gale-web/lang/en/classic/bbs.json
+run   greybeard-ale:apps/gale-web/lang/en/classic/compose.json
+run   greybeard-ale:apps/gale-web/lang/en/classic/frame.json
+run   greybeard-ale:apps/gale-web/lang/en/classic/msg.json
+run   greybeard-ale:apps/gale-web/lang/en/classic/radio.json
+run   greybeard-ale:apps/gale-web/lang/en/classic/settings.json
+run   greybeard-ale:apps/gale-web/lang/en/new/bbs.json
+run   greybeard-ale:apps/gale-web/lang/en/new/compose.json
+run   greybeard-ale:apps/gale-web/lang/en/new/frame.json
+run   greybeard-ale:apps/gale-web/lang/en/new/msg.json
+run   greybeard-ale:apps/gale-web/lang/en/new/radio.json
+run   greybeard-ale:apps/gale-web/lang/en/new/settings.json
+run   greybeard-ale:apps/gale-web/lang/ste/new/bbs.json
+run   greybeard-ale:apps/gale-web/lang/ste/new/compose.json
+run   greybeard-ale:apps/gale-web/lang/ste/new/frame.json
+run   greybeard-ale:apps/gale-web/lang/ste/new/msg.json
+run   greybeard-ale:apps/gale-web/lang/ste/new/radio.json
+run   greybeard-ale:apps/gale-web/lang/ste/new/settings.json
+run   greybeard-ale:scripts/deploy_station.sh
+run   greybeard-ale:tools/deploy_station.py
+run   greybeard-ale:tools/station_files.py
+run   greybeard-ale:apps/gale-web/playwright.roundtrip.config.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/logic.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/payload-modes.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/relay.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/roundtrip.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/roundtrip.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/screenshots.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/screenshots.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/services.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/sheet.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/standin.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/standing.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/standing.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/idle-cpu.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/audio.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/station.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/frames-tap.mjs
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/frames.mjs
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/frames.d.mts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/voice.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/voice.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/payload-air.spec.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/payload-air.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/strip-fit.spec.ts
+
+# ---- the on-demand units: while one runs, each file it runs from must be older than its start (#39) ----
+# gale-roundtrip.service (t3) runs the Playwright round trip; gale-roundtrip-preflight.service (t2) does not
+job system gale-roundtrip.service  greybeard-ale:tools/harness_preflight.py greybeard-ale:tools/station_read.py greybeard-ale:tools/t1_inputs.py
+job system gale-roundtrip.service  greybeard-ale:tools/agent_walk.py greybeard-ale:tools/load_guard.py greybeard-ale:tools/frontend_leg.py greybeard-ale:scripts/deploy_station.sh greybeard-ale:tools/deploy_station.py /etc/systemd/system/gale-roundtrip.service /etc/greybeard-ale/gale-roundtrip.env
+job system gale-roundtrip.service  greybeard-ale:tools/ale_leg.py greybeard-ale:tools/fresh_station.py greybeard-ale:tools/link_quality.py greybeard-ale:tools/mode_table.py greybeard-ale:tools/test_slot.py
+job system gale-roundtrip.service  greybeard-ale:tools/standing_leg.py greybeard-ale:tools/rlsu_leg.py greybeard-ale:tools/ale_off.py greybeard-ale:tools/emcon_leg.py greybeard-ale:tools/power_primitive.py greybeard-ale:tools/frames_tap.py
+job system gale-roundtrip.service  greybeard-ale:tools/gale_sheet.py greybeard-ale:apps/gale-web/src/sheet.ts greybeard-ale:apps/gale-web/sheets/classic/bbs.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/classic/compose.json greybeard-ale:apps/gale-web/sheets/classic/frame.json greybeard-ale:apps/gale-web/sheets/classic/msg.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/classic/radio.json greybeard-ale:apps/gale-web/sheets/classic/settings.json greybeard-ale:apps/gale-web/sheets/new/bbs.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/new/compose.json greybeard-ale:apps/gale-web/sheets/new/frame.json greybeard-ale:apps/gale-web/sheets/new/msg.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/new/radio.json greybeard-ale:apps/gale-web/sheets/new/settings.json greybeard-ale:apps/gale-web/e2e-roundtrip/sheet.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/en/classic/bbs.json greybeard-ale:apps/gale-web/lang/en/classic/compose.json greybeard-ale:apps/gale-web/lang/en/classic/frame.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/en/classic/msg.json greybeard-ale:apps/gale-web/lang/en/classic/radio.json greybeard-ale:apps/gale-web/lang/en/classic/settings.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/en/new/bbs.json greybeard-ale:apps/gale-web/lang/en/new/compose.json greybeard-ale:apps/gale-web/lang/en/new/frame.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/ste/new/bbs.json greybeard-ale:apps/gale-web/lang/ste/new/compose.json greybeard-ale:apps/gale-web/lang/ste/new/frame.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/en/new/msg.json greybeard-ale:apps/gale-web/lang/en/new/radio.json greybeard-ale:apps/gale-web/lang/en/new/settings.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/ste/new/msg.json greybeard-ale:apps/gale-web/lang/ste/new/radio.json greybeard-ale:apps/gale-web/lang/ste/new/settings.json
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/playwright.roundtrip.config.ts greybeard-ale:apps/gale-web/e2e-roundtrip/logic.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/relay.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/payload-modes.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/voice.spec.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/roundtrip.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/roundtrip.ts greybeard-ale:apps/gale-web/e2e-roundtrip/station.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/standin.ts greybeard-ale:apps/gale-web/e2e-roundtrip/voice.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/standing.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/standing.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/idle-cpu.spec.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/audio.spec.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/payload-air.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/payload-air.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/strip-fit.spec.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/frames-tap.mjs greybeard-ale:apps/gale-web/e2e-roundtrip/frames.mjs greybeard-ale:apps/gale-web/e2e-roundtrip/frames.d.mts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/services.spec.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/screenshots.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/screenshots.ts
+job system gale-roundtrip-preflight.service  greybeard-ale:tools/harness_preflight.py greybeard-ale:tools/station_read.py greybeard-ale:tools/t1_inputs.py
+job system gale-roundtrip-preflight.service  greybeard-ale:tools/agent_walk.py greybeard-ale:tools/load_guard.py greybeard-ale:tools/frontend_leg.py greybeard-ale:scripts/deploy_station.sh greybeard-ale:tools/deploy_station.py /etc/systemd/system/gale-roundtrip-preflight.service /etc/greybeard-ale/gale-roundtrip.env
+job system gale-roundtrip-preflight.service  greybeard-ale:tools/ale_leg.py greybeard-ale:tools/fresh_station.py greybeard-ale:tools/link_quality.py greybeard-ale:tools/mode_table.py greybeard-ale:tools/test_slot.py
+job system gale-roundtrip-preflight.service  greybeard-ale:tools/standing_leg.py greybeard-ale:tools/rlsu_leg.py greybeard-ale:tools/ale_off.py greybeard-ale:tools/emcon_leg.py greybeard-ale:tools/power_primitive.py greybeard-ale:tools/frames_tap.py
+job system gale-roundtrip-preflight.service  greybeard-ale:tools/gale_sheet.py greybeard-ale:apps/gale-web/src/sheet.ts greybeard-ale:apps/gale-web/sheets/classic/bbs.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/classic/compose.json greybeard-ale:apps/gale-web/sheets/classic/frame.json greybeard-ale:apps/gale-web/sheets/classic/msg.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/classic/radio.json greybeard-ale:apps/gale-web/sheets/classic/settings.json greybeard-ale:apps/gale-web/sheets/new/bbs.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/new/compose.json greybeard-ale:apps/gale-web/sheets/new/frame.json greybeard-ale:apps/gale-web/sheets/new/msg.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/new/radio.json greybeard-ale:apps/gale-web/sheets/new/settings.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/en/classic/bbs.json greybeard-ale:apps/gale-web/lang/en/classic/compose.json greybeard-ale:apps/gale-web/lang/en/classic/frame.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/en/classic/msg.json greybeard-ale:apps/gale-web/lang/en/classic/radio.json greybeard-ale:apps/gale-web/lang/en/classic/settings.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/en/new/bbs.json greybeard-ale:apps/gale-web/lang/en/new/compose.json greybeard-ale:apps/gale-web/lang/en/new/frame.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/ste/new/bbs.json greybeard-ale:apps/gale-web/lang/ste/new/compose.json greybeard-ale:apps/gale-web/lang/ste/new/frame.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/en/new/msg.json greybeard-ale:apps/gale-web/lang/en/new/radio.json greybeard-ale:apps/gale-web/lang/en/new/settings.json
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/ste/new/msg.json greybeard-ale:apps/gale-web/lang/ste/new/radio.json greybeard-ale:apps/gale-web/lang/ste/new/settings.json
+unit system gale-roundtrip-start.path  /etc/systemd/system/gale-roundtrip-start.path
+
+# ---- the station's time (Alex, 2026-12-01: "The station Pi should be disciplined by gpsd with PPS, and both stations
+# should take their time from it"): chrony, which --fresh installs where it is missing (its package line), takes the Pi
+# as its preferred server, with chrony.conf's own pool kept as the fallback. The server line names the Pi's address, a
+# station value, so it is a bare file; T2's timesync check reads chrony's selected source and offset (docs/deploy-station.md,
+# "The station's time").
+package chrony
+bare  /etc/chrony/conf.d/greybeard-timesync.conf  chrony/timesync.conf  root:root 0644
+unit system chrony.service  /etc/chrony/conf.d/greybeard-timesync.conf
+
+# ---- the station's LAN address (Alex, 2026-12-03: "USE THE LAN"): fixed, never a DHCP lease, so ssh on the LAN
+# cannot move. Its address and prefix, gateway, DNS and saga's LAN address (the one ssh is let in from on the LAN)
+# are station values, so it is a bare file. station-setup (stage 1) reads it, sets the NetworkManager connection it
+# names to manual with them and checks it; stage 3's ssh rule takes saga's address from it; become-alpha writes
+# the same connection from it.
+bare  /etc/greybeard-ale/lan.conf  network/lan.conf  root:root 0644
+
+# ---- the engineering take-over's drop-in (tools/eng_takeover.py DROPINS) ------------------------------
+# While /run/greybeard-eng/active exists, systemd starts none of these units. Not on the unit lines: systemd
+# reads the condition at each start, so the deploy's daemon-reload is all a running unit needs.
+copy  /etc/systemd/system/gale-kiosk.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-kiosk-state.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-kiosk-fallback.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/appliance-core.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-rx.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-key.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-key-approver.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-live-110a-ft897d.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-live-110d-ft897d.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-appa-tx-ft897d.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-rtp-send-ft897d.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-roundtrip.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-roundtrip-preflight.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-roundtrip-start.path.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  ~/.config/systemd/user/ale-scan.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{alpha_user}}:{{alpha_user}} 0644
+copy  ~/.config/systemd/user/ale-scan.service.d/60-greybeard-scan-lag.conf  greybeard-ale:deploy/units/60-greybeard-scan-lag.conf  {{alpha_user}}:{{alpha_user}} 0644
+copy  ~/.config/systemd/user/ale-engine.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{alpha_user}}:{{alpha_user}} 0644
+copy  ~/.config/systemd/user/ale-lqa.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{alpha_user}}:{{alpha_user}} 0644
+copy  ~/.config/systemd/user/ale-catchup.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{alpha_user}}:{{alpha_user}} 0644
+copy  ~/.config/systemd/user/ale-health.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{alpha_user}}:{{alpha_user}} 0644
+copy  ~/.config/systemd/user/greybeard-health.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{alpha_user}}:{{alpha_user}} 0644

@@ -824,8 +824,8 @@ class Verdict:
 
     def __call__(self, line):
         import link_quality
-        if line.startswith("FAIL "):
-            self.failure = self.failure or line
+        if line.startswith(("FAIL ", "observation timeout ")):
+            self.failure = self.failure or line  # an unfinished step is never a pass
         if link_quality.is_line(line):
             self.miss = line
         self.out(line)

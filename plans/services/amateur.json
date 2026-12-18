@@ -46,7 +46,6 @@
     "station_id": null,
     "identity_file": "amateur/own_address.txt",
     "call_pattern": "^[A-Z0-9]{1,15}$",
-    "net_addresses": ["HFN", "HFL"],
     "listen_only_without_call": true
   },
   "priority": {"radio": 10, "operator": 60, "automatic": 20},

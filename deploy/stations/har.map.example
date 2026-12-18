@@ -1,0 +1,368 @@
+# Bravo's running files and where each comes from (docs/deploy-station.md).
+# Data only: scripts/deploy_station.sh reads it. Paths only, no values.
+# The line kinds are described in deploy/stations/alpha.map and docs/deploy-station.md.
+# Bravo runs no gale-key. /opt/gale/kiosk is a symlink to the checkout's apps/gale-web/kiosk, so the
+# kiosk's files are "run" lines, and the core serves gale-web from the checkout's dist in place.
+# ~ is the station user's home.
+
+station bravo
+repo greybeard-ale      ~/greybeard-ale
+repo phoenix_nest_mars  ~/phoenix_nest_mars
+repo greybeard-guide-agent ~/greybeard-guide-agent
+repo mars-suite ~/mars-suite
+# the 857Draws unit's files: phoenix_nest_mars stations/draws-pi, from a detached worktree of
+# ~/phoenix_nest_mars that --fresh moves to saga's feat/appliance-core, as it moves the core's checkout
+# (docs/deploy-station.md, "The DRAWS Pi")
+repo draws              ~/draws-pi-src
+# the DRAWS Pi, reached as draws-send reaches it: the login and ssh options in its settings file
+remote pi ~/.config/draws-station/upstream.env DRAWS_PI_HOST DRAWS_PI_SSH_OPTS
+
+# ---- build steps: Bravo's in-place builds (docs/bravo-dev-host.md), made here at every deploy -----
+make  greybeard-ale cmake .                      build           ale-rx appc_rx appc_tx ale-engine ale-scan ale-link s5066-node ale3g-gen ale3g-decode rsp2-record
+make  greybeard-ale cmake third_party/m110-modem build/rx-modem  m110a_rx m110d_rx m110d_tx modem_tx_wav m110_lan
+# MELPe is side-loaded by MARS members only (Alex, 2026-12-05): these lines apply while the checkout holds it
+when greybeard-ale:third_party/melpe make  greybeard-ale cmake third_party/melpe  build/melpe-build  gale_melpe_stream
+make  greybeard-ale cmake tools/m110a_tx          build/m110a-tx  m110a_tx_file
+make  greybeard-ale npm   apps/gale-web
+# the core, from the phoenix_nest_mars checkout --fresh moves to saga's feat/appliance-core (what is merged), into
+# the build directory docs/bravo-dev-host.md names
+make  phoenix_nest_mars cmake src/appliance-core src/appliance-core/build appliance-core
+
+# ---- the tables gale-rx and the core load -----------------------------------------------------
+copy  /etc/greybeard-ale/services/amateur.json    greybeard-ale:plans/services/amateur.json  root:root 0644
+copy  /etc/greybeard-ale/channels/amateur.json    greybeard-ale:plans/channels/amateur.json  root:root 0644
+copy  /etc/greybeard-ale/radios.json              greybeard-ale:plans/radios-bravo.json        root:root 0644
+
+# ---- the station's setup, from its bare files (ROADMAP 4.1 rule 12; docs/deploy-station.md, "A fresh station") ----
+# bare RUNNING BARE-PATH OWNER MODE: written only by deploy_station.sh --fresh; recorded by name, never by content.
+# clear GLOB: a setup slot; --fresh moves aside any file there that no copy or bare line names (amateur only).
+bare  ~/greybeard-ale/local/amateur/own_address.txt  identity/amateur/own_address.txt  {{bravo_user}}:{{bravo_user}} 0600
+# the 5066 node address (docs/deploy-station.md, "The 5066 node address"): its own, from the bare files, and the
+# peer map --fresh builds from the other station's (never typed)
+bare  ~/greybeard-ale/local/amateur/own_5066_address.txt  identity/amateur/own_5066_address.txt  {{bravo_user}}:{{bravo_user}} 0600
+bare  ~/greybeard-ale/local/amateur/peer_5066_addresses.txt  peer/amateur/peer_5066_addresses.txt  {{bravo_user}}:{{bravo_user}} 0600
+clear /etc/greybeard-ale/services/*.json
+clear /etc/greybeard-ale/channels/*.json
+clear /etc/greybeard-ale/radios/*.json
+clear ~/greybeard-ale/local/own_address.txt
+clear ~/greybeard-ale/local/*/own_address.txt
+clear ~/greybeard-ale/local/*/own_5066_address.txt
+clear ~/greybeard-ale/local/*/peer_5066_addresses.txt
+
+# ---- gale-rx.service: tools/gale_rx.py in place, the modules it imports and runs ---------------
+run   greybeard-ale:tools/gale_rx.py
+run   greybeard-ale:tools/burst_meta.py
+run   greybeard-ale:tools/gale_tx.py
+run   greybeard-ale:tools/gale_voice.py
+run   greybeard-ale:tools/gale_melpe.py
+# MELPe's streaming codec, where tools/gale_voice.py looks for it: beside itself in the checkout
+when greybeard-ale:third_party/melpe build ~/greybeard-ale/tools/libgale_melpe_stream.so  greybeard-ale:build/melpe-build/libgale_melpe_stream.so  {{bravo_user}}:{{bravo_user}} 0755
+run   greybeard-ale:tools/ale_schedule.py
+run   greybeard-ale:tools/cat_guard.py
+run   greybeard-ale:tools/channels.py
+run   greybeard-ale:tools/ale_ctl.py
+run   greybeard-ale:tools/ale_rlsu.py
+run   greybeard-ale:tools/alsa_inventory.py
+run   greybeard-ale:tools/arq_ctl.py
+run   greybeard-ale:tools/audio_setup.py
+run   greybeard-ale:tools/content_check.py
+run   greybeard-ale:tools/daylog.py
+run   greybeard-ale:tools/gale_flac.py
+run   greybeard-ale:tools/frontend_set.py
+run   greybeard-ale:tools/radio_frontend.py
+run   greybeard-ale:tools/eng_direct.py
+run   greybeard-ale:tools/t1_inputs.py
+run   greybeard-ale:tools/standing_leg.py
+run   greybeard-ale:tools/rlsu_leg.py
+run   greybeard-ale:tools/ale_off.py
+run   greybeard-ale:tools/power_primitive.py
+run   greybeard-ale:tools/ldg_tuner_walk.py
+run   greybeard-ale:tools/ldg_tuner_sim.py
+run   greybeard-ale:tools/gale_sheet.py
+run   greybeard-ale:tools/frontend_leg.py
+run   greybeard-ale:tools/emcon_leg.py
+run   greybeard-ale:tools/deploy_station.py
+run   greybeard-ale:tools/station_files.py
+run   greybeard-ale:tools/ale_leg.py
+run   greybeard-ale:tools/ldg_tune_target.py
+run   greybeard-ale:tools/ldg_tuner.py
+run   greybeard-ale:tools/fresh_station.py
+run   greybeard-ale:tools/agent_walk.py
+run   greybeard-ale:tools/frames_tap.py
+run   greybeard-ale:tools/load_guard.py
+run   greybeard-ale:tools/harness_preflight.py
+run   greybeard-ale:tools/station_read.py
+run   greybeard-ale:tools/prekey_check.py
+run   greybeard-ale:tools/test_service.py
+run   greybeard-ale:tools/test_slot.py
+run   greybeard-ale:tools/leg_stop.py
+run   greybeard-ale:tools/link_quality.py
+run   greybeard-ale:tools/mode_table.py
+run   greybeard-ale:tools/harness_paths.py
+run   greybeard-ale:tools/payload_modes_leg.py
+run   greybeard-ale:tools/modem_payload.py
+run   greybeard-ale:tools/voice_leg.py
+run   greybeard-ale:tools/ldg_tune_walk.py
+run   greybeard-ale:tools/iq_floor.py
+run   greybeard-ale:tools/tx_passband.py
+run   greybeard-ale:tools/step0_keyed.py
+run   greybeard-ale:tools/radio_identify.py
+run   greybeard-ale:tools/ptt_timing.py
+run   greybeard-ale:tools/iq_leak.py
+run   greybeard-ale:tools/gale_key.py
+run   greybeard-ale:tools/eng_takeover.py
+run   greybeard-ale:tools/eng_gates.py
+run   greybeard-ale:tools/drive_level.py
+run   greybeard-ale:tools/m110a_check.py
+run   greybeard-ale:tools/merge_plan.py
+run   greybeard-ale:tools/qrg_plan.py
+run   greybeard-ale:tools/radio_drivers.py
+run   greybeard-ale:tools/radio_head.py
+# held-open ssh to the 857Draws Pi (Alex, 2026-12-01): every order to the unit runs ssh through this file,
+# one master connection; gale-rx.conf's draws-ssh-hold turns it on (the key line below)
+run   greybeard-ale:tools/draws_ssh_held
+run   greybeard-ale:tools/radio_mode.py
+run   greybeard-ale:tools/rx_events.py
+run   greybeard-ale:tools/scan_driver.py
+run   greybeard-ale:tools/scan_set.py
+run   greybeard-ale:tools/services.py
+run   greybeard-ale:tools/sis.py
+local ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
+copy  /etc/systemd/system/gale-rx.service  greybeard-ale:deploy/units/gale-rx-bravo.service  root:root 0644
+# the decoder's binaries (bin-dir build/rx-bin), collected from the builds above
+build ~/{{bravo_bin}}/ale-rx        greybeard-ale:build/ale-rx                    {{bravo_user}}:{{bravo_user}} 0755
+build ~/{{bravo_bin}}/appc_rx       greybeard-ale:build/appc_rx                   {{bravo_user}}:{{bravo_user}} 0755
+build ~/{{bravo_bin}}/m110a_rx      greybeard-ale:build/rx-modem/bin/m110a_rx      {{bravo_user}}:{{bravo_user}} 0755
+build ~/{{bravo_bin}}/m110d_rx      greybeard-ale:build/rx-modem/bin/m110d_rx      {{bravo_user}}:{{bravo_user}} 0755
+build ~/{{bravo_bin}}/modem_tx_wav  greybeard-ale:build/rx-modem/bin/modem_tx_wav  {{bravo_user}}:{{bravo_user}} 0755
+copy  ~/{{bravo_bin}}/reencode_check.py  greybeard-ale:third_party/m110-modem/test/rx/reencode_check.py  {{bravo_user}}:{{bravo_user}} 0644
+# the engine's verdict hook reads the modem set in ~/greybeard-ale/bin (scripts/ale_engine_station.sh; #38)
+build ~/greybeard-ale/bin/m110a_rx      greybeard-ale:build/rx-modem/bin/m110a_rx      {{bravo_user}}:{{bravo_user}} 0755
+build ~/greybeard-ale/bin/m110d_rx      greybeard-ale:build/rx-modem/bin/m110d_rx      {{bravo_user}}:{{bravo_user}} 0755
+build ~/greybeard-ale/bin/modem_tx_wav  greybeard-ale:build/rx-modem/bin/modem_tx_wav  {{bravo_user}}:{{bravo_user}} 0755
+copy  ~/greybeard-ale/bin/reencode_check.py  greybeard-ale:third_party/m110-modem/test/rx/reencode_check.py  {{bravo_user}}:{{bravo_user}} 0644
+# gale-tx's 110A writer (GALE_M110A_TX_FILE), from tools/m110a_tx/CMakeLists.txt
+build ~/{{bravo_bin}}/m110a_tx_file  greybeard-ale:build/m110a-tx/m110a_tx_file  {{bravo_user}}:{{bravo_user}} 0755
+build ~/{{bravo_bin}}/m110d_tx  greybeard-ale:build/rx-modem/bin/m110d_tx  {{bravo_user}}:{{bravo_user}} 0755
+build ~/{{bravo_bin}}/appc_tx  greybeard-ale:build/appc_tx  {{bravo_user}}:{{bravo_user}} 0755
+# ALE link control (docs/station-controller.md, "ALE link control"): gale-rx runs ale-link as its child for the
+# 857Draws unit, whose orders ride one held-open ssh connection (draws-ssh-hold; --fresh sets both keys), and
+# ale-link reads the unit's RTP stream, named by /etc/draws-station/rtp.env here (the local line below)
+build ~/{{bravo_bin}}/ale-link      greybeard-ale:build/ale-link                  {{bravo_user}}:{{bravo_user}} 0755
+# The 5066 node (docs/station-controller.md, "The 5066 node"): gale-rx runs it beside ale-link once gale-rx.conf
+# names it (s5066-node), with the Appendix A transmitter (step 3 of the ARQ order)
+build ~/{{bravo_bin}}/s5066-node    greybeard-ale:build/s5066-node                {{bravo_user}}:{{bravo_user}} 0755
+# Fixed-channel RLSU (docs/ale3g.md, "Fixed-channel RLSU under the station controller"): gale-rx runs ale_rlsu.py
+# in place of ale-link once gale-rx.conf sets ale-rlsu-addresses; ale-rlsu-generator and ale-rlsu-decoder name these
+build ~/{{bravo_bin}}/ale3g-gen     greybeard-ale:build/ale3g-gen                 {{bravo_user}}:{{bravo_user}} 0755
+build ~/{{bravo_bin}}/ale3g-decode  greybeard-ale:build/ale3g-decode              {{bravo_user}}:{{bravo_user}} 0755
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  ale-link  ~/{{bravo_bin}}/ale-link
+# the node and the radio it transmits on: the Appendix A transmitter (scripts/units/gale-appa-tx.service, below), whose
+# spool this names (docs/appa-tx.md; its socket is gale-rx's default, the units' port); s5066-air radio
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  s5066-node  ~/{{bravo_bin}}/s5066-node
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  s5066-air  radio
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  appa-tx-spool  /run/greybeard/tx/appa-tx/spool.wav
+# The scanner's decode lag (docs/rx-scheduler.md, "The scanner's lag"): a decode waits while ale-scan trails its radio by more
+# than 30 s, the backlog at which the scanner itself starts handing work to its overflow engine (src/decode_route.h).
+# The path is the one deploy/units/60-greybeard-scan-lag.conf gives ale-scan (--fresh makes %t the station user's runtime dir).
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  defer-lag-s  30
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  scanner-lag-file  %t/ale-scan.lag.json
+{{bravo_recording}}
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  draws-ssh-hold  yes
+
+# ---- outgoing audio in RAM (issue #98; docs/gale-tx.md, "Outgoing audio in RAM"; Alex, 2026-12-02: "Outgoing audio
+# only"): every outgoing burst is written and read in /run/greybeard/tx, a tmpfs, so no burst for the Pi touches Bravo's
+# disk. The mount unit is a bare file: its size (capped, fresh_station.py TX_RAM_MAX_MB) and its owner's uid are station
+# values. --fresh writes it, starts it (or remounts it at a new size) and the enable line keeps it on at boot. In it:
+# the radio head's bursts for draws-send (unit-spool) and the Appendix A transmitter's spool (its unit's --spool).
+# Recordings are not in it: the recording buffer stays on the disk.
+key   ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf  unit-spool  /run/greybeard/tx/unit-tx
+bare  /etc/systemd/system/run-greybeard-tx.mount  ram/run-greybeard-tx.mount  root:root 0644
+enable system run-greybeard-tx.mount
+copy  /etc/systemd/system/gale-rx.service.d/greybeard-tx.conf   greybeard-ale:deploy/units/greybeard-tx.conf  root:root 0644
+copy  /etc/systemd/system/gale-rx.service.d/60-greybeard-payload-tx.conf  greybeard-ale:deploy/units/gale-rx-payload-tx-bravo.conf  root:root 0644
+
+# ---- gale-live-110a.service --------------------------------------------------------------------
+run   greybeard-ale:tools/live_110a.py
+run   greybeard-ale:tools/live_110d.py
+build ~/{{bravo_bin}}/m110_lan      greybeard-ale:build/rx-modem/bin/m110_lan      {{bravo_user}}:{{bravo_user}} 0755
+copy  /etc/systemd/system/gale-live-110a.service  greybeard-ale:scripts/units/gale-live-110a.service  root:root 0644
+copy  /etc/systemd/system/gale-live-110d.service  greybeard-ale:scripts/units/gale-live-110d.service  root:root 0644
+
+# ---- gale-appa-tx.service: the Appendix A transmitter (docs/appa-tx.md), the 5066 node's transmit side -------
+# m110_lan transmit-only on the loopback, the build above; gale-rx is its only DTE. --fresh enables and starts it.
+run   greybeard-ale:tools/appa_tx.py
+copy  /etc/systemd/system/gale-appa-tx.service  greybeard-ale:scripts/units/gale-appa-tx.service  root:root 0644
+enable system gale-appa-tx.service
+
+# ---- the 857Draws unit, Bravo's side (stations/draws-pi CHECKLIST steps 22 and 24) ---------------
+copy  /usr/local/bin/draws-rtp                    draws:stations/draws-pi/bin/draws-rtp                    root:root 0755
+copy  /etc/systemd/system/draws-rtprecv.service   draws:stations/draws-pi/systemd/draws-rtprecv.service    root:root 0644
+copy  /etc/sysctl.d/60-draws-rtp.conf             draws:stations/draws-pi/config/draws-rtp-sysctl.conf     root:root 0644
+copy  /etc/modprobe.d/draws-snd-aloop.conf        draws:stations/draws-pi/config/snd-aloop.conf            root:root 0644
+copy  /etc/modules-load.d/draws-snd-aloop.conf    draws:stations/draws-pi/config/snd-aloop.modules-load    root:root 0644
+copy  ~/.local/bin/draws-send                     draws:stations/draws-pi/bin/draws-send                   {{bravo_user}}:{{bravo_user}} 0755
+copy  ~/.local/bin/draws-pull                     draws:stations/draws-pi/bin/draws-pull                   {{bravo_user}}:{{bravo_user}} 0755
+copy  ~/.local/bin/draws-chanload                 draws:stations/draws-pi/bin/draws-chanload               {{bravo_user}}:{{bravo_user}} 0755
+# Bravo's rtp.env names Bravo's own port (RTP_IFACE=eno1), so it is the station's own file
+local /etc/draws-station/rtp.env
+# the Pi's login and the Pi's host key, from the bare files (written by --fresh): the login names the Pi's wired
+# (eth0) address, and its ssh options pin the Pi's key in pi_known_hosts (docs/deploy-station.md, "The DRAWS Pi")
+bare  ~/.config/draws-station/upstream.env        draws/upstream.env                       {{bravo_user}}:{{bravo_user}} 0644
+bare  ~/.config/draws-station/pi_known_hosts      draws/pi_known_hosts                     {{bravo_user}}:{{bravo_user}} 0644
+
+# ---- the 857Draws unit, the Pi (stations/draws-pi CHECKLIST install block, steps 18 and 23) ------
+copy  pi:/usr/local/bin/draws-txwav               draws:stations/draws-pi/bin/draws-txwav                  root:root 0755
+# the transmit device held open (Alex, 2026-12-01): draws-rtpsend.service wants it, so it starts when that unit
+# restarts on its changed unit file
+copy  pi:/usr/local/bin/draws-txplay              draws:stations/draws-pi/bin/draws-txplay                 root:root 0755
+copy  pi:/usr/local/bin/draws-ptt                 draws:stations/draws-pi/bin/draws-ptt                    root:root 0755
+copy  pi:/usr/local/bin/draws-setfreq             draws:stations/draws-pi/bin/draws-setfreq                root:root 0755
+copy  pi:/usr/local/lib/greybeard-ale/alsa_inventory.py  greybeard-ale:tools/alsa_inventory.py  root:root 0644
+copy  pi:/usr/local/bin/draws-rtp                 draws:stations/draws-pi/bin/draws-rtp                    root:root 0755
+copy  pi:/usr/local/bin/draws-rxrec               draws:stations/draws-pi/bin/draws-rxrec                  root:root 0755
+copy  pi:/usr/local/bin/draws-findcat             draws:stations/draws-pi/bin/draws-findcat                root:root 0755
+copy  pi:/usr/local/bin/draws-findport            draws:stations/draws-pi/bin/draws-findport               root:root 0755
+copy  pi:/etc/systemd/system/draws-ptt-safe.service  draws:stations/draws-pi/systemd/draws-ptt-safe.service   root:root 0644
+copy  pi:/etc/systemd/system/draws-rtpsend.service   draws:stations/draws-pi/systemd/draws-rtpsend.service    root:root 0644
+copy  pi:/etc/systemd/system/draws-txplay.service    draws:stations/draws-pi/systemd/draws-txplay.service     root:root 0644
+copy  pi:/etc/systemd/system/draws-rxrec.service     draws:stations/draws-pi/systemd/draws-rxrec.service      root:root 0644
+copy  pi:/etc/systemd/system/rigctld-draws.service   draws:stations/draws-pi/systemd/rigctld-draws.service    root:root 0644
+copy  pi:/etc/asound.conf                         draws:stations/draws-pi/alsa/asound.conf                 root:root 0644
+copy  pi:/etc/default/gpsd                        draws:stations/draws-pi/config/gpsd                      root:root 0644
+copy  pi:/etc/chrony/conf.d/draws.conf            draws:stations/draws-pi/config/chrony-draws.conf         root:root 0644
+copy  pi:/etc/draws-station/rtp.env               draws:stations/draws-pi/config/rtp.env                   root:root 0644
+# on the Pi but in no branch of phoenix_nest_mars: the station's own file
+local pi:/usr/local/bin/draws-txmeter
+# station-only on the Pi, stat'ed and never read: the unit's settings (ports, rig, TX_ENABLE_*),
+# the authorised channel list (frequencies, written by draws-chanload), and the transmit gate,
+# which gale-rx writes only while the dummy load is confirmed and is absent otherwise
+present pi:/etc/draws-station/station.env        root:root 0644
+# its one key --fresh sets, edited on the Pi through the deploy's sudo -n, the file never read here: the PTT lead
+# (Alex, 2026-12-01, "shorten the Pi's 150 ms PTT lead ... to about 100 ms"; docs/deploy-station.md, "The DRAWS Pi")
+key   pi:/etc/draws-station/station.env  PTT_LEAD_MS  100
+present pi:/etc/draws-station/channels           root:audio 0640
+present pi:/etc/draws-station/tx-enabled         root:root 0644 optional
+
+# ---- appliance-core.service: the core binary in place ------------------------------------------
+build =  phoenix_nest_mars:src/appliance-core/build/appliance-core
+check-services phoenix_nest_mars:src/appliance-core/build/appliance-core /etc/greybeard-ale/services
+# the core's command line is the unit's ExecStart: the bare core.argv, written by --fresh (it names the call)
+bare  /etc/systemd/system/appliance-core.service  core.argv  root:root 0644
+
+# ---- gale-web (the core's --web-root, in place) and the kiosk (through /opt/gale/kiosk) ---------
+tree  =  greybeard-ale:apps/gale-web/dist
+copy  ~/greybeard-ale/apps/gale-web/dist/references/NIFOG-2.02-2025-01.pdf  greybeard-ale:docs/references/cisa/NIFOG-2.02-2025-01.pdf  {{bravo_user}}:{{bravo_user}} 0644
+copy  ~/greybeard-ale/apps/gale-web/dist/references/AUXFOG-1.1.pdf  greybeard-ale:docs/references/cisa/AUXFOG-1.1.pdf  {{bravo_user}}:{{bravo_user}} 0644
+run   greybeard-ale:apps/gale-web/kiosk/gale-kiosk-launch
+run   greybeard-ale:apps/gale-web/kiosk/gale-kiosk-vt
+run   greybeard-ale:apps/gale-web/kiosk/gale-kiosk-walk-relay
+run   greybeard-ale:apps/gale-web/kiosk/wait.html
+run   greybeard-ale:apps/gale-web/kiosk/wait.css
+run   greybeard-ale:apps/gale-web/kiosk/wait.js
+copy  /etc/pam.d/gale-kiosk                  greybeard-ale:apps/gale-web/kiosk/gale-kiosk.pam         root:root 0644
+copy  /etc/chromium/policies/managed/gale-kiosk.json  greybeard-ale:apps/gale-web/kiosk/gale-kiosk-policy.json  root:root 0644
+local /etc/systemd/system/gale-kiosk.service
+local /etc/systemd/system/gale-kiosk.service.d/walk.conf
+local /etc/systemd/system/gale-kiosk-state.service
+local /etc/systemd/system/gale-kiosk-fallback.service
+
+# ---- user units: ale-engine, ale-lqa, ale-health -----------------------------------------------
+run   greybeard-ale:scripts/ale_engine_station.sh
+run   greybeard-ale:scripts/ale_records_station.sh
+run   greybeard-ale:scripts/ale_catchup_station.sh
+run   greybeard-ale:scripts/lib_store.sh
+run   greybeard-ale:tools/modem_verdict.py
+run   greybeard-ale:tools/store_catchup.py
+run   greybeard-ale:tools/lqa_db.py
+run   greybeard-ale:tools/ale_health.py
+build =  greybeard-ale:build/ale-engine
+# Bravo's own SDR: the scanner and its launcher, as on Alpha. ale-scan links the SDRplay API where the host has it
+# (CMakeLists.txt), and rsp2-record refuses without it; the engineering kiosk runs build/rsp2-record in place
+# (tools/eng_direct.py).
+run   greybeard-ale:scripts/ale_scan_alpha.sh
+run   greybeard-ale:tools/sdr_input.py
+build =  greybeard-ale:build/ale-scan
+local ~/.config/systemd/user/ale-engine.service
+local ~/.config/systemd/user/ale-lqa.service
+local ~/.config/systemd/user/ale-health.service
+local ~/.config/systemd/user/ale-scan.service
+
+# The timer schedules the catch-up oneshot. Verify its running files without starting it.
+local ~/.config/systemd/user/ale-catchup.service
+local ~/.config/systemd/user/ale-catchup.timer
+job user ale-catchup.service  ~/.config/systemd/user/ale-catchup.service greybeard-ale:scripts/ale_catchup_station.sh greybeard-ale:scripts/lib_store.sh
+job user ale-catchup.service  greybeard-ale:tools/scan_set.py greybeard-ale:tools/store_catchup.py
+unit user ale-catchup.timer  ~/.config/systemd/user/ale-catchup.timer
+
+# ---- greybeard-health (user units): the dev box's read-only health sampler, once a minute ---------
+# tools/health_sample.py runs in place; it writes only under ~/.local/state/greybeard-health/.
+run   greybeard-ale:tools/health_sample.py
+bare  ~/.config/greybeard-ale/idle-cpu.json  health/idle-cpu.json  {{bravo_user}}:{{bravo_user}} 0600
+copy  ~/.config/systemd/user/greybeard-health.service  greybeard-ale:deploy/units/greybeard-health.service  {{bravo_user}}:{{bravo_user}} 0644
+copy  ~/.config/systemd/user/greybeard-health.timer    greybeard-ale:deploy/units/greybeard-health.timer    {{bravo_user}}:{{bravo_user}} 0644
+enable user greybeard-health.timer
+
+# ---- the long-running units and the mapped files each runs from (#35) --------------------------
+# verify refuses when one of these files changed after its unit started. Programs a unit starts
+# fresh for each job (gale-tx, the decoder's binaries, the verdict hook) are not listed.
+unit system gale-rx.service  greybeard-ale:tools/gale_rx.py greybeard-ale:tools/burst_meta.py greybeard-ale:tools/ale_ctl.py greybeard-ale:tools/ale_rlsu.py greybeard-ale:tools/arq_ctl.py greybeard-ale:tools/ale_schedule.py greybeard-ale:tools/cat_guard.py greybeard-ale:tools/channels.py greybeard-ale:tools/content_check.py greybeard-ale:tools/daylog.py
+unit system gale-rx.service  greybeard-ale:tools/alsa_inventory.py greybeard-ale:tools/audio_setup.py greybeard-ale:tools/eng_direct.py greybeard-ale:tools/frontend_set.py greybeard-ale:tools/gale_flac.py greybeard-ale:tools/m110a_check.py greybeard-ale:tools/merge_plan.py greybeard-ale:tools/qrg_plan.py greybeard-ale:tools/radio_drivers.py greybeard-ale:tools/radio_frontend.py greybeard-ale:tools/radio_head.py
+unit system gale-rx.service  greybeard-ale:tools/appa_tx.py greybeard-ale:tools/live_110a.py
+unit system gale-rx.service  greybeard-ale:tools/gale_voice.py greybeard-ale:tools/gale_melpe.py
+unit system gale-rx.service  greybeard-ale:tools/radio_mode.py greybeard-ale:tools/rx_events.py greybeard-ale:tools/scan_driver.py greybeard-ale:tools/scan_set.py greybeard-ale:tools/services.py greybeard-ale:tools/sis.py
+unit system gale-rx.service  ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf /etc/greybeard-ale/radios.json /etc/greybeard-ale/services/amateur.json /etc/greybeard-ale/channels/amateur.json /etc/systemd/system/gale-rx.service ~/{{bravo_bin}}/ale-link
+unit system gale-rx.service  ~/{{bravo_bin}}/ale3g-gen ~/{{bravo_bin}}/ale3g-decode
+unit system gale-rx.service  /etc/systemd/system/gale-rx.service.d/greybeard-tx.conf /etc/systemd/system/gale-rx.service.d/60-greybeard-payload-tx.conf
+# live-110a imports content_check.py once, for its content check; the check's tools run anew for each burst
+unit system gale-live-110a.service  greybeard-ale:tools/live_110a.py greybeard-ale:tools/content_check.py ~/{{bravo_bin}}/m110_lan /etc/systemd/system/gale-live-110a.service
+unit system gale-live-110d.service  greybeard-ale:tools/live_110d.py greybeard-ale:tools/live_110a.py greybeard-ale:tools/gale_rx.py greybeard-ale:tools/burst_meta.py ~/{{bravo_bin}}/m110d_rx /etc/systemd/system/gale-live-110d.service
+unit system gale-appa-tx.service  greybeard-ale:tools/appa_tx.py greybeard-ale:tools/live_110a.py ~/{{bravo_bin}}/m110_lan /etc/systemd/system/gale-appa-tx.service
+unit system draws-rtprecv.service   /usr/local/bin/draws-rtp /etc/systemd/system/draws-rtprecv.service /etc/draws-station/rtp.env
+# on the Pi: draws-txwav and draws-ptt start for each job, so they are in no unit line
+unit system pi:draws-rtpsend.service   pi:/usr/local/bin/draws-rtp pi:/etc/draws-station/rtp.env pi:/etc/asound.conf pi:/etc/systemd/system/draws-rtpsend.service
+unit system pi:rigctld-draws.service   pi:/etc/draws-station/station.env pi:/etc/systemd/system/rigctld-draws.service
+unit system pi:draws-ptt-safe.service  pi:/etc/systemd/system/draws-ptt-safe.service
+unit system pi:draws-txplay.service    pi:/usr/local/bin/draws-txplay pi:/etc/draws-station/station.env pi:/etc/asound.conf pi:/etc/systemd/system/draws-txplay.service
+unit system appliance-core.service  phoenix_nest_mars:src/appliance-core/build/appliance-core /etc/systemd/system/appliance-core.service
+unit system gale-kiosk.service  greybeard-ale:apps/gale-web/kiosk/gale-kiosk-launch greybeard-ale:apps/gale-web/kiosk/gale-kiosk-walk-relay /etc/chromium/policies/managed/gale-kiosk.json /etc/pam.d/gale-kiosk
+unit system gale-kiosk.service  /etc/systemd/system/gale-kiosk.service /etc/systemd/system/gale-kiosk.service.d/walk.conf
+# the gale-web its page loaded at the kiosk's start: a page never reloads itself, so a deploy that replaces it
+# leaves the kiosk on the old build until the kiosk restarts (choice 6, 2026-12-01: no ALE answers line)
+unit system gale-kiosk.service  greybeard-ale:apps/gale-web/dist
+unit system gale-kiosk-state.service  greybeard-ale:apps/gale-web/kiosk/gale-kiosk-vt /etc/systemd/system/gale-kiosk-state.service
+unit user ale-engine.service  greybeard-ale:scripts/ale_engine_station.sh greybeard-ale:scripts/lib_store.sh greybeard-ale:build/ale-engine ~/.config/systemd/user/ale-engine.service
+unit user ale-lqa.service     greybeard-ale:scripts/ale_records_station.sh greybeard-ale:scripts/lib_store.sh greybeard-ale:tools/lqa_db.py greybeard-ale:tools/ale_schedule.py greybeard-ale:tools/channels.py
+unit user ale-lqa.service     greybeard-ale:tools/merge_plan.py greybeard-ale:tools/qrg_plan.py greybeard-ale:tools/scan_set.py greybeard-ale:tools/services.py ~/.config/systemd/user/ale-lqa.service
+unit user ale-scan.service    greybeard-ale:scripts/ale_scan_alpha.sh greybeard-ale:tools/sdr_input.py greybeard-ale:build/ale-scan greybeard-ale:tools/daylog.py ~/.config/systemd/user/ale-scan.service ~/.config/systemd/user/ale-scan.service.d/60-greybeard-scan-lag.conf
+
+# ---- the station's time (Alex, 2026-12-01: "The station Pi should be disciplined by gpsd with PPS, and both stations
+# should take their time from it"): chrony, which --fresh installs where it is missing (its package line), takes the Pi
+# as its preferred server, with chrony.conf's own pool kept as the fallback. The server line names the Pi's address, a
+# station value, so it is a bare file; T2's timesync check reads chrony's selected source and offset (docs/deploy-station.md,
+# "The station's time").
+package chrony
+bare  /etc/chrony/conf.d/greybeard-timesync.conf  chrony/timesync.conf  root:root 0644
+unit system chrony.service  /etc/chrony/conf.d/greybeard-timesync.conf
+# the Pi serves its PPS time to the station LAN: its allow line (the station /24) is a station value, so a bare file there;
+# chrony restarts when it or the Pi's own chrony file changed after its start
+bare  pi:/etc/chrony/conf.d/station-lan.conf  pi/chrony-allow.conf  root:root 0644
+unit system pi:chrony.service  pi:/etc/chrony/conf.d/draws.conf pi:/etc/chrony/conf.d/station-lan.conf
+
+# ---- the engineering take-over's drop-in (tools/eng_takeover.py DROPINS) ------------------------------
+# While /run/greybeard-eng/active exists, systemd starts none of these units. Not on the unit lines: systemd
+# reads the condition at each start, so the deploy's daemon-reload is all a running unit needs.
+copy  /etc/systemd/system/gale-kiosk.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-kiosk-state.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-kiosk-fallback.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/appliance-core.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-rx.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-live-110a.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-live-110d.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  /etc/systemd/system/gale-appa-tx.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  root:root 0644
+copy  ~/.config/systemd/user/ale-scan.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{bravo_user}}:{{bravo_user}} 0644
+copy  ~/.config/systemd/user/ale-scan.service.d/60-greybeard-scan-lag.conf  greybeard-ale:deploy/units/60-greybeard-scan-lag.conf  {{bravo_user}}:{{bravo_user}} 0644
+copy  ~/.config/systemd/user/ale-engine.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{bravo_user}}:{{bravo_user}} 0644
+copy  ~/.config/systemd/user/ale-lqa.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{bravo_user}}:{{bravo_user}} 0644
+copy  ~/.config/systemd/user/ale-health.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{bravo_user}}:{{bravo_user}} 0644
+copy  ~/.config/systemd/user/greybeard-health.service.d/50-greybeard-eng.conf  greybeard-ale:deploy/units/50-greybeard-eng.conf  {{bravo_user}}:{{bravo_user}} 0644

@@ -2929,6 +2929,8 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
         sources = {e["src"] for e in m["entries"] if e["repo"] == DEPLOY_REPO
                    and e["kind"] in ("copy", "run") and e["src"] in sf.FILES}
         sources.update((map_name, sf.CONFIG))
+        # a unit verifies the other station too (T3 on gangleri checks har): ship the peer's map
+        sources.update(f"deploy/stations/{st}.map" for st in STATIONS if st != station)
         station_files = {rel: base64.b64encode(sf.resolve(rel, repo).read_bytes()).decode()
                          for rel in sorted(sources)}
         log(f"fresh {station}: bare files from {source if source != DEFAULT_BARE else 'the master on saga'}"

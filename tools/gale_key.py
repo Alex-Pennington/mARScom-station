@@ -1732,10 +1732,10 @@ class HostConf:
         self.channels_dir = expand(g("channels-dir", radio_mode.CHANNELS_DIR))
 
 
-def read_identity(path, keying):
+def read_identity(path, pattern):
     """(call or None, why). The ID call is the first address in the service's identity file (one
     address per line, or several on a line apart by spaces or commas, as identity_set takes them;
-    '#' comments) that matches call_pattern and is absent from net_addresses. None when there is no such
+    '#' comments) that fully matches the service's call_pattern. None when there is no such
     address, or the file is empty, missing or unreadable."""
     try:
         with open(path, encoding="utf-8") as f:
@@ -1745,7 +1745,7 @@ def read_identity(path, keying):
     except (OSError, UnicodeDecodeError) as e:
         return None, f"identity file unreadable ({type(e).__name__})"
     try:
-        call_re = re.compile(keying["call_pattern"])
+        call_re = re.compile(pattern)
     except (re.error, TypeError):
         return None, "the service's call_pattern does not compile"
     seen = 0
@@ -1753,7 +1753,7 @@ def read_identity(path, keying):
         for word in ln.split("#", 1)[0].replace(",", " ").split():
             word = word.upper()
             seen += 1
-            if ADDRESS_RE.fullmatch(word) and services.matches_station(keying, call_re, word):
+            if ADDRESS_RE.fullmatch(word) and call_re.fullmatch(word):
                 return word, "set"
     return None, ("the identity file has no address that matches the service's call pattern"
                   if seen else "the identity file is empty")
@@ -1775,7 +1775,7 @@ def service_call(hc, table):
     path = identity_path(hc, table)
     if path is None:
         return None, "the service names no identity file"
-    return read_identity(path, table["keying"])
+    return read_identity(path, table["keying"]["call_pattern"])
 
 
 class Keying:

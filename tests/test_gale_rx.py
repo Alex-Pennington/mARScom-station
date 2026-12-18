@@ -926,14 +926,14 @@ class Base(unittest.TestCase):
 
 
 class AmateurIdentity(unittest.TestCase):
-    def test_station_address_and_net_addresses(self):
+    def test_station_address_need_not_be_a_call(self):
         import ale_ctl
         with open(os.path.join(HERE, "fixtures", "services", "amateur.json")) as f:
             table = json.load(f)
         with tempfile.TemporaryDirectory() as root:
             path = pathlib.Path(root, table["keying"]["identity_file"])
             path.parent.mkdir()
-            for text, want in (("hfn", None), ("HFL", None), ("hfn, beacon", "BEACON")):
+            for text, want in (("n0call@", None), ("beacon", "BEACON"), ("K9ZZ12", "K9ZZ12")):
                 path.write_text(text)
                 self.assertEqual(gale_rx.identity_refusal(table, root) is None, want is not None, text)
                 self.assertEqual(ale_ctl.address_of(table, root)[0], want, text)
