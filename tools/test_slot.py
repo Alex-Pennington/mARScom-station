@@ -55,14 +55,29 @@ def reap_descendants():
     pid = os.getpid()
     children = Path(f'/proc/{pid}/task/{pid}/children')
     while True:
-        for descendant in children.read_text().split():
-            with contextlib.suppress(ProcessLookupError):
-                os.kill(int(descendant), signal.SIGKILL)
         try:
-            if os.waitpid(-1, os.WNOHANG) == (0, 0):
-                time.sleep(0.01)
+            if os.waitpid(-1, os.WNOHANG) != (0, 0):
+                continue
         except ChildProcessError:
             return
+        try:
+            adopted = children.read_text().split()
+        except FileNotFoundError:
+            # Kernels without CONFIG_CHECKPOINT_RESTORE omit task/children.
+            # This single-threaded subreaper alone waits on its children.
+            # Their PIDs cannot be recycled before our next waitpid.
+            adopted = []
+            for status in Path('/proc').glob('[0-9]*/status'):
+                try:
+                    fields = status.read_bytes().splitlines()
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    continue
+                if any(line.split() == [b'PPid:', str(pid).encode()] for line in fields):
+                    adopted.append(status.parent.name)
+        for descendant in adopted:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(int(descendant), signal.SIGKILL)
+        time.sleep(0.01)
 
 
 def supervise(parent, fds, command):
