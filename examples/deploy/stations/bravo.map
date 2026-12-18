@@ -99,6 +99,7 @@ run   greybeard-ale:tools/link_quality.py
 run   greybeard-ale:tools/mode_table.py
 run   greybeard-ale:tools/harness_paths.py
 run   greybeard-ale:tools/payload_modes_leg.py
+run   greybeard-ale:tools/modem_payload.py
 run   greybeard-ale:tools/voice_leg.py
 run   greybeard-ale:tools/ldg_tune_walk.py
 run   greybeard-ale:tools/iq_floor.py
