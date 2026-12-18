@@ -8080,6 +8080,7 @@ class UnitAleGrant(unittest.TestCase):
         tag, n, _sent, out, _why = self.r.done[0]
         self.assertEqual((tag, n), ("ale-unit", 7))
         self.call("unit_ale_done", n, out)
+        self.assertEqual([k["service"] for e, k in self.events if e == "unit-send"], [SVC_A])
         self.assertEqual(commands, ["LOCAL-TX ON", "LOCAL-TX OFF"])
         self.assertEqual(self.done_calls, [(7, {"ok": True, "exit": 0, "keyed": True, "reason": ""})])
         # The answer's phase times, as a send's (unit_times), for T3's order to air: this host's order; no gates'
@@ -8499,6 +8500,7 @@ class UnitAleGrant(unittest.TestCase):
                                 "req": {"sha256": "0" * 64}, "wav": os.path.join(self.d, "burst.wav")}}
         self.r.finish = lambda s, result, why, reason=None: self.r.sends.pop(s["send"], None)
         self.call("unit_done", "S-1", gale_rx.radio_head.Outcome(True, 0, ""))
+        self.assertEqual([k["service"] for e, k in self.events if e == "unit-send"], [SVC_A])
         self.assertEqual(m.proc.lines[-2:], ["ACTIVITY TESTCALL2", "UNHOLD"], m.proc.lines)
         self.assertFalse(m.proc.held or m.holding or m.held, "the hold is over")
         self.assertIs(self.r.claims.get("draws857"), c, "the link keeps its claim after the message")
@@ -9412,7 +9414,8 @@ class ArqRadio(unittest.TestCase):
         r.arq = types.SimpleNamespace(air=None)
         r.claim_by_id = lambda cid: c
         r.arq_key_done("arq-unit", 6, True, (types.SimpleNamespace(keyed=False, code=4, why="no go", dry=False,
-                                                                   tx=None, started=0.0, ended=0.0, held=True), 0.0), None)
+                                                                   tx=None, started=0.0, ended=0.0, held=True), 0.0, "origin"), None)
+        self.assertEqual([k["service"] for e, k in r.events if e == "unit-send"], ["origin"])
         self.assertFalse(os.path.exists(wav + ".go"))
 
     # ---- ALE frames before a held ARQ frame (choice 6 on Har, 2026-12-02) ----
@@ -9780,6 +9783,15 @@ class Heard(unittest.TestCase):
             "last_data_utc": "2026-11-29T22:57:11.250Z", "no_carrier_utc": "2026-11-29T22:57:11.900Z",
             "time_basis": "rtcp", "delivered": 1}])
         self.assertNotIn("data_b64", json.dumps(r.heard))
+
+    def test_explicit_failure_overrides_data(self):
+        for fields in (dict(success="0"), dict(success=False), dict(err="bytes not trusted"),
+                       dict(modem_verdict=None)):
+            r = self.runner(lambda *args: self.fail("failed decode reached SIS"))
+            self.assertFalse(self.send(r, complete=True, **fields)[0])
+            msg = dict({"payload_file": "bad.bin", "success": 1}, **fields)
+            b = gale_rx.recording_bursts({"m110a": {"messages": [msg]}})[0]
+            self.assertNotIn("payload_file", b)
 
     def test_untrusted_modem_result_cannot_enter_sis_or_arq(self):
         for verdict in ("quality-rejected", "decode-failed", "aborted", "missing-verdict"):

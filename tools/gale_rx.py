@@ -3249,7 +3249,7 @@ class Runner:
         self.gate_drv = None
         self.arq_go = {}       # a 5066 transmission's go file on a radio head, while draws-send holds it: n -> path
         self.unit_ale_t = {}   # an answer frame's order and gate end on a radio head: n -> (time.time(), time.time() or None)
-        self.unit_ale_call = {}  # n -> True for a frame of an operator's call on a radio head (unit_ale_order)
+        self.unit_ale_call = {}  # n -> (operator call, service at order time)
         self.unit_tokens = {}  # the dummy-load and clear steps' one-shot tokens: token -> (monotonic time, step)
         self.antenna_cache = None  # (monotonic time, (hash, why)): the antenna setup as last read
         # The other radios this program drives by CAT, receivers under claims (radio name: state).
@@ -5750,7 +5750,7 @@ class Runner:
             self.ale.order_done(n, True, {"ok": False, "exit": EXIT_REFUSED, "keyed": False, "reason": why}, None)
             return
         self.unit_ale_t[n] = (t_order, t_gate)
-        self.unit_ale_call[n] = call
+        self.unit_ale_call[n] = (call, svc)
         if isinstance(self.ale, ale_ctl.Manager):
             self.ale.radio_tx(c["radio"], True)
         self.log("send-ordered", kind=c["kind"], radio=c["radio"], to=UNIT_PTT, dry=dry,
@@ -5904,7 +5904,7 @@ class Runner:
                 if not dry:
                     drv.hold_check()
                 with self.lock:
-                    self.done.append(("arq-unit", n, True, (out, t_order), None))
+                    self.done.append(("arq-unit", n, True, (out, t_order, order["service"]), None))
             threading.Thread(target=run, daemon=True).start()
         else:
             self.alc.begin(n, "110a", order)  # Appendix A sends 110A
@@ -5974,10 +5974,10 @@ class Runner:
         if b is not None and b["n"] == n:
             c = self.claim_by_id(b["claim"])
         if tag == "arq-unit":
-            out, t_order = rep
+            out, t_order, svc = rep
             times = unit_times(t_order, None, out)
             self.log("unit-send", why_code="keyed" if out.keyed else "unknown" if out.keyed is None else "not-keyed",
-                     exit=out.code, dry=out.dry, arq=True, unit_times=times)
+                     exit=out.code, dry=out.dry, service=svc, arq=True, unit_times=times)
             if out.keyed is None:
                 self.unit_halt = out.why
                 self.log("UNIT-SEND-UNKNOWN-SENDS-STOPPED-UNTIL-RESTART", exit=out.code)
@@ -6021,14 +6021,14 @@ class Runner:
         have gone out, which stops every send to the unit until a restart, as a send's (unit_done). Its phase
         times, as a send's (unit_times), go on the answer claim's status.ale.last outcomes, for T3's order to air."""
         times = unit_times(*self.unit_ale_t.pop(n, (None, None)), out)
-        call = self.unit_ale_call.pop(n, False)
+        call, svc = self.unit_ale_call.pop(n, (False, None))
         if isinstance(self.ale, ale_ctl.Manager):
             radio = self.cat_radio()
             self.ale.radio_tx(radio, bool(self.unit_ale_t) or radio in self.key_state()["now"])
         if isinstance(times.get("lead_set_ms"), int):
             self.unit_lead_set_ms = times["lead_set_ms"]  # the Pi's PTT lead, for a prepared reply's go (unit_go_lead_s)
         self.log("unit-send", why_code="keyed" if out.keyed else "unknown" if out.keyed is None else "not-keyed",
-                 exit=out.code, dry=out.dry, ale="call" if call else ANSWER_MODE, unit_times=times)
+                 exit=out.code, dry=out.dry, service=svc, ale="call" if call else ANSWER_MODE, unit_times=times)
         if out.keyed is None:
             self.unit_halt = out.why
             self.log("UNIT-SEND-UNKNOWN-SENDS-STOPPED-UNTIL-RESTART", exit=out.code)
@@ -6665,6 +6665,10 @@ class Runner:
                 if type(m.get(field)) in (int, float):
                     info[field] = m[field]
         verdict = m.get("modem_verdict")
+        if verdict is None and "modem_verdict" in m:
+            verdict = "missing-verdict"
+        if m.get("err") or ("success" in m and not modem_success(m) and verdict in (None, "accepted")):
+            verdict = "decode-failed"
         self.observe_rx(m, bool(data) and verdict in (None, "accepted") and m.get("complete", True) is True)
         if verdict is not None and verdict != "accepted":
             if verdict not in ("quality-rejected", "decode-failed", "aborted", "missing-verdict", "no-eom"):
@@ -7510,7 +7514,7 @@ class Runner:
             self.metadata.finish(("data", sid), {"keyed": out.keyed}, times)
         if s.get("entry") is not None:
             s["entry"]["unit_times"] = times
-        self.log("unit-send", unit_times=times, **fields)
+        self.log("unit-send", service=s["c"]["service"], unit_times=times, **fields)
         if out.keyed is None:
             self.unit_halt = out.why
             self.log("UNIT-SEND-UNKNOWN-SENDS-STOPPED-UNTIL-RESTART", exit=out.code)
@@ -8658,6 +8662,13 @@ def _num(v, f=float):
         return None
 
 
+def modem_success(m):
+    """Only explicit success admits an offline decode. A refusal always wins."""
+    value = m.get("success")
+    return (value is True or (type(value) is int and value == 1)) and not m.get("err") and (
+        m.get("modem_verdict", "accepted") == "accepted")
+
+
 def recording_bursts(res):
     """Every burst found in a recording's results, in order (110A, 110D, Appendix C): waveform,
     mode, times, quality_db, eom, bytes, success, result and why, and the payload kept for it."""
@@ -8665,7 +8676,7 @@ def recording_bursts(res):
     for m in (res.get("m110a") or {}).get("messages") or []:
         b = {"waveform": "110A", "mode": m.get("mode"), "start_s": m.get("start_s"), "end_s": m.get("end_s"),
              "quality_db": m.get("quality_db"), "eom": m.get("eom"), "bytes": m.get("bytes") or 0,
-             "success": int(bool(m.get("success")))}
+             "success": int(modem_success(m))}
         content = m.get("content") if isinstance(m.get("content"), dict) else None
         if not b["success"]:
             b["result"] = _cc.NO_DECODE
@@ -8674,7 +8685,7 @@ def recording_bursts(res):
             b["result"], b["why"] = _cc.UNVERIFIED, "content check not run: no payload bytes to check"
         else:
             b["result"], b["why"] = _cc.burst_result(1, content)
-        if m.get("payload_file"):
+        if b["success"] and m.get("payload_file"):
             b.update(payload_file=m["payload_file"], payload_bytes=m.get("payload_bytes"),
                      payload_kind="harris stream" if m.get("mode") in HARRIS_MODES else "user data",
                      sha_prefix=m.get("payload_sha256"))
@@ -9352,7 +9363,7 @@ def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, pass
             for m in best or []:
                 rec = {k: m[k] for k in ("start_s", "end_s", "mode", "success", "bytes", "snr_db", "quality_db", "eom",
                                          "offset_hz", "err") if k in m}
-                if m.get("success") and m.get("hex"):
+                if modem_success(m) and m.get("hex"):
                     data = None
                     try:
                         data = bytes.fromhex(m["hex"])
