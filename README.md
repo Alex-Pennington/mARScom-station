@@ -1,5 +1,7 @@
 # mARScom station
 
+[Receive-only hardware validation](verification/HIL.md) · [Bench and simulation runner](verification/hil.py)
+
 The station owns the receive scheduler, scanner, radio drivers, capture routing and transmit interlocks. [gale_rx](tools/gale_rx.py) arbitrates claims, tunes through the radio drivers and dispatches authorized work. [gale_key](tools/gale_key.py) checks the requesting controller, service, channel and interlocks before operating PTT. Keep one controller and one keying service per station. The modem generates waveforms, and the link layer exchanges data through the station boundary.
 
 ## Replay build
