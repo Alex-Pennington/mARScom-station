@@ -1361,6 +1361,8 @@ class PrivateParent(unittest.TestCase):
                 parent = pathlib.Path(home, ".local/share/greybeard-ale/private")
                 if existing_mode is not None:
                     parent.mkdir(parents=True, mode=existing_mode)
+                    # mkdir applies the caller umask. This case needs a known pre-existing mode.
+                    parent.chmod(existing_mode)
                 result = subprocess.run([sys.executable, TOOL, "now"],
                                         env=dict(os.environ, HOME=home), umask=0o022,
                                         capture_output=True, text=True)
