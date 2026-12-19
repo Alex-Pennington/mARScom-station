@@ -499,3 +499,16 @@ MS-DMT `tx_*.pcm` recordings and are absent from the selection in `tools/m110_mo
   `iq_1200S_auto_12dB_p10Hz_lead1.1_stdin`, `iq_600L_auto_10dB_m7.6Hz_lead3.05`,
   `iq_2400L_auto_20dB_p15Hz_lead0.5`, `iq_300S_ppm_7MHz`
 - `iq_sweep_mistune`, `iq_sweep_snr`, `iq_sweep_snr_1200S`, `iq_sweep_start`
+
+### Engineering e17 · bidirectional modem payloads
+
+The bench lead runs this on the assembled pair only, with the usual station authorization, dummy loads, ready check, exclusive menu lock and engineering takeover. Both stations must run the same candidate. Confirm the selected modes in both opted-in payload tables and the approved shared label before starting. The wrapper does not select a frequency, change a table or grant transmit authority.
+
+```sh
+scripts/test-menu.sh e17 --payload 1200S C3200S D3S --count 1
+scripts/test-menu.sh e17 --payload 600S --seconds 600 --cross gangleri
+```
+
+Choose one bound. Count is full rounds. Seconds includes setup, and gates or a deadline can refuse a burst. Cleanup can extend past the window. By default Har keys first, followed by Gangleri for each mode. A single --cross value names the keyer. Use station mode names (D1U for Appendix D ultra-short). The existing e15 handshake starts a new engineering session per burst. A fresh marker ties each decode to its send. Har keeps its Pi gates. Gangleri uses its held port. The opposite station must have its own receive-only scanner and rsp2-record. No DRAWS RTP or self-capture fallback is used.
+
+The controller prints JSON per attempt with mode, direction, exact and exit. True requires the expected mode, successful termination and byte equality. False is a completed mismatch. Null means no reliable measurement. A mismatch makes the final exit 1. A refusal, lost handshake, driver fault or unconfirmed unkey stops the run. Exit 5 requires immediate operator attention. Keep local logs private. Only share sanitized result lines via mARScom #1. File preflight, dummy-load coupling and calibrated conformance are distinct evidence classes.

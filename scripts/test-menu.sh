@@ -1303,7 +1303,7 @@ c_idle_cpu() {
   return $rc
 }
 
-# ---- the engineering kiosk: choices e1 to e16 ----
+# ---- the engineering kiosk: choices e1 to e17 ----
 # Alex, 2026-12-04: the onboarding and characterization steps (step 0 checks, passband and carrier-point work, PTT
 # timing, sweep, drive level, radio identify and the like) stay out of the operator appliance; they are the
 # engineering kiosk, choices of this menu, not bound to the agent walk. Each runs on the station named, over ssh, from
