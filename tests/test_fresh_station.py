@@ -2652,7 +2652,7 @@ class FakeSaga:
         fs.saga_main_refusal = lambda repo, ref="HEAD", *, comparison=False: None
         fs.deploy_commit = lambda repo, head, map_name, **kwargs: ("2" * 40, b"bundle", False)
 
-        def branch_commit(saga_git, head, branch=fs.CORE_BRANCH, repo=fs.CORE_REPO):
+        def branch_commit(saga_git, head, branch=fs.CORE_BRANCH, repo=fs.CORE_REPO, sibling=None):
             digit = {fs.CORE_REPO: "3", fs.DRAWS_REPO: "4", fs.GUIDE_REPO: "5", fs.SUITE_REPO: "6"}[repo]
             return digit * 40, b"bundle", f"refs/heads/{branch}"
         fs.core_commit = branch_commit

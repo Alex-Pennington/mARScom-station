@@ -186,7 +186,62 @@ def git_run(path, *args, data=None):
     return r.returncode, r.stdout.decode(errors="replace").strip(), r.stderr.decode(errors="replace").strip()
 
 
-def deploy_commit(repo, station_head, map_name, *, pin=None, dev_head=None, private_saga=None):
+# mARScom#4: the index assembles each published pair as a new single-parent commit on the recorded base (mARScom
+# station-tree.py: identity mARScom <build@localhost>, one fixed subject per repository), so a station on one pair
+# is never behind the next. No MIL-STD or STANAG section governs deploy ancestry.
+ASSEMBLY_IDENT = ("mARScom", "build@localhost")
+ASSEMBLY_SUBJECT = {"station": "Assemble mARScom station and test harness", "core": "Assemble mARScom appliance core"}
+FACT_FORMAT = "%P%x1f%an%x1f%ae%x1f%cn%x1f%ce%x1f%s"
+
+
+def commit_facts(path, sha):
+    """Parents, identities and subject of commit sha in the repository at path, or None when it cannot be read."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        return None
+    r = subprocess.run(["git", "--no-replace-objects", "-C", path, "log", "-1", f"--format={FACT_FORMAT}", sha, "--"],
+                       capture_output=True)
+    return parse_facts(r.stdout.decode(errors="replace")) if r.returncode == 0 else None
+
+
+def parse_facts(text):
+    parts = text.rstrip("\n").split("\x1f")
+    if len(parts) != 6:
+        return None
+    return {"parents": parts[0].split(), "author": (parts[1], parts[2]), "committer": (parts[3], parts[4]),
+            "subject": parts[5]}
+
+
+def is_assembly(facts, repo, base):
+    """True when facts are a generated pair assembly of repo: one parent, the recorded base."""
+    kind = "station" if repo == DEPLOY_REPO else "core"
+    return bool(facts and facts["parents"] == [base] and facts["author"] == ASSEMBLY_IDENT
+                and facts["committer"] == ASSEMBLY_IDENT and facts["subject"] == ASSEMBLY_SUBJECT[kind])
+
+
+def sibling_refusal(repo, base, station_facts, target_facts):
+    """None when the station head and the target are two assemblies on the same recorded base (mARScom#4), else why not."""
+    if not re.fullmatch(r"[0-9a-f]{40}", base or ""):
+        return "the release records no base to compare the pairs on"
+    if not is_assembly(station_facts, repo, base):
+        return f"the station's {repo} head is not a mARScom assembly on the recorded base {base[:12]}"
+    if not is_assembly(target_facts, repo, base):
+        return f"the {repo} commit being deployed is not a mARScom assembly on the recorded base {base[:12]}"
+    return None
+
+
+def sibling_plan(repo, station_head, target_facts, sibling):
+    """sibling: {"base": recorded base, "facts": callable(sha) -> facts of the station's head (default: local)}.
+    True (and sibling["moved"] set) when the station head may be replaced by the target without a merge."""
+    if not sibling or not sibling.get("base"):
+        return False
+    facts = sibling["facts"](station_head) if sibling.get("facts") else None
+    if sibling_refusal(repo, sibling["base"], facts, target_facts):
+        return False
+    sibling["moved"] = True
+    return True
+
+
+def deploy_commit(repo, station_head, map_name, *, pin=None, dev_head=None, private_saga=None, sibling=None):
     """Return target, bundle (if needed), and whether this is the private-to-public switch."""
     rc, head, _ = git_run(repo, "rev-parse", "--verify", "HEAD^{commit}")
     if rc:
@@ -206,6 +261,12 @@ def deploy_commit(repo, station_head, map_name, *, pin=None, dev_head=None, priv
     if station_head == head:
         return head, None, False
     switch = False
+    if not pin and git_run(repo, "merge-base", "--is-ancestor", station_head, head)[0] and \
+            sibling_plan(DEPLOY_REPO, station_head, commit_facts(repo, head), sibling):
+        r = subprocess.run(["git", "-C", repo, "bundle", "create", "-", "HEAD"], capture_output=True)
+        if r.returncode or not r.stdout:
+            raise Refused(f"git bundle {head[:12]} failed: {r.stderr.decode(errors='replace').strip()}")
+        return head, r.stdout, False
     if not pin and git_run(repo, "merge-base", "--is-ancestor", station_head, head)[0]:
         # Unknown to this clone is never proof of private history. Require the
         # old bare main to vouch for it, then check disjointness after fetch.
@@ -254,7 +315,7 @@ def saga_main_refusal(repo, ref="HEAD", saga=None, *, comparison=False):
     return None
 
 
-def core_commit(saga_git, station_head, branch=CORE_BRANCH, repo=CORE_REPO):
+def core_commit(saga_git, station_head, branch=CORE_BRANCH, repo=CORE_REPO, sibling=None):
     """Check ancestry against Saga's branch and bundle the target when the checkout needs it."""
     ref = f"refs/heads/{branch}"
     what = {CORE_REPO: "the core", DRAWS_REPO: "the 857Draws unit's scripts", GUIDE_REPO: "the guide agent"}.get(repo, repo)
@@ -270,8 +331,14 @@ def core_commit(saga_git, station_head, branch=CORE_BRANCH, repo=CORE_REPO):
             raise Refused(f"the station's {repo} checkout has no HEAD commit to move from")
         if station_head == sha:
             return sha, None, ref
-        if git_run(saga_git, "cat-file", "-e", f"{station_head}^{{commit}}")[0] or \
-                git_run(saga_git, "merge-base", "--is-ancestor", station_head, sha)[0]:
+        if (git_run(saga_git, "cat-file", "-e", f"{station_head}^{{commit}}")[0] or
+                git_run(saga_git, "merge-base", "--is-ancestor", station_head, sha)[0]):
+            if sibling_plan(CORE_REPO, station_head, commit_facts(saga_git, sha), sibling):
+                revisions = [ref]  # a full bundle: the target is not a fast-forward of the station's head
+                r = subprocess.run(["git", "-C", saga_git, "bundle", "create", "-", *revisions], capture_output=True)
+                if r.returncode or not r.stdout:
+                    raise Refused(f"git bundle {branch} failed: {r.stderr.decode(errors='replace').strip()}")
+                return sha, r.stdout, ref
             raise Refused(f"the station's {repo} checkout is at {station_head[:12]}, which is not behind saga's {branch} "
                           f"({sha[:12]}): it cannot be moved forward to {what} being deployed (move it by hand)")
         revisions.append(f"^{station_head}")
@@ -542,7 +609,11 @@ def take_commit(path, commit, bundle_dir_name=None, *, say=None):
     if commit.get("public_switch"):
         kept = check_public_switch(path, commit, say)
     elif not commit.get("pinned") and git_run(path, "merge-base", "--is-ancestor", head, commit["sha"])[0]:
-        raise Refused(f"{commit['sha'][:12]} is not ahead of the checkout's {head[:12]}; nothing was changed")
+        why = sibling_refusal(repo, commit.get("sibling"), commit_facts(path, head), commit_facts(path, commit["sha"])) \
+            if commit.get("sibling") else "not a sibling pair"
+        if why:
+            raise Refused(f"{commit['sha'][:12]} is not ahead of the checkout's {head[:12]}; nothing was changed"
+                          + ("" if not commit.get("sibling") else f" ({why})"))
     rc, added, _ = git_run(path, "diff", "--name-only", "--no-renames", "--diff-filter=A", head, commit["sha"])
     there = [f for f in added.splitlines() if os.path.lexists(os.path.join(path, f))]
     if rc or there:
@@ -551,14 +622,23 @@ def take_commit(path, commit, bundle_dir_name=None, *, say=None):
     return kept
 
 
-def move_checkout(path, sha, repo=DEPLOY_REPO, *, pinned=False):
-    """Station side: fast-forward the checkout at path to sha. Raises Failed."""
-    if pinned:
+def move_checkout(path, sha, repo=DEPLOY_REPO, *, pinned=False, sibling=False):
+    """Station side: fast-forward the checkout at path to sha. Raises Failed. sibling: the target is another pair on
+    the same base (take_commit verified it); reset --keep moves HEAD and refuses over any local change."""
+    if sibling:
+        rc, _, err = git_run(path, "reset", "--keep", "--quiet", sha)
+    elif pinned:
         rc, _, err = git_run(path, "checkout", "--quiet", "--detach", "--no-overwrite-ignore", sha)
     else:
         rc, _, err = git_run(path, "merge", "--ff-only", "--quiet", sha)
     if rc or git_run(path, "rev-parse", "HEAD")[1] != sha:
         raise Failed(f"the {repo} checkout did not move to {sha[:12]}: {err}")
+
+
+def move_sibling(path, c, say):
+    """Station side of mARScom#4: replace the pair at c["from"] with the pair c["sha"] on the same base c["sibling"]."""
+    move_checkout(path, c["sha"], c["repo"], sibling=True)
+    say(f"moved from sibling pair {c['from'][:12]} to {c['sha'][:12]} (same base {c['sibling'][:12]})")
 
 
 def payload_commits(p):
@@ -2580,6 +2660,9 @@ class Station:
                 if c.get("public_switch"):
                     switch_public(self.m["repos"][c["repo"]], c, self.say)
                     continue
+                if c.get("sibling"):
+                    move_sibling(self.m["repos"][c["repo"]], c, self.say)
+                    continue
                 move_checkout(self.m["repos"][c["repo"]], c["sha"], c["repo"])
                 self.say(f"MOVED the {c['repo']} checkout {c['from'][:12]} to {c['sha'][:12]} (fast-forward)")
             for rel, data in self.station_files.items():
@@ -2859,6 +2942,17 @@ def checkout_head(m, repo_name, host):
     return txt.strip() if rc_ == 0 else ""
 
 
+def station_facts(m, repo_name, host, sha):
+    """Facts (commit_facts) of commit sha in the station's checkout of repo_name, read over ssh, or None."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        return None
+    co = m["repos"][repo_name]
+    rel = os.path.relpath(co, "/nonexistent-home")
+    where = ('"$HOME"/' + shlex.quote(rel)) if not rel.startswith("..") else shlex.quote(co)
+    rc_, txt = ssh_out(host, f"git --no-replace-objects -C {where} log -1 --format={FACT_FORMAT} {sha} --")
+    return parse_facts(txt) if rc_ == 0 else None
+
+
 def ssh_out(host, command):
     r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host, command],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -2987,30 +3081,40 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
         if DEPLOY_REPO not in m["repos"]:
             raise Refused(f"{map_name} names no {DEPLOY_REPO} repo")
         station_head = checkout_head(m, DEPLOY_REPO, ssh_host or station)
+        sib = {"base": suite["base"], "facts": lambda h: station_facts(m, DEPLOY_REPO, ssh_host or station, h)} if suite else None
         sha, bundle, switch = deploy_commit(
             source_repo, station_head, map_name, pin=pin, dev_head=dev_head,
-            private_saga=None if suite else os.path.join(repo_dir, DEPLOY_REPO + ".git"))
+            private_saga=None if suite else os.path.join(repo_dir, DEPLOY_REPO + ".git"), sibling=sib)
         log(f"CHECKED the commit being deployed is {sha[:12]}; {station}'s {DEPLOY_REPO} checkout is at "
             f"{station_head[:12]}" + ("" if bundle is None else f"; a bundle of {len(bundle)} bytes carries it there"))
         commits.append({"repo": DEPLOY_REPO, "public_switch": switch, "sha": sha, "from": station_head, "ref": "HEAD",
                         "bundle": None if bundle is None else base64.b64encode(bundle).decode()})
+        if sib and sib.get("moved"):
+            commits[-1]["sibling"] = sib["base"]
+            log(f"CHECKED {DEPLOY_REPO} head {station_head[:12]} and {sha[:12]} are mARScom pairs on the same base {sib['base'][:12]}")
         label = branch if suite else "saga's " + branch
         if not pin and CORE_REPO in m["repos"]:
             core_head = checkout_head(m, CORE_REPO, ssh_host or station)
-            csha, cbundle, cref = core_commit(core_saga, core_head, branch) if suite else core_commit(core_saga, core_head)
+            csib = {"base": suite["core_base"], "facts": lambda h: station_facts(m, CORE_REPO, ssh_host or station, h)} if suite else None
+            csha, cbundle, cref = core_commit(core_saga, core_head, branch, sibling=csib) if suite else core_commit(core_saga, core_head)
             log(f"CHECKED the core being deployed is {label}, {csha[:12]}; {station}'s {CORE_REPO} "
                 f"checkout is at {core_head[:12]}"
                 + ("" if cbundle is None else f"; a bundle of {len(cbundle)} bytes carries it there"))
             commits.append({"repo": CORE_REPO, "sha": csha, "from": core_head, "ref": cref,
                             "bundle": None if cbundle is None else base64.b64encode(cbundle).decode()})
+            if csib and csib.get("moved"):
+                commits[-1]["sibling"] = csib["base"]
         if not pin and DRAWS_REPO in m["repos"]:
             draws_head = checkout_head(m, DRAWS_REPO, ssh_host or station)
-            dsha, dbundle, dref = core_commit(core_saga, draws_head, branch, repo=DRAWS_REPO) if suite else core_commit(core_saga, draws_head, repo=DRAWS_REPO)
+            dsib = {"base": suite["core_base"], "facts": lambda h: station_facts(m, DRAWS_REPO, ssh_host or station, h)} if suite else None
+            dsha, dbundle, dref = core_commit(core_saga, draws_head, branch, repo=DRAWS_REPO, sibling=dsib) if suite else core_commit(core_saga, draws_head, repo=DRAWS_REPO)
             log(f"CHECKED the 857Draws unit's scripts being deployed are {label}, {dsha[:12]}; {station}'s "
                 f"{DRAWS_REPO} checkout is at {draws_head[:12]}"
                 + ("" if dbundle is None else f"; a bundle of {len(dbundle)} bytes carries it there"))
             commits.append({"repo": DRAWS_REPO, "sha": dsha, "from": draws_head, "ref": dref,
                             "bundle": None if dbundle is None else base64.b64encode(dbundle).decode()})
+            if dsib and dsib.get("moved"):
+                commits[-1]["sibling"] = dsib["base"]
         if suite:
             try:
                 suite_release.validate_plan(suite, commits)

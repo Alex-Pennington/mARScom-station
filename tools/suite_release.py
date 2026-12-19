@@ -62,8 +62,10 @@ def validate_plan(data, commits):
             continue
         c = by_name.get(name, {})
         target = data[prefix+'commit']
-        if (c.get('sha') != target or c.get('from') not in (data[prefix+'base'], target)
-                or c.get('public_switch') or c.get('pinned')):
+        # mARScom#4: a station on another pair of the same base may move sideways; the move is verified where it runs.
+        sibling = c.get('sibling') == data[prefix+'base'] and c.get('from') != data[prefix+'base']
+        if (c.get('sha') != target or (c.get('from') not in (data[prefix+'base'], target) and not sibling)
+                or c.get('public_switch') or c.get('pinned') or ('sibling' in c and not sibling)):
             raise ValueError('unexpected source or target for '+name)
 
 
