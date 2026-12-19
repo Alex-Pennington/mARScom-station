@@ -1087,6 +1087,44 @@ class Pair(unittest.TestCase):
     READY = {"event": "ready", "label": "TEST 2B", "seconds": 20, "f0": 300, "f1": 3000,
              "clock_s": 0.001}
 
+    def test_payload_pair_and_output(self):
+        sent = {"event":"sent", "code":0}
+        receive = [{"event":"recording"}, {"event":"decoded","exact":True}]
+        for keyer in eng_pair.STATIONS:
+            streams = [[self.READY, sent], receive]
+            Side, log = self.make(*(streams if keyer=="har" else streams[::-1]))
+            lines = []
+            def invoke(**kw):
+                return eng_pair.run(side=Side,**kw)
+            rc = eng_pair.soak(["D3S"], 1, None, [keyer], ask=lambda h:True, invoke=invoke, emit=lines.append)
+            self.assertEqual(rc,0)
+            self.assertEqual(log[0][2].split("--payload ")[1],log[1][2].split("--payload ")[1])
+            self.assertEqual(log[2],("send",keyer,"go"))
+            self.assertEqual(json.loads(lines[0]),dict(direction=keyer+"->"+eng_pair.other(keyer),
+                                                       mode="D3S",exact=True,exit=0))
+
+    def test_payload_refuses_without_far_sdr(self):
+        self.assertEqual(eng_pair.soak(["600S"],1,None,eng_pair.STATIONS,ask=lambda h:h!="har",
+                                      invoke=lambda **kw:self.fail(),emit=lambda line:None),2)
+
+    def test_payload_expired_or_no_recording(self):
+        for events in ([],[{"event":"recording"}]):
+            Side, log = self.make([self.READY],events)
+            self.assertEqual(eng_pair.run(cross=True,payload="600S",results=[],deadline=0,
+                                         side=Side,out=lambda *a:None),2)
+            self.assertNotIn(("send","har","go"),log)
+
+    def test_payload_mismatch_and_unkey_stop(self):
+        codes = iter([0,5])
+        def invoke(**kw):
+            kw["results"].append(False)
+            return next(codes)
+        lines=[]
+        self.assertEqual(eng_pair.soak(["600S"],2,None,eng_pair.STATIONS,ask=lambda h:True,
+                                      invoke=invoke,emit=lines.append),5)
+        self.assertIs(json.loads(lines[0])["exact"],False)
+        self.assertIsNone(json.loads(lines[1])["exact"])
+
     def test_go_goes_to_har_only_after_gangleri_records_and_har_s_result_goes_to_gangleri(self):
         sent = {"event": "sent", "code": 0, "last": {"tx": {}}}
         Side, log = self.make([self.READY, sent], [{"event": "recording"}], rc_g=0)

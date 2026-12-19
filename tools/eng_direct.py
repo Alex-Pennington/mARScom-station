@@ -565,7 +565,7 @@ def stairs_wav(scratch, s=STAIRS):
                   gale_key.make_stairs(s["tone"], s["from_dbfs"], s["to_dbfs"], s["step"], s["stair_s"]))
 
 
-def gale_tx_wav(scratch, mode, payload, service, run=subprocess.run):
+def gale_tx_wav(scratch, mode, payload, service, run=subprocess.run, waveform="110a"):
     """gale_tx.py's 110A burst of payload in mode, file only, at -6 dBFS: its path (8 kHz)."""
     src = os.path.join(scratch, f"payload-{mode}.bin")
     out = os.path.join(scratch, f"burst-{mode}.wav")
@@ -578,7 +578,7 @@ def gale_tx_wav(scratch, mode, payload, service, run=subprocess.run):
             if os.path.isfile(p):
                 env["GALE_M110A_TX_FILE"] = p
                 break
-    p = run([sys.executable, "-I", os.path.join(HERE, "gale_tx.py"), "--waveform", "110a", "--mode", mode,
+    p = run([sys.executable, "-I", os.path.join(HERE, "gale_tx.py"), "--waveform", waveform, "--mode", mode,
              "--level-dbfs=-6", "--service", service, "--in", src, "--out", out],
             capture_output=True, text=True, timeout=120, env=env)
     if p.returncode != 0 or not os.path.isfile(out):
@@ -1395,6 +1395,61 @@ def read_line(stream, session, timeout, clock=time.monotonic):
 E15_KEYERS = ("har", "gangleri")
 
 
+def air_mode(mode, conf):
+    import gale_tx
+    try:
+        table = services.step0_service(conf.get("services-dir") or None, 0)
+    except services.ServiceError as exc:
+        raise Refused("no engineering service") from exc
+    if mode not in table.get("radio", {}).get("payload_modes", []):
+        raise Refused("mode not enabled by service")
+    for modes, wave, binary in ((gale_tx.STANDARD, "110a", "m110a_rx"),
+                                (gale_tx.APPC_MODES, "110b-appc", "appc_rx"),
+                                (gale_tx.APPD_MODES, "110d", "m110d_rx")):
+        if mode in modes:
+            return table["service"], wave, os.path.join(os.path.dirname(M110A_RX), binary)
+    raise Refused("unsupported data mode")
+
+
+def air_payload(a):
+    return f"MODEM TEST {a.payload} {a.token}".encode("ascii")
+
+
+def air_decode(s, r, rec, a, binary):
+    import tempfile
+    import m110a_check
+    from pathlib import Path
+    x, rate, _, _ = capture_audio(rec, s, need_complete=False)  # e15 deliberately stops after the tail
+    audio = os.path.join(r.scratch, "air.wav")
+    write_audio(audio, x, rate)
+    r.trash.extend([audio, audio[:-4]+".m110a.json"])
+    payload, mode = air_payload(a), a.payload
+    beat(s)
+    with tempfile.TemporaryDirectory(dir=r.scratch) as tmp:
+        if mode.startswith("C"):
+            p = subprocess.run([binary, "--out-dir", tmp, audio], capture_output=True,
+                               text=True, timeout=90, check=True)
+            rows = [json.loads(line) for line in p.stdout.splitlines()]
+            hits = [b for b in rows if b.get("type") == "burst"]
+            files = list(Path(tmp).glob("*.bin"))
+            return (len(hits)==len(files)==1 and hits[0]["mode"]==mode[1:] and hits[0]["eom"]
+                    and files[0].read_bytes()==payload)
+        if mode.startswith("D"):
+            p = subprocess.run([binary, audio], capture_output=True, text=True, timeout=90, check=True)
+            d = dict(line.split("=",1) for line in p.stdout.splitlines() if "=" in line)
+            il = {"U":"ultra-short","S":"short","M":"medium","L":"long"}
+            return (d.get("acquired")=="1" and d.get("wid_checksum")=="ok" and d.get("eom")=="1"
+                    and d.get("wid")==mode[1:-1] and d.get("interleaver")==il[mode[-1]]
+                    and d.get("text")==payload.decode("ascii"))
+        old = tempfile.tempdir
+        try:
+            tempfile.tempdir = tmp
+            verdict, msg = decoded(m110a_check.check(binary, audio), payload)
+            return verdict=="PASS" and msg.get("mode")==mode
+        finally:
+            tempfile.tempdir = old
+
+
 def c_e15_send(s, a, stdin=None, station=None):
     """The keyer (Har, or Gangleri for the cross-station coupling): ready (the label, the sweep,
     the clock), wait for "go", key the sweep through eng_gates (Har: draws-send; Gangleri: its held port), report
@@ -1406,9 +1461,14 @@ def c_e15_send(s, a, stdin=None, station=None):
         conf, _r, _n, row = station_cat()
         label, _dial = channel_at(conf, read_dial(conf, row))
         st = station or make_station(s, conf)
-        secs = e15_seconds(st, label)
         scratch = job_scratch()
-        wav = e15_sweep(scratch, secs)
+        if getattr(a, "payload", None):
+            service, waveform, _ = air_mode(a.payload, conf)
+            wav = gale_tx_wav(scratch, a.payload, air_payload(a), service, waveform=waveform)
+            secs = wav_seconds(wav)
+        else:
+            secs = e15_seconds(st, label)
+            wav = e15_sweep(scratch, secs)
         code, why = eng_gates.check(st, wav, label)
         if code != eng_gates.EXIT_OK:
             raise Refused(why)
@@ -1454,6 +1514,10 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
         need_own_sdr(s)
         conf, _x, _n, _row = station_cat()
         dial = label_dial(conf, a.label)
+        if getattr(a, "payload", None):
+            _, _, binary = air_mode(a.payload, conf)
+            if not os.access(binary, os.X_OK):
+                raise Refused("decoder unavailable")
         rec = recorder_cls(r.scratch, dial, LEAD_S + a.seconds + 5 + 30)
         rec.start(s)
         r.trash.extend(rec.files())
@@ -1470,6 +1534,11 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
         if sent.get("code") != 0:
             raise Failed(f"{name} did not send the sweep ({sent.get('why') or 'no result came'}): nothing to read")
         side = rec.sidecar()
+        if getattr(a, "payload", None):
+            exact = air_decode(s, r, rec, a, binary)
+            r.rec.update(mode=a.payload, exact=exact)
+            say(json.dumps({"event":"decoded", "exact":exact}))
+            return EXIT_OK, "payload measured"
         start = float(side.get("start_unix") or 0)
         tx = ((sent.get("last") or {}).get("tx") or {})
         on = key_on_unix(sent.get("last"))
@@ -1505,7 +1574,7 @@ def parse_args(argv):
     k.add_argument("--wav", required=True)
     k.add_argument("--label", required=True)
     k.add_argument("--scratch", required=True)
-    sub.add_parser("e15-send")
+    sender = sub.add_parser("e15-send")
     sub.add_parser("own-sdr")
     r = sub.add_parser("e15-record")
     r.add_argument("--label", required=True)
@@ -1514,7 +1583,15 @@ def parse_args(argv):
     r.add_argument("--f1", type=float, default=SWEEP["f1"])
     r.add_argument("--keyer", choices=E15_KEYERS, default="har")
     r.add_argument("--har-clock-s", "--keyer-clock-s", dest="har_clock_s", type=float)
+    for role in (sender, r):
+        role.add_argument("--payload")
+        role.add_argument("--token")
     a = ap.parse_args(argv)
+    if getattr(a, "payload", None) is not None or getattr(a, "token", None) is not None:
+        import re
+        if not re.fullmatch("[CD]?[0-9]{1,5}[A-Z]{1,2}", a.payload or "") or not re.fullmatch(
+                "[a-f0-9]{16}", a.token or ""):
+            ap.error("invalid engineering payload")
     if a.choice == "e7" and isinstance(a.mode, list):
         a.mode = a.mode[0]
     return a

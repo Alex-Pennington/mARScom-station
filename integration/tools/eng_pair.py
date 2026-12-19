@@ -34,6 +34,8 @@ import shlex
 import subprocess
 import sys
 import threading
+import time
+import secrets
 
 SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30")
 ENTER = "cd ~/greybeard-ale && sudo -n python3 -I tools/eng_takeover.py enter --stdin -- python3 -I tools/eng_direct.py "
@@ -137,7 +139,7 @@ def own_sdr(host, run=subprocess.run, ssh=SSH):
     return None
 
 
-def run(popen=subprocess.Popen, out=print, side=Side, ask=own_sdr, keyer=KEYER, cross=False):
+def run(popen=subprocess.Popen, out=print, side=Side, ask=own_sdr, keyer=KEYER, cross=False, payload=None, deadline=None, results=None):
     """#133: KEYER keys the sweep. Without cross, on its own SDR when it has one (one host), else the other station
     records. With cross, always the other station records (cross-station coupling)."""
     name, rname = keyer.capitalize(), other(keyer).capitalize()
@@ -151,13 +153,19 @@ def run(popen=subprocess.Popen, out=print, side=Side, ask=own_sdr, keyer=KEYER, 
             rc = one.wait(OWN_S)
             out(f"e15: {name} keyed and recorded on its own SDR: exit {rc}")
             return rc
-    key = side(keyer, "e15-send", popen=popen, out=out)
+    suffix = ""
+    if payload:
+        import re
+        if not cross or not re.fullmatch("[CD]?[0-9]{1,5}[A-Z]{1,2}",payload):
+            return EXIT_REFUSED
+        suffix = f" --payload {payload} --token {secrets.token_hex(8)}"
+    key = side(keyer, "e15-send"+suffix, popen=popen, out=out)
     ready = key.event(READY_S)
     if not ready or ready.get("event") != "ready":
         rc = key.wait(60)
         out(f"e15: {name} is not ready ({(ready or {}).get('why') or 'no answer'}): nothing was keyed")
         return rc if rc == EXIT_PTT else EXIT_REFUSED
-    args = record_args(ready, keyer)
+    args = record_args(ready, keyer)+suffix
     rec_side = side(other(keyer), args, popen=popen, out=out)
     rec = rec_side.event(READY_S)
     if not rec or rec.get("event") != "recording":
@@ -165,26 +173,75 @@ def run(popen=subprocess.Popen, out=print, side=Side, ask=own_sdr, keyer=KEYER, 
         rc_k, rc_r = key.wait(120), rec_side.wait(120)
         out(f"e15: {rname} is not recording: {name} keyed nothing")
         return EXIT_PTT if EXIT_PTT in (rc_k, rc_r) else EXIT_REFUSED
+    if deadline is not None and time.monotonic()+float(ready["seconds"]) > deadline:
+        key.close()
+        rc_k, rc_r = key.wait(120), rec_side.wait(120)
+        return EXIT_PTT if EXIT_PTT in (rc_k,rc_r) else EXIT_REFUSED
     key.send("go")
     sent = key.event(float(ready["seconds"]) + SENT_MARGIN_S)
     rec_side.send(json.dumps(sent or {"code": None, "why": f"{name} gave no result"}))
+    if payload:
+        result = rec_side.event(float(ready["seconds"])+600) or {}
+        if result.get("event")=="decoded" and type(result.get("exact")) is bool:
+            results.append(result["exact"])
     rc_r = rec_side.wait(float(ready["seconds"]) + 600)
     rc_k = key.wait(120)
     out(f"e15: {name} exit {rc_k}, {rname} exit {rc_r}")
     if EXIT_PTT in (rc_k, rc_r):
         return EXIT_PTT
+    if payload and (not sent or sent.get("event")!="sent" or sent.get("code")!=0 or not results):
+        return rc_k or rc_r or EXIT_REFUSED
     return rc_k if rc_k else rc_r
+
+
+def soak(modes, count, seconds, keyers, ask=own_sdr, invoke=run, emit=print):
+    import re
+    if not modes or not all(re.fullmatch("[CD]?[0-9]{1,5}[A-Z]{1,2}",m) for m in modes):
+        return EXIT_REFUSED
+    if not (1 <= (count if count is not None else seconds) <= 86400):
+        return EXIT_REFUSED
+    if any(ask(other(k)) is not True for k in keyers):
+        emit("REFUSED: receiving station needs its own SDR")
+        return EXIT_REFUSED
+    deadline = time.monotonic()+seconds if seconds else None
+    failed = False
+    n = 0
+    while count is None or n < count:
+        for mode in modes:
+            for k in keyers:
+                if deadline and time.monotonic()>=deadline:
+                    return int(failed) if n else EXIT_REFUSED
+                results = []
+                rc = invoke(keyer=k,cross=True,payload=mode,deadline=deadline,results=results,
+                            out=lambda *a: None)
+                exact = results[0] if results and not rc else None
+                emit(json.dumps(dict(mode=mode,direction=k+"->"+other(k),exact=exact,exit=rc)))
+                if rc or exact is None:
+                    return rc or EXIT_REFUSED
+                failed |= not exact
+        n += 1
+    return int(failed)
 
 
 def parse_args(argv):
     ap = argparse.ArgumentParser(prog="eng_pair.py", description=__doc__.split("\n")[0])
     ap.add_argument("--cross", choices=STATIONS, metavar="KEYER",
                     help="cross-station coupling: KEYER keys, the other station's SDR records")
+    ap.add_argument("--payload", nargs="+")
+    duration = ap.add_mutually_exclusive_group()
+    duration.add_argument("--count", type=int)
+    duration.add_argument("--seconds", type=int)
     return ap.parse_args(argv)
 
 
 def main(argv=None):
     a = parse_args(argv)
+    if a.payload:
+        if a.count is None and a.seconds is None:
+            return EXIT_REFUSED
+        return soak(a.payload,a.count,a.seconds,[a.cross] if a.cross else STATIONS)
+    if a.count is not None or a.seconds is not None:
+        return EXIT_REFUSED
     if a.cross:
         return run(keyer=a.cross, cross=True)
     return run()
