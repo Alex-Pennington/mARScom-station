@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""eng_pair: issue #133 from saga (scripts/test-menu.sh e15): Har keys a 300-3000 Hz sweep into the dummy load and
+an SDR records its leak.
+
+First, read only and outside any take-over, Har is asked whether its radio table has an SDR of its own
+(`eng_direct.py own-sdr`). When it has, one session does it all on Har: `eng_direct.py e15` in Har's take-over keys
+the sweep through eng_gates and records it on Har's own SDR (one host, every gate as for any key), and Gangleri is
+not touched. When it has not, both stations take part, each in the take-over (tools/eng_takeover.py enter), each
+running its half of tools/eng_direct.py over its own ssh pipe:
+
+  1. Har: `eng_direct.py e15-send` takes Har over, reads its dial's configured bench channel, and
+     its clock, builds the sweep, checks every eng_gates gate, and says ready (nothing keyed).
+  2. Gangleri: `eng_direct.py e15-record --label L ...` takes Gangleri over (its PTT port held clear), starts
+     rsp2-record on the channel table's dial for L, and says recording after LEAD_S unkeyed.
+  3. "go" to Har: it keys the sweep once through eng_gates.key (draws-send; the Pi holds its own gates) and says
+     sent, with draws-send's tx line (the Pi's PTT times).
+  4. That line to Gangleri: it records 5 s more, then iq_leak searches the capture round those times; report
+     only. The capture is deleted after.
+
+Cross-station coupling (`eng_pair.py --cross KEYER`, the menu's `e15 --cross har|gangleri`): the two-station path
+above whatever the keying station has, with KEYER keying through `e15-send` and the other station recording through
+`e15-record --keyer KEYER`. It measures how strongly one station's transmitter reaches the other station's SDR
+(the scanner's input) through the dummy loads, either way round. No own-SDR question is asked.
+
+Anything short of a "ready" or a "recording" closes the keyer's pipe before "go": it keys nothing and exits 2.
+Each side's own lines are printed prefixed with the station. Exit: 5 when either side says PTT off not
+confirmed; else Har's code when it is not 0; else Gangleri's. No line here carries a frequency or a call.
+"""
+import argparse
+import json
+import queue
+import shlex
+import subprocess
+import sys
+import threading
+
+SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30")
+ENTER = "cd ~/greybeard-ale && sudo -n python3 -I tools/eng_takeover.py enter --stdin -- python3 -I tools/eng_direct.py "
+OWN_SDR = "cd ~/greybeard-ale && python3 -I tools/eng_direct.py own-sdr"
+KEYER, RECORDER = "har", "gangleri"
+READY_S = 900.0   # the take-over's entry may wait for ale-catchup (eng_takeover WAIT_S 600 s)
+OWN_S = 1800.0    # e15 on one station: the take-over's entry, the sweep's key and the capture, with room
+SENT_MARGIN_S = 180.0
+EXIT_REFUSED, EXIT_PTT = 2, 5
+
+
+class Side:
+    """One station's session: its ssh, its lines read on a thread and printed with the station's name."""
+
+    def __init__(self, host, args, popen=subprocess.Popen, ssh=SSH, out=print):
+        self.host, self.out = host, out
+        self.q = queue.Queue()
+        self.p = popen([*ssh, host, ENTER + args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, text=True, bufsize=1)
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        for ln in self.p.stdout:
+            self.out(f"{self.host}: {ln.rstrip()}")
+            self.q.put(ln)
+        self.q.put(None)
+
+    def event(self, timeout):
+        """The next JSON line that carries an "event", or None (EOF or timeout)."""
+        while True:
+            try:
+                ln = self.q.get(timeout=timeout)
+            except queue.Empty:
+                return None
+            if ln is None:
+                return None
+            try:
+                d = json.loads(ln)
+            except ValueError:
+                continue
+            if isinstance(d, dict) and "event" in d:
+                return d
+
+    def send(self, line):
+        try:
+            self.p.stdin.write(line + "\n")
+            self.p.stdin.flush()
+        except (OSError, ValueError):
+            pass
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except (OSError, ValueError):
+            pass
+
+    def wait(self, timeout=None):
+        self.close()
+        try:
+            return self.p.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self.p.terminate()
+            return self.p.wait()
+
+
+STATIONS = ("har", "gangleri")
+
+
+def other(station):
+    return STATIONS[1 - STATIONS.index(station)]
+
+
+def record_args(ready, keyer=KEYER):
+    """The recording station's e15-record command line from the keyer's ready line. Every number goes as
+    --opt=value: a small negative offset formats as -1.08e-07, which argparse takes for an option flag when it
+    stands alone. Har keying: the line it has always been; another keyer is named with --keyer."""
+    nums = [("--seconds", ready["seconds"]), ("--f0", ready["f0"]),
+            ("--f1", ready["f1"])]
+    if isinstance(ready.get("clock_s"), (int, float)):
+        nums.append(("--har-clock-s" if keyer == KEYER else "--keyer-clock-s", ready["clock_s"]))
+    head = [f"e15-record --label {shlex.quote(str(ready['label']))}"]
+    if keyer != KEYER:
+        head.append(f"--keyer {shlex.quote(keyer)}")
+    return " ".join([*head, *(f"{k}={float(v):g}" for k, v in nums)])
+
+
+def own_sdr(host, run=subprocess.run, ssh=SSH):
+    """True or False: the host's radio table has a receive-only ale-scan row (eng_direct.py own-sdr over ssh, read
+    only, no take-over); None when it cannot be asked."""
+    try:
+        p = run([*ssh, host, OWN_SDR], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for ln in reversed((p.stdout or "").splitlines()) if p.returncode == 0 else ():
+        try:
+            d = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(d, dict) and isinstance(d.get("own_sdr"), bool):
+            return d["own_sdr"]
+    return None
+
+
+def run(popen=subprocess.Popen, out=print, side=Side, ask=own_sdr, keyer=KEYER, cross=False):
+    """#133: KEYER keys the sweep. Without cross, on its own SDR when it has one (one host), else the other station
+    records. With cross, always the other station records (cross-station coupling)."""
+    name, rname = keyer.capitalize(), other(keyer).capitalize()
+    if not cross:
+        own = ask(keyer)
+        if own is None:
+            out(f"e15: {name} could not be asked whether it has an SDR of its own: nothing was run")
+            return EXIT_REFUSED
+        if own:
+            one = side(keyer, "e15", popen=popen, out=out)
+            rc = one.wait(OWN_S)
+            out(f"e15: {name} keyed and recorded on its own SDR: exit {rc}")
+            return rc
+    key = side(keyer, "e15-send", popen=popen, out=out)
+    ready = key.event(READY_S)
+    if not ready or ready.get("event") != "ready":
+        rc = key.wait(60)
+        out(f"e15: {name} is not ready ({(ready or {}).get('why') or 'no answer'}): nothing was keyed")
+        return rc if rc == EXIT_PTT else EXIT_REFUSED
+    args = record_args(ready, keyer)
+    rec_side = side(other(keyer), args, popen=popen, out=out)
+    rec = rec_side.event(READY_S)
+    if not rec or rec.get("event") != "recording":
+        key.close()  # no "go": the keyer keys nothing
+        rc_k, rc_r = key.wait(120), rec_side.wait(120)
+        out(f"e15: {rname} is not recording: {name} keyed nothing")
+        return EXIT_PTT if EXIT_PTT in (rc_k, rc_r) else EXIT_REFUSED
+    key.send("go")
+    sent = key.event(float(ready["seconds"]) + SENT_MARGIN_S)
+    rec_side.send(json.dumps(sent or {"code": None, "why": f"{name} gave no result"}))
+    rc_r = rec_side.wait(float(ready["seconds"]) + 600)
+    rc_k = key.wait(120)
+    out(f"e15: {name} exit {rc_k}, {rname} exit {rc_r}")
+    if EXIT_PTT in (rc_k, rc_r):
+        return EXIT_PTT
+    return rc_k if rc_k else rc_r
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(prog="eng_pair.py", description=__doc__.split("\n")[0])
+    ap.add_argument("--cross", choices=STATIONS, metavar="KEYER",
+                    help="cross-station coupling: KEYER keys, the other station's SDR records")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    a = parse_args(argv)
+    if a.cross:
+        return run(keyer=a.cross, cross=True)
+    return run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

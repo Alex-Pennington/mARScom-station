@@ -1,0 +1,2 @@
+enable screen.service
+enable gale-kiosk.service

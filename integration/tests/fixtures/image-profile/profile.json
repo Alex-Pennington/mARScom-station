@@ -1,0 +1,8 @@
+{
+  "targets": ["ale-engine"],
+  "tools": ["sdr_input.py"],
+  "packages": ["curl"],
+  "boot_units": ["screen.service", "gale-kiosk.service"],
+  "status_url": "http://127.0.0.1:4101/status",
+  "kiosk_url": "http://127.0.0.1:4101/"
+}

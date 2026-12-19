@@ -1,0 +1,1275 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for tools/eng_direct.py (the engineering kiosk's choices inside the take-over, design v2 section D) and
+tools/eng_pair.py (#133 from saga).
+
+  python3 -I -m unittest discover -s tests -p test_eng_direct.py
+
+Nothing keys, no device and no station is reached. The session is the real eng_takeover.Session, built from a fake
+environment (a heartbeat pipe, a marker file). The recorder is FakeRecorder: it writes a synthetic CS16 capture and
+its sidecar, the I/Q made from the audio the choice keys (upper sideband at the dial, the tuner at dial + offset),
+with the noise and gain behaviour each test asks for. The key is FakeKey, which answers as the `key` child does.
+The channel, the gates and the station facts are patched. Every value is made up; fixtures live under $TMPDIR.
+"""
+import contextlib
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+import unittest.mock
+
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(REPO, "tools"))
+
+import eng_direct as ed  # noqa: E402
+import eng_pair  # noqa: E402
+import eng_takeover  # noqa: E402
+import gale_key  # noqa: E402
+import step0_keyed as s0  # noqa: E402
+
+REAL_KEY = ed.Key
+
+IQ_RATE, OFFSET = 80000, 10000.0
+AUDIO = 8000
+T0 = 1_800_000_000.0
+
+
+def to_iq(audio, rng, floor=1e-4, scale=0.25):
+    """Upper-sideband I/Q of 8 kHz audio: the dial at -OFFSET in an IQ_RATE capture, int16 interleaved."""
+    from scipy.signal import hilbert, resample_poly
+    a = resample_poly(audio, IQ_RATE // AUDIO, 1)
+    z = hilbert(a) * np.exp(-2j * np.pi * OFFSET * np.arange(a.size) / IQ_RATE)
+    z = z * scale + floor * (rng.standard_normal(a.size) + 1j * rng.standard_normal(a.size))
+    v = np.empty(2 * z.size, dtype="<i2")
+    v[0::2] = np.clip(np.round(z.real * 32767), -32768, 32767)
+    v[1::2] = np.clip(np.round(z.imag * 32767), -32768, 32767)
+    return v
+
+
+def tone(hz, seconds, amp):
+    t = np.arange(int(seconds * AUDIO)) / AUDIO
+    return amp * np.sin(2 * np.pi * hz * t)
+
+
+class FakeKey:
+    """eng_direct.Key as a choice uses it: start, alive, cut, wait -> (rc, {"code", "why", "last"})."""
+
+    def __init__(self, session, wav, label, scratch):
+        self.session, self.wav, self.label, self.scratch = session, wav, label, scratch
+        self.cut_why = None
+        T.current.keys.append(self)
+
+    def start(self):
+        return self
+
+    def alive(self):
+        return False
+
+    def cut(self, why):
+        self.cut_why = why
+
+    def wait(self):
+        t = T.current
+        return t.key_rc, {"code": t.key_rc, "why": t.key_why, "last": t.last}
+
+
+class FakeRecorder(ed.Recorder):
+    """rsp2-record: writes T.current.iq (int16 interleaved) and its sidecar when started."""
+
+    def start(self, session, clock=None):
+        t = T.current
+        t.recorders.append(self)
+        t.iq.tofile(self.cs16)
+        side = {"tool": "rsp2_record", "format": "cs16", "start_unix": T0, "rate": IQ_RATE,
+                "centre_offset_hz": OFFSET, "samples": t.iq.size // 2, "seconds": t.iq.size / 2 / IQ_RATE,
+                "lost_samples": 0, "unsized_gaps": 0, "overloads": t.overloads, "complete": t.complete,
+                "reason": "" if t.complete else "cut"}
+        with open(self.json, "w") as f:
+            json.dump(side, f)
+        open(self.log, "w").close()
+        self.started = T0
+
+    def wait(self, session):
+        return 0
+
+    def stop(self):
+        pass
+
+
+class T(unittest.TestCase):
+    current = None
+
+    def setUp(self):
+        T.current = self
+        base = os.environ.get("TMPDIR") or os.path.join(REPO, ".t")
+        os.makedirs(base, exist_ok=True)
+        self.d = tempfile.mkdtemp(prefix="eng-direct.", dir=base)
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.rng = np.random.default_rng(7)
+        self.hb_r, hb_w = os.pipe()
+        os.set_blocking(self.hb_r, False)
+        self.addCleanup(os.close, self.hb_r)
+        self.addCleanup(os.close, hb_w)
+        self.marker = os.path.join(self.d, "active")
+        with open(self.marker, "w") as f:
+            f.write("session=eng-t\nstarted=2026-01-01T00:00:00Z\n")
+        self.env = {"GREYBEARD_ENG_SESSION": "eng-t", "GREYBEARD_ENG_STATION": "gangleri",
+                    "GREYBEARD_ENG_HB_FD": str(hb_w), "GREYBEARD_ENG_DEADLINE": str(time.time() + 600),
+                    "GREYBEARD_ENG_STATE_DIR": self.d}
+        self.s = eng_takeover.session(self.env)
+        self.s.marker_path = self.marker
+        self.results = os.path.join(self.d, "results")
+        self.keys, self.recorders, self.removed = [], [], []
+        self.key_rc, self.key_why, self.last = 0, "played", {"t_on": T0 + 1.0, "t_off": T0 + 6.5, "keyed_s": 5.5}
+        self.overloads, self.complete = 0, True
+        self.iq = to_iq(np.zeros(AUDIO), self.rng)
+        self.row = {"driver": "draws-unit", "spec": {}}
+        for target, name, value in ((ed, "ENG_ROOT", os.path.join(self.d, "local", "eng")), (ed, "LEAD_S", 0.01),
+                                    (s0, "RESULTS", self.results), (ed, "has_own_sdr", lambda: True),
+                                    (ed, "remove", self._remove), (ed, "Recorder", FakeRecorder), (ed, "Key", FakeKey),
+                                    (ed, "make_station", lambda *a, **k: types.SimpleNamespace(last=None)),
+                                    (ed.eng_gates, "check", lambda st, wav, label: (0, "every gate holds")),
+                                    (ed.Run, "channel", self.fake_channel)):
+            p = unittest.mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.out = io.StringIO()
+        p = unittest.mock.patch.object(ed, "say", lambda *a: print(*a, file=self.out))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _remove(self, paths, run=subprocess.run):
+        paths = [p for p in paths if p]
+        self.removed.extend(paths)
+        for p in paths:
+            if os.path.lexists(p):
+                os.unlink(p)
+
+    @staticmethod
+    def fake_channel(run):
+        run.conf, run.row = {}, T.current.row
+        run.label, run.dial_hz = "TEST2B", 14_070_000
+        return run.label, run.dial_hz
+
+    def choice(self, fn, **a):
+        return fn(self.s, types.SimpleNamespace(**dict({"mode": None, "since": None}, **a)))
+
+    def records(self):
+        with open(os.path.join(self.results, "eng-direct.jsonl")) as f:
+            return [json.loads(ln) for ln in f]
+
+    def text(self):
+        return self.out.getvalue()
+
+    def captures_left(self):
+        return [os.path.join(dp, f) for dp, _, fs in os.walk(os.path.join(self.d, "local")) for f in fs
+                if f.endswith((".cs16", ".wav"))]
+
+    def beats(self):
+        try:
+            return len(os.read(self.hb_r, 1 << 16))
+        except BlockingIOError:
+            return 0
+
+
+# ---- the session, the scratch, the removal ---------------------------------------------------------
+
+class Session(T):
+    def test_outside_a_take_over_every_choice_refuses_and_touches_nothing(self):
+        for c in ("e2", "e8", "e15-send"):
+            self.assertEqual(ed.main([c], env={}), ed.EXIT_REFUSED)
+        self.assertIn("not inside the engineering take-over", self.text())
+        self.assertFalse(os.path.exists(os.path.join(self.d, "local")))
+
+    def test_the_job_scratch_is_0700_under_the_checkout_and_never_a_temp_path(self):
+        p = ed.job_scratch()
+        self.assertTrue(p.startswith(os.path.join(self.d, "local", "eng")))
+        self.assertEqual(os.stat(p).st_mode & 0o777, 0o700)
+        self.assertNotEqual(ed.job_scratch(now=os.path.getmtime(p)), p)
+        for bad in ("/tmp/x", "/dev/shm/x", "/srv/greybeard-store/x"):
+            with self.assertRaises(ed.Refused):
+                ed.job_scratch(bad)
+
+    def test_captures_go_with_bin_rm(self):
+        code = open(os.path.join(REPO, "tools", "eng_direct.py")).read()
+        self.assertIn('"/bin/rm", "-f", "--"', code)
+
+    def test_a_tool_runs_with_the_session_s_descriptors_and_the_session_beats(self):
+        got = {}
+
+        class P:
+            def __init__(self, argv, **kw):
+                got.update(argv=argv, **kw)
+                self.n = 0
+
+            def wait(self, timeout=None):
+                self.n += 1
+                if self.n < 3:
+                    raise subprocess.TimeoutExpired("x", timeout)
+                return 4
+        with unittest.mock.patch.object(ed, "BEAT_S", 0.01):
+            self.assertEqual(ed.run_tool(self.s, ["x"], popen=P), 4)
+        self.assertEqual(got["pass_fds"], (self.s.hb_fd,))
+        self.assertGreaterEqual(self.beats(), 3)
+
+    def test_the_menu_s_read_only_choices_run_their_tools_in_the_take_over(self):
+        seen = []
+        with unittest.mock.patch.object(ed, "run_tool", lambda s, argv: seen.append(argv[2:]) or 0):
+            for c in ("e2", "e5", "e6", "e13"):
+                self.assertEqual(ed.main([c], env=self.env), 0)
+            self.assertEqual(ed.main(["e4", "--since", "2026-12-04T18:00Z"], env=self.env), 0)
+        self.assertEqual([a[0].rsplit("/", 1)[1] for a in seen],
+                         ["radio_identify.py", "radio_frontend.py", "ldg_tuner_walk.py", "tuner_primitive.py",
+                          "ldg_tune_walk.py", "rx_passband.py"])
+        self.assertEqual([a[1:] for a in seen], [["--cat"], ["--cat", "--raw"], ["--take-over"],
+                                                 ["live", "--take-over"], ["--take-over"],
+                                                 ["--since", "2026-12-04T18:00Z"]])
+
+    def test_e1_sends_the_card_s_stream_itself_where_the_take_over_stops_the_sender(self):
+        """Gangleri: the take-over stops gale-rtp-send-ft897d, so e1's sound card row sends the stream itself. Har:
+        the Pi's stream keeps running, and e1 runs as before."""
+        seen = []
+        with unittest.mock.patch.object(ed, "run_tool", lambda s, argv: seen.append(argv) or self.pc_report(argv)):
+            self.assertEqual(ed.main(["e1"], env=self.env), 0)
+            self.assertEqual(ed.main(["e1"], env=dict(self.env, GREYBEARD_ENG_STATION="har")), 0)
+        self.assertEqual(seen[0][0], os.path.join(REPO, "scripts", "m4_measure.sh"))
+        self.assertEqual(seen[0][1:3], ["--pc", "--out"])
+        self.assertEqual(seen[0][4:], ["--own-sender"])
+        self.assertEqual(seen[1][1:3], ["--pc", "--out"])
+        self.assertEqual(seen[1][4:], [])
+        self.assertTrue(ed.stops_own_sender("gangleri"))
+        self.assertFalse(ed.stops_own_sender("har"))
+
+    SOUND_CARD = {"status": "PASS", "why": "+3.10 ppm +- 0.20 against the host clock", "ppm": 3.1, "se_ppm": 0.2,
+                  "blocks": 58, "clean_blocks": 60, "runs": 1, "seconds": 600.0}
+
+    def pc_report(self, argv, overall="PASS", code=0):
+        """m4_measure.sh --pc --out DIR as the station runs it: step0-pc.json and step0-pc.txt in DIR."""
+        out = argv[argv.index("--out") + 1]
+        with open(os.path.join(out, "step0-pc.json"), "w") as f:
+            json.dump({"overall": overall, "rows": {"sound_card": self.SOUND_CARD,
+                                                    "time": {"status": "PASS", "why": "synchronized"}}}, f)
+        with open(os.path.join(out, "step0-pc.txt"), "w") as f:
+            f.write("Step 0 PC: %s\n" % overall)
+        return code
+
+    def test_e1_keeps_its_report_in_the_job_scratch_with_the_record(self):
+        """e1 --out the job's scratch (~/greybeard-ale/local/eng/<UTC>/): step0-pc.json and step0-pc.txt stay there
+        beside result.json, and the step's results file gets one record naming the report, its overall and the
+        sound card row, the clean block count among it."""
+        seen = []
+        with unittest.mock.patch.object(ed, "run_tool", lambda s, argv: seen.append(argv) or self.pc_report(argv)):
+            self.assertEqual(ed.main(["e1"], env=self.env), 0)
+        scratch = seen[0][3]
+        self.assertTrue(scratch.startswith(os.path.join(self.d, "local", "eng") + os.sep), scratch)
+        self.assertEqual(os.stat(scratch).st_mode & 0o777, 0o700)
+        self.assertEqual(sorted(os.listdir(scratch)), ["result.json", "step0-pc.json", "step0-pc.txt"])
+        [rec] = self.records()
+        self.assertEqual((rec["choice"], rec["station"], rec["exit"], rec["status"]), ("e1 PC checks", "gangleri", 0, "ok"))
+        self.assertEqual(rec["report"], os.path.join(scratch, "step0-pc.json"))
+        self.assertEqual(rec["overall"], "PASS")
+        self.assertEqual(rec["sound_card"]["clean_blocks"], 60)
+        self.assertEqual(rec["sound_card"]["blocks"], 58)
+        with open(os.path.join(scratch, "result.json")) as f:
+            self.assertEqual(json.load(f)["sound_card"], self.SOUND_CARD)
+        self.assertIn(f"kept in {scratch}", self.text())
+
+    def test_e1_a_fail_keeps_its_exit_and_its_report(self):
+        with unittest.mock.patch.object(ed, "run_tool", lambda s, argv: self.pc_report(argv, "FAIL", 1)):
+            self.assertEqual(ed.main(["e1"], env=self.env), 1)
+        [rec] = self.records()
+        self.assertEqual((rec["exit"], rec["status"], rec["overall"]), (1, "red", "FAIL"))
+        self.assertTrue(os.path.exists(rec["report"]))
+
+    def test_e1_without_a_report_is_exit_3_and_recorded_once(self):
+        with unittest.mock.patch.object(ed, "run_tool", lambda s, argv: 0):
+            self.assertEqual(ed.main(["e1"], env=self.env), ed.EXIT_DRIVER)
+        with unittest.mock.patch.object(ed, "run_tool", lambda s, argv: 2):
+            self.assertEqual(ed.main(["e1"], env=self.env), ed.EXIT_REFUSED)
+        recs = self.records()
+        self.assertEqual([(r["exit"], r["status"]) for r in recs], [(3, "red"), (2, "refused")])
+        self.assertTrue(all("no step0-pc.json" in r["reason"] for r in recs))
+        self.assertNotIn("report", recs[0])
+
+
+
+# ---- the I/Q ----------------------------------------------------------------------------------------
+
+class IQ(T):
+    def write(self, iq):
+        p = os.path.join(self.d, "c.cs16")
+        iq.tofile(p)
+        return p
+
+    def test_the_demodulator_keeps_the_upper_sideband_and_rejects_the_lower(self):
+        x = tone(1500, 2.0, 0.5)
+        y = ed.demod_usb(self.write(to_iq(x, self.rng)), IQ_RATE, OFFSET)
+        f = np.fft.rfftfreq(y[AUDIO // 2:].size, 1 / AUDIO)
+        spec = np.abs(np.fft.rfft(y[AUDIO // 2:]))
+        self.assertAlmostEqual(f[spec.argmax()], 1500, delta=5)
+        usb = float(np.std(y[AUDIO // 2:]))
+        # the same tone on the lower sideband: dial - 1500 Hz
+        t = np.arange(2 * IQ_RATE) / IQ_RATE
+        z = 0.125 * np.exp(-2j * np.pi * (OFFSET + 1500) * t)
+        v = np.empty(2 * z.size, dtype="<i2")
+        v[0::2], v[1::2] = np.round(z.real * 32767), np.round(z.imag * 32767)
+        lsb = float(np.std(ed.demod_usb(self.write(v), IQ_RATE, OFFSET)[AUDIO // 2:]))
+        self.assertLess(20 * np.log10(lsb / usb), -30)
+
+    def test_clips_are_counted_per_sample(self):
+        iq = to_iq(tone(1000, 0.5, 0.1), self.rng)
+        iq[10], iq[11], iq[501] = 32767, -32768, -32768
+        self.assertEqual(ed.clip_count(self.write(iq)), (iq.size // 2, 2))
+
+    def test_a_rate_that_does_not_divide_is_no_reading(self):
+        with self.assertRaises(ed.Failed):
+            ed.decimation(2_000_001, 16000)
+        self.assertEqual(ed.decimation(2_000_000, 16000), [5, 5, 5])
+
+
+# ---- e3 -----------------------------------------------------------------------------------------------
+
+class E3(T):
+    def setUp(self):
+        super().setUp()
+        for name, v in (("station_cat", lambda: ({}, {}, "x", self.row)), ("read_dial", lambda c, r: 14_070_000)):
+            p = unittest.mock.patch.object(ed, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_a_clean_capture_passes_and_is_removed(self):
+        self.iq = to_iq(np.zeros(AUDIO), self.rng)
+        self.assertEqual(self.choice(ed.c_e3), 0)
+        self.assertIn("PASS no sample at full scale", self.text())
+        self.assertEqual(self.captures_left(), [])
+        self.assertEqual((self.records()[-1]["clipped"], self.records()[-1]["status"]), (0, "ok"))
+
+    def test_a_clipped_sample_or_an_overload_fails(self):
+        self.iq = to_iq(np.zeros(AUDIO), self.rng)
+        self.iq[4] = 32767
+        self.assertEqual(self.choice(ed.c_e3), 1)
+        self.overloads, self.iq = 2, to_iq(np.zeros(AUDIO), self.rng)
+        self.assertEqual(self.choice(ed.c_e3), 1)
+        self.assertEqual([r["exit"] for r in self.records()], [1, 1], "every red writes a record")
+        self.assertEqual([r["status"] for r in self.records()], ["red", "red"])
+
+    def test_a_station_without_its_own_sdr_is_n_a(self):
+        for station in ("har", "gangleri"):  # by the radio table's row, never the station's name
+            self.s.station = station
+            with unittest.mock.patch.object(ed, "has_own_sdr", lambda: False):
+                self.assertEqual(self.choice(ed.c_e3), 0)
+        self.assertIn("n/a", self.text())
+        self.assertEqual(self.recorders, [])
+
+    def test_har_with_its_own_sdr_measures_it(self):
+        self.s.station = "har"
+        self.assertEqual(self.choice(ed.c_e3), 0)
+        self.assertEqual(len(self.recorders), 1)
+        self.assertIn("SDR overloads 0", self.text())
+        self.assertEqual(self.records()[-1]["station"], "har")
+
+
+    def test_input_overrides_the_table_for_that_run_and_is_recorded(self):
+        self.iq = to_iq(np.zeros(AUDIO), self.rng)
+        with unittest.mock.patch.object(ed, "table_sdr_input", lambda: "A"):
+            self.assertEqual(self.choice(ed.c_e3, input="C"), 0)
+            self.assertEqual(self.recorders[-1].argv()[-2:], ["--antenna", "C"])
+            self.assertEqual((self.records()[-1]["input"], self.records()[-1]["input_from"]), ("C", "--input"))
+            self.assertEqual(self.choice(ed.c_e3), 0)
+            self.assertEqual(self.recorders[-1].argv()[-2:], ["--antenna", "A"])
+            self.assertEqual((self.records()[-1]["input"], self.records()[-1]["input_from"]), ("A", "radio table"))
+
+    def test_input_is_e3_s_and_only_a_or_c(self):
+        self.assertEqual(ed.parse_args(["e3", "--input", "C"]).input, "C")
+        for argv in (["e3", "--input", "B"], ["e3", "--input", "H"], ["e4", "--input", "A"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                ed.parse_args(argv)
+
+
+class RecorderInput(unittest.TestCase):
+    def test_the_table_s_input_reaches_rsp2_record_and_none_leaves_the_model_default(self):
+        with unittest.mock.patch.object(ed, "table_sdr_input", lambda: None):
+            self.assertNotIn("--antenna", ed.Recorder("/x", 14_070_000, 5).argv())
+        with unittest.mock.patch.object(ed, "table_sdr_input", lambda: "H"):
+            self.assertEqual(ed.Recorder("/x", 14_070_000, 5).argv()[-2:], ["--antenna", "H"])
+
+    def test_an_unreadable_column_refuses(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+            path = os.path.join(d, "radios.json")
+            with open(path, "w") as f:
+                json.dump({"radios": [{"radio": "rsp2", "driver": "ale-scan", "receive": True, "transmit": False,
+                                       "sdrInput": "Z"}]}, f)
+            import step0_keyed
+            with unittest.mock.patch.object(step0_keyed, "RADIOS", path):
+                with self.assertRaises(ed.Refused):
+                    ed.table_sdr_input()
+
+
+# ---- the keyed choices' shared flow -------------------------------------------------------------------
+
+class Keyed(T):
+    def test_a_station_without_its_own_sdr_refuses_every_keyed_choice_before_any_capture(self):
+        self.s.station = "har"
+        with unittest.mock.patch.object(ed, "has_own_sdr", lambda: False):
+            for fn in (ed.c_e7, ed.c_e8, ed.c_e9, ed.c_e10, ed.c_e11, ed.c_e14, ed.c_e15):
+                self.assertEqual(self.choice(fn), 2)
+        self.assertEqual((self.keys, self.recorders), ([], []))
+        self.assertIn("e15 (#133)", self.text())
+        recs = self.records()
+        self.assertEqual(len(recs), 7, "every refusal writes a record")
+        for r in recs:
+            self.assertEqual((r["status"], r["exit"], r["station"]), ("refused", 2, "har"))
+            self.assertIn("e15 (#133)", r["reason"])
+
+    def test_a_refusal_before_the_run_is_recorded(self):
+        with unittest.mock.patch.object(ed, "job_scratch", lambda *a, **k: (_ for _ in ()).throw(
+                ed.Refused("the job scratch is not on this checkout"))):
+            self.assertEqual(self.choice(ed.c_e9), 2)
+        r = self.records()[-1]
+        self.assertEqual((r["status"], r["choice"]), ("refused", "e9 PTT timing"))
+        self.assertIn("job scratch", r["reason"])
+
+    def test_a_tool_choice_s_refusal_is_recorded_and_its_pass_is_not(self):
+        with unittest.mock.patch.object(ed, "run_tool", lambda s, argv: 2):
+            self.assertEqual(ed.main(["e2"], env=self.env), 2)
+        with unittest.mock.patch.object(ed, "run_tool", lambda s, argv: 0):
+            self.assertEqual(ed.main(["e5"], env=self.env), 0)
+        recs = self.records()
+        self.assertEqual([(r["choice"], r["status"], r["station"]) for r in recs], [("e2", "refused", "gangleri")])
+
+    def test_outside_a_take_over_the_refusal_is_recorded(self):
+        self.assertEqual(ed.main(["e8"], env={"GREYBEARD_ENG_STATION": "har"}), 2)
+        r = self.records()[-1]
+        self.assertEqual((r["choice"], r["status"], r["station"]), ("e8", "refused", "har"))
+        self.assertIn("not inside the engineering take-over", r["reason"])
+
+    def test_a_gate_that_does_not_hold_refuses_before_the_capture(self):
+        with unittest.mock.patch.object(ed.eng_gates, "check", lambda st, w, l: (2, "the dummy-load interlock does "
+                                                                                   "not hold")):
+            self.assertEqual(self.choice(ed.c_e9), 2)
+        self.assertEqual((self.keys, self.recorders), ([], []))
+        self.assertIn("dummy-load interlock", self.records()[-1]["reason"])
+
+    def test_ptt_off_not_confirmed_is_exit_5_and_the_capture_goes(self):
+        self.key_rc, self.key_why = 5, "PTT OFF NOT CONFIRMED"
+        self.assertEqual(self.choice(ed.c_e9), 5)
+        self.assertEqual((self.records()[-1]["exit"], self.records()[-1]["status"]), (5, "red"))
+        self.assertEqual(self.captures_left(), [])
+
+    def test_the_child_s_refusal_and_its_cut(self):
+        self.key_rc = 2
+        self.assertEqual(self.choice(ed.c_e8), 2)
+        self.key_rc = 4
+        self.assertEqual(self.choice(ed.c_e8), 1)
+        self.assertIn("PTT off confirmed", self.records()[-1]["reason"])
+
+    def test_a_capture_cut_short_or_clipped_gives_no_reading(self):
+        self.complete = False
+        self.assertEqual(self.choice(ed.c_e9), 1)
+        self.assertIn("cut short", self.records()[-1]["reason"])
+        self.complete, self.overloads = True, 3
+        self.assertEqual(self.choice(ed.c_e9), 1)
+        self.assertIn("the capture clips", self.records()[-1]["reason"])
+        self.assertEqual(self.captures_left(), [])
+
+    def test_the_key_child_runs_eng_gates_key_and_prints_its_result(self):
+        st = types.SimpleNamespace(last={"t_on": 1.0})
+        with unittest.mock.patch.object(ed, "make_station", lambda s: st), \
+                unittest.mock.patch.object(ed.eng_gates, "key", lambda *a: (4, "cut: x")):
+            rc = ed.main(["key", "--wav", "w", "--label", "TEST2B", "--scratch", self.d], env=self.env)
+        self.assertEqual(rc, 4)
+        self.assertEqual(json.loads(self.text().splitlines()[-1]), {"code": 4, "why": "cut: x", "last": {"t_on": 1.0}})
+
+    def test_the_real_key_passes_the_session_s_descriptors(self):
+        got = {}
+
+        class P:
+            def __init__(self, argv, **kw):
+                got.update(argv=argv, **kw)
+                self.stdout = iter(['{"code": 0, "why": "played", "last": {"keyed_s": 1}}\n'])
+
+            def wait(self, timeout=None):
+                return 0
+
+            def poll(self):
+                return 0
+        cls = REAL_KEY
+        k = cls(self.s, "w.wav", "TEST2B", self.d, popen=P).start()
+        self.assertEqual(k.wait(), (0, {"code": 0, "why": "played", "last": {"keyed_s": 1}}))
+        self.assertEqual(got["pass_fds"], (self.s.hb_fd,))
+        self.assertEqual(got["argv"][3:], ["key", "--wav", "w.wav", "--label", "TEST2B", "--scratch", self.d])
+
+
+# ---- e7 -----------------------------------------------------------------------------------------------
+
+def burst(seconds=3.0, lo=600, hi=3000, rng=None):
+    from scipy.signal import butter, sosfilt
+    rng = rng or np.random.default_rng(1)
+    x = sosfilt(butter(8, [lo, hi], btype="band", fs=AUDIO, output="sos"), rng.standard_normal(int(seconds * AUDIO)))
+    return x / np.max(np.abs(x)) * 10 ** (-6 / 20)
+
+
+class E7(T):
+    def test_the_transfer_of_the_burst_over_the_file_sent(self):
+        sent = burst()
+        pad = np.zeros(int(0.2 * AUDIO))
+        wav_x = np.concatenate([pad, sent, pad])
+
+        def build(scratch, mode, payload, service, run=None):
+            p = os.path.join(scratch, f"burst-{mode}.wav")
+            gale_key.write_wav(p, np.round(wav_x * 32767).astype(np.int16), AUDIO)
+            return p
+        from scipy.signal import butter, sosfilt
+        radio = butter(6, [400, 2500], btype="band", fs=AUDIO, output="sos")  # the transmitter's passband
+        rx = np.concatenate([np.zeros(2 * AUDIO), sosfilt(radio, sent) * 0.5, np.zeros(AUDIO)])
+        rx = rx + 0.002 * self.rng.standard_normal(rx.size)
+        self.iq = to_iq(rx, self.rng)
+        with unittest.mock.patch.object(ed, "gale_tx_wav", build), \
+                unittest.mock.patch.object(s0, "station_facts", lambda **kw: {"service": "amateur", "payload_modes": ["600S"]}):
+            rc = self.choice(ed.c_e7)
+        self.assertEqual(rc, 0, self.text())
+        rec = self.records()[-1]
+        self.assertEqual(rec["mode"], "600S")
+        self.assertAlmostEqual(rec["upper_6db_hz"], 2600, delta=250)
+        self.assertIn("top-edge loss", self.text())
+        self.assertEqual(self.captures_left(), [])
+
+    def test_a_mode_the_table_does_not_list_is_refused(self):
+        with unittest.mock.patch.object(s0, "station_facts", lambda **kw: {"service": "amateur", "payload_modes": ["600S"]}):
+            self.assertEqual(self.choice(ed.c_e7, mode="4800S"), 2)
+        self.assertEqual(self.keys, [])
+
+
+# ---- e8, e14: the sweep and iq_leak ---------------------------------------------------------------
+
+class Sweep(T):
+    def sweep_capture(self, top_loss_db=0.0):
+        from scipy.signal import resample_poly
+        x = gale_key.make_sweep(300, 3000, 20, -10).astype(float) / 32767
+        y = resample_poly(x, 1, 6)
+        if top_loss_db:  # the exponential sweep is above 2600 Hz from t: the level drops there
+            k = np.log(3000 / 300) / 20
+            t = 0.2 + np.log(2600 / 300) / k
+            y[int(t * AUDIO):] *= 10 ** (-top_loss_db / 20)
+        keyed = np.concatenate([y, np.zeros(int(0.3 * AUDIO))]) + 0.003 * self.rng.standard_normal(y.size +
+                                                                                                 int(0.3 * AUDIO))
+        self.iq = to_iq(np.concatenate([0.0003 * self.rng.standard_normal(AUDIO), keyed]), self.rng)
+
+    def test_e8_prints_the_edges_and_the_top_edge_loss_and_runs_iq_leak_round_the_key(self):
+        self.sweep_capture(top_loss_db=6.0)
+        seen = []
+        import iq_leak
+        with unittest.mock.patch.object(iq_leak, "main", lambda argv: seen.append(argv) or 0):
+            rc = self.choice(ed.c_e8)
+        self.assertEqual(rc, 0, self.text())
+        self.assertIn("MEASURED  -6 dB:", self.text())
+        self.assertIn("MEASURED top-edge loss:", self.text())
+        rec = self.records()[-1]
+        self.assertLess(rec["top_loss_db"], -2)
+        self.assertEqual(seen[0][1:4], ["--f0=300", "--f1=3000", "--seconds=20"])
+        w = seen[0][seen[0].index("--window") + 1:][:2]
+        self.assertEqual([float(v) for v in w], [0.0, 4.0])  # the key's t_on 1 s into the capture, -2 s / +3 s
+        self.assertEqual(self.captures_left(), [])
+
+    def test_e14_is_report_only_at_minus_6_dbfs(self):
+        self.sweep_capture()
+        built = []
+        real = ed.sweep_wav
+        import iq_leak
+        with unittest.mock.patch.object(iq_leak, "main", lambda argv: 0), \
+                unittest.mock.patch.object(ed, "sweep_wav", lambda *a: built.append(a[1:]) or real(*a)):
+            self.assertEqual(self.choice(ed.c_e14), 0)
+        self.assertEqual(built, [(300.0, 3000.0, 20.0, -6.0)])
+        self.assertEqual(self.records()[-1]["issue"], 132)
+        with unittest.mock.patch.object(iq_leak, "main", lambda argv: 2):
+            self.assertEqual(self.choice(ed.c_e14), 1)
+
+
+# ---- e9 -----------------------------------------------------------------------------------------------
+
+class E9(T):
+    def capture(self, keyed_noise, unkeyed_noise=0.002):
+        n = int(8.0 * AUDIO)
+        x = unkeyed_noise * self.rng.standard_normal(n)
+        a, b = int(1.0 * AUDIO), int(6.5 * AUDIO)
+        x[a:b] = keyed_noise * self.rng.standard_normal(b - a)
+        ta, tb = int(1.25 * AUDIO), int(6.25 * AUDIO)
+        x[ta:tb] += tone(1000, (tb - ta) / AUDIO, 0.3)
+        self.iq = to_iq(x, self.rng)
+
+    def test_the_reading_with_a_fixed_gain(self):
+        self.capture(keyed_noise=0.008)
+        self.assertEqual(self.choice(ed.c_e9), 0, self.text())
+        self.assertIn("MEASURED key-up lead", self.text())
+        self.assertEqual(self.records()[-1]["keyed_s"], 5.5)
+
+    def test_noise_that_drops_when_keyed_refuses_the_reading(self):
+        # Gangleri 2026-12-04 under the scanner: keying dropped the SDR's noise 16.3 dB.
+        self.capture(keyed_noise=0.002 * 10 ** (-16.3 / 20))
+        self.assertEqual(self.choice(ed.c_e9), 1)
+        rec = self.records()[-1]
+        self.assertIn("keying lowers the SDR's noise", rec["reason"])
+        self.assertIn("no reading is reported", rec["reason"])
+        self.assertNotIn("MEASURED", self.text())
+
+
+# ---- e10 ----------------------------------------------------------------------------------------------
+
+class E10(T):
+    def stairs_capture(self, rx_of):
+        st = ed.STAIRS
+        levels = gale_key.stairs_levels(st["from_dbfs"], st["to_dbfs"], st["step"])
+        per = int(st["stair_s"] * AUDIO)
+        amp = np.repeat([10 ** (rx_of(lv) / 20) for lv in levels], per)
+        y = amp * np.sin(2 * np.pi * st["tone"] * np.arange(amp.size) / AUDIO) * 0.3
+        lead, tail = np.zeros(AUDIO), np.zeros(AUDIO)
+        x = np.concatenate([lead, y, tail]) + 1e-5 * self.rng.standard_normal(y.size + 2 * AUDIO)
+        self.iq = to_iq(x, self.rng)
+
+    def test_a_received_level_pinned_while_keyed_refuses_the_reading(self):
+        # Gangleri 2026-12-04: the received tone flat at about 65 dB over a 24 dB drive range.
+        self.stairs_capture(lambda lv: -6.0)
+        self.assertEqual(self.choice(ed.c_e10), 1)
+        rec = self.records()[-1]
+        self.assertIn("does not follow the drive", rec["reason"])
+        self.assertNotIn("MEASURED ALC onset", self.text())
+
+    def test_a_level_that_follows_the_drive_reads_the_onset(self):
+        self.stairs_capture(lambda lv: lv if lv <= -12 else -12 + 0.3 * (lv + 12))
+        self.assertEqual(self.choice(ed.c_e10), 0, self.text())
+        rec = self.records()[-1]
+        self.assertGreater(rec["follow_db_per_db"], 0.9)
+        self.assertLessEqual(rec["sdr_onset_dbfs"], -8)
+        self.assertIn("the received level follows the drive", self.text())
+
+    def test_flat_top_reports_the_first_compressed_step(self):
+        top = {-12: 51.0, -10: 53.5, -8: 54.2, -6: 54.2}
+        self.stairs_capture(lambda level: top.get(level, 51.0 + 1.10 * (level + 12)) - 64)
+        self.assertEqual(self.choice(ed.c_e10), 0, self.text())
+        self.assertEqual(self.records()[-1]["sdr_onset_dbfs"], -8)
+
+    def test_bad_interior_stair_suppresses_the_onset_report(self):
+        self.stairs_capture(lambda level: (6.8 if level == -28 else min(level + 58, 52)) - 64)
+        self.assertEqual(self.choice(ed.c_e10), 1)
+        self.assertIn("out of line with its neighbours", self.records()[-1]["reason"])
+        self.assertNotIn("MEASURED ALC onset", self.text())
+
+    def test_follows_drive(self):
+        self.assertAlmostEqual(ed.follows_drive([-30, -28, -26], [-50, -48, -46]), 1.0)
+        with self.assertRaisesRegex(ed.Failed, "does not follow the drive"):
+            ed.follows_drive([-30, -28, -26, -24], [-40, -40.1, -39.9, -40])
+        with self.assertRaisesRegex(ed.Failed, "under two levels"):
+            ed.follows_drive([-30], [-40])
+
+    def test_hi_swr_from_the_meter_cuts_the_key(self):
+        class Meter:
+            def tick(self, now):
+                raise s0.Failed("the radio reads HI SWR while it transmits into the dummy load")
+        k = types.SimpleNamespace(alive=lambda: not k.cut_why, cut_why=None, session=self.s)
+        k.cut = lambda why: setattr(k, "cut_why", why)
+        ed.meter_monitor(Meter(), 0.01)(k)
+        self.assertIn("HI SWR", k.cut_why)
+
+
+# ---- e11 ----------------------------------------------------------------------------------------------
+
+class E11(T):
+    def setUp(self):
+        super().setUp()
+        self.iq = to_iq(0.001 * self.rng.standard_normal(2 * AUDIO), self.rng)
+
+        def build(scratch, mode, payload, service, run=None):
+            p = os.path.join(scratch, f"burst-{mode}.wav")
+            gale_key.write_wav(p, np.round(burst(1.0) * 32767).astype(np.int16), AUDIO)
+            return p
+        self.decodes = {}
+
+        def check(rx, wav):
+            mode = os.path.basename(wav)[3:-4]
+            return {"messages": self.decodes.get(mode, [])}
+        for target, name, v in ((ed, "gale_tx_wav", build), (s0, "station_facts",
+                                                            lambda **kw: {"service": "amateur", "payload_modes": ["75S", "600S", "1200S"]}),
+                                (ed, "M110A_RX", sys.executable)):
+            p = unittest.mock.patch.object(target, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        import m110a_check
+        p = unittest.mock.patch.object(m110a_check, "check", check)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_mode_passes_only_on_the_payload_sent(self):
+        good = ed.payload_of("600S").hex().upper()
+        self.decodes = {
+            "600S": [{"success": 1, "eom": 1, "hex": good, "quality_db": 21.5, "mode": "600S"}],
+            "75S": [{"success": 1, "eom": 1, "hex": "00" * 10, "quality_db": 40.0, "mode": "75S"}],
+            "1200S": [{"success": 1, "eom": 1, "hex": ed.payload_of("1200S").hex(), "quality_db": 40.0}]}
+        self.assertEqual(self.choice(ed.c_e11), 1)
+        t = self.text()
+        self.assertIn("PASS 600S: the payload sent, eom 1; quality 21.5 dB", t)
+        self.assertIn("FAIL 75S: decoded, but the payload is not the payload sent", t)
+        self.assertIn("PASS 1200S: the payload sent, eom 1; quality at the decoder's 40 dB ceiling", t)
+        rows = {r["mode"]: r for r in self.records()[-1]["modes"]}
+        self.assertEqual((rows["600S"]["quality_db"], rows["1200S"]["quality_db"]), (21.5, None))
+        self.assertFalse(rows["75S"]["payload_match"])
+        self.assertIn("failed: 75S did not decode to the payload sent", self.records()[-1]["reason"])
+        self.assertIn("2400V and 3G ALE not run", self.records()[-1]["reason"])
+        self.assertEqual(self.captures_left(), [])
+
+    def test_eom_alone_or_nothing_decoded_does_not_pass(self):
+        self.decodes = {"600S": [{"success": 1, "eom": 0, "hex": ed.payload_of("600S").hex()}]}
+        self.assertEqual(self.choice(ed.c_e11, mode=["600S"]), 1)
+        self.assertEqual(self.choice(ed.c_e11, mode=["1200S"]), 1)
+        self.assertIn("decoded no 1200S message", self.text())
+
+    def test_the_decoder_runs_with_its_temp_files_in_the_job_scratch(self):
+        import m110a_check
+        import tempfile as tf
+        seen = []
+        with unittest.mock.patch.object(m110a_check, "check", lambda rx, wav: seen.append(tf.gettempdir()) or {}):
+            self.choice(ed.c_e11, mode=["600S"])
+        self.assertTrue(seen[0].startswith(os.path.join(self.d, "local", "eng")))
+        self.assertNotEqual(tf.gettempdir(), seen[0])
+
+    def test_quality_text(self):
+        self.assertEqual(ed.quality_text({"quality_db": 40.0}),
+                         "quality at the decoder's 40 dB ceiling (no errors counted): not a measurement")
+        self.assertEqual(ed.quality_text({}), "quality not measured by the decoder")
+        self.assertEqual(ed.quality_text({"quality_db": 12.04}), "quality 12.0 dB")
+
+
+# ---- the tuner walks' station --------------------------------------------------------------------
+
+class FakePort:
+    def __init__(self):
+        self.rts = self.dtr = False
+        self.cleared = 0
+
+    def lines(self):
+        return {"rts": self.rts, "dtr": self.dtr}
+
+    def clear_all(self):
+        self.cleared += 1
+        self.rts = self.dtr = False
+
+
+class StationTables(unittest.TestCase):
+    def test_keyer_reads_the_same_configured_tables_as_channel_selection(self):
+        conf = {"services-dir": "services-fixture", "channels-dir": "channels-fixture"}
+        session = types.SimpleNamespace(station="gangleri")
+        with unittest.mock.patch.object(ed.eng_gates, "Gangleri") as station:
+            ed.make_station(session, conf)
+        station.assert_called_once_with(session, services_dir="services-fixture",
+                                        channels_dir="channels-fixture", owner_uid=0)
+
+
+class Walks(T):
+    def setUp(self):
+        super().setUp()
+        patch = unittest.mock.patch.object(ed, "bench_service", return_value="amateur")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_gale_key_s_status_from_the_guard_s_port(self):
+        port = FakePort()
+        gk = ed.DirectGaleKey(self.s, port)
+        st = gk.status()
+        self.assertEqual((st["keyed"], st["ptt_port"], st["emcon"], st["lines"]), (False, "held", False,
+                                                                                  {"rts": False, "dtr": False}))
+        port.rts = True
+        self.assertTrue(gk.status()["keyed"])
+        port.rts = False
+        gk.key = types.SimpleNamespace(alive=lambda: True, cut=lambda why: setattr(gk, "cut", why))
+        self.assertTrue(gk.status()["keyed"])
+        self.assertEqual(gk.unkey(), {"ok": True})
+        self.assertEqual((gk.cut, port.cleared), ("the walk's abort", 1))
+        self.assertIsNone(ed.DirectGaleKey(self.s, None).status())
+
+    def test_the_bench_step_prepares_checks_and_keys_with_no_capture(self):
+        import ldg_tune_walk
+        gk = ed.DirectGaleKey(self.s, FakePort())
+        core = ed.DirectCore(self.s, gk, station=types.SimpleNamespace(dummy_load=lambda: None, services_dir=None, owner_uid=os.getuid()))
+        core.label, core.dial_hz = "TEST2B", 14_070_000
+        self.assertEqual(core.steps()["steps"]["dummy_load"], {"ok": True})
+        sess = core.session()
+        self.assertFalse(sess.prepare("tune", "amateur")["ok"])
+        prep = sess.prepare("bench", "amateur")
+        gate = ldg_tune_walk.open_tx_gate(prep, core.steps(), core.tone_s, service="amateur")
+        self.assertTrue(gate)
+        self.assertEqual(self.recorders, [], "e13 takes no capture: the walk reads the tuner and the meter")
+        r = sess.confirm(prep["prepare_id"], "y")
+        self.assertEqual(r, {"ok": True, "exit": 0, "keyed_s": 5.5, "unkey": "sent"})
+        self.assertIs(gk.key, self.keys[0])
+        self.key_rc = 5
+        self.assertEqual(sess.confirm(prep["prepare_id"], "y")["unkey"], "FAILED")
+        sess.close()
+        self.assertEqual(self.recorders, [])
+        self.assertEqual(self.captures_left(), [])
+
+    def test_a_gate_that_does_not_hold_refuses_the_prepare(self):
+        gk = ed.DirectGaleKey(self.s, FakePort())
+        core = ed.DirectCore(self.s, gk, station=types.SimpleNamespace(dummy_load=lambda: None, services_dir=None, owner_uid=os.getuid()))
+        core.label, core.dial_hz = "TEST2B", 14_070_000
+        with unittest.mock.patch.object(ed.eng_gates, "check", lambda *a: (2, "the bench marker is missing")):
+            p = core.session().prepare("bench", "amateur")
+        self.assertEqual(p, {"ok": False, "error": "the bench marker is missing"})
+        self.assertEqual(self.recorders, [])
+
+    def test_dummy_load_is_eng_gates_own(self):
+        def no():
+            raise ed.eng_gates.Refused("no interlock")
+        core = ed.DirectCore(self.s, ed.DirectGaleKey(self.s, FakePort()), station=types.SimpleNamespace(dummy_load=no))
+        self.assertEqual(core.steps()["steps"]["dummy_load"], {"ok": False})
+
+    def test_outside_a_take_over_the_walks_refuse(self):
+        with unittest.mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(ed.Refused):
+                ed.walk_session()
+
+
+# ---- the CAT readers ------------------------------------------------------------------------------
+
+class Cat(T):
+    def test_radio_identify_on_the_cat_port(self):
+        import radio_identify
+        row = {"spec": {"model": "FT-897D", "family": "yaesu5"}, "driver_file": "ft897d.json",
+               "freq_range_hz": [1_800_000, 30_000_000]}
+        drv = types.SimpleNamespace(read=lambda: (14_070_000, "DIG"))
+        self.assertIn("answers CAT on its port; mode DIG", radio_identify.check_cat("ft897d", row, drv))
+        drv.read = lambda: (50_000_000, "DIG")
+        with self.assertRaises(radio_identify.Fail):
+            radio_identify.check_cat("ft897d", row, drv)
+
+    def test_radio_frontend_reads_eeprom_on_the_port_through_the_allow_list(self):
+        import radio_drivers
+        import radio_frontend
+        asked = []
+        drv = types.SimpleNamespace(offers_eeprom_read=True, read_eeprom=lambda a: asked.append(a) or b"\x01\x02",
+                                    close=lambda: None)
+        self.assertEqual(radio_frontend.Cat(drv).read([0x68, 0x6A]), {0x68: (1, 2), 0x6A: (1, 2)})
+        with self.assertRaises(radio_drivers.Refused):
+            radio_frontend.Cat(drv).read([0x0002])
+        self.assertEqual(asked, [0x68, 0x6A])
+        with self.assertRaises(RuntimeError):
+            radio_frontend.Cat(types.SimpleNamespace(offers_eeprom_read=False))
+
+
+# ---- #133 --------------------------------------------------------------------------------------------
+
+class Pipe:
+    """A readable fd carrying lines."""
+
+    def __init__(self, *lines):
+        self.r, w = os.pipe()
+        os.write(w, "".join(ln + "\n" for ln in lines).encode())
+        os.close(w)
+
+    def fileno(self):
+        return self.r
+
+
+class E15(T):
+    def test_har_says_ready_waits_for_go_then_keys_once(self):
+        self.s.station = "har"
+        keyed = []
+        st = types.SimpleNamespace(last={"tx": {"ptt_on": "2026-01-01T00:00:10.000Z"}},
+                                   services_dir=None, channels_dir=None,
+                                   owner_uid=os.getuid())
+        with unittest.mock.patch.object(ed, "station_cat", lambda: ({}, {}, "x", self.row)), \
+                unittest.mock.patch.object(ed, "read_dial", lambda c, r: 1), \
+                unittest.mock.patch.object(ed, "channel_at", lambda c, hz: ("TEST2B", 1)), \
+                unittest.mock.patch.object(ed.eng_gates, "bench_gate", lambda *args: ({"service": "amateur"}, {})), \
+                unittest.mock.patch.object(ed.eng_gates, "key", lambda *a: keyed.append(a[1:3]) or (0, "played")), \
+                unittest.mock.patch.object(ed, "chrony_offset", lambda: 0.001):
+            rc = ed.c_e15_send(self.s, None, stdin=Pipe("go"), station=st)
+            self.assertEqual(rc, 0)
+            ev = [json.loads(ln) for ln in self.text().splitlines()]
+            self.assertEqual([e["event"] for e in ev], ["ready", "sent"])
+            self.assertEqual((ev[0]["label"], ev[0]["seconds"]), ("TEST2B", 20.0))
+            self.assertEqual(len(keyed), 1)
+            self.assertEqual(ev[1]["last"]["tx"]["ptt_on"], "2026-01-01T00:00:10.000Z")
+            self.out.truncate(0)
+            self.out.seek(0)
+            self.assertEqual(ed.c_e15_send(self.s, None, stdin=Pipe(), station=st), 2)
+            self.assertEqual(len(keyed), 1, "no go, no key")
+            self.assertIn("nothing was keyed", self.text())
+            self.assertEqual((self.records()[-1]["status"], self.records()[-1]["station"]), ("refused", "har"))
+            self.s.station = "voror"
+            self.assertEqual(ed.c_e15_send(self.s, None, stdin=Pipe("go"), station=st), 2)
+            self.assertIn("e15-send runs on Har or Gangleri", self.records()[-1]["reason"])
+            self.assertEqual(len(keyed), 1)
+
+    def test_send_builds_its_station_with_make_station_s_real_signature(self):
+        self.s.station = "har"
+        st = types.SimpleNamespace(last={"tx": {"ptt_on": "2026-01-01T00:00:10.000Z"}},
+                                   services_dir=None, channels_dir=None,
+                                   owner_uid=os.getuid())
+        with unittest.mock.patch.object(ed, "station_cat", lambda: ({}, {}, "x", self.row)), \
+                unittest.mock.patch.object(ed, "read_dial", lambda c, r: 1), \
+                unittest.mock.patch.object(ed, "channel_at", lambda c, hz: ("TEST2B", 1)), \
+                unittest.mock.patch.object(ed, "make_station", lambda session, conf=None: st), \
+                unittest.mock.patch.object(ed.eng_gates, "bench_gate", lambda *args: ({"service": "amateur"}, {})), \
+                unittest.mock.patch.object(ed.eng_gates, "key", lambda *a: (0, "played")), \
+                unittest.mock.patch.object(ed, "chrony_offset", lambda: 0.001):
+            self.assertEqual(ed.c_e15_send(self.s, None, stdin=Pipe("go")), 0, self.text())
+
+    def test_gangleri_keys_for_the_cross_station_coupling(self):
+        self.s.station = "gangleri"
+        keyed = []
+        st = types.SimpleNamespace(last={"t_on": T0 + 12.0, "t_off": T0 + 32.0, "keyed_s": 20.0},
+                                   services_dir=None, channels_dir=None,
+                                   owner_uid=os.getuid())
+        with unittest.mock.patch.object(ed, "station_cat", lambda: ({}, {}, "x", self.row)), \
+                unittest.mock.patch.object(ed, "read_dial", lambda c, r: 1), \
+                unittest.mock.patch.object(ed, "channel_at", lambda c, hz: ("TEST2B", 1)), \
+                unittest.mock.patch.object(ed.eng_gates, "bench_gate", lambda *args: ({"service": "amateur"}, {})), \
+                unittest.mock.patch.object(ed.eng_gates, "key", lambda *a: keyed.append(a[1:3]) or (0, "played")), \
+                unittest.mock.patch.object(ed, "chrony_offset", lambda: 0.001):
+            rc = ed.c_e15_send(self.s, None, stdin=Pipe("go"), station=st)
+        self.assertEqual(rc, 0, self.text())
+        ev = [json.loads(ln) for ln in self.text().splitlines()]
+        self.assertEqual([e["event"] for e in ev], ["ready", "sent"])
+        self.assertEqual(ev[0]["seconds"], 20.0)
+        self.assertEqual(len(keyed), 1)
+        self.assertEqual(ev[1]["last"]["t_on"], T0 + 12.0)
+
+    def test_gangleri_records_then_iq_leak_searches_round_the_pi_s_ptt_time(self):
+        seen = []
+        import iq_leak
+        sent = {"event": "sent", "code": 0, "last": {"tx": {"play_start": "2027-01-15T08:00:12.000Z"}}}
+        start = ed.parse_pi_utc("2027-01-15T08:00:00.000Z")
+        with unittest.mock.patch.object(ed, "station_cat", lambda: ({}, {}, "x", self.row)), \
+                unittest.mock.patch.object(ed, "label_dial", lambda c, l: 14_070_000), \
+                unittest.mock.patch.object(sys.modules[__name__], "T0", start), \
+                unittest.mock.patch.object(iq_leak, "main", lambda argv: seen.append(argv) or 0), \
+                unittest.mock.patch.object(ed, "sleep_beating", lambda s, t: None):
+            a = types.SimpleNamespace(label="TEST2B", seconds=20.0, f0=300.0, f1=3000.0,
+                                      har_clock_s=0.002)
+            rc = ed.c_e15_record(self.s, a, stdin=Pipe(json.dumps(sent)), recorder_cls=FakeRecorder)
+        self.assertEqual(rc, 0, self.text())
+        self.assertEqual(self.recorders[0].seconds, ed.LEAD_S + 20 + 5 + 30)
+        w = seen[0][seen[0].index("--window") + 1:][:2]
+        self.assertEqual([float(v) for v in w], [9.0, 15.0])
+        rec = self.records()[-1]
+        self.assertEqual((rec["issue"], rec["har_clock_s"]), (133, 0.002))
+        self.assertEqual(self.captures_left(), [])
+
+    def test_har_records_gangleri_s_key_and_searches_round_gale_key_s_on_time(self):
+        self.s.station = "har"
+        seen = []
+        import iq_leak
+        sent = {"event": "sent", "code": 0, "last": {"t_on": T0 + 12.0, "t_off": T0 + 32.0, "keyed_s": 20.0}}
+        with unittest.mock.patch.object(ed, "station_cat", lambda: ({}, {}, "x", self.row)), \
+                unittest.mock.patch.object(ed, "label_dial", lambda c, l: 14_070_000), \
+                unittest.mock.patch.object(iq_leak, "main", lambda argv: seen.append(argv) or 0), \
+                unittest.mock.patch.object(ed, "chrony_offset", lambda: 0.003), \
+                unittest.mock.patch.object(ed, "sleep_beating", lambda s, t: None):
+            a = types.SimpleNamespace(label="TEST2B", seconds=20.0, f0=300.0, f1=3000.0,
+                                      har_clock_s=0.002, keyer="gangleri")
+            rc = ed.c_e15_record(self.s, a, stdin=Pipe(json.dumps(sent)), recorder_cls=FakeRecorder)
+        self.assertEqual(rc, 0, self.text())
+        w = seen[0][seen[0].index("--window") + 1:][:2]
+        self.assertEqual([float(v) for v in w], [9.0, 15.0])
+        rec = self.records()[-1]
+        self.assertEqual((rec["choice"], rec["station"], rec["keyer"]), ("e15 Gangleri's leak (#133)", "har", "gangleri"))
+        self.assertEqual((rec["har_clock_s"], rec["gangleri_clock_s"]), (0.003, 0.002))
+        self.assertEqual(self.captures_left(), [])
+
+    def test_the_keyer_never_records_its_own_key_here(self):
+        a = types.SimpleNamespace(label="TEST2B", seconds=20.0, f0=300.0, f1=3000.0,
+                                  har_clock_s=None, keyer="gangleri")
+        rc = ed.c_e15_record(self.s, a, stdin=Pipe("{}"), recorder_cls=FakeRecorder)
+        self.assertEqual(rc, 2)
+        self.assertEqual(self.recorders, [])
+        self.assertIn("cannot record its own", self.records()[-1]["reason"])
+
+    def test_gangleri_with_no_sweep_from_har_reads_nothing(self):
+        with unittest.mock.patch.object(ed, "station_cat", lambda: ({}, {}, "x", self.row)), \
+                unittest.mock.patch.object(ed, "label_dial", lambda c, l: 14_070_000):
+            a = types.SimpleNamespace(label="TEST2B", seconds=20.0, f0=300.0, f1=3000.0,
+                                      har_clock_s=None)
+            rc = ed.c_e15_record(self.s, a, stdin=Pipe(json.dumps({"code": 3, "why": "keying is off"})),
+                                 recorder_cls=FakeRecorder)
+        self.assertEqual(rc, 1)
+        self.assertIn("Har did not send the sweep (keying is off)", self.records()[-1]["reason"])
+        self.assertEqual(self.captures_left(), [])
+
+
+class E15Own(T):
+    """e15 on a station with its own SDR: one session keys the sweep and records it there."""
+
+    def setUp(self):
+        super().setUp()
+        self.s.station = "har"
+        self.last = {"tx": {"play_start": "2027-01-15T08:00:12.000Z", "ptt_off": "2027-01-15T08:00:31.000Z"}}
+        self.seen = []
+        import iq_leak
+        st = types.SimpleNamespace(last=None,
+                                   services_dir=None, channels_dir=None, owner_uid=None)
+        for target, name, value in ((ed, "make_station", lambda session, conf=None: st),
+                                    (ed.eng_gates, "bench_gate", lambda *_: ({}, {})),
+                                    (iq_leak, "main", lambda argv: self.seen.append(argv) or 0),
+                                    (sys.modules[__name__], "T0", ed.parse_pi_utc("2027-01-15T08:00:00.000Z"))):
+            p = unittest.mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_it_keys_once_and_records_on_its_own_sdr_then_searches_round_the_key(self):
+        self.assertEqual(self.choice(ed.c_e15), 0, self.text())
+        self.assertEqual((len(self.keys), len(self.recorders)), (1, 1), "one key, one capture, one host")
+        self.assertTrue(self.keys[0].wav.endswith("sweep.wav"))
+        w = self.seen[0][self.seen[0].index("--window") + 1:][:2]
+        self.assertEqual([float(v) for v in w], [9.0, 15.0])
+        rec = self.records()[-1]
+        self.assertEqual((rec["choice"], rec["station"], rec["status"], rec["issue"]),
+                         (ed.E15_OWN, "har", "ok", 133))
+        self.assertTrue(rec["window_from_ptt"])
+        self.assertEqual(self.captures_left(), [], "the capture and the sweep are deleted")
+
+    def test_gale_key_s_on_time_serves_where_there_is_no_pi(self):
+        self.s.station = "gangleri"
+        self.last = {"t_on": ed.parse_pi_utc("2027-01-15T08:00:12.000Z"), "t_off": 0, "keyed_s": 20}
+        self.assertEqual(self.choice(ed.c_e15), 0, self.text())
+        w = self.seen[0][self.seen[0].index("--window") + 1:][:2]
+        self.assertEqual([float(v) for v in w], [9.0, 15.0])
+
+    def test_a_refused_key_records_nothing_measured_and_keeps_nothing(self):
+        self.key_rc, self.key_why = ed.eng_gates.EXIT_REFUSED, "the dummy load is not confirmed"
+        self.assertEqual(self.choice(ed.c_e15), 2)
+        self.assertEqual(self.seen, [])
+        self.assertIn("dummy load", self.records()[-1]["reason"])
+        self.assertEqual(self.captures_left(), [])
+
+    def test_own_sdr_answers_outside_a_take_over(self):
+        self.assertEqual(ed.main(["own-sdr"], env={}), 0)
+        self.assertEqual(json.loads(self.text().splitlines()[-1]), {"own_sdr": True})
+        with unittest.mock.patch.object(ed, "has_own_sdr", lambda: False):
+            self.assertEqual(ed.main(["own-sdr"], env={}), 0)
+        self.assertEqual(json.loads(self.text().splitlines()[-1]), {"own_sdr": False})
+
+
+class Pair(unittest.TestCase):
+    """tools/eng_pair.py: the order of the two sessions."""
+
+    def make(self, har_events, gan_events, rc_h=0, rc_g=0):
+        log = []
+
+        class Side:
+            def __init__(self, host, args, popen=None, out=None):
+                self.host, self.args = host, args
+                self.events = list(har_events if host == "har" else gan_events)
+                log.append(("start", host, args))
+
+            def event(self, timeout):
+                return self.events.pop(0) if self.events else None
+
+            def send(self, line):
+                log.append(("send", self.host, line))
+
+            def close(self):
+                log.append(("close", self.host))
+
+            def wait(self, timeout=None):
+                log.append(("wait", self.host))
+                return rc_h if self.host == "har" else rc_g
+        return Side, log
+
+    READY = {"event": "ready", "label": "TEST 2B", "seconds": 20, "f0": 300, "f1": 3000,
+             "clock_s": 0.001}
+
+    def test_go_goes_to_har_only_after_gangleri_records_and_har_s_result_goes_to_gangleri(self):
+        sent = {"event": "sent", "code": 0, "last": {"tx": {}}}
+        Side, log = self.make([self.READY, sent], [{"event": "recording"}], rc_g=0)
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: False), 0)
+        self.assertEqual(log[0], ("start", "har", "e15-send"))
+        self.assertEqual(log[1], ("start", "gangleri", "e15-record --label 'TEST 2B' --seconds=20 "
+                                                       "--f0=300 --f1=3000 --har-clock-s=0.001"))
+        self.assertEqual(log[2], ("send", "har", "go"))
+        self.assertEqual(log[3], ("send", "gangleri", json.dumps(sent)))
+
+    def test_har_not_ready_starts_nothing_on_gangleri(self):
+        Side, log = self.make([{"event": "refused", "why": "x"}], [], rc_h=2)
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: False), 2)
+        self.assertEqual([x for x in log if x[0] == "start"], [("start", "har", "e15-send")])
+
+    def test_gangleri_not_recording_means_no_go(self):
+        Side, log = self.make([self.READY], [None], rc_h=2, rc_g=2)
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: False), 2)
+        self.assertNotIn(("send", "har", "go"), log)
+
+    def test_ptt_unconfirmed_on_either_side_is_5(self):
+        sent = {"event": "sent", "code": 5}
+        Side, _ = self.make([self.READY, sent], [{"event": "recording"}], rc_h=5, rc_g=1)
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: False), 5)
+        Side, _ = self.make([self.READY, {"event": "sent", "code": 0}], [{"event": "recording"}], rc_h=0, rc_g=1)
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: False), 1)
+
+    def test_har_with_its_own_sdr_runs_alone_and_gangleri_is_not_touched(self):
+        asked = []
+        Side, log = self.make([], [], rc_h=0)
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: asked.append(h) or True), 0)
+        self.assertEqual(asked, ["har"])
+        self.assertEqual([x for x in log if x[0] == "start"], [("start", "har", "e15")])
+        self.assertNotIn("gangleri", [x[1] for x in log])
+        Side, log = self.make([], [], rc_h=5)
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: True), 5)
+
+    def test_cross_records_on_the_other_station_even_when_the_keyer_has_its_own_sdr(self):
+        sent = {"event": "sent", "code": 0, "last": {"tx": {}}}
+        Side, log = self.make([self.READY, sent], [{"event": "recording"}])
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: self.fail("asked"), cross=True), 0)
+        self.assertEqual([x for x in log if x[0] == "start"],
+                         [("start", "har", "e15-send"),
+                          ("start", "gangleri", "e15-record --label 'TEST 2B' --seconds=20 "
+                                                "--f0=300 --f1=3000 --har-clock-s=0.001")])
+        self.assertIn(("send", "har", "go"), log)
+
+    def test_cross_the_other_way_gangleri_keys_and_har_records(self):
+        sent = {"event": "sent", "code": 0, "last": {"t_on": 1.0}}
+        log = []
+
+        class Side:
+            def __init__(self, host, args, popen=None, out=None):
+                self.host = host
+                self.events = [dict(Pair.READY), sent] if host == "gangleri" else [{"event": "recording"}]
+                log.append(("start", host, args))
+
+            def event(self, timeout):
+                return self.events.pop(0) if self.events else None
+
+            def send(self, line):
+                log.append(("send", self.host, line))
+
+            def close(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: self.fail("asked"),
+                                      keyer="gangleri", cross=True), 0)
+        self.assertEqual(log[0], ("start", "gangleri", "e15-send"))
+        self.assertEqual(log[1], ("start", "har", "e15-record --label 'TEST 2B' --keyer gangleri "
+                                                  "--seconds=20 --f0=300 --f1=3000 --keyer-clock-s=0.001"))
+        self.assertEqual(log[2], ("send", "gangleri", "go"))
+        self.assertEqual(log[3], ("send", "har", json.dumps(sent)))
+
+    def test_the_command_line(self):
+        self.assertIsNone(eng_pair.parse_args([]).cross)
+        self.assertEqual(eng_pair.parse_args(["--cross", "gangleri"]).cross, "gangleri")
+        with unittest.mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            eng_pair.parse_args(["--cross", "voror"])
+
+    def test_har_that_cannot_be_asked_runs_nothing(self):
+        Side, log = self.make([self.READY], [{"event": "recording"}])
+        self.assertEqual(eng_pair.run(out=lambda *a: None, side=Side, ask=lambda h: None), 2)
+        self.assertEqual(log, [])
+
+    def test_own_sdr_reads_the_answer_over_ssh_read_only(self):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            return types.SimpleNamespace(returncode=rc, stdout=out)
+        for rc, out, want in ((0, '{"own_sdr": true}\n', True), (0, 'noise\n{"own_sdr": false}\n', False),
+                              (0, "nothing\n", None), (255, '{"own_sdr": true}\n', None)):
+            self.assertIs(eng_pair.own_sdr("har", run=run), want, (rc, out))
+        self.assertEqual(calls[0][-2:], ["har", eng_pair.OWN_SDR])
+        self.assertNotIn("eng_takeover", eng_pair.OWN_SDR)
+        self.assertNotIn("sudo", eng_pair.OWN_SDR)
+
+    def test_the_sessions_go_through_enter_with_stdin(self):
+        self.assertIn("eng_takeover.py enter --stdin -- python3 -I tools/eng_direct.py ", eng_pair.ENTER)
+
+
+ODD = (-1.08e-07, -0.5, 1e-9, 0)  # a small negative clock offset once read as an option flag (e15)
+
+
+class Argv(unittest.TestCase):
+    """Every built command line parsed by the real parser of the side that receives it."""
+
+    def through_enter(self, args):
+        """Gangleri's session as the remote shell splits it: eng_takeover's parser, then eng_direct's."""
+        words = shlex.split(eng_pair.ENTER + args)
+        o = eng_takeover.parse_args(words[words.index("tools/eng_takeover.py") + 1:])
+        return ed.parse_args(o.cmd[o.cmd.index("tools/eng_direct.py") + 1:])
+
+    def test_e15_record_takes_every_value_har_can_send(self):
+        for v in ODD:
+            with self.subTest(v=v):
+                ready = {"label": "TEST 2B", "seconds": v, "f0": v, "f1": v, "clock_s": v}
+                a = self.through_enter(eng_pair.record_args(ready))
+                self.assertEqual((a.choice, a.label), ("e15-record", "TEST 2B"))
+                self.assertEqual((a.seconds, a.f0, a.f1, a.har_clock_s), (float(v),) * 4)
+
+    def test_e15_record_for_gangleri_s_key(self):
+        for v in ODD:
+            with self.subTest(v=v):
+                ready = {"label": "TEST 2B", "seconds": v, "f0": v, "f1": v, "clock_s": v}
+                a = self.through_enter(eng_pair.record_args(ready, "gangleri"))
+                self.assertEqual((a.choice, a.label, a.keyer), ("e15-record", "TEST 2B", "gangleri"))
+                self.assertEqual(a.har_clock_s, float(v))
+        a = self.through_enter(eng_pair.record_args({"label": "L", "seconds": 1, "f0": 1, "f1": 2}))
+        self.assertEqual(a.keyer, "har")
+
+    def test_e15_record_without_a_clock(self):
+        ready = {"label": "TEST2B", "seconds": 20, "f0": 300, "f1": 3000, "clock_s": None}
+        self.assertIsNone(self.through_enter(eng_pair.record_args(ready)).har_clock_s)
+
+    def iq_leak_parse(self, argv):
+        import iq_leak
+        got = []
+
+        def measure(capture, a):
+            got.append(a)
+            raise iq_leak.CannotMeasure("parsed only")
+        with unittest.mock.patch.object(iq_leak, "measure", measure), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(iq_leak.main(argv), 2)
+        return got[0]
+
+    def test_leak_report_argv_parses_in_iq_leak(self):
+        import iq_leak
+        rec = types.SimpleNamespace(cs16="x.cs16")
+        for v in ODD:
+            for t_on in (-3.5, 1.0):  # t_on - 2 floors at 0; t_on + 3 is negative for t_on < -3
+                with self.subTest(v=v, t_on=t_on):
+                    seen = []
+                    with unittest.mock.patch.object(iq_leak, "main", lambda argv: seen.append(argv) or 0):
+                        ed.leak_report(rec, v, v, v, {"last": {"t_on": t_on}}, "o.json", start_unix=0.0)
+                    a = self.iq_leak_parse(seen[0])
+                    self.assertEqual((a.f0, a.f1, a.seconds), (float(v),) * 3)
+                    self.assertEqual(a.window, [round(max(0.0, t_on - 2), 3), round(t_on + 3, 3)])
+
+    def test_a_negative_window_end_parses_in_iq_leak(self):
+        a = self.iq_leak_parse(["x.cs16", "--seconds=20", "--window", "0.000", "-1.234"])
+        self.assertEqual(a.window, [0.0, -1.234])
+
+    def test_gale_tx_takes_the_level(self):
+        import gale_tx
+        built, got = [], []
+
+        def build(a):
+            got.append(a)
+            raise gale_tx.Refused("parsed only")
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ed.Driver):
+                ed.gale_tx_wav(d, "600S", b"x", "drill", run=lambda argv, **kw: built.append(argv) or
+                               types.SimpleNamespace(returncode=1))
+        with unittest.mock.patch.object(gale_tx, "build", build), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            self.assertEqual(gale_tx.main(built[0][3:]), 2)
+        self.assertEqual((got[0].mode, got[0].level_dbfs, got[0].service), ("600S", -6.0, "drill"))
+
+
+if __name__ == "__main__":
+    unittest.main()

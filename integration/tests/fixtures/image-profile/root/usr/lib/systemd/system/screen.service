@@ -1,0 +1,11 @@
+[Unit]
+Description=Example offline screen
+
+[Service]
+User=gale
+WorkingDirectory=/opt/screen
+ExecStart=/usr/bin/python3 -I -m http.server 4101 --bind 127.0.0.1
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
