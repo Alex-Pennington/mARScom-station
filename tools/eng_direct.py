@@ -1567,6 +1567,28 @@ def air_metrics(rec, data):
     rec["snr_db"] = burst_meta.receive(metrics,False)["snr_db"]
 
 
+def air_110a_detail(res, msg):
+    """What m110a_rx printed, kept whether or not the decode passed: how many preambles it found and decoded,
+    and the fields of the message it reported (the good one, else the first, rejected one). No text, hex or
+    payload. Wraps m110a_check's result; no decision here."""
+    import math
+    out = {}
+    for k in ("preambles", "decoded", "exit"):
+        if isinstance(res.get(k), (int, float)):
+            out[k] = int(res[k])
+    m = msg or next(iter(res.get("messages") or []), None) or {}
+    for k in ("success", "bytes", "eom"):
+        if isinstance(m.get(k), (int, float)):
+            out[k] = int(m[k])
+    for k in ("start_s", "end_s", "snr_db", "quality_db"):
+        if isinstance(m.get(k), (int, float)) and math.isfinite(m[k]):
+            out[k] = float(m[k])
+    for k in ("mode", "err"):
+        if m.get(k):
+            out[k] = str(m[k])
+    return out
+
+
 def air_decode(s, r, rec, a, binary):
     import tempfile
     import m110a_check
@@ -1632,8 +1654,10 @@ def air_decode(s, r, rec, a, binary):
         old = tempfile.tempdir
         try:
             tempfile.tempdir = tmp
-            verdict, msg = decoded(m110a_check.check(binary, audio), payload)
+            res = m110a_check.check(binary, audio)
+            verdict, msg = decoded(res, payload)
             air_metrics(r.rec,msg or {})
+            r.rec["decoder"].update(air_110a_detail(res, msg))
             msg = msg or {}
             exact = compare(bytes.fromhex(msg.get("hex") or ""),msg.get("mode")==mode,msg.get("eom"))
             return verdict=="PASS" and exact
