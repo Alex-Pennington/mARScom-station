@@ -2804,7 +2804,9 @@ class SagaMainGuard(unittest.TestCase):
         os.environ["GALE_SAGA_REPO"] = self.saga
         try:
             out = tempfile.mkdtemp(prefix="fresh.", dir=self.tmp)
-            rc, log = fs.run("gangleri", "/nowhere", False, repo=REPO, out_dir=out)
+            # Exercise the legacy Saga guard. OneStationT2 covers the paired suite guard.
+            with mock.patch.object(fs, "suite_checkout", return_value=False):
+                rc, log = fs.run("gangleri", "/nowhere", False, repo=REPO, out_dir=out)
             with open(log) as fh:
                 txt = fh.read()
         finally:
