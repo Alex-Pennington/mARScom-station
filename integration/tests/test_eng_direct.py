@@ -1363,5 +1363,70 @@ class Argv(unittest.TestCase):
         self.assertEqual((got[0].mode, got[0].level_dbfs, got[0].service), ("600S", -6.0, "drill"))
 
 
+class ModemBinLayouts(unittest.TestCase):
+    """e17 finds each modem binary in rx-sched/bin (Gangleri) or build/rx-bin (Har), and names a missing one."""
+    RX = ("m110a_rx", "appc_rx", "m110d_rx")
+    TX = (("GALE_M110A_TX_FILE", "m110a_tx_file"), ("GALE_APPC_TX", "appc_tx"), ("GALE_M110D_TX", "m110d_tx"))
+
+    def layout(self, populated):
+        root = tempfile.mkdtemp(dir=REPO)
+        self.addCleanup(shutil.rmtree, root, True)
+        dirs = (os.path.join(root, "rx-sched-bin"), os.path.join(root, "rx-bin"))
+        for d in dirs:
+            os.makedirs(d)
+        if populated is not None:
+            for n in self.RX + tuple(b for _, b in self.TX):
+                f = os.path.join(dirs[populated], n)
+                open(f, "w").close()
+                os.chmod(f, 0o755)
+        return dirs
+
+    def air(self, dirs, mode):
+        table = {"service": "drill", "radio": {"payload_modes": [mode]}}
+        with unittest.mock.patch.object(ed, "MODEM_BIN_DIRS", dirs), \
+                unittest.mock.patch.object(ed.services, "step0_service", lambda *a, **k: table):
+            return ed.air_mode(mode, {})
+
+    def test_rx_resolves_in_either_layout(self):
+        import gale_tx
+        for populated in (0, 1):
+            dirs = self.layout(populated)
+            for mode, binary in (("600S", "m110a_rx"), (sorted(gale_tx.APPC_MODES)[0], "appc_rx"),
+                                 (sorted(gale_tx.APPD_MODES)[0], "m110d_rx")):
+                self.assertEqual(self.air(dirs, mode)[2], os.path.join(dirs[populated], binary))
+
+    def test_tx_env_resolves_in_either_layout(self):
+        for populated in (0, 1):
+            dirs = self.layout(populated)
+            seen = []
+            with tempfile.TemporaryDirectory(dir=REPO) as d, \
+                    unittest.mock.patch.object(ed, "MODEM_BIN_DIRS", dirs), \
+                    unittest.mock.patch.dict(os.environ, {}, clear=False):
+                for var, _ in self.TX:
+                    os.environ.pop(var, None)
+                with self.assertRaises(ed.Driver):
+                    ed.gale_tx_wav(d, "600S", b"x", "drill", run=lambda argv, **kw: seen.append(kw["env"]) or
+                                   types.SimpleNamespace(returncode=1))
+            for var, binary in self.TX:
+                self.assertEqual(seen[0][var], os.path.join(dirs[populated], binary))
+
+    def test_missing_everywhere_leaves_env_unset_and_refuses_naming_binary(self):
+        dirs = self.layout(None)
+        seen = []
+        with tempfile.TemporaryDirectory(dir=REPO) as d, \
+                unittest.mock.patch.object(ed, "MODEM_BIN_DIRS", dirs), \
+                unittest.mock.patch.dict(os.environ, {}, clear=False):
+            for var, _ in self.TX:
+                os.environ.pop(var, None)
+            with self.assertRaises(ed.Driver):
+                ed.gale_tx_wav(d, "600S", b"x", "drill", run=lambda argv, **kw: seen.append(kw["env"]) or
+                               types.SimpleNamespace(returncode=1))
+        for var, _ in self.TX:
+            self.assertNotIn(var, seen[0])
+        binary = self.air(dirs, "600S")[2]
+        self.assertFalse(os.access(binary, os.X_OK))
+        self.assertEqual(os.path.basename(binary), "m110a_rx")
+
+
 if __name__ == "__main__":
     unittest.main()
