@@ -5,7 +5,7 @@
   fresh_station.py run --host STATION [--bare-from DIR|HOST:DIR] [--dry-run]
       on saga, as scripts/deploy_station.sh --fresh: read the station's bare files, refuse when they are
       incomplete, set the station up over ssh, then run T2 (agent_walk.py t2 --station STATION) from here: that
-      station's checks alone. It deploys this checkout's HEAD and Saga's core and extra checkout branch heads.
+      station's checks alone. It verifies the published mARScom station and core together. Auxiliary checkouts keep their existing policy.
       --dry-run validates the plan on Saga, reading station service state and Git HEADs only.
       It sends no payload and cannot check station-side build or file conflicts.
   fresh_station.py t2 [--bare-from DIR|HOST:DIR]
@@ -2896,6 +2896,10 @@ def payload(station, v, sets, m_text, map_name, dry, utc, pairs):
             "book_rows": v["book_rows"], "channels": v["channels"], "settings": v["settings"], "map_text": m_text, "map_name": map_name, "mask": pairs}
 
 
+def suite_checkout(repo):
+    return os.path.realpath(repo) == os.path.realpath(REPO) or os.path.isfile(os.path.join(repo, "tools", "suite_release.py"))
+
+
 def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, core_saga=None):
     utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_dir = out_dir or os.path.join(repo, "local", "fresh")
@@ -2937,7 +2941,22 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
                          for rel in sorted(sources)}
         log(f"fresh {station}: bare files from {source if source != DEFAULT_BARE else 'the master on saga'}"
             f"{' (dry run)' if dry else ''}; log {logpath}")
-        why = None if dry else saga_main_refusal(source_repo, comparison=bool(dev_head and pin == dev_head))
+        suite = None
+        branch = CORE_BRANCH
+        if suite_checkout(repo):
+            try:
+                import suite_release
+                suite = suite_release.published()
+                core_saga = str(suite_release.check(repo, suite))
+                branch = suite_release.BRANCH
+            except (ImportError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
+                raise Refused(f"mARScom pair: {exc}") from exc
+            if CORE_REPO not in m["repos"] or pin:
+                raise Refused("mARScom needs the paired core and no comparison pin")
+            log(f"CHECKED mARScom {suite['commit']} core {suite['core_commit']}")
+            why = None
+        else:
+            why = None if dry else saga_main_refusal(source_repo, comparison=bool(dev_head and pin == dev_head))
         if why:
             raise Refused(why)
         sets = add_peer_files(read_bare(source))
@@ -2970,27 +2989,32 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
         station_head = checkout_head(m, DEPLOY_REPO, ssh_host or station)
         sha, bundle, switch = deploy_commit(
             source_repo, station_head, map_name, pin=pin, dev_head=dev_head,
-            private_saga=os.path.join(repo_dir, DEPLOY_REPO + ".git"))
+            private_saga=None if suite else os.path.join(repo_dir, DEPLOY_REPO + ".git"))
         log(f"CHECKED the commit being deployed is {sha[:12]}; {station}'s {DEPLOY_REPO} checkout is at "
             f"{station_head[:12]}" + ("" if bundle is None else f"; a bundle of {len(bundle)} bytes carries it there"))
         commits.append({"repo": DEPLOY_REPO, "public_switch": switch, "sha": sha, "from": station_head, "ref": "HEAD",
                         "bundle": None if bundle is None else base64.b64encode(bundle).decode()})
         if not pin and CORE_REPO in m["repos"]:
             core_head = checkout_head(m, CORE_REPO, ssh_host or station)
-            csha, cbundle, cref = core_commit(core_saga, core_head)
-            log(f"CHECKED the core being deployed is saga's {CORE_BRANCH}, {csha[:12]}; {station}'s {CORE_REPO} "
+            csha, cbundle, cref = core_commit(core_saga, core_head, branch) if suite else core_commit(core_saga, core_head)
+            log(f"CHECKED the core being deployed is {branch}, {csha[:12]}; {station}'s {CORE_REPO} "
                 f"checkout is at {core_head[:12]}"
                 + ("" if cbundle is None else f"; a bundle of {len(cbundle)} bytes carries it there"))
             commits.append({"repo": CORE_REPO, "sha": csha, "from": core_head, "ref": cref,
                             "bundle": None if cbundle is None else base64.b64encode(cbundle).decode()})
         if not pin and DRAWS_REPO in m["repos"]:
             draws_head = checkout_head(m, DRAWS_REPO, ssh_host or station)
-            dsha, dbundle, dref = core_commit(core_saga, draws_head, repo=DRAWS_REPO)
-            log(f"CHECKED the 857Draws unit's scripts being deployed are saga's {CORE_BRANCH}, {dsha[:12]}; {station}'s "
+            dsha, dbundle, dref = core_commit(core_saga, draws_head, branch, repo=DRAWS_REPO) if suite else core_commit(core_saga, draws_head, repo=DRAWS_REPO)
+            log(f"CHECKED the 857Draws unit's scripts being deployed are {branch}, {dsha[:12]}; {station}'s "
                 f"{DRAWS_REPO} checkout is at {draws_head[:12]}"
                 + ("" if dbundle is None else f"; a bundle of {len(dbundle)} bytes carries it there"))
             commits.append({"repo": DRAWS_REPO, "sha": dsha, "from": draws_head, "ref": dref,
                             "bundle": None if dbundle is None else base64.b64encode(dbundle).decode()})
+        if suite:
+            try:
+                suite_release.validate_plan(suite, commits)
+            except ValueError as exc:
+                raise Refused(str(exc)) from exc
         for name, policy in EXTRA_CHECKOUTS.items():
             if pin or name not in m["repos"]:
                 continue
@@ -3029,6 +3053,13 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
         log(f"PLAN {station}: controller checks complete. No payload sent, no station fetch or T2. "
             "Station preflight, build, file conflicts and promotion remain unverified.")
         return 0, logpath
+    if suite:
+        try:
+            suite_release.check(repo, suite)
+            suite_release.validate_plan(suite, commits)
+        except (ImportError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
+            log(f"REFUSED mARScom pair before dispatch: {exc}")
+            return 2, logpath
     helper = sf.bundled_helper()
     me = open(os.path.join(repo, "tools", "fresh_station.py"), "rb").read()
     stream = (b"%d\n" % len(helper) + helper + b"%d\n" % len(me) + me + json.dumps(p).encode() + b"\n")

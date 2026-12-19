@@ -2621,6 +2621,9 @@ class FakeSaga:
     the wrapper and T2 are recorded, never run; the bare files, their checks and the commits are stubbed."""
 
     def __init__(self, tc):
+        gate = mock.patch.object(fs, "suite_checkout", return_value=False)
+        gate.start()
+        tc.addCleanup(gate.stop)
         config = mock.patch.object(ds, "station_config", return_value=CONFIG)
         config.start()
         tc.addCleanup(config.stop)
