@@ -725,6 +725,31 @@ class Guard(unittest.TestCase):
         self.assertIn("the ceiling", err)
         self.assertFalse(self.h.marker_on)
 
+    def test_the_e17_ceiling_extends_only_a_session_given_one(self):
+        self.patch("CEILING_S", 0.8)
+        self.t.ceiling_s = 3.0
+        t0 = time.time()
+        rc, err = self.run_guard("beat-forever", stop=lambda: time.time() - t0 > 1.6)
+        self.assertEqual(rc, et.EXIT_FAIL)
+        self.assertNotIn("the ceiling", err, "past the default ceiling, still held")
+        self.assertIn("the guard was told to stop", err)
+        deadline = float(self.h.spawned[0]["GREYBEARD_ENG_DEADLINE"])
+        self.assertGreater(deadline - time.time(), 0.5, "the session's planning deadline follows the extension")
+
+    def test_the_extended_ceiling_still_ends_the_session(self):
+        self.t.ceiling_s = 1.0
+        self.patch("CEILING_S", 0.5)
+        rc, err = self.run_guard("beat-forever")
+        self.assertEqual(rc, et.EXIT_FAIL)
+        self.assertIn("the ceiling (0.0166667 min) passed", err)
+        self.assertFalse(self.h.marker_on)
+
+    def test_the_default_ceiling_is_unchanged(self):
+        self.assertEqual(et.CEILING_S, 3600.0)
+        self.assertIsNone(self.t.ceiling_s)
+        self.assertEqual(et.parse_args(["enter", "--", "x"]).ceiling_s, None)
+        self.assertEqual(et.parse_args(["enter", "--stdin", "--ceiling-s", "7200", "--", "x"]).ceiling_s, 7200.0)
+
     def test_a_stop_ends_the_session_and_leaves(self):
         t0 = time.time()
         rc, err = self.run_guard("beat-forever", stop=lambda: time.time() - t0 > 0.5)
@@ -927,6 +952,31 @@ class SystemdRun(unittest.TestCase):
         self.assertEqual(quiet(t.leave_from, h.state_read())[0], et.EXIT_OK)
         self.assertEqual(quiet(t.after_guard, 0)[0], 0)
         self.assertEqual(quiet(t.stop_post)[0], et.EXIT_OK)
+
+
+class CeilingArgument(unittest.TestCase):
+    """--ceiling-s: the e17 held session only."""
+
+    def refused(self, *argv):
+        rc, err = quiet(et.main, list(argv))
+        return rc == et.EXIT_REFUSED and "--ceiling-s" in err
+
+    def test_it_needs_stdin_and_stays_in_range(self):
+        self.assertTrue(self.refused("enter", "--ceiling-s", "7200", "--", "x"), "no --stdin")
+        self.assertTrue(self.refused("enter", "--stdin", "--ceiling-s", "100", "--", "x"), "below the default")
+        self.assertTrue(self.refused("enter", "--stdin", "--ceiling-s", str(et.CEILING_MAX_S + 1), "--", "x"))
+        self.assertTrue(self.refused("guard", "--ceiling-s", "7200", "--", "x"))
+        self.assertFalse(self.refused("enter", "--stdin", "--ceiling-s", "7200", "--", "x"),
+                         "in range: not refused for the ceiling")
+
+    def test_it_reaches_the_guard_only_when_asked(self):
+        cmd = ["python3", "-I", "tools/x.py"]
+        self.assertNotIn("--ceiling-s", et.systemd_run_argv(cmd, 600, 120, True))
+        argv = et.systemd_run_argv(cmd, 600, 120, True, 7200)
+        self.assertEqual(argv[argv.index("--ceiling-s") + 1], "7200")
+        main_cmd, _post, _ = fake_systemd_run(argv)
+        g = et.parse_args(main_cmd[3:])
+        self.assertEqual((g.op, g.stdin, g.ceiling_s, g.cmd), ("guard", True, 7200.0, cmd))
 
 
 class Files(unittest.TestCase):
