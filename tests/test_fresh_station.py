@@ -2671,7 +2671,7 @@ class FakeSaga:
         def run(argv, **kw):
             me.calls.append(("run", argv))
             return subprocess.CompletedProcess(argv, 0, "PASS T2\n", "")
-        fs.subprocess = types.SimpleNamespace(run=run, Popen=Proc, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT,
+        fs.subprocess = types.SimpleNamespace(SubprocessError=subprocess.SubprocessError, run=run, Popen=Proc, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT,
                                               DEVNULL=subprocess.DEVNULL, CompletedProcess=subprocess.CompletedProcess)
 
     def runs(self):
@@ -2750,6 +2750,30 @@ class OneStationT2(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fresh-saga.", dir=os.environ.get("TMPDIR") or None)
         self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_published_pair(self):
+        import suite_release as release
+        saga = FakeSaga(self)
+        data = dict(commit="2"*40, base="1"*40, core_commit="3"*40, core_base="1"*40)
+        with mock.patch.object(fs, "suite_checkout", return_value=True), \
+             mock.patch.object(release, "published", return_value=data), \
+             mock.patch.object(release, "check", return_value="/test/core") as check, \
+             mock.patch.object(fs, "saga_main_refusal", side_effect=AssertionError):
+            for dry in (True, False):
+                saga.calls.clear()
+                rc, log = quiet(fs.run, "gangleri", "/nowhere", dry, t2=["T2"], out_dir=self.tmp)
+                self.assertEqual(rc, 0, text(log))
+                self.assertEqual(any(c[0]=="popen" for c in saga.calls), not dry)
+            data["core_commit"] = "9"*40
+            saga.calls.clear()
+            rc, log = quiet(fs.run, "gangleri", "/nowhere", False, t2=["T2"], out_dir=self.tmp)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(any(c[0]=="popen" for c in saga.calls))
+            check.side_effect = ValueError("wrong release")
+            saga.calls.clear()
+            rc, log = quiet(fs.run, "gangleri", "/nowhere", False, t2=["T2"], out_dir=self.tmp)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(saga.calls)
 
     def test_a_single_station_fresh_never_checks_the_other_station(self):
         for st, other in (("gangleri", "har"), ("har", "gangleri")):

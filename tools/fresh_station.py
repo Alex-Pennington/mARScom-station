@@ -2994,10 +2994,11 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
             f"{station_head[:12]}" + ("" if bundle is None else f"; a bundle of {len(bundle)} bytes carries it there"))
         commits.append({"repo": DEPLOY_REPO, "public_switch": switch, "sha": sha, "from": station_head, "ref": "HEAD",
                         "bundle": None if bundle is None else base64.b64encode(bundle).decode()})
+        label = branch if suite else "saga's " + branch
         if not pin and CORE_REPO in m["repos"]:
             core_head = checkout_head(m, CORE_REPO, ssh_host or station)
             csha, cbundle, cref = core_commit(core_saga, core_head, branch) if suite else core_commit(core_saga, core_head)
-            log(f"CHECKED the core being deployed is {branch}, {csha[:12]}; {station}'s {CORE_REPO} "
+            log(f"CHECKED the core being deployed is {label}, {csha[:12]}; {station}'s {CORE_REPO} "
                 f"checkout is at {core_head[:12]}"
                 + ("" if cbundle is None else f"; a bundle of {len(cbundle)} bytes carries it there"))
             commits.append({"repo": CORE_REPO, "sha": csha, "from": core_head, "ref": cref,
@@ -3005,7 +3006,7 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
         if not pin and DRAWS_REPO in m["repos"]:
             draws_head = checkout_head(m, DRAWS_REPO, ssh_host or station)
             dsha, dbundle, dref = core_commit(core_saga, draws_head, branch, repo=DRAWS_REPO) if suite else core_commit(core_saga, draws_head, repo=DRAWS_REPO)
-            log(f"CHECKED the 857Draws unit's scripts being deployed are {branch}, {dsha[:12]}; {station}'s "
+            log(f"CHECKED the 857Draws unit's scripts being deployed are {label}, {dsha[:12]}; {station}'s "
                 f"{DRAWS_REPO} checkout is at {draws_head[:12]}"
                 + ("" if dbundle is None else f"; a bundle of {len(dbundle)} bytes carries it there"))
             commits.append({"repo": DRAWS_REPO, "sha": dsha, "from": draws_head, "ref": dref,
