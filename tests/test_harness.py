@@ -653,7 +653,7 @@ for target do
 done
 """)
         self.builder('scripts/rehearse_sis.sh', """
-[ "$1" = "--build-only=${1#*=}" ] && [ "$3" != "" ] && [ "$5" = saga/feat/appliance-core ] || exit 1
+[ "$1" = "--build-only=${1#*=}" ] && [ "$3" != "" ] && [ "$5" = marscom-release ] || exit 1
 install -D /bin/true "$GALE_REHEARSE_BUILD/${1#*=}"
 """)
 

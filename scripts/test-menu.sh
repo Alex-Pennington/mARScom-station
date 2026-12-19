@@ -515,6 +515,10 @@ c_t0_t1() {  # reuse proven tiers on this checkout or run them, stopping at the 
     return 0
   fi
   for t in t0 t1; do
+    if [[ -f "$REPO/tools/suite_release.py" ]]; then
+      python3 -IB "$REPO/tools/harness.py" run "$t" --no-table --no-reuse --slot choice6 || { rc=$?; T0_T1="$t exit $rc"; return "$rc"; }
+      continue
+    fi
     if python3 -I "$REPO/tools/test_slot.py" reuse "$REPO" "${t^^}"; then
       continue
     fi
@@ -1618,10 +1622,15 @@ menu_preflight() {
   if [[ $n = 6 || $n = mode-matrix ]] && [ -z "${T6_NO_T0_T1:-}" ]; then
     local t
     for t in t0 t1; do
+      if [[ -f "$REPO/tools/suite_release.py" ]]; then pending+=("$t"); continue; fi
       python3 -I "$REPO/tools/test_slot.py" reuse "$REPO" "${t^^}" >/dev/null || pending+=("$t")
     done
     if (( ${#pending[@]} )); then
-      python3 -I "$REPO/tools/harness.py" preflight "${pending[@]}" --remote --slot choice6 || return 2
+      if [[ -f "$REPO/tools/suite_release.py" ]]; then
+        python3 -IB "$REPO/tools/harness.py" preflight "${pending[@]}" --slot choice6 || return 2
+      else
+        python3 -I "$REPO/tools/harness.py" preflight "${pending[@]}" --remote --slot choice6 || return 2
+      fi
     fi
   fi
   case $n in 5|9|10) station_lock || return 2 ;; esac
@@ -1807,6 +1816,7 @@ if [[ ${GALE_MENU_PARENT:-} != "$PPID" ]]; then
   esac
 fi
 if [[ -f "$REPO/tools/suite_release.py" ]]; then
+  [[ ! -v GALE_CORE_BIN && ! -v GALE_CORE_SERVICES && ! -v T6_NO_T0_T1 ]] || exit 2
   [[ ! -v GALE_DEPLOY_COMMIT && ${2:-} != --dev-branch ]] || exit 2
   python3 -IB "$REPO/tools/suite_release.py" || exit 2
   export GALE_NO_TABLE=1
