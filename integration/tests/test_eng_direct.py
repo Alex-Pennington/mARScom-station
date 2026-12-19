@@ -1103,7 +1103,7 @@ class AirMetadata(unittest.TestCase):
             with unittest.mock.patch.object(ed,"air_meter",return_value=drv), \
                  unittest.mock.patch.object(ed.eng_gates,"key",side_effect=key), \
                  unittest.mock.patch.object(ed,"write_record") as write:
-                rc,_=ed.air_send(None,None,None,None,st,path,"test",tmp,data)
+                rc,_=ed.air_send(types.SimpleNamespace(beat=lambda:True),None,None,None,st,path,"test",tmp,data)
             self.assertEqual(rc,0)
             write.assert_called_once()
             self.assertEqual((data["pwr_peak"],data["alc"],data["po"]),(9,4,7))
