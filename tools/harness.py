@@ -649,10 +649,11 @@ def parse_steps(text):
             on = True
             continue
         if on:
+            if not line.strip() or line.startswith('== '):
+                break    # a blank line or the next section ends the list
             mt = re.match(r'([a-z0-9-]+): (-|\d+): ?(.*)$', line)
-            if not mt:
-                break
-            got[mt.group(1)] = (mt.group(2), mt.group(3))
+            if mt:       # other lines inside the list (a step's own result lines, the teardown) are not steps
+                got[mt.group(1)] = (mt.group(2), mt.group(3))
     return got
 
 
