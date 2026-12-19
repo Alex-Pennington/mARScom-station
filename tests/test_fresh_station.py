@@ -2736,6 +2736,8 @@ class SuiteSync(GitPair):
         self.assertEqual(git(self.bare, "show-ref"), before)
         self.assertNotEqual(fs.git_run(self.bare, "cat-file", "-e", self.b)[0], 0)
         self.assertEqual(self.sent["commits"][-1]["sha"], self.a)
+        self.assertFalse(any(c[0] == "popen" for c in self.fake.calls))
+        self.assertIn("No payload sent", log)
 
 
 class OneStationT2(unittest.TestCase):

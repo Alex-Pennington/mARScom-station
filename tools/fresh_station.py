@@ -6,6 +6,8 @@
       on saga, as scripts/deploy_station.sh --fresh: read the station's bare files, refuse when they are
       incomplete, set the station up over ssh, then run T2 (agent_walk.py t2 --station STATION) from here: that
       station's checks alone. It deploys this checkout's HEAD and Saga's core and extra checkout branch heads.
+      --dry-run validates the plan on Saga, reading station service state and Git HEADs only.
+      It sends no payload and cannot check station-side build or file conflicts.
   fresh_station.py t2 [--bare-from DIR|HOST:DIR]
       T2 on both stations, with the addresses from the bare files: once both stations are fresh,
       before T3 (scripts/test-menu.sh choice 6). Log local/fresh/both-<UTC>.log, summary both-<UTC>-t2/last.txt.
@@ -3021,6 +3023,12 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
     p["commits"] = commits
     if pin:
         p["pin"] = pin
+    if dry:
+        # Keep bundle planning and bare-file checks on the controller. The normal
+        # station bootstrap calls take_commit, which can fetch even in a preview.
+        log(f"PLAN {station}: controller checks complete. No payload sent, no station fetch or T2. "
+            "Station preflight, build, file conflicts and promotion remain unverified.")
+        return 0, logpath
     helper = sf.bundled_helper()
     me = open(os.path.join(repo, "tools", "fresh_station.py"), "rb").read()
     stream = (b"%d\n" % len(helper) + helper + b"%d\n" % len(me) + me + json.dumps(p).encode() + b"\n")
