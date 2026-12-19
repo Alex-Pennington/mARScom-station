@@ -85,6 +85,10 @@ NAME = "eng-direct"
 ENG_ROOT = os.path.join(REPO, "local", "eng")
 RSP2_RECORD = os.path.join(REPO, "build", "rsp2-record")
 M110A_RX = os.path.expanduser("~/.local/lib/greybeard-ale/rx-sched/bin/m110a_rx")
+# A station's modem binaries sit in the rx-scheduler's bin dir (Gangleri) or the repo's build/rx-bin (Har), in that
+# order; docs/live-110a.md. No MIL-STD or STANAG governs this lookup.
+MODEM_BIN_DIRS = (os.path.dirname(M110A_RX), os.path.join(REPO, "build", "rx-bin"))
+TX_ENV = (("GALE_M110A_TX_FILE", "m110a_tx_file"), ("GALE_APPC_TX", "appc_tx"), ("GALE_M110D_TX", "m110d_tx"))
 STORE = "/srv/greybeard-store"
 BEAT_S = 2.0            # the heartbeat, well inside eng_takeover.HEARTBEAT_STALE_S
 LEAD_S = 5.0            # unkeyed capture before every key (iq_leak's and the readings' noise reference)
@@ -567,6 +571,15 @@ def stairs_wav(scratch, s=STAIRS):
                   gale_key.make_stairs(s["tone"], s["from_dbfs"], s["to_dbfs"], s["step"], s["stair_s"]))
 
 
+def modem_bin(binary):
+    """The first executable `binary` in MODEM_BIN_DIRS, or None."""
+    for d in MODEM_BIN_DIRS:
+        p = os.path.join(d, binary)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
 def gale_tx_wav(scratch, mode, payload, service, run=subprocess.run, waveform="110a"):
     """gale_tx.py's 110A burst of payload in mode, file only, at -6 dBFS: its path (8 kHz)."""
     src = os.path.join(scratch, f"payload-{mode}.bin")
@@ -574,12 +587,11 @@ def gale_tx_wav(scratch, mode, payload, service, run=subprocess.run, waveform="1
     with open(src, "wb") as f:
         f.write(payload)
     env = dict(os.environ)
-    if "GALE_M110A_TX_FILE" not in env:
-        for p in (os.path.expanduser("~/.local/lib/greybeard-ale/rx-sched/bin/m110a_tx_file"),
-                  os.path.join(REPO, "build", "rx-bin", "m110a_tx_file")):
-            if os.path.isfile(p):
-                env["GALE_M110A_TX_FILE"] = p
-                break
+    for var, binary in TX_ENV:
+        if var not in env:
+            found = modem_bin(binary)
+            if found:
+                env[var] = found
     p = run([sys.executable, "-I", os.path.join(HERE, "gale_tx.py"), "--waveform", waveform, "--mode", mode,
              "--level-dbfs=-6", "--service", service, "--in", src, "--out", out],
             capture_output=True, text=True, timeout=120, env=env)
@@ -1411,7 +1423,7 @@ def air_mode(mode, conf):
                                 (gale_tx.APPC_MODES, "110b-appc", "appc_rx"),
                                 (gale_tx.APPD_MODES, "110d", "m110d_rx")):
         if mode in modes:
-            return table["service"], wave, os.path.join(os.path.dirname(M110A_RX), binary)
+            return table["service"], wave, modem_bin(binary) or os.path.join(MODEM_BIN_DIRS[0], binary)
     raise Refused("unsupported data mode")
 
 
@@ -1701,7 +1713,7 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
         if getattr(a, "payload", None):
             _, _, binary = air_mode(a.payload, conf)
             if not os.access(binary, os.X_OK):
-                raise Refused("decoder unavailable")
+                raise Refused(f"decoder unavailable: {os.path.basename(binary)}")
         rec = recorder_cls(r.scratch, dial, LEAD_S + a.seconds + 5 + 30)
         rec.start(s)
         r.trash.extend(rec.files())
