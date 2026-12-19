@@ -36,6 +36,9 @@ refuses, exit 2, and touches nothing. scripts/test-menu.sh eN STATION runs it th
   e15-send, e15-record   issue #133's two halves for a keying station with no SDR of its own, and the
        cross-station coupling either way round (tools/eng_pair.py runs them, one on each station; e15-record
        --keyer names the keying station, Har by default)
+  e17-hold   e17's held session (tools/eng_pair.py): one take-over for the whole soak. It reads one e15-send or
+       e15-record command line per burst on stdin (with --payload and --token), runs it as above, and prints
+       {"event": "done", "code": N}; a code other than 0 ends the session, EOF ends it with 0
   own-sdr   outside a take-over, read only: {"own_sdr": true|false}, whether the radio table has a receive-only
        ale-scan row (tools/eng_pair.py asks it first)
   key  --wav W --label L --scratch DIR   one key through eng_gates.key, as a child of a choice above
@@ -1392,8 +1395,17 @@ def read_line(stream, session, timeout, clock=time.monotonic):
     """One line from stream (the ssh pipe from tools/eng_pair.py), beating; None at EOF or timeout."""
     import select
     end = clock() + timeout
-    buf = b""
+    held = hasattr(stream, "carry")  # the held session's input: bytes read past a line wait for the next
+    buf = stream.carry if held else b""
     fd = stream.fileno()
+
+    def line_of(buf):
+        head, rest = buf.split(b"\n", 1)
+        if held:
+            stream.carry = rest
+        return head.decode("utf-8", "replace")
+    if b"\n" in buf:
+        return line_of(buf)
     while clock() < end:
         beat(session)
         r, _, _ = select.select([fd], [], [], min(BEAT_S, max(0.0, end - clock())))
@@ -1404,8 +1416,20 @@ def read_line(stream, session, timeout, clock=time.monotonic):
             return None
         buf += c
         if b"\n" in buf:
-            return buf.split(b"\n", 1)[0].decode("utf-8", "replace")
+            return line_of(buf)
+    if held:
+        stream.carry = buf
     return None
+
+
+class HeldInput:
+    """The held session's standard input: read_line keeps what it read past a line (the next command)."""
+
+    def __init__(self, stream):
+        self.stream, self.carry = stream, b""
+
+    def fileno(self):
+        return self.stream.fileno()
 
 
 E15_KEYERS = ("har", "gangleri")
@@ -1791,6 +1815,52 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
     return measured(f"e15 {name}'s leak (#133)", s, body, recorder_cls=recorder_cls)
 
 
+HOLD_IDLE_S = 1800.0           # the held session waits this long for the next command, beating
+HOLD_CHOICES = ("e15-send", "e15-record")
+
+
+def c_e17_hold(s, stdin=None, send=None, record=None):
+    """The e17 held session (tools/eng_pair.py): ONE take-over for the whole soak. Each stdin line is one
+    burst's half, in the argument form the per-burst command took: `e15-send --payload M --token T` or
+    `e15-record --label L --seconds=N ... --payload M --token T`. It runs c_e15_send or c_e15_record as they are
+    (every gate per burst, a fresh token, the same private result.json), the same events on stdout, then
+    {"event": "done", "code": N}. A code other than 0 ends the session with it (a refusal, a driver fault, 5 for
+    PTT off not confirmed): the run stops and the guard leaves. It says {"event": "held"} first. EOF, a blank line, "quit" or no command for
+    HOLD_IDLE_S ends it with 0."""
+    import shlex
+    stdin = stdin or HeldInput(sys.stdin)
+    send, record = send or c_e15_send, record or c_e15_record
+    say(json.dumps({"event": "held"}))  # the take-over is made: tools/eng_pair.py's soak starts its bursts
+    while True:
+        ln = read_line(stdin, s, HOLD_IDLE_S)
+        if ln is None or ln.strip() in ("", "quit"):
+            say(json.dumps({"event": "hold-end", "why": "no more commands"}))
+            return EXIT_OK
+        try:
+            a = parse_args(shlex.split(ln))
+        except SystemExit:
+            a = None
+        if a is None or a.choice not in HOLD_CHOICES or not a.payload or not a.token:
+            say(json.dumps({"event": "refused", "why": "not an e17 burst command"}))
+            code = EXIT_REFUSED
+        else:
+            try:
+                code = (send if a.choice == "e15-send" else record)(s, a, stdin=stdin)
+            except Refused as e:
+                record_refusal(a.choice, s.station, f"refused: {e}")
+                say(f"{a.choice}: exit 2: refused: {e}")
+                code = EXIT_REFUSED
+            except Failed as e:
+                say(f"{a.choice}: exit 1: failed: {e}")
+                code = EXIT_FAIL
+            except Exception as e:  # noqa: BLE001 - a defect: one line, the run stops
+                say(f"{a.choice}: exit 3: driver: {type(e).__name__}: {e}"[:300])
+                code = EXIT_DRIVER
+        say(json.dumps({"event": "done", "code": code}))
+        if code != EXIT_OK:
+            return code
+
+
 # ---- main -----------------------------------------------------------------------------------------
 
 CHOICES = {"e1": c_e1, "e2": c_e2, "e3": c_e3, "e4": c_e4, "e5": c_e5, "e6": c_e6, "e7": c_e7, "e8": c_e8,
@@ -1814,6 +1884,7 @@ def parse_args(argv):
     k.add_argument("--scratch", required=True)
     sender = sub.add_parser("e15-send")
     sub.add_parser("own-sdr")
+    sub.add_parser("e17-hold")
     r = sub.add_parser("e15-record")
     r.add_argument("--label", required=True)
     r.add_argument("--seconds", type=float, required=True)
@@ -1849,6 +1920,8 @@ def main(argv=None, env=None):
             return cmd_key(a, env)
         s = need_session(env)
         station = s.station
+        if a.choice == "e17-hold":
+            return c_e17_hold(s)
         if a.choice == "e15-send":
             return c_e15_send(s, a)
         if a.choice == "e15-record":
