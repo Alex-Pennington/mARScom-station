@@ -77,6 +77,7 @@ ALLOWED = {
     "tools/sis.py": (REPO_NAME,),                 # reference to the address packing implementation
     "tools/ale_leg.py": ("what a real MARS link does",),  # the roadmap quotation
     "tools/fresh_station.py": (REPO_NAME, SUITE_REPO),
+    "tools/suite_release.py": (REPO_NAME,),  # exact core repository identifier in the paired release plan
     "tools/t1_inputs.py": (REPO_NAME,),
     "tools/build_pi_scan.sh": (REPO_NAME,),
     "scripts/m4_measure.sh": (REPO_NAME,),   # the core's repository: the Pi 5 build's toolchain (lines 35 and 101)

@@ -252,10 +252,10 @@ export class TaskWalk {
 
 const here = dirname(fileURLToPath(import.meta.url));
 /** docs/ui-review at the repo root; GALE_TASK_WALK_OUT puts the record somewhere else. */
-export const OUT_DIR = process.env.GALE_TASK_WALK_OUT ?? resolve(here, '../../../docs/ui-review');
+export const OUT_DIR = process.env.GALE_TASK_WALK_OUT ?? resolve(here, '../docs/ui-review');
 /** The checked-in record, and where a check run writes its own (local/ is untracked). */
-const RECORD_DIR = resolve(here, '../../../docs/ui-review');
-const CHECK_DIR = resolve(here, '../../../local/ui-audit/walk');
+const RECORD_DIR = resolve(here, '../docs/ui-review');
+const CHECK_DIR = resolve(here, '../test-results/ui-audit/walk');
 /** GALE_TASK_WALK_CHECK=1: write the record under local/ui-audit/walk/ and compare it byte for byte with the checked-in one. */
 const CHECK = process.env.GALE_TASK_WALK_CHECK === '1';
 

@@ -1,0 +1,994 @@
+{
+  "generatedBy": "apps/gale-web/e2e/walk.spec.ts",
+  "tasks": [
+    {
+      "id": "a",
+      "task": "read a received message",
+      "start": "",
+      "status": "completed",
+      "keys": 3,
+      "keyList": [
+        "m",
+        "ArrowDown",
+        "Enter"
+      ],
+      "typed": 0,
+      "screens": [
+        "MAIN",
+        "MSG-INBOX",
+        "MSG-VIEW"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "screen": "MAIN",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "main-received",
+              "expected": "/Received \\(\\d+\\)/",
+              "shown": "Received (4)"
+            }
+          ],
+          "note": "power-on: the start screen; MAIN lists the newest received, one line each, with no key"
+        },
+        {
+          "n": 2,
+          "screen": "MSG-INBOX",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "inbox-row-0",
+              "expected": "New (NEW)",
+              "shown": "3 3290411 Routine (R) AAM493 AAM491 AAM493-7 New (NEW) · Unconfirmed"
+            }
+          ],
+          "key": "m"
+        },
+        {
+          "n": 3,
+          "screen": "MSG-INBOX",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "inbox-row-0",
+              "expected": "AAM493-7",
+              "shown": "3 3290411 Routine (R) AAM493 AAM491 AAM493-7 New (NEW) · Unconfirmed"
+            }
+          ],
+          "key": "ArrowDown",
+          "note": "nothing is selected until the member selects"
+        },
+        {
+          "n": 4,
+          "screen": "MSG-VIEW",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "view-state",
+              "expected": "Read (READ)",
+              "shown": "Read (READ) · Unconfirmed"
+            },
+            {
+              "where": "view-pane",
+              "expected": "SUBJ/NET CHECK-IN//",
+              "shown": "SUBJ/NET CHECK-IN//"
+            },
+            {
+              "where": "view-pane",
+              "expected": "GENTEXT/REMARKS/PRACTICE TEXT ONE//",
+              "shown": "GENTEXT/REMARKS/PRACTICE TEXT ONE//"
+            },
+            {
+              "where": "view-pane",
+              "expected": "NNNN",
+              "shown": "NNNN"
+            }
+          ],
+          "key": "Enter",
+          "note": "opening it marks it read",
+          "standards": [
+            {
+              "doc": "AM 6 Net Plan Annex I, Text Message Formats and Reports (SEP 2019)",
+              "section": "GENADMIN Message, Table 1 GENADMIN Schematic",
+              "page": "I-3 (PDF 3)",
+              "why": "MSGID, SUBJ and GENTEXT, the sets the form fills and the view shows"
+            },
+            {
+              "doc": "ACP 127(G)",
+              "section": "paras 142-144, schematic diagram and PLAINDRESS format lines",
+              "page": "1-15 (PDF 25)",
+              "why": "the message as format lines (routing line, FM, TO, BT, text, BT, NNNN); lines 1, 2, 3, 11, 12, 13 and 16 mandatory; para 142b: \"All format lines do not necessarily appear in every message.\"; Annex B: line 6 \"Prosign FM; originator's designation\", line 7 \"Prosign TO\", line 12 text"
+            },
+            {
+              "doc": "ACP 127(G)",
+              "section": "para 114, End-of-Message indicator",
+              "page": "1-4 (PDF 14)",
+              "why": "NNNN ends the message"
+            },
+            {
+              "doc": "AM 6 Net Plan Annex J, Message Procedures (FOUO, MAR 2016; locator only)",
+              "locator": true,
+              "section": "J.1.3 The ACP Schematic",
+              "page": "J-3 (PDF 4)",
+              "why": "the message as ACP format lines, as the view shows it"
+            },
+            {
+              "doc": "AM 6 Net Plan Annex J, Message Procedures (FOUO, MAR 2016; locator only)",
+              "locator": true,
+              "section": "Table J-1, Contrast of ACP-125, ACP-126 and ACP-127 Schematic Diagrams",
+              "page": "J-5 (PDF 6)",
+              "why": "the precedence and DTG the screens show"
+            }
+          ]
+        }
+      ],
+      "notes": [],
+      "notDeterminable": []
+    },
+    {
+      "id": "b",
+      "task": "send a routine message to one station",
+      "start": "",
+      "status": "completed",
+      "keys": 5,
+      "keyList": [
+        "F2",
+        "Tab",
+        "Tab",
+        "Control+Enter",
+        "y"
+      ],
+      "typed": 3,
+      "screens": [
+        "MAIN",
+        "MSG-COMPOSE"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "screen": "MAIN",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "screen-MAIN",
+              "expected": "To send a message, press c or F2.",
+              "shown": "To send a message, press c or F2. Received messages: m. Waiting to send: o. Details: n."
+            }
+          ],
+          "note": "power-on: the start screen"
+        },
+        {
+          "n": 2,
+          "screen": "MSG-COMPOSE",
+          "layer": "Operate",
+          "read": [],
+          "key": "F2"
+        },
+        {
+          "n": 3,
+          "screen": "MSG-COMPOSE",
+          "layer": "Operate",
+          "read": [],
+          "typed": "AAM492",
+          "note": "To"
+        },
+        {
+          "n": 4,
+          "screen": "MSG-COMPOSE",
+          "layer": "Operate",
+          "read": [],
+          "key": "Tab"
+        },
+        {
+          "n": 5,
+          "screen": "MSG-COMPOSE",
+          "layer": "Operate",
+          "read": [],
+          "typed": "NET CHECK-IN",
+          "note": "Subject",
+          "standards": [
+            {
+              "doc": "AM 6 Net Plan Annex I, Text Message Formats and Reports (SEP 2019)",
+              "section": "GENADMIN Message, Table 1 GENADMIN Schematic",
+              "page": "I-3 (PDF 3)",
+              "why": "MSGID, SUBJ and GENTEXT, the sets the form fills and the view shows"
+            }
+          ]
+        },
+        {
+          "n": 6,
+          "screen": "MSG-COMPOSE",
+          "layer": "Operate",
+          "read": [],
+          "key": "Tab"
+        },
+        {
+          "n": 7,
+          "screen": "MSG-COMPOSE",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "f-prec",
+              "expected": "Routine",
+              "shown": "Routine (PRECEDENCE R)"
+            },
+            {
+              "where": "shown-dtg",
+              "expected": "/DTG/",
+              "shown": "Date-time group stamped by the core when it is sent (DTG)"
+            },
+            {
+              "where": "shown-service",
+              "expected": "MARS (the only service this station works",
+              "shown": "Service MARS (the only service this station works; AAM492 is not in the address book)"
+            }
+          ],
+          "typed": "ALL WELL HERE",
+          "note": "Text; the urgency is filled in: routine unless changed; filled in by the core, never typed",
+          "standards": [
+            {
+              "doc": "AM 6 Net Plan Annex I, Text Message Formats and Reports (SEP 2019)",
+              "section": "GENADMIN Message, Table 1 GENADMIN Schematic",
+              "page": "I-3 (PDF 3)",
+              "why": "MSGID, SUBJ and GENTEXT, the sets the form fills and the view shows"
+            },
+            {
+              "doc": "ACP 127(G)",
+              "section": "paras 150-151, Precedence",
+              "page": "1-17 (PDF 27)",
+              "why": "four degrees of precedence; routine is R, repeated in the routing line (RR); para 150b: FLASH Z, IMMEDIATE O, PRIORITY P, ROUTINE R; Annex B format line 5 is \"Precedence; Date-Time Group\""
+            },
+            {
+              "doc": "ACP 127(G)",
+              "section": "para 113, Date-Time Group",
+              "page": "1-4 (PDF 14)",
+              "why": "the DTG of the message: \"six digits followed by a zone suffix and the month expressed by the first three letters\""
+            },
+            {
+              "doc": "AM 6 Net Plan Annex J, Message Procedures (FOUO, MAR 2016; locator only)",
+              "locator": true,
+              "section": "Table J-1, Contrast of ACP-125, ACP-126 and ACP-127 Schematic Diagrams",
+              "page": "J-5 (PDF 6)",
+              "why": "the precedence and DTG the screens show"
+            },
+            {
+              "doc": "AM 6 Net Plan Annex J, Message Procedures (FOUO, MAR 2016; locator only)",
+              "locator": true,
+              "section": "Table J-1, Contrast of ACP-125, ACP-126 and ACP-127 Schematic Diagrams",
+              "page": "J-5 (PDF 6)",
+              "why": "the precedence and DTG the screens show"
+            }
+          ]
+        },
+        {
+          "n": 8,
+          "screen": "MSG-COMPOSE",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "confirm",
+              "expected": "Queue on the station's outbox as audio (WAV); the radio is not keyed.",
+              "shown": "Queue on the station's outbox as audio (WAV); the radio is not keyed."
+            }
+          ],
+          "key": "Control+Enter",
+          "standards": [
+            {
+              "doc": "AM 6 Net Plan of 4 Jan 2021",
+              "section": "section 3, messages are sent by text",
+              "page": "",
+              "why": "\"Messages are sent by text using the HQs MARS provided MSC software\""
+            },
+            {
+              "doc": "AM 6 Net Plan Annex J, Message Procedures (FOUO, MAR 2016; locator only)",
+              "locator": true,
+              "section": "J.1.4.1 PLAINDRESS",
+              "page": "J-4 (PDF 5)",
+              "why": "the message type the station sends"
+            }
+          ]
+        },
+        {
+          "n": 9,
+          "screen": "MSG-COMPOSE",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "help-line",
+              "expected": "Queued AAM491-17 to AAM492",
+              "shown": "Queued AAM491-17 to AAM492: it is in Waiting to send (OUTBOX). AAM491-17: asked of gale-key; the message stays written until gale-key's BURST.key.json says keyed (sent) or refused (failed)"
+            },
+            {
+              "where": "st-queued",
+              "expected": "waiting 1",
+              "shown": "waiting 1"
+            }
+          ],
+          "key": "y"
+        }
+      ],
+      "notes": [
+        "The send is queued as audio for the outbox; the stub keys nothing. Whether it went is task c."
+      ],
+      "notDeterminable": []
+    },
+    {
+      "id": "c",
+      "task": "confirm a sent message arrived",
+      "start": "&receipts=1",
+      "status": "completed",
+      "keys": 3,
+      "keyList": [
+        "o",
+        "ArrowDown",
+        "Enter"
+      ],
+      "typed": 0,
+      "screens": [
+        "MAIN",
+        "MSG-OUTBOX",
+        "MSG-VIEW"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "screen": "MAIN",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "st-counts",
+              "expected": "receipted 1",
+              "shown": "in 4 acked 0 no frame ACK 0 receipted 1"
+            }
+          ],
+          "note": "power-on: the start screen; the status strip counts receipts back; it does not say for which message"
+        },
+        {
+          "n": 2,
+          "screen": "MSG-OUTBOX",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "screen-MSG-OUTBOX",
+              "expected": "Receipted 1",
+              "shown": "Waiting 0 Held 0 Failed 0 Receipted 1"
+            },
+            {
+              "where": "outbox-row (AAM491-17)",
+              "expected": "Station receipt (QSL) from AAM492",
+              "shown": "13 3290411 Routine (R) AAM492 AAM491-17 - Sent (SENT) · Next hop receipted Station receipt (QSL) from AAM492 at YYYY-MM-DD HH:MMZ"
+            }
+          ],
+          "key": "o",
+          "standards": [
+            {
+              "doc": "ACP 131(F)",
+              "section": "operating signal QSL",
+              "page": "2-25 (PDF 35); also 3-54 (PDF 138)",
+              "why": "QSL: \"I am acknowledging receipt\""
+            },
+            {
+              "doc": "AM 6 Net Plan Annex J, Message Procedures (FOUO, MAR 2016; locator only)",
+              "locator": true,
+              "section": "J.1.2.4 ACP-131; J.2 Common operating signals used in the handling of messages",
+              "page": "J-3 (PDF 4); J-8 (PDF 9)",
+              "why": "the operating signals the screens name"
+            }
+          ],
+          "note": "the State column says \"Next hop receipted\"; the receipt column names the addressee"
+        },
+        {
+          "n": 3,
+          "screen": "MSG-OUTBOX",
+          "layer": "Operate",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 4,
+          "screen": "MSG-VIEW",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "screen-MSG-VIEW",
+              "expected": "Station receipt (QSL) from AAM492",
+              "shown": "Sent (SENT) - Station receipt (QSL) from AAM492 at YYYY-MM-DD HH:MMZ"
+            }
+          ],
+          "key": "Enter",
+          "standards": [
+            {
+              "doc": "ACP 131(F)",
+              "section": "operating signal QSL",
+              "page": "2-25 (PDF 35); also 3-54 (PDF 138)",
+              "why": "QSL: \"I am acknowledging receipt\""
+            },
+            {
+              "doc": "AM 6 Net Plan Annex J, Message Procedures (FOUO, MAR 2016; locator only)",
+              "locator": true,
+              "section": "J.1.2.4 ACP-131; J.2 Common operating signals used in the handling of messages",
+              "page": "J-3 (PDF 4); J-8 (PDF 9)",
+              "why": "the operating signals the screens name"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "Started from a message sent before the walk (?receipts=1), as an operator checks one sent earlier. The OUTBOX row answers it with one key (o); the last two keys open the message for the receipt's own row id."
+      ],
+      "notDeterminable": []
+    },
+    {
+      "id": "d",
+      "task": "see whether the station is linked",
+      "start": "",
+      "status": "completed",
+      "keys": 0,
+      "keyList": [],
+      "typed": 0,
+      "screens": [
+        "MAIN"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "screen": "MAIN",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "st-link",
+              "expected": "linked AAM492",
+              "shown": "linked AAM492"
+            },
+            {
+              "where": "main-ale",
+              "expected": "ALE link: none",
+              "shown": "ALE link: none"
+            },
+            {
+              "where": "main-call",
+              "expected": "from the Station book: F8, x, b, then l",
+              "shown": "[ Call ] from the Station book: F8, x, b, then l"
+            },
+            {
+              "where": "main-incoming",
+              "expected": "/Answer and Decline: not available\\. The station answers by itself while ALE answers is on/",
+              "shown": "Answer and Decline: not available. The station answers by itself while ALE answers is on (SETTINGS, a)"
+            }
+          ],
+          "note": "power-on: the start screen; status strip, from the core's status.link (parts.tsx st-link); MAIN's Call panel, from ale_calls (main/link.ts)",
+          "standards": [
+            {
+              "doc": "MIL-STD-188-141B",
+              "section": "Appendix A, A.5.5.3.4 Acknowledgment",
+              "page": "130 (PDF 135)",
+              "why": "both stations enter the linked state and alert the operator"
+            },
+            {
+              "doc": "MIL-STD-188-141B",
+              "section": "Appendix A, A.5.5.3.5 Link termination",
+              "page": "131 (PDF 136)",
+              "why": "the link ends and the station returns to the available state"
+            }
+          ]
+        }
+      ],
+      "notes": [
+        "Read with no key, on MAIN. Two places answer and on the stub they disagree: the status strip reads \"linked AAM492\" and the Call panel reads \"ALE link: none\".",
+        "Seeing the link needs no link control. MAIN says where one is made: the Call panel points to the Station book, where l places a call and r ends it (main-call-stage), and the Incoming panel says Answer and Decline are not available, as the core has no command for them (inc-call.answer, and HELP's help-no-keying). So no step here is recorded \"not available\"."
+      ],
+      "notDeterminable": [
+        "Whether status.link and ale_calls disagree on a real core: on the stub they are separate fixtures. A real core's status and ale_calls during a link would answer it (the T1 ALE case reads both)."
+      ]
+    },
+    {
+      "id": "e",
+      "task": "turn radio silence (EMCON) on",
+      "start": "",
+      "status": "completed",
+      "keys": 4,
+      "keyList": [
+        "F8",
+        "x",
+        "e",
+        "y"
+      ],
+      "typed": 0,
+      "screens": [
+        "MAIN",
+        "SETTINGS"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "screen": "MAIN",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "st-emcon",
+              "expected": "EMCON off",
+              "shown": "EMCON off"
+            }
+          ],
+          "note": "power-on: the start screen"
+        },
+        {
+          "n": 2,
+          "screen": "MAIN",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "layer",
+              "expected": "Station setup",
+              "shown": "Station setup"
+            }
+          ],
+          "key": "F8",
+          "note": "SETTINGS is in the Station setup layer only"
+        },
+        {
+          "n": 3,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "settings-emcon",
+              "expected": "Radio silence (EMCON): off",
+              "shown": "Radio silence (EMCON): off (e turns it on: while on, nothing is sent and every standing grant is revoked)."
+            }
+          ],
+          "key": "x"
+        },
+        {
+          "n": 4,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "confirm",
+              "expected": "Turn radio silence (EMCON) ON?",
+              "shown": "Turn radio silence (EMCON) ON?"
+            },
+            {
+              "where": "confirm",
+              "expected": "Every standing grant is revoked",
+              "shown": "Every standing grant is revoked: machine mode, auto-QSL, routing and ALE answers, in the core and at the station controller and gale-key."
+            }
+          ],
+          "key": "e",
+          "standards": [
+            {
+              "doc": "ACP 167(I)",
+              "section": "Emission Control (EMCON)",
+              "page": "2-65 (PDF 102)",
+              "why": "the selective and controlled use of electromagnetic emissions"
+            }
+          ]
+        },
+        {
+          "n": 5,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "help-line",
+              "expected": "radio silence ON (EMCON): nothing is sent; every standing grant is revoked",
+              "shown": "radio silence ON (EMCON): nothing is sent; every standing grant is revoked"
+            },
+            {
+              "where": "settings-emcon",
+              "expected": "Radio silence (EMCON): ON",
+              "shown": "Radio silence (EMCON): ON (e turns it off: while on, nothing is sent and every standing grant is revoked)."
+            },
+            {
+              "where": "st-emcon",
+              "expected": "radio silence ON (EMCON)",
+              "shown": "radio silence ON (EMCON)"
+            }
+          ],
+          "key": "y",
+          "note": "the status strip shows it on every screen"
+        }
+      ],
+      "notes": [],
+      "notDeterminable": []
+    },
+    {
+      "id": "f",
+      "task": "find a station heard today",
+      "start": "",
+      "status": "completed",
+      "keys": 2,
+      "keyList": [
+        "F8",
+        "w"
+      ],
+      "typed": 0,
+      "screens": [
+        "MAIN",
+        "HEARD"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "screen": "MAIN",
+          "layer": "Operate",
+          "read": [
+            {
+              "where": "main-contacts",
+              "expected": "/AAM493 \\d+ min ago/",
+              "shown": "AAM493 N min ago 14.1/?"
+            }
+          ],
+          "note": "power-on: the start screen; MAIN's Contacts panel lists stations heard, with how long ago, with no key"
+        },
+        {
+          "n": 2,
+          "screen": "MAIN",
+          "layer": "Station setup",
+          "read": [],
+          "key": "F8",
+          "note": "HEARD is in the Station setup layer only"
+        },
+        {
+          "n": 3,
+          "screen": "HEARD",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "heard-list-row (AAM493)",
+              "expected": "/ min ago/",
+              "shown": "AAM493 N min ago PRAC-A 1 1 1 14.1 dB unknown"
+            },
+            {
+              "where": "heard-list-row (AAM495)",
+              "expected": "/ h ago/",
+              "shown": "AAM495 N h ago PRAC-C 1 1 1 9.5 dB unknown"
+            }
+          ],
+          "key": "w"
+        }
+      ],
+      "notes": [
+        "No column says \"today\": HEARD gives \"Last heard\" as an age (N min ago, N h ago) and \"Last day\" as a count. The member works out \"today\" from the age."
+      ],
+      "notDeterminable": []
+    },
+    {
+      "id": "g",
+      "task": "load or replace a key, and confirm on screen that it is the one in use",
+      "start": "",
+      "status": "stopped",
+      "keys": 6,
+      "keyList": [
+        "F8",
+        "j",
+        "L",
+        "Control+Enter",
+        "Enter",
+        "y"
+      ],
+      "typed": 2,
+      "screens": [
+        "MAIN",
+        "KEYS"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "screen": "MAIN",
+          "layer": "Operate",
+          "read": [],
+          "note": "power-on: the start screen"
+        },
+        {
+          "n": 2,
+          "screen": "MAIN",
+          "layer": "Station setup",
+          "read": [],
+          "key": "F8",
+          "note": "KEYS is in the Station setup layer only"
+        },
+        {
+          "n": 3,
+          "screen": "KEYS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "keys-now",
+              "expected": "Keys now: PRAC1",
+              "shown": "Keys now: PRAC1 (PRACTICE-NET, not CNSA 2.0 compliant)."
+            },
+            {
+              "where": "keys-tape",
+              "expected": "Keys held: PRAC1",
+              "shown": "Keys held: PRAC1 (PRACTICE-NET, not CNSA 2.0 compliant). Cipher slot: pna-aes (built in), version 1."
+            }
+          ],
+          "key": "j"
+        },
+        {
+          "n": 4,
+          "screen": "KEYS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "L"
+        },
+        {
+          "n": 5,
+          "screen": "KEYS",
+          "layer": "Station setup",
+          "read": [],
+          "typed": "TAPE PRACX\nKEY 00 MADEUPKEYMATERIALQX7",
+          "note": "the key tape, pasted into a masked box"
+        },
+        {
+          "n": 6,
+          "screen": "KEYS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "confirm",
+              "expected": "Type LOAD, Enter, then y to load it.",
+              "shown": "Type LOAD, Enter, then y to load it."
+            }
+          ],
+          "key": "Control+Enter"
+        },
+        {
+          "n": 7,
+          "screen": "KEYS",
+          "layer": "Station setup",
+          "read": [],
+          "typed": "LOAD"
+        },
+        {
+          "n": 8,
+          "screen": "KEYS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "Enter"
+        },
+        {
+          "n": 9,
+          "screen": "KEYS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "help-line",
+              "expected": "loaded: tape PRACX for PRACX-NET (not CNSA 2.0 compliant): 1 key(s) added",
+              "shown": "loaded: tape PRACX for PRACX-NET (not CNSA 2.0 compliant): 1 key(s) added, 0 held already, 0 expired"
+            },
+            {
+              "where": "keys-tape",
+              "expected": "PRACX01 (PRACX-NET, not CNSA 2.0 compliant)",
+              "shown": "Keys held: PRAC1 (PRACTICE-NET, not CNSA 2.0 compliant), PRACX01 (PRACX-NET, not CNSA 2.0 compliant). Cipher slot: pna-aes (built in), version 1."
+            },
+            {
+              "where": "keys-now",
+              "expected": "Keys now: PRAC1 (PRACTICE-NET, not CNSA 2.0 compliant).",
+              "shown": "Keys now: PRAC1 (PRACTICE-NET, not CNSA 2.0 compliant)."
+            }
+          ],
+          "key": "y",
+          "note": "the loaded key is listed as held; the key in use is still the one that was in use before"
+        }
+      ],
+      "notes": [
+        "Replace: KEYS offers Z (Zeroize: a key or a whole tape, its indicator typed again, then y). It was not walked: wiping the key in use is not a routine step, and the load above already stops short of confirming the key in use."
+      ],
+      "notDeterminable": [
+        "Whether a real core lists a just-loaded key in \"Keys now\". The stub's rally_status answers a fixed keys_now (src/core/stub-forms.ts:280). The core lists its keyring's keys for sending (phoenix_nest_mars src/appliance-core/src/api_server.cpp, rally_status), which depends on the tape's dates. A load on a real core with a tape current today would answer it."
+      ],
+      "stoppedAt": "KEYS after the load: the loaded key PRACX01 shows under the keys held, and the keys in use still name PRAC1. KEYS offers no key that puts a held key into use."
+    },
+    {
+      "id": "h",
+      "task": "change a setting, and confirm on screen that it was saved and when it takes effect",
+      "start": "",
+      "status": "completed",
+      "keys": 17,
+      "keyList": [
+        "F8",
+        "x",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown",
+        "Enter",
+        "Backspace",
+        "Control+Enter",
+        "y"
+      ],
+      "typed": 1,
+      "screens": [
+        "MAIN",
+        "SETTINGS"
+      ],
+      "steps": [
+        {
+          "n": 1,
+          "screen": "MAIN",
+          "layer": "Operate",
+          "read": [],
+          "note": "power-on: the start screen"
+        },
+        {
+          "n": 2,
+          "screen": "MAIN",
+          "layer": "Station setup",
+          "read": [],
+          "key": "F8",
+          "note": "SETTINGS is in the Station setup layer only"
+        },
+        {
+          "n": 3,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "settings-rows",
+              "expected": "Tries before a message fails",
+              "shown": "Tries before a message fails 3 1 to 20 operator, none"
+            }
+          ],
+          "key": "x"
+        },
+        {
+          "n": 4,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 5,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 6,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 7,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 8,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 9,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 10,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 11,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 12,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 13,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 14,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "settings-rows-row (Tries before a message fails)",
+              "expected": "/fails\\s*3\\s*1 to 20/",
+              "shown": "Tries before a message fails 3 1 to 20 operator, none"
+            }
+          ],
+          "key": "ArrowDown"
+        },
+        {
+          "n": 15,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "Enter"
+        },
+        {
+          "n": 16,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "key": "Backspace",
+          "note": "the box opens holding the value now, with the cursor after it"
+        },
+        {
+          "n": 17,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [],
+          "typed": "5"
+        },
+        {
+          "n": 18,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "confirm",
+              "expected": "Set it?",
+              "shown": "Set it?"
+            }
+          ],
+          "key": "Control+Enter"
+        },
+        {
+          "n": 19,
+          "screen": "SETTINGS",
+          "layer": "Station setup",
+          "read": [
+            {
+              "where": "help-line",
+              "expected": "Tries before a message fails is 5; RESTART NEEDED",
+              "shown": "Tries before a message fails is 5; RESTART NEEDED: it takes effect at the next start"
+            },
+            {
+              "where": "settings-rows-row (Tries before a message fails)",
+              "expected": "/fails\\s*5 \\(next start\\)/",
+              "shown": "Tries before a message fails 5 (next start) 1 to 20 operator, none"
+            },
+            {
+              "where": "screen-SETTINGS",
+              "expected": "some at once, some at the next start",
+              "shown": "Every setting is yours to change: some at once, some at the next start. A row marked locked is one this box refuses: Enter says why. r drops your value."
+            }
+          ],
+          "key": "y",
+          "note": "saved, and when it takes effect: at the next start; the row shows the new value and when it takes effect; the screen's own line on when settings take effect"
+        }
+      ],
+      "notes": [
+        "When it takes effect is said twice, in two wordings: the help line \"RESTART NEEDED\" (until the next message replaces it) and the row \"(next start)\"."
+      ],
+      "notDeterminable": []
+    }
+  ]
+}

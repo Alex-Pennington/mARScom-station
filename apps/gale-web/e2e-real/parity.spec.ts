@@ -73,10 +73,9 @@ test('HELP, DETAILS and SETTINGS on the real core: they only read; SETTINGS name
   await page.keyboard.press('x');
   await expect(id(page)).toHaveText('SETTINGS');
   await expect(page.getByTestId('set-station')).toContainText(ME);
-  await expect(page.getByTestId('set-audio')).toContainText('not served by the core');
+  await expect(page.getByTestId('set-audio')).toHaveCount(0);
   await expect(page.getByTestId('set-words')).toBeVisible();
-  // The core has no guide page for these yet (a core ask): it answers with MAIN, found false.
-  for (const s of ['DETAILS', 'SETTINGS', 'HELP', 'FORMS', 'NO-DATA']) expect((await line(API, { cmd: 'guide_help', screen: s })).found, s).toBe(false);
+  for (const s of ['DETAILS', 'SETTINGS', 'HELP', 'FORMS', 'NO-DATA']) expect((await line(API, { cmd: 'guide_help', screen: s })).found, s).toBe(true);
   await noDial(page);
   expect(sent.filter((f) => f.expect_store !== undefined)).toEqual([]);
 });
@@ -154,7 +153,7 @@ test('Compose on the real core: the core\'s templates in the picker; Priority go
   await expect.poll(() => sent.filter((f) => f.cmd === 'compose_check').at(-1)?.prec).toBe('P');
 });
 
-test('CAPTURES on the real core: playback is not served by this core, and no capture_audio is sent', async ({ page }) => {
+test('CAPTURES on the real core: a missing recording is refused, and no capture_audio is sent', async ({ page }) => {
   const sent = await watchFrames(page);
   await open(page);
   await page.keyboard.press('F8');
@@ -164,7 +163,7 @@ test('CAPTURES on the real core: playback is not served by this core, and no cap
   await expect(help(page)).toHaveText(/pick a recording first|not served by this core/);
   expect(sent.filter((f) => f.cmd === 'capture_audio')).toEqual([]);
   const r = await line(API, { cmd: 'capture_audio', id: 'x' });
-  expect(String(r.error)).toMatch(/unknown/i);
+  expect(String(r.error)).toMatch(/^id: no recording with that id$/);
 });
 
 // Review N8: gale-web's map of the built-in forms' calls is the core's. Every built-in form's

@@ -13,13 +13,17 @@ import { fileURLToPath } from 'node:url';
 const here = dirname(dirname(fileURLToPath(import.meta.url)));
 const COPY_DIR = join(here, 'src/core/core-guide');
 const CORE_REL = 'src/appliance-core/guide';
+function source(root) {
+  const child = join(root, 'guide');
+  return existsSync(child) ? child : join(root, CORE_REL);
+}
 
 const pages = (dir) => (existsSync(dir) ? readdirSync(dir).filter((f) => f.endsWith('.page')).sort() : []);
 
 const [, , cmd, arg] = process.argv;
 if (cmd === 'sync') {
-  if (!arg) throw new Error('sync needs the core checkout (phoenix_nest_mars)');
-  const theirs = join(arg, CORE_REL);
+  if (!arg) throw new Error('sync needs mARScom-apps or the assembled Phoenix tree');
+  const theirs = source(arg);
   const want = pages(theirs);
   if (!want.length) throw new Error(`no ${CORE_REL}/*.page under ${arg}`);
   mkdirSync(COPY_DIR, { recursive: true });
@@ -34,7 +38,7 @@ if (cmd === 'sync') {
   }
   const core = arg ?? process.env.GALE_CORE_DIR;
   if (core) {
-    const theirs = join(core, CORE_REL);
+    const theirs = source(core);
     const want = pages(theirs);
     const have = pages(COPY_DIR);
     if (!want.length) {

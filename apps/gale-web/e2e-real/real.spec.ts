@@ -31,7 +31,7 @@ function line(port: number, req: Record<string, string>): Promise<Record<string,
 
 /** A message from the peer to this station; resolves with its id once this station holds it. */
 async function peerSends(subj: string, prec = 'R'): Promise<string> {
-  const r = await line(PEER_API, { cmd: 'compose_send', template: 'GENADMIN_SIMPLE', prec, routing: ME, to: ME, subj, remarks: `PRACTICE ${subj}` });
+  const r = await line(PEER_API, { cmd: 'compose_send', service: 'mars', template: 'GENADMIN_SIMPLE', prec, routing: ME, to: ME, subj, remarks: `PRACTICE ${subj}` });
   expect(r.ok, String(r.error)).toBe(true);
   const id = String(r.id);
   await expect.poll(async () => {
@@ -169,7 +169,7 @@ test('MSG-INBOX and MSG-VIEW on the real core: arrival without a key, read on op
   await expect(row).toContainText('Priority (P)');
   await row.click();
   await page.keyboard.press('Enter');
-  await expect(page.getByTestId('view-state')).toHaveText('Read (READ)');
+  await expect(page.getByTestId('view-state')).toHaveText('Read (READ) · Unconfirmed');
   await expect(page.getByTestId('confirm')).toHaveCount(0);
   expect((await inRow(id)).state).toBe('READ');
   await expect(page.getByTestId('view-pane')).toContainText(`SUBJ/INBOX`);
@@ -181,7 +181,7 @@ test('MSG-INBOX and MSG-VIEW on the real core: arrival without a key, read on op
   await expect(page.getByTestId('view-pane')).toContainText('Checksum');
   await page.keyboard.press('k');
   await expect(page.getByTestId('confirm')).toHaveCount(0); // acts at once (calls.ts DIRECT)
-  await expect(page.getByTestId('view-state')).toHaveText('Got it (QSL)');
+  await expect(page.getByTestId('view-state')).toHaveText('Got it (QSL) · Unconfirmed');
   expect((await inRow(id)).qsl).toEqual([ME]);
   await page.keyboard.press('t');
   await page.keyboard.type('PRACTICE TAG');
@@ -240,7 +240,7 @@ test('B1 on the real core: a Flash that arrives never moves the selection; mark 
 test('MSG-OUTBOX on the real core: hold, release, cancel, requeue under radio silence', async ({ page }) => {
   await line(API, { cmd: 'emcon', on: 'Y' }); // nothing leaves: the message stays in the queue for the screen
   try {
-    const r = await line(API, { cmd: 'compose_send', template: 'GENADMIN_SIMPLE', routing: PEER, to: PEER, subj: 'OUTBOX PRACTICE', remarks: 'PRACTICE' });
+    const r = await line(API, { cmd: 'compose_send', service: 'mars', template: 'GENADMIN_SIMPLE', routing: PEER, to: PEER, subj: 'OUTBOX PRACTICE', remarks: 'PRACTICE' });
     const id = String(r.id);
     await open(page);
     await page.keyboard.press('o');

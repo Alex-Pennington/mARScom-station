@@ -223,7 +223,7 @@ describe('a language words the sheet its own way (#166)', () => {
   });
   it('the test language is made by tests/make_test_lang.py', async () => {
     const { execFileSync } = await import('node:child_process');
-    expect(() => execFileSync('python3', ['-I', join(__dirname, '..', '..', '..', 'tests', 'make_test_lang.py'), '--check'], { stdio: 'pipe' })).not.toThrow();
+    expect(() => execFileSync('python3', ['-I', join(__dirname, '..', 'tests', 'make_test_lang.py'), '--check'], { stdio: 'pipe' })).not.toThrow();
   });
 });
 

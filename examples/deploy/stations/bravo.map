@@ -87,6 +87,7 @@ run   greybeard-ale:tools/ale_leg.py
 run   greybeard-ale:tools/ldg_tune_target.py
 run   greybeard-ale:tools/ldg_tuner.py
 run   greybeard-ale:tools/fresh_station.py
+run   greybeard-ale:tools/suite_release.py
 run   greybeard-ale:tools/agent_walk.py
 run   greybeard-ale:tools/frames_tap.py
 run   greybeard-ale:tools/load_guard.py
@@ -100,6 +101,7 @@ run   greybeard-ale:tools/link_quality.py
 run   greybeard-ale:tools/mode_table.py
 run   greybeard-ale:tools/harness_paths.py
 run   greybeard-ale:tools/payload_modes_leg.py
+run   greybeard-ale:tools/modem_payload.py
 run   greybeard-ale:tools/voice_leg.py
 run   greybeard-ale:tools/ldg_tune_walk.py
 run   greybeard-ale:tools/iq_floor.py

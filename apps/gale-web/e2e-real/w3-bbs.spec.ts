@@ -166,7 +166,7 @@ test('BBS-GUARD on the real core: add a call, add and remove an alias; the -CM r
 test('BBS-ROUTES on the real core: rules added, edited, removed; moved at once with u; routing ON protected, OFF at once; the re-run', async ({ page }) => {
   for (const r of ((await line(API, { cmd: 'route_list' })).rules as { id: number }[])) await line(API, { cmd: 'route_del', id: String(r.id) });
   // A held message for the re-run: AAM492 sends this station one.
-  const sent = await line(PEER_API, { cmd: 'compose_send', template: 'FREE_FORM', routing: ME, to: ME, text: 'PRACTICE ROUTING W3' });
+  const sent = await line(PEER_API, { cmd: 'compose_send', service: 'mars', template: 'FREE_FORM', routing: ME, to: ME, text: 'PRACTICE ROUTING W3' });
   expect(sent.ok, String(sent.error)).toBe(true);
   await expect.poll(async () => ((await line(API, { cmd: 'list', dir: 'in', include_processed: 'Y', limit: '500' })).messages as { id: string }[]).some((m) => m.id === sent.id), { timeout: 15_000 }).toBe(true);
 

@@ -36,6 +36,9 @@ refuses, exit 2, and touches nothing. scripts/test-menu.sh eN STATION runs it th
   e15-send, e15-record   issue #133's two halves for a keying station with no SDR of its own, and the
        cross-station coupling either way round (tools/eng_pair.py runs them, one on each station; e15-record
        --keyer names the keying station, Har by default)
+  e17-hold   e17's held session (tools/eng_pair.py): one take-over for the whole soak. It reads one e15-send or
+       e15-record command line per burst on stdin (with --payload and --token), runs it as above, and prints
+       {"event": "done", "code": N}; a code other than 0 ends the session, EOF ends it with 0
   own-sdr   outside a take-over, read only: {"own_sdr": true|false}, whether the radio table has a receive-only
        ale-scan row (tools/eng_pair.py asks it first)
   key  --wav W --label L --scratch DIR   one key through eng_gates.key, as a child of a choice above
@@ -85,6 +88,10 @@ NAME = "eng-direct"
 ENG_ROOT = os.path.join(REPO, "local", "eng")
 RSP2_RECORD = os.path.join(REPO, "build", "rsp2-record")
 M110A_RX = os.path.expanduser("~/.local/lib/greybeard-ale/rx-sched/bin/m110a_rx")
+# A station's modem binaries sit in the rx-scheduler's bin dir (Gangleri) or the repo's build/rx-bin (Har), in that
+# order; docs/live-110a.md. No MIL-STD or STANAG governs this lookup.
+MODEM_BIN_DIRS = (os.path.dirname(M110A_RX), os.path.join(REPO, "build", "rx-bin"))
+TX_ENV = (("GALE_M110A_TX_FILE", "m110a_tx_file"), ("GALE_APPC_TX", "appc_tx"), ("GALE_M110D_TX", "m110d_tx"))
 STORE = "/srv/greybeard-store"
 BEAT_S = 2.0            # the heartbeat, well inside eng_takeover.HEARTBEAT_STALE_S
 LEAD_S = 5.0            # unkeyed capture before every key (iq_leak's and the readings' noise reference)
@@ -220,6 +227,8 @@ def write_record(scratch, rec, name=NAME, results_dir=None):
     """The run's result, kept: result.json in its scratch (0600) and one line in the step's results file."""
     import step0_keyed as s0
     rec = dict(rec, utc=s0.utc(time.time()), status=status_of(rec.get("exit")))
+    if rec.get("choice")=="e17" and rec.get("exact") is False:
+        rec["status"]="red"
     path = os.path.join(scratch, "result.json") if scratch else None
     if path:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -565,20 +574,28 @@ def stairs_wav(scratch, s=STAIRS):
                   gale_key.make_stairs(s["tone"], s["from_dbfs"], s["to_dbfs"], s["step"], s["stair_s"]))
 
 
-def gale_tx_wav(scratch, mode, payload, service, run=subprocess.run):
+def modem_bin(binary):
+    """The first executable `binary` in MODEM_BIN_DIRS, or None."""
+    for d in MODEM_BIN_DIRS:
+        p = os.path.join(d, binary)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    return None
+
+
+def gale_tx_wav(scratch, mode, payload, service, run=subprocess.run, waveform="110a"):
     """gale_tx.py's 110A burst of payload in mode, file only, at -6 dBFS: its path (8 kHz)."""
     src = os.path.join(scratch, f"payload-{mode}.bin")
     out = os.path.join(scratch, f"burst-{mode}.wav")
     with open(src, "wb") as f:
         f.write(payload)
     env = dict(os.environ)
-    if "GALE_M110A_TX_FILE" not in env:
-        for p in (os.path.expanduser("~/.local/lib/greybeard-ale/rx-sched/bin/m110a_tx_file"),
-                  os.path.join(REPO, "build", "rx-bin", "m110a_tx_file")):
-            if os.path.isfile(p):
-                env["GALE_M110A_TX_FILE"] = p
-                break
-    p = run([sys.executable, "-I", os.path.join(HERE, "gale_tx.py"), "--waveform", "110a", "--mode", mode,
+    for var, binary in TX_ENV:
+        if var not in env:
+            found = modem_bin(binary)
+            if found:
+                env[var] = found
+    p = run([sys.executable, "-I", os.path.join(HERE, "gale_tx.py"), "--waveform", waveform, "--mode", mode,
              "--level-dbfs=-6", "--service", service, "--in", src, "--out", out],
             capture_output=True, text=True, timeout=120, env=env)
     if p.returncode != 0 or not os.path.isfile(out):
@@ -802,6 +819,8 @@ class Run:
             write_record(self.scratch, self.rec)
         except OSError as e:
             say(f"{self.what}: the result could not be written ({e.strerror})")
+            if self.rec.get("choice")=="e17" and code==EXIT_OK:
+                code=EXIT_DRIVER
         if code == EXIT_DRIVER and any(p.endswith(".cs16") and os.path.exists(p) for p in self.trash):
             kept = [p for p in self.trash if p.endswith(".cs16")]
             say(f"{self.what}: the capture is kept, not analysed: {', '.join(kept)}")
@@ -1376,8 +1395,17 @@ def read_line(stream, session, timeout, clock=time.monotonic):
     """One line from stream (the ssh pipe from tools/eng_pair.py), beating; None at EOF or timeout."""
     import select
     end = clock() + timeout
-    buf = b""
+    held = hasattr(stream, "carry")  # the held session's input: bytes read past a line wait for the next
+    buf = stream.carry if held else b""
     fd = stream.fileno()
+
+    def line_of(buf):
+        head, rest = buf.split(b"\n", 1)
+        if held:
+            stream.carry = rest
+        return head.decode("utf-8", "replace")
+    if b"\n" in buf:
+        return line_of(buf)
     while clock() < end:
         beat(session)
         r, _, _ = select.select([fd], [], [], min(BEAT_S, max(0.0, end - clock())))
@@ -1388,11 +1416,277 @@ def read_line(stream, session, timeout, clock=time.monotonic):
             return None
         buf += c
         if b"\n" in buf:
-            return buf.split(b"\n", 1)[0].decode("utf-8", "replace")
+            return line_of(buf)
+    if held:
+        stream.carry = buf
     return None
 
 
+class HeldInput:
+    """The held session's standard input: read_line keeps what it read past a line (the next command)."""
+
+    def __init__(self, stream):
+        self.stream, self.carry = stream, b""
+
+    def fileno(self):
+        return self.stream.fileno()
+
+
 E15_KEYERS = ("har", "gangleri")
+
+
+def air_mode(mode, conf):
+    import gale_tx
+    try:
+        table = services.step0_service(conf.get("services-dir") or None, 0)
+    except services.ServiceError as exc:
+        raise Refused("no engineering service") from exc
+    if mode not in table.get("radio", {}).get("payload_modes", []):
+        raise Refused("mode not enabled by service")
+    for modes, wave, binary in ((gale_tx.STANDARD, "110a", "m110a_rx"),
+                                (gale_tx.APPC_MODES, "110b-appc", "appc_rx"),
+                                (gale_tx.APPD_MODES, "110d", "m110d_rx")):
+        if mode in modes:
+            return table["service"], wave, modem_bin(binary) or os.path.join(MODEM_BIN_DIRS[0], binary)
+    raise Refused("unsupported data mode")
+
+
+def air_payload(a):
+    return f"MODEM TEST {a.payload} {a.token}".encode("ascii")
+
+
+def air_meter(conf, row, scratch, tx, dial=None):
+    """Use the driver's read-only operations. No fallback to raw serial frames."""
+    import radio_head
+    if not tx and read_dial(conf,row) != dial:
+        raise Refused("receiver dial differs from the SDR channel")
+    if is_unit(row):
+        drv = draws_unit(conf)
+        if conf.get("draws-ssh-hold") == "yes":
+            drv.hold = radio_head.Hold(radio_head.hold_path(os.environ.get("XDG_RUNTIME_DIR"),
+                                       scratch, "e17-meter.ssh"), int(conf.get("draws-ssh-persist",900)))
+        if tx and drv.check_tx_meter():
+            raise Refused("no approved held TX meter")
+    else:
+        drv = open_cat(conf, row)
+    return drv
+
+
+def meter_sample(drv, tx):
+    at = time.time()
+    if tx:
+        raw = drv.read_tx_meter()
+        values = {k:raw.get(k) for k in ("ptt_tx","hi_swr","po","pwr","alc","swr","mod","hex","sample_at")}
+    else:
+        b = drv.read_smeter() if hasattr(drv,"read_smeter") else drv.read_rx_status()
+        values = dict(e7=b, s_meter=b & 15, squelch_closed=bool(b & 128))
+    return dict(start_unix=at,end_unix=time.time(),**values)
+
+
+class AirMeter:
+    """Sampling cannot beat the takeover watchdog or control the key."""
+    def __init__(self, record, conf, row, scratch, tx, dial=None):
+        self.stop = threading.Event()
+        self.tx = tx
+        self.drv = None
+        self.data = record["cat"] = dict(samples=[],status="unavailable",failures=0)
+        try:
+            self.drv = air_meter(conf,row,scratch,tx,dial)
+            self.data["before"] = meter_sample(self.drv,tx)
+            if tx and self.data["before"]["ptt_tx"] is not False:
+                self.data["reason"] = "PTT polarity not verified"
+                return
+            self.data["status"] = "ready"
+        except Exception as exc:
+            self.data["reason"] = type(exc).__name__
+            if isinstance(exc,Refused):
+                self.data["reason"] = "meter unavailable or channel not matched"
+
+    def sample(self):
+        while not self.stop.is_set():
+            try:
+                row = meter_sample(self.drv,self.tx)
+                self.data["samples"].append(row)
+            except Exception as exc:
+                self.data["failures"] += 1
+                self.data["reason"] = type(exc).__name__
+                break
+            self.stop.wait(0.5)
+
+    def __enter__(self):
+        self.reader = None
+        if self.data["status"]=="ready":
+            self.reader = threading.Thread(target=self.sample,daemon=True)
+            self.reader.start()
+        return self
+
+    def __exit__(self,*args):
+        self.stop.set()
+        if self.reader:
+            self.reader.join()
+            valid = [v for v in self.data["samples"] if not self.tx or v["ptt_tx"] is True]
+            self.data["status"] = "observed" if valid else "no active sample"
+            if self.data["failures"]:
+                self.data["status"] = "partial" if valid else "unavailable"
+        if self.drv and hasattr(self.drv,"close") and not hasattr(self.drv,"read_smeter"):
+            try:
+                self.drv.close()
+            except Exception:
+                self.data["close_failed"] = True
+
+
+def air_send(s, a, conf, row, st, wav, label, scratch, telemetry):
+    import burst_meta
+    import numpy as np
+    rate, x = st.samples(*eng_gates.read_audio(wav))
+    telemetry.update(audio_s=len(x)/rate,rate=rate,requested_dbfs=-6,
+                     source_peak_dbfs=burst_meta.wav_peak(wav),
+                     rms_dbfs=burst_meta.dbfs(float(np.mean((x.astype(float)/32768)**2))),
+                     drive_dbfs=eng_gates.gale_key.peak_dbfs(x))
+    beat(s)
+    with AirMeter(telemetry,conf,row,scratch,True):
+        beat(s)
+        code, why = eng_gates.key(st,wav,label,scratch)
+    last = st.last or {}
+    tx = last.get("tx") or {}
+    on, off = parse_pi_utc(tx.get("ptt_on")), parse_pi_utc(tx.get("ptt_off"))
+    keyed = off-on if off and on and off>=on else last.get("keyed_s")
+    samples = telemetry["cat"]["samples"]
+    telemetry.update(burst_meta.transmit(samples,telemetry["drive_dbfs"],keyed))
+    telemetry.update(timing=last,exit=code,payload_bytes=len(air_payload(a)) if a else None)
+    for field in ("mod","pwr","po","swr","alc"):
+        active = [v[field] for v in samples if v["ptt_tx"] and v.get(field) is not None]
+        telemetry[field+"_peak"] = max(active, default=None)
+    if code==0 and any(x.get("hi_swr") for x in samples):
+        code, why = EXIT_FAIL, "high SWR observed"
+        telemetry["exit"] = code
+    try:
+        write_record(scratch,telemetry)
+    except OSError:
+        if not code:
+            return EXIT_DRIVER,"measurement write failed"
+    return code,why
+
+
+def air_metrics(rec, data):
+    """Only known numeric decoder fields. Never include text, file names or payloads."""
+    import burst_meta
+    import math
+    keys = ("snr_db","quality_db","sinad_db","eq_snr_db","freq_offset_hz","clock_ppm",
+            "evm_db","probe_quality","reencode_agree","acq_metric","detect_metric",
+            "block_snr_db","block_raw_ber","block_soft_ber","block_erased","reencode_errors",
+            "reencode_compared","probe_sign_errors","slips","frames","bytes","blocks","eom",
+            "start_s","end_s","acq_time_s","superframes","bits_per_symbol")
+    def number(v):
+        try:
+            return float(v) if math.isfinite(float(v)) else None
+        except (ValueError,TypeError):
+            return None
+    metrics = {}
+    for k in keys:
+        if k in data:
+            v = data[k]
+            metrics[k] = list(map(number,v)) if isinstance(v,list) else number(v)
+    rec["decoder"] = metrics
+    rec["snr_db"] = burst_meta.receive(metrics,False)["snr_db"]
+
+
+def air_110a_detail(res, msg):
+    """What m110a_rx printed, kept whether or not the decode passed: how many preambles it found and decoded,
+    and the fields of the message it reported (the good one, else the first, rejected one). No text, hex or
+    payload. Wraps m110a_check's result; no decision here."""
+    import math
+    out = {}
+    for k in ("preambles", "decoded", "exit"):
+        if isinstance(res.get(k), (int, float)):
+            out[k] = int(res[k])
+    m = msg or next(iter(res.get("messages") or []), None) or {}
+    for k in ("success", "bytes", "eom"):
+        if isinstance(m.get(k), (int, float)):
+            out[k] = int(m[k])
+    for k in ("start_s", "end_s", "snr_db", "quality_db"):
+        if isinstance(m.get(k), (int, float)) and math.isfinite(m[k]):
+            out[k] = float(m[k])
+    for k in ("mode", "err"):
+        if m.get(k):
+            out[k] = str(m[k])
+    return out
+
+
+def air_decode(s, r, rec, a, binary):
+    import tempfile
+    import m110a_check
+    from pathlib import Path
+    import burst_meta
+    import numpy as np
+    side = rec.sidecar()
+    r.rec["sdr"] = {k:side.get(k) for k in ("start_unix","rate","gain","bw_khz","samples","seconds",
+                    "requested_seconds","lost_samples","unsized_gaps","overloads","complete","reason")}
+    _, r.rec["sdr"]["clip_count"] = clip_count(rec.cs16)
+    beat(s)
+    x, rate, _, _ = capture_audio(rec, s, need_complete=False)  # e15 deliberately stops after the tail
+    # Measure before write_audio normalizes to -3 dBFS.
+    r.rec["floor_dbfs"] = burst_meta.dbfs(float(np.mean(x[:rate]**2))) if len(x)>=rate else None
+    r.rec["window_dbfs"] = burst_meta.dbfs(float(np.mean(x**2))) if len(x) else None
+    r.rec["peak_dbfs"] = burst_meta.dbfs(float(np.max(x**2))) if len(x) else None
+    # Align to the independently reported key using UTC. Keep the raw clock offsets.
+    last = r.rec.get("tx_timing") or {}
+    start = key_on_unix(last)
+    off = last.get("t_off") or parse_pi_utc((last.get("tx") or {}).get("ptt_off"))
+    r.rec["level_dbfs"] = None
+    if start and off and side.get("start_unix"):
+        lo, hi = [round((v-side["start_unix"])*rate) for v in (start,off)]
+        if 0 <= lo < hi <= len(x):
+            power = float(np.mean(x[lo:hi]**2))
+            r.rec["level_dbfs"] = burst_meta.dbfs(power)
+            noise = float(np.mean(x[:rate]**2))
+            r.rec["estimated_snr_db"] = burst_meta.dbfs(power/noise-1) if noise and power>noise else None
+    audio = os.path.join(r.scratch, "air.wav")
+    write_audio(audio, x, rate)
+    r.trash.extend([audio, audio[:-4]+".m110a.json"])
+    payload, mode = air_payload(a), a.payload
+    r.rec.update(payload_bytes=len(payload), decoder_name=os.path.basename(binary))
+    def compare(got, synced, terminated):
+        r.rec.update(sync=bool(synced), terminated=bool(terminated), received_bytes=len(got))
+        if synced and terminated and len(got)==len(payload):
+            r.rec["bit_errors"] = sum(bin(i^j).count("1") for i,j in zip(payload,got))
+            r.rec["byte_errors"] = sum(i!=j for i,j in zip(payload,got))
+            r.rec["ber"] = r.rec["bit_errors"]/(len(payload)*8)
+        return bool(synced and terminated and got==payload)
+
+    beat(s)
+    with tempfile.TemporaryDirectory(dir=r.scratch) as tmp:
+        if mode.startswith("C"):
+            p = subprocess.run([binary, "--out-dir", tmp, audio], capture_output=True,
+                               text=True, timeout=90, check=True)
+            rows = [json.loads(line) for line in p.stdout.splitlines()]
+            hits = [b for b in rows if b.get("type") == "burst"]
+            air_metrics(r.rec,hits[0] if len(hits)==1 else {})
+            files = list(Path(tmp).glob("*.bin"))
+            return compare(files[0].read_bytes() if len(files)==1 else b"",
+                           len(hits)==1 and hits[0]["mode"]==mode[1:],len(hits)==1 and hits[0]["eom"])
+        if mode.startswith("D"):
+            p = subprocess.run([binary, audio], capture_output=True, text=True, timeout=90, check=True)
+            d = dict(line.split("=",1) for line in p.stdout.splitlines() if "=" in line)
+            air_metrics(r.rec,d)
+            il = {"U":"ultra-short","S":"short","M":"medium","L":"long"}
+            import re
+            got = re.sub(rb"\\x([0-9a-f]{2})",lambda m:bytes([int(m[1],16)]),d.get("text","").encode())
+            sync = (d.get("acquired")=="1" and d.get("wid_checksum")=="ok"
+                    and d.get("wid")==mode[1:-1] and d.get("interleaver")==il[mode[-1]])
+            return compare(got,sync,d.get("eom")=="1")
+        old = tempfile.tempdir
+        try:
+            tempfile.tempdir = tmp
+            res = m110a_check.check(binary, audio)
+            verdict, msg = decoded(res, payload)
+            air_metrics(r.rec,msg or {})
+            r.rec["decoder"].update(air_110a_detail(res, msg))
+            msg = msg or {}
+            exact = compare(bytes.fromhex(msg.get("hex") or ""),msg.get("mode")==mode,msg.get("eom"))
+            return verdict=="PASS" and exact
+        finally:
+            tempfile.tempdir = old
 
 
 def c_e15_send(s, a, stdin=None, station=None):
@@ -1406,9 +1700,14 @@ def c_e15_send(s, a, stdin=None, station=None):
         conf, _r, _n, row = station_cat()
         label, _dial = channel_at(conf, read_dial(conf, row))
         st = station or make_station(s, conf)
-        secs = e15_seconds(st, label)
         scratch = job_scratch()
-        wav = e15_sweep(scratch, secs)
+        if getattr(a, "payload", None):
+            service, waveform, _ = air_mode(a.payload, conf)
+            wav = gale_tx_wav(scratch, a.payload, air_payload(a), service, waveform=waveform)
+            secs = wav_seconds(wav)
+        else:
+            secs = e15_seconds(st, label)
+            wav = e15_sweep(scratch, secs)
         code, why = eng_gates.check(st, wav, label)
         if code != eng_gates.EXIT_OK:
             raise Refused(why)
@@ -1424,7 +1723,12 @@ def c_e15_send(s, a, stdin=None, station=None):
         record_refusal("e15 send (#133)", s.station, "refused: no go came: nothing was keyed", scratch)
         remove([wav])
         return EXIT_REFUSED
-    code, why = eng_gates.key(st, wav, label, scratch)
+    if getattr(a,"payload",None):
+        telemetry = dict(choice="e17",direction="tx",burst=a.token,mode=a.payload,
+                         station=s.station,clock_s=chrony_offset())
+        code, why = air_send(s,a,conf,row,st,wav,label,scratch,telemetry)
+    else:
+        code, why = eng_gates.key(st, wav, label, scratch)
     remove([wav])
     say(json.dumps({"event": "sent", "code": code, "why": why, "last": st.last}))
     return code
@@ -1454,12 +1758,29 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
         need_own_sdr(s)
         conf, _x, _n, _row = station_cat()
         dial = label_dial(conf, a.label)
+        if getattr(a, "payload", None):
+            _, _, binary = air_mode(a.payload, conf)
+            if not os.access(binary, os.X_OK):
+                raise Refused(f"decoder unavailable: {os.path.basename(binary)}")
         rec = recorder_cls(r.scratch, dial, LEAD_S + a.seconds + 5 + 30)
         rec.start(s)
         r.trash.extend(rec.files())
         sleep_beating(s, LEAD_S)
-        say(json.dumps({"event": "recording", "clock_s": chrony_offset()}))
-        ln = read_line(stdin, s, a.seconds + 40)
+        if getattr(a,"payload",None):
+            r.rec.update(choice="e17",direction="rx",burst=a.token,mode=a.payload,keyer=keyer,
+                         clock_s=chrony_offset(),keyer_clock_s=a.har_clock_s)
+            try:
+                with AirMeter(r.rec,conf,_row,r.scratch,False,dial):
+                    if rec.proc.poll() is not None:
+                        raise Refused("SDR stopped before recording handshake")
+                    say(json.dumps({"event":"recording"}))
+                    ln = read_line(stdin,s,a.seconds+40)
+            except BaseException:
+                rec.stop()
+                raise
+        else:
+            say(json.dumps({"event": "recording", "clock_s": chrony_offset()}))
+            ln = read_line(stdin, s, a.seconds + 40)
         try:
             sent = json.loads(ln) if ln else {}
         except ValueError:
@@ -1467,9 +1788,19 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
         if sent.get("code") == 0:
             sleep_beating(s, 5.0)  # to the order's end plus 5 s
         rec.stop()
+        if getattr(a,"payload",None):
+            r.rec["tx_exit"] = sent.get("code")
+            r.rec["tx_timing"] = sent.get("last")
         if sent.get("code") != 0:
             raise Failed(f"{name} did not send the sweep ({sent.get('why') or 'no result came'}): nothing to read")
         side = rec.sidecar()
+        if getattr(a, "payload", None):
+            started = time.monotonic()
+            exact = air_decode(s, r, rec, a, binary)
+            r.rec["analysis_s"] = time.monotonic()-started
+            r.rec.update(mode=a.payload, exact=exact, verdict="PASS" if exact else "FAIL")
+            say(json.dumps({"event":"decoded", "exact":exact}))
+            return EXIT_OK, "payload measured"
         start = float(side.get("start_unix") or 0)
         tx = ((sent.get("last") or {}).get("tx") or {})
         on = key_on_unix(sent.get("last"))
@@ -1482,6 +1813,52 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
             raise Failed(f"iq_leak could not find or measure {name}'s sweep in the capture")
         return EXIT_OK, "reported (#133, report only)"
     return measured(f"e15 {name}'s leak (#133)", s, body, recorder_cls=recorder_cls)
+
+
+HOLD_IDLE_S = 1800.0           # the held session waits this long for the next command, beating
+HOLD_CHOICES = ("e15-send", "e15-record")
+
+
+def c_e17_hold(s, stdin=None, send=None, record=None):
+    """The e17 held session (tools/eng_pair.py): ONE take-over for the whole soak. Each stdin line is one
+    burst's half, in the argument form the per-burst command took: `e15-send --payload M --token T` or
+    `e15-record --label L --seconds=N ... --payload M --token T`. It runs c_e15_send or c_e15_record as they are
+    (every gate per burst, a fresh token, the same private result.json), the same events on stdout, then
+    {"event": "done", "code": N}. A code other than 0 ends the session with it (a refusal, a driver fault, 5 for
+    PTT off not confirmed): the run stops and the guard leaves. It says {"event": "held"} first. EOF, a blank line, "quit" or no command for
+    HOLD_IDLE_S ends it with 0."""
+    import shlex
+    stdin = stdin or HeldInput(sys.stdin)
+    send, record = send or c_e15_send, record or c_e15_record
+    say(json.dumps({"event": "held"}))  # the take-over is made: tools/eng_pair.py's soak starts its bursts
+    while True:
+        ln = read_line(stdin, s, HOLD_IDLE_S)
+        if ln is None or ln.strip() in ("", "quit"):
+            say(json.dumps({"event": "hold-end", "why": "no more commands"}))
+            return EXIT_OK
+        try:
+            a = parse_args(shlex.split(ln))
+        except SystemExit:
+            a = None
+        if a is None or a.choice not in HOLD_CHOICES or not a.payload or not a.token:
+            say(json.dumps({"event": "refused", "why": "not an e17 burst command"}))
+            code = EXIT_REFUSED
+        else:
+            try:
+                code = (send if a.choice == "e15-send" else record)(s, a, stdin=stdin)
+            except Refused as e:
+                record_refusal(a.choice, s.station, f"refused: {e}")
+                say(f"{a.choice}: exit 2: refused: {e}")
+                code = EXIT_REFUSED
+            except Failed as e:
+                say(f"{a.choice}: exit 1: failed: {e}")
+                code = EXIT_FAIL
+            except Exception as e:  # noqa: BLE001 - a defect: one line, the run stops
+                say(f"{a.choice}: exit 3: driver: {type(e).__name__}: {e}"[:300])
+                code = EXIT_DRIVER
+        say(json.dumps({"event": "done", "code": code}))
+        if code != EXIT_OK:
+            return code
 
 
 # ---- main -----------------------------------------------------------------------------------------
@@ -1505,8 +1882,9 @@ def parse_args(argv):
     k.add_argument("--wav", required=True)
     k.add_argument("--label", required=True)
     k.add_argument("--scratch", required=True)
-    sub.add_parser("e15-send")
+    sender = sub.add_parser("e15-send")
     sub.add_parser("own-sdr")
+    sub.add_parser("e17-hold")
     r = sub.add_parser("e15-record")
     r.add_argument("--label", required=True)
     r.add_argument("--seconds", type=float, required=True)
@@ -1514,7 +1892,15 @@ def parse_args(argv):
     r.add_argument("--f1", type=float, default=SWEEP["f1"])
     r.add_argument("--keyer", choices=E15_KEYERS, default="har")
     r.add_argument("--har-clock-s", "--keyer-clock-s", dest="har_clock_s", type=float)
+    for role in (sender, r):
+        role.add_argument("--payload")
+        role.add_argument("--token")
     a = ap.parse_args(argv)
+    if getattr(a, "payload", None) is not None or getattr(a, "token", None) is not None:
+        import re
+        if not re.fullmatch("[CD]?[0-9]{1,5}[A-Z]{1,2}", a.payload or "") or not re.fullmatch(
+                "[a-f0-9]{16}", a.token or ""):
+            ap.error("invalid engineering payload")
     if a.choice == "e7" and isinstance(a.mode, list):
         a.mode = a.mode[0]
     return a
@@ -1534,6 +1920,8 @@ def main(argv=None, env=None):
             return cmd_key(a, env)
         s = need_session(env)
         station = s.station
+        if a.choice == "e17-hold":
+            return c_e17_hold(s)
         if a.choice == "e15-send":
             return c_e15_send(s, a)
         if a.choice == "e15-record":

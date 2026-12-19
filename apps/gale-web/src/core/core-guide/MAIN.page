@@ -22,10 +22,8 @@ SEE START TRAINING EMCON
 BEGIN_TEXT
 The main screen shows the station at a glance: your call and the UTC clock
 on the top line, the help line at the bottom, and below it the status
-strip: messages queued, one on the air, failures, the link, EMCON, and the
-room this hour: how many more automatic sends may go. With a station
-controller, every key it tells the box of uses up that room, your own sends
-included. Keys the controller makes on its own are not counted there.
+strip shows queued messages, transmissions, failures, link state, EMCON,
+and sends in the last hour. The count includes keys the controller reports.
 
 Received lists recent messages and modem decodes. A decode's line says no
 content check: nothing compared it with what was sent. Click its button to

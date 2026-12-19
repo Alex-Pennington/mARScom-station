@@ -653,7 +653,7 @@ for target do
 done
 """)
         self.builder('scripts/rehearse_sis.sh', """
-[ "$1" = "--build-only=${1#*=}" ] && [ "$3" != "" ] && [ "$5" = saga/feat/appliance-core ] || exit 1
+[ "$1" = "--build-only=${1#*=}" ] && [ "$3" != "" ] && [ "$5" = marscom-release ] || exit 1
 install -D /bin/true "$GALE_REHEARSE_BUILD/${1#*=}"
 """)
 
@@ -1087,6 +1087,51 @@ class Running(unittest.TestCase):
         rc, res, _, _ = self.go(['st:ale', 'st:word-label'], {'station': [(0, text)]})
         self.assertEqual(res, {'st:ale': 'PASS', 'st:word-label': 'NOT RUN'})
         self.assertEqual(rc, 2)
+
+    def test_station_steps_parse_past_a_steps_own_result_lines(self):
+        # A real choice 6 run: payload-modes prints one result line per mode inside the list, and the teardown follows it.
+        text = ''.join((
+        '== steps (name: exit code, or - when not run: outcome)\n'
+        'prekey: 0: exit 0\n'
+        'scan-cleanup: 0: exit 0\n'
+        'fresh-gangleri: 0: exit 0\n'
+        'fresh-har: 0: exit 0\n'
+        't2-both: 0: exit 0\n'
+        'frontend: 0: exit 0\n'
+        't3: 0: exit 0\n'
+        'ale: 0: exit 0\n'
+        'standing: 0: exit 0\n'
+        'emcon: 0: exit 0\n'
+        'rlsu: 0: exit 0\n'
+        'follow-on: 0: exit 0\n'
+        'voice: 0: exit 0\n'
+        'scan-services: 0: exit 0\n'
+        'word-label: 0: exit 0\n'
+        'payload-modes: 0: exit 0\n'
+        'Payload 600S gangleri to har: PASS\n'
+        'Payload 75S gangleri to har: PASS\n'
+        'Payload 75L gangleri to har: PASS\n'
+        'Payload 1200S gangleri to har: PASS\n'
+        'Payload 600S har to gangleri: PASS\n'
+        'Payload 75S har to gangleri: PASS\n'
+        'Payload 75L har to gangleri: PASS\n'
+        'Payload 1200S har to gangleri: PASS\n'
+        'tx-read: 0: exit 0\n'
+        'collective: 0: exit 0\n'
+        'key-order: 0: exit 0\n'
+        'air-steps: 0: exit 0\n'
+        'lqa-poll: 0: exit 0\n'
+        'lqa-service: 0: exit 0\n'
+        'EMCON off on both stations: exit 0\n'
+        'ALE answers off on both stations: exit 0\n'
+        'Standing grants off on both stations: exit 0\n'
+        ))
+        got = harness.parse_steps(text)
+        for name in ('tx-read', 'collective', 'key-order', 'air-steps', 'lqa-poll', 'lqa-service'):
+            self.assertEqual(got[name], ('0', 'exit 0'), name)
+        self.assertEqual(len(got), 22)
+        self.assertFalse([k for k in got if k.startswith(('Payload', 'EMCON', 'ALE', 'Standing'))])
+        self.assertEqual(harness.parse_steps(text + '\nlater: 0: not part of the list\n'), got)
 
     def test_payload_poll_refusal_is_a_refused_station_step(self):
         text = ('== steps (name: exit code, or - when not run: outcome)\n'

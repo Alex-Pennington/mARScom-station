@@ -17,6 +17,8 @@ Usage, on the station, from its checkout, as root (sudo -n):
         verify (the saved state is kept) or the guard ended the session; 2 refused, nothing changed;
         5 the PTT lines did not read low, so the leave is blocked and the marker stays. --stdin: the session
         reads the caller's standard input (tools/eng_pair.py, issue #133); without it, /dev/null.
+        --ceiling-s N: the e17 held session only (needs --stdin; Alex, 2026-12-19): the ceiling is N seconds,
+        60 min to 7 days, instead of 60 min. Every other caller keeps 60 min.
   python3 -I tools/eng_takeover.py leave
         Give the station back: stop the guard's unit when it runs (the guard then leaves), otherwise make the
         leave from the saved state. Exit 0 handed back and verified, 1 not verified (the saved state is kept),
@@ -161,6 +163,12 @@ TTY_TEXT = "ENGINEERING MODE"
 HEARTBEAT_EVERY_S = 10.0
 HEARTBEAT_STALE_S = 30.0
 CEILING_S = 3600.0
+# Alex's ruling, 2026-12-19 (question dialog, "Lift it for e17"): the 60 min ceiling is lifted for the e17 held
+# session only, so one take-over per station can run the whole soak. Only `enter --stdin --ceiling-s N` (the
+# held session of tools/eng_pair.py) may ask for more; N is CEILING_S at least and CEILING_MAX_S at most. Every
+# other caller and choice keeps CEILING_S. The heartbeat, its staleness and the caller-connection watch are
+# unchanged.
+CEILING_MAX_S = 7 * 86400.0
 WAIT_S = 600.0  # ale-catchup at entry
 VERIFY_S = 120.0  # the leave's verify
 UNKEY_WAIT_S = 10.0  # gale-key reads unkeyed with both lines low within this, or the entry fails
@@ -559,6 +567,7 @@ class TakeOver:
     def __init__(self, host, wait_s=WAIT_S, verify_s=VERIFY_S, poll_s=1.0):
         self.h = host
         self.wait_s, self.verify_s, self.poll_s = wait_s, verify_s, poll_s
+        self.ceiling_s = None  # the e17 held session's ceiling (guard --ceiling-s); None: CEILING_S
 
     # -- reads
     def plan(self):
@@ -968,12 +977,13 @@ class TakeOver:
             say(str(e))
             return EXIT_FAIL
         start = h.now()
+        ceiling = self.ceiling_s or CEILING_S
         hb_r, hb_w = os.pipe()
         os.set_blocking(hb_r, False)
         env = {"HOME": h.pw.pw_dir, "USER": h.user, "LOGNAME": h.user, "LANG": "C.UTF-8",
                "PATH": "/usr/local/bin:/usr/bin:/bin", "XDG_RUNTIME_DIR": f"/run/user/{h.pw.pw_uid}",
                "GREYBEARD_ENG_SESSION": state["session"], "GREYBEARD_ENG_STATION": h.station,
-               "GREYBEARD_ENG_HB_FD": str(hb_w), "GREYBEARD_ENG_DEADLINE": f"{start + CEILING_S:.0f}",
+               "GREYBEARD_ENG_HB_FD": str(hb_w), "GREYBEARD_ENG_DEADLINE": f"{start + ceiling:.0f}",
                "GREYBEARD_ENG_STATE_DIR": h.state_dir}
         fds = [hb_w]
         if h.port is not None and getattr(h.port, "fd", None) is not None:
@@ -988,8 +998,8 @@ class TakeOver:
             self.leave_from(state)
             return EXIT_FAIL
         os.close(hb_w)
-        say(f"session {state['session']} started (pid {child.pid}); ceiling {utc(start + CEILING_S)}")
-        why, rc = self.watch(child, hb_r, stop_flag, out_fd, start)
+        say(f"session {state['session']} started (pid {child.pid}); ceiling {utc(start + ceiling)}")
+        why, rc = self.watch(child, hb_r, stop_flag, out_fd, start, ceiling)
         os.close(hb_r)
         say(f"session ends: {why}")
         self.end_session(child)
@@ -1004,7 +1014,7 @@ class TakeOver:
             return left
         return rc if rc is not None else EXIT_FAIL
 
-    def watch(self, child, hb_r, stop_flag, out_fd, start):
+    def watch(self, child, hb_r, stop_flag, out_fd, start, ceiling=None):
         """Until the session must end: (why, the session's exit code or None)."""
         h = self.h
         last = h.now()
@@ -1023,8 +1033,8 @@ class TakeOver:
             now = h.now()
             if now - last > HEARTBEAT_STALE_S:
                 return f"no heartbeat for {HEARTBEAT_STALE_S:g} s", None
-            if now - start >= CEILING_S:
-                return f"the ceiling ({CEILING_S / 60:g} min) passed", None
+            if now - start >= (ceiling or CEILING_S):
+                return f"the ceiling ({(ceiling or CEILING_S) / 60:g} min) passed", None
             for fd, ev in poller.poll(int(self.poll_s * 1000)):
                 if fd == hb_r and hb_open:
                     try:
@@ -1219,7 +1229,7 @@ def station_user():
     return pwd.getpwuid(os.stat(REPO).st_uid).pw_name
 
 
-def systemd_run_argv(cmd, wait_s, verify_s, stdin=False):
+def systemd_run_argv(cmd, wait_s, verify_s, stdin=False, ceiling_s=None):
     """The transient system unit the guard runs in. stdin: the session reads the caller's standard input."""
     py = [sys.executable, "-I", SELF]
     post = " ".join([*py, "leave", "--stop-post", "--verify-s", f"{verify_s:g}"])
@@ -1227,7 +1237,7 @@ def systemd_run_argv(cmd, wait_s, verify_s, stdin=False):
             "--service-type=exec", "--wait", "--pipe", "--collect", "--quiet",
             "-p", "KillMode=control-group", "-p", "TimeoutStopSec=600", "-p", f"ExecStopPost=-{post}",
             "--", *py, "guard", "--wait-s", f"{wait_s:g}", "--verify-s", f"{verify_s:g}",
-            *(["--stdin"] if stdin else []), "--", *cmd]
+            *(["--stdin"] if stdin else []), *(["--ceiling-s", f"{ceiling_s:g}"] if ceiling_s else []), "--", *cmd]
 
 
 def parse_args(argv):
@@ -1240,6 +1250,8 @@ def parse_args(argv):
         p.add_argument("--verify-s", type=float, default=VERIFY_S)
         p.add_argument("--stdin", action="store_true",
                        help="the session reads the caller's standard input (tools/eng_pair.py); default /dev/null")
+        p.add_argument("--ceiling-s", type=float, default=None,
+                       help="e17's held session only (needs --stdin): a ceiling past the 60 min default")
         p.add_argument("cmd", nargs=argparse.REMAINDER)
     p = sub.add_parser("leave")
     p.add_argument("--after-reboot", action="store_true")
@@ -1269,6 +1281,10 @@ def main(argv=None):
         except Exception as e:  # noqa: BLE001 - one line to the caller, exit 1
             print(f"{type(e).__name__}: {e}", file=sys.stderr)
             return EXIT_FAIL
+    if o.op in ("enter", "guard") and o.ceiling_s is not None:
+        if not o.stdin or not CEILING_S <= o.ceiling_s <= CEILING_MAX_S:
+            say(f"refused: --ceiling-s is for the held --stdin session only, {CEILING_S:g} to {CEILING_MAX_S:g} s")
+            return EXIT_REFUSED
     station = this_station()
     if station is None:
         say("refused: this host is not a station (gangleri or har)")
@@ -1292,7 +1308,7 @@ def main(argv=None):
             if why:
                 say(f"refused: {why}; nothing was changed")
                 return EXIT_REFUSED
-            rc = subprocess.run(systemd_run_argv(o.cmd, o.wait_s, o.verify_s, o.stdin)).returncode
+            rc = subprocess.run(systemd_run_argv(o.cmd, o.wait_s, o.verify_s, o.stdin, o.ceiling_s)).returncode
             return t.after_guard(rc)
         if o.op == "guard":
             if os.environ.get("INVOCATION_ID") is None:
@@ -1306,6 +1322,7 @@ def main(argv=None):
                 signal.signal(s, on_signal)
             signal.signal(signal.SIGPIPE, signal.SIG_IGN)
             t.h.session_stdin = o.stdin
+            t.ceiling_s = o.ceiling_s
             return t.guard(o.cmd, lambda: flag["stop"])
     except Refused as e:
         say(f"refused: {e}")

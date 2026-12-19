@@ -84,9 +84,7 @@ test('RADIO on the real core: NO SCANNER; H and r are refused by the core and ca
   await expect(help(page)).toContainText('not recorded: no scanner answers');
   await expect(page.getByTestId('confirm')).toHaveCount(0);
   await page.keyboard.press('p');
-  await page.getByTestId('f-radio').fill('night.plan');
-  await page.keyboard.press('Enter');
-  await expect(help(page)).toContainText('plan not switched: no scanner answers');
+  await expect(page.getByTestId("f-radio")).toHaveCount(0);
   await expect(page.getByTestId('confirm')).toHaveCount(0);
   // The frames: hold and release went out with the store expected; record and plan never went.
   const orders = sent.filter((f) => String(f.cmd).startsWith('scanner_') && f.cmd !== 'scanner_status');
@@ -138,7 +136,7 @@ test('CALLS, HEARD, HEALTH and CAPTURES on the real core: the core\'s own files,
 
 test('r on the real core: reply_draft opens MSG-COMPOSE addressed to the sender, and nothing is sent', async ({ page }) => {
   const subj = `REPLY PRACTICE ${Date.now() % 100000}`;
-  const r = await line(PEER_API, { cmd: 'compose_send', template: 'GENADMIN_SIMPLE', routing: ME, to: ME, subj, remarks: 'PRACTICE' });
+  const r = await line(PEER_API, { cmd: 'compose_send', service: 'mars', template: 'GENADMIN_SIMPLE', routing: ME, to: ME, subj, remarks: 'PRACTICE' });
   expect(r.ok, String(r.error)).toBe(true);
   const id = String(r.id);
   await expect.poll(async () => ((await line(API, { cmd: 'list', dir: 'in', include_processed: 'Y', limit: '500' })).messages as { id: string }[]).some((m) => m.id === id), { timeout: 15_000 }).toBe(true);

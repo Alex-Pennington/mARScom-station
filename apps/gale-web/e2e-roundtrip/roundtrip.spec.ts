@@ -371,7 +371,7 @@ function senderMark(a: Station, first: string) {
   const second = first === 'gangleri' ? 'har' : 'gangleri';
   return (sender: Station): unknown => {
     try {
-      return JSON.parse(execFileSync('python3', ['-I', '../../tools/link_quality.py', sender === a ? first : second],
+      return JSON.parse(execFileSync('python3', ['-I', join(process.env.MARSCOM_LINK ?? '../mARScom-link', 'tools/link_quality.py'), sender === a ? first : second],
         { encoding: 'utf8', timeout: 15000 }));
     } catch {
       return null; // A missing mark cannot excuse a miss.

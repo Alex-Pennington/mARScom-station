@@ -23,7 +23,7 @@ async function cards(): Promise<void> {
 /** This station sends the peer parts 1..n of a practice tape, by name. */
 async function sendParts(tag: string, n: number): Promise<void> {
   for (let i = 1; i <= n; i++) {
-    const r = await line(API, { cmd: 'compose_send', template: 'FREE_FORM', routing: PEER, to: PEER, text: `PART ${i} OF ${n} PNA TAPE ${tag}\nPRACTICE PART LINE ${i}\nEND PART ${i} OF ${n}` });
+    const r = await line(API, { cmd: 'compose_send', service: 'mars', template: 'FREE_FORM', routing: PEER, to: PEER, text: `PART ${i} OF ${n} PNA TAPE ${tag}\nPRACTICE PART LINE ${i}\nEND PART ${i} OF ${n}` });
     expect(r.ok, String(r.error)).toBe(true);
   }
 }
@@ -37,7 +37,7 @@ async function station(page: import('@playwright/test').Page, letter: string, id
 
 /** A message from the peer; resolves with its id once this station holds it. */
 async function peerSends(text: string, template = 'FREE_FORM'): Promise<string> {
-  const r = await line(PEER_API, { cmd: 'compose_send', template, routing: ME, to: ME, text });
+  const r = await line(PEER_API, { cmd: 'compose_send', service: 'mars', template, routing: ME, to: ME, text });
   expect(r.ok, String(r.error)).toBe(true);
   const id = String(r.id);
   await expect.poll(async () => {

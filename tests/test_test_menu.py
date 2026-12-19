@@ -1119,10 +1119,20 @@ class Engineering(Menu):
             self.assertIn("nothing was run", r.stdout)
             self.assertEqual(lines, [], args)
 
+    def test_e17_interlocked_pair(self):
+        args = ("e17","--payload","600S","D3S","--count","1")
+        r, lines = self.run_menu(*args)
+        self.assertEqual(r.returncode,0,r.stdout+r.stderr)
+        self.assertEqual(self.ran(lines),["pair --payload 600S D3S --count 1"])
+        for station in ("har","gangleri"):
+            r, lines = self.run_menu(*args,RT_ACTIVE_HOST=station)
+            self.assertEqual(r.returncode,2)
+            self.assertEqual(self.ran(lines),[])
+
     def test_an_unknown_engineering_choice(self):
-        r, calls = self.menu("e17")
+        r, calls = self.menu("e18")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("no choice e17", r.stdout)
+        self.assertIn("no choice e18", r.stdout)
 
     def test_the_interactive_menu_takes_the_choice_and_the_station_on_one_line(self):
         r = self.run_menu_process(["bash", os.path.join(self.repo, "scripts", "test-menu.sh")], input="e2 gangleri\nq\n",

@@ -17,6 +17,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1058,6 +1059,218 @@ class E15Own(T):
         self.assertEqual(json.loads(self.text().splitlines()[-1]), {"own_sdr": False})
 
 
+class AirMetadata(unittest.TestCase):
+    def test_separate_native_bars_and_pi_sample_time(self):
+        drv = unittest.mock.Mock()
+        drv.read_tx_meter.return_value = dict(ptt_tx=True,po=3,pwr=9,alc=2,swr=4,mod=5,
+                                              sample_at=123,secret="omit")
+        v = ed.meter_sample(drv,True)
+        self.assertEqual([v[k] for k in ("po","pwr","alc","swr","mod","sample_at")],[3,9,2,4,5,123])
+        self.assertNotIn("secret",v)
+        drv.read_smeter.return_value = 0x8b
+        self.assertEqual(ed.meter_sample(drv,False)["s_meter"],11)
+        local = types.SimpleNamespace(read_rx_status=lambda:0x03)
+        self.assertFalse(ed.meter_sample(local,False)["squelch_closed"])
+
+    def test_missing_meter_is_explicit(self):
+        data={}
+        with unittest.mock.patch.object(ed,"air_meter",side_effect=ed.Refused("sensitive")):
+            with ed.AirMeter(data,{},{},".",True):
+                pass
+        self.assertEqual(data["cat"]["status"],"unavailable")
+        self.assertNotIn("sensitive",json.dumps(data))
+
+    def test_quality_without_payload(self):
+        data={}
+        ed.air_metrics(data,dict(block_snr_db=[10,14],hex="omit",text="omit",clock_ppm="0.25"))
+        self.assertEqual(data["snr_db"],12)
+        self.assertEqual(data["decoder"]["clock_ppm"],0.25)
+        self.assertNotIn("omit",json.dumps(data))
+
+    def air_110a(self, res):
+        """air_decode on a 110A mode with m110a_check's result res: (exact, the receive record)."""
+        import m110a_check
+        r = types.SimpleNamespace(rec={}, scratch=tempfile.mkdtemp(dir=os.getcwd()), trash=[])
+        rec = types.SimpleNamespace(sidecar=lambda: {}, cs16="x")
+        a = types.SimpleNamespace(payload="600S")
+        with unittest.mock.patch.object(ed, "clip_count", return_value=(0, 0)), \
+             unittest.mock.patch.object(ed, "beat"), \
+             unittest.mock.patch.object(ed, "capture_audio", return_value=(np.zeros(16000), 8000, 0, 0)), \
+             unittest.mock.patch.object(ed, "write_audio"), \
+             unittest.mock.patch.object(ed, "air_payload", return_value=b"ABC"), \
+             unittest.mock.patch.object(m110a_check, "check", return_value=res):
+            try:
+                exact = ed.air_decode(types.SimpleNamespace(), r, rec, a, "/x/m110a_rx")
+            finally:
+                shutil.rmtree(r.scratch)
+        return exact, r.rec
+
+    def test_110a_no_preamble_is_told_from_a_rejected_decode(self):
+        exact, rec = self.air_110a({"exit": 1, "preambles": 0, "decoded": 0, "messages": []})
+        self.assertFalse(exact)
+        self.assertIs(rec["sync"], False)
+        self.assertEqual(rec["decoder"], {"preambles": 0, "decoded": 0, "exit": 1})
+        self.assertEqual(json.dumps({"event": "decoded", "exact": exact}), '{"event": "decoded", "exact": false}')
+
+    def test_110a_detected_but_rejected_keeps_the_decoder_fields(self):
+        rejected = {"start_s": 3.5, "end_s": 6.25, "mode": "600S", "success": 0, "bytes": 3, "snr_db": 4.5,
+                    "quality_db": 7.5, "eom": 0, "err": "Worst block within the gate", "hex": "00ff00",
+                    "text": "omit"}
+        exact, rec = self.air_110a({"exit": 1, "preambles": 1, "decoded": 0, "messages": [rejected]})
+        self.assertFalse(exact)
+        self.assertIs(rec["sync"], False)
+        d = rec["decoder"]
+        self.assertEqual((d["preambles"], d["decoded"], d["success"], d["mode"]), (1, 0, 0, "600S"))
+        self.assertEqual((d["start_s"], d["end_s"], d["bytes"], d["eom"], d["quality_db"], d["snr_db"]),
+                         (3.5, 6.25, 3, 0, 7.5, 4.5))
+        self.assertEqual(d["err"], "Worst block within the gate")
+        self.assertNotIn("omit", json.dumps(rec))
+        self.assertNotIn("00ff00", json.dumps(rec))
+        self.assertNotEqual(d, {"preambles": 0, "decoded": 0, "exit": 1})
+
+    def test_110a_good_decode_keeps_the_decoder_fields(self):
+        good = {"start_s": 3.5, "end_s": 6.25, "mode": "600S", "success": 1, "bytes": 3, "snr_db": 18.0,
+                "quality_db": 30.0, "eom": 1, "hex": "414243", "text": "ABC"}
+        exact, rec = self.air_110a({"exit": 0, "preambles": 1, "decoded": 1, "messages": [good]})
+        self.assertTrue(exact)
+        self.assertIs(rec["sync"], True)
+        d = rec["decoder"]
+        self.assertEqual((d["preambles"], d["decoded"], d["success"], d["eom"], d["mode"]), (1, 1, 1, 1, "600S"))
+        self.assertEqual((d["quality_db"], d["snr_db"], d["bytes"]), (30.0, 18.0, 3))
+        self.assertNotIn("414243", json.dumps(rec))
+
+    def test_record_drive_and_meter(self):
+        drv=unittest.mock.Mock()
+        drv.read_tx_meter.side_effect=[dict(ptt_tx=False),dict(ptt_tx=True,pwr=9,alc=4,po=7,swr=3)]
+        st=types.SimpleNamespace(samples=lambda rate,x:(rate,x),last={"keyed_s":0.5})
+        data={}
+        def key(*args):
+            for _ in range(100):
+                if data["cat"]["samples"]:
+                    break
+                time.sleep(.002)
+            return 0,"ok"
+        with tempfile.TemporaryDirectory() as tmp:
+            path=os.path.join(tmp,"x.wav")
+            ed.write_audio(path,np.ones(8000),8000)
+            with unittest.mock.patch.object(ed,"air_meter",return_value=drv), \
+                 unittest.mock.patch.object(ed.eng_gates,"key",side_effect=key), \
+                 unittest.mock.patch.object(ed,"write_record") as write:
+                rc,_=ed.air_send(types.SimpleNamespace(beat=lambda:True),None,None,None,st,path,"test",tmp,data)
+            self.assertEqual(rc,0)
+            write.assert_called_once()
+            self.assertEqual((data["pwr_peak"],data["alc"],data["po"]),(9,4,7))
+            self.assertAlmostEqual(data["drive_dbfs"],-3,delta=.1)
+
+
+def fake_held_sides(refuse_burst=None, rcs=None, exact=True, key_code=0):
+    """Fake eng_pair.Side for the held soak: a station's session says "held", then answers each burst command as
+    eng_direct's e17-hold does. refuse_burst: the n-th send command (from 0) is refused."""
+    log, state = [], {"sends": 0}
+
+    class Side:
+        def __init__(self, host, args, popen=None, out=None, ceiling_s=None):
+            self.host, self.events = host, [{"event": "held"}]
+            log.append(("start", host, args, ceiling_s))
+
+        def event(self, timeout):
+            return self.events.pop(0) if self.events else None
+
+        def send(self, line):
+            log.append(("send", self.host, line))
+            ev = self.events
+            if line.startswith("e15-send"):
+                n, state["sends"] = state["sends"], state["sends"] + 1
+                if n == refuse_burst:
+                    ev += [{"event": "refused", "why": "gate"}, {"event": "done", "code": 2}]
+                else:
+                    ev.append({"event": "ready", "label": "TEST 2B", "seconds": 20, "f0": 300, "f1": 3000,
+                               "clock_s": 0.001})
+            elif line.startswith("e15-record"):
+                ev.append({"event": "recording"})
+            elif line == "go":
+                ev += [{"event": "sent", "code": key_code}, {"event": "done", "code": key_code}]
+            elif line.startswith("{"):
+                ev += [{"event": "decoded", "exact": exact}, {"event": "done", "code": 0}]
+            elif line == "abort":
+                ev.append({"event": "done", "code": 2})
+
+        def close(self):
+            log.append(("close", self.host))
+
+        def wait(self, timeout=None):
+            log.append(("wait", self.host))
+            return (rcs or {}).get(self.host, 0)
+    return Side, log
+
+
+class E17Hold(T):
+    """eng_direct e17-hold: one session, one command line per burst, every per-burst gate each time."""
+
+    TOKENS = ("0123456789abcdef", "fedcba9876543210", "aaaaaaaaaaaaaaaa")
+
+    def run_hold(self, lines, key_codes=(0, 0, 0)):
+        self.s.station = "har"
+        calls = {"check": [], "key": []}
+        codes = iter(key_codes)
+        st = types.SimpleNamespace(last={"tx": {}}, services_dir=None, channels_dir=None, owner_uid=os.getuid())
+
+        def air_send(s, a, conf, row, station, wav, label, scratch, telemetry):
+            calls["key"].append(telemetry["burst"])
+            return next(codes), "played"
+        with unittest.mock.patch.object(ed, "station_cat", lambda: ({}, {}, "x", self.row)), \
+                unittest.mock.patch.object(ed, "read_dial", lambda c, r: 1), \
+                unittest.mock.patch.object(ed, "channel_at", lambda c, hz: ("TEST2B", 1)), \
+                unittest.mock.patch.object(ed, "make_station", lambda session, conf=None: st), \
+                unittest.mock.patch.object(ed, "air_mode", lambda m, c: ({}, "110a", "x")), \
+                unittest.mock.patch.object(ed, "gale_tx_wav", lambda *a, **k: "w.wav"), \
+                unittest.mock.patch.object(ed, "wav_seconds", lambda w: 20.0), \
+                unittest.mock.patch.object(ed, "remove", lambda paths: None), \
+                unittest.mock.patch.object(ed, "air_send", air_send), \
+                unittest.mock.patch.object(ed.eng_gates, "check",
+                                           lambda *a: calls["check"].append(a[2]) or (0, "ok")), \
+                unittest.mock.patch.object(ed, "chrony_offset", lambda: 0.001):
+            rc = ed.c_e17_hold(self.s, stdin=ed.HeldInput(Pipe(*lines)))
+        return rc, calls, [json.loads(ln) for ln in self.text().splitlines() if ln.startswith("{")]
+
+    def send(self, i):
+        return f"e15-send --payload 600S --token {self.TOKENS[i]}"
+
+    def test_every_burst_is_gated_and_keyed_in_the_one_session(self):
+        rc, calls, ev = self.run_hold([self.send(0), "go", self.send(1), "go", ""])
+        self.assertEqual(rc, 0)
+        self.assertEqual(calls["check"], ["TEST2B", "TEST2B"], "eng_gates.check once per burst")
+        self.assertEqual(calls["key"], list(self.TOKENS[:2]), "the gated key path once per burst, a fresh token")
+        self.assertEqual([e["event"] for e in ev],
+                         ["held", "ready", "sent", "done", "ready", "sent", "done", "hold-end"])
+        self.assertEqual([e["code"] for e in ev if e["event"] == "done"], [0, 0])
+
+    def test_a_refused_burst_ends_the_session_with_its_code(self):
+        rc, calls, ev = self.run_hold([self.send(0), "go", self.send(1), "go"], key_codes=(5,))
+        self.assertEqual(rc, 5, "PTT off not confirmed: the session ends with 5, the leave stays blocked")
+        self.assertEqual(calls["key"], [self.TOKENS[0]], "nothing after the failed burst")
+        self.assertEqual(ev[-1], {"event": "done", "code": 5})
+
+    def test_a_bad_command_is_refused_and_ends_the_session(self):
+        for line in ("e15-send", "e15-send --payload 600S", "e1", "own-sdr", "e15-send --payload x --token y",
+                     "e17-hold"):
+            with self.subTest(line=line):
+                self.out.truncate(0)
+                self.out.seek(0)
+                rc, calls, ev = self.run_hold([line, self.send(0), "go"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(calls["key"], [])
+                self.assertEqual(ev[-1], {"event": "done", "code": 2})
+
+    def test_eof_ends_the_session_cleanly_and_a_partial_read_keeps_the_next_command(self):
+        rc, calls, ev = self.run_hold([self.send(0), "go"])
+        self.assertEqual((rc, ev[-1]["event"]), (0, "hold-end"))
+        self.assertEqual(len(calls["key"]), 1)
+
+    def test_the_parser_has_the_hold_choice_with_no_arguments(self):
+        self.assertEqual(ed.parse_args(["e17-hold"]).choice, "e17-hold")
+
+
 class Pair(unittest.TestCase):
     """tools/eng_pair.py: the order of the two sessions."""
 
@@ -1086,6 +1299,47 @@ class Pair(unittest.TestCase):
 
     READY = {"event": "ready", "label": "TEST 2B", "seconds": 20, "f0": 300, "f1": 3000,
              "clock_s": 0.001}
+
+    def test_payload_pair_and_output(self):
+        for keyer in eng_pair.STATIONS:
+            Side, log = fake_held_sides()
+            lines = []
+            rc = eng_pair.soak(["D3S"], 1, None, [keyer], ask=lambda h:True, emit=lines.append,
+                               hold=lambda c: eng_pair.Held.open(c, side=Side))
+            self.assertEqual(rc,0)
+            cmds = [e for e in log if e[0] == "send" and e[2].startswith("e15-")]
+            self.assertEqual(cmds[0][1:2]+cmds[1][1:2], (keyer, eng_pair.other(keyer)))
+            self.assertEqual(cmds[0][2].split("--payload ")[1],cmds[1][2].split("--payload ")[1])
+            self.assertIn(("send",keyer,"go"),log)
+            summary = json.loads(lines[0])
+            self.assertEqual(summary.pop("burst"),cmds[0][2].split("--token ")[1])
+            self.assertEqual(summary,dict(direction=keyer+"->"+eng_pair.other(keyer),
+                                                       mode="D3S",exact=True,exit=0))
+
+    def test_payload_refuses_without_far_sdr(self):
+        self.assertEqual(eng_pair.soak(["600S"],1,None,eng_pair.STATIONS,ask=lambda h:h!="har",
+                                      invoke=lambda **kw:self.fail(),emit=lambda line:None),2)
+
+    def test_payload_expired_or_no_recording(self):
+        for events in ([],[{"event":"recording"}]):
+            Side, log = self.make([self.READY],events)
+            self.assertEqual(eng_pair.run(cross=True,payload="600S",results=[],deadline=0,
+                                         side=Side,out=lambda *a:None),2)
+            self.assertNotIn(("send","har","go"),log)
+
+    def test_payload_mismatch_and_unkey_stop(self):
+        codes = iter([0,5])
+        def invoke(**kw):
+            kw["results"].append(False)
+            return next(codes)
+        lines=[]
+        Side, log = fake_held_sides()
+        self.assertEqual(eng_pair.soak(["600S"],2,None,eng_pair.STATIONS,ask=lambda h:True,
+                                      invoke=invoke,emit=lines.append,
+                                      hold=lambda c: eng_pair.Held.open(c, side=Side)),5)
+        self.assertIs(json.loads(lines[0])["exact"],False)
+        self.assertIsNone(json.loads(lines[1])["exact"])
+        self.assertEqual([e[1] for e in log if e[0] == "wait"], ["har", "gangleri"], "both left")
 
     def test_go_goes_to_har_only_after_gangleri_records_and_har_s_result_goes_to_gangleri(self):
         sent = {"event": "sent", "code": 0, "last": {"tx": {}}}
@@ -1194,6 +1448,144 @@ class Pair(unittest.TestCase):
 ODD = (-1.08e-07, -0.5, 1e-9, 0)  # a small negative clock offset once read as an option flag (e15)
 
 
+class HeldSoak(unittest.TestCase):
+    """tools/eng_pair.py soak: one take-over per station for the whole e17 run."""
+
+    def soak(self, side, modes=("600S", "D3S"), count=2, invoke=eng_pair.run, keyers=eng_pair.STATIONS):
+        lines = []
+        rc = eng_pair.soak(list(modes), count, None, keyers, ask=lambda h: True, invoke=invoke, emit=lines.append,
+                           hold=lambda c: eng_pair.Held.open(c, side=side))
+        return rc, lines
+
+    def test_multi_mode_two_direction_soak_enters_once_and_leaves_once_per_station(self):
+        Side, log = fake_held_sides()
+        rc, lines = self.soak(Side)
+        self.assertEqual(rc, 0)
+        starts = [e for e in log if e[0] == "start"]
+        self.assertEqual(sorted(e[1] for e in starts), ["gangleri", "har"], "one entry per station")
+        self.assertTrue(all(e[2] == "e17-hold" for e in starts))
+        self.assertEqual(sorted(e[1] for e in log if e[0] == "wait"), ["gangleri", "har"], "one leave per station")
+        self.assertEqual(sorted(e[1] for e in log if e[0] == "close"), ["gangleri", "har"])
+        sends = [e for e in log if e[0] == "send" and e[2].startswith("e15-send")]
+        self.assertEqual(len(sends), 8, "2 rounds x 2 modes x 2 directions")
+        order = [(json.loads(ln)["mode"], json.loads(ln)["direction"]) for ln in lines]
+        self.assertEqual(order, [(m, d) for _ in range(2) for m in ("600S", "D3S")
+                                 for d in ("har->gangleri", "gangleri->har")], "Har keys first, per mode")
+        tokens = [json.loads(ln)["burst"] for ln in lines]
+        self.assertEqual(len(set(tokens)), 8, "a fresh token per burst")
+        for e, t in zip(sends, tokens):
+            self.assertTrue(e[2].endswith("--token " + t))
+
+    def test_the_ceiling_is_the_soaks_budget_plus_the_margin_and_only_the_held_session_gets_it(self):
+        Side, log = fake_held_sides()
+        self.soak(Side, count=2)
+        starts = [e for e in log if e[0] == "start"]
+        want = eng_pair.held_ceiling(2, None, 4)
+        self.assertEqual({e[3] for e in starts}, {want})
+        self.assertEqual(want, 8 * eng_pair.BURST_BUDGET_S + eng_pair.CLEANUP_S)
+        self.assertEqual(eng_pair.held_ceiling(None, 7200, 4), 7200 + eng_pair.BURST_BUDGET_S + eng_pair.CLEANUP_S)
+        self.assertEqual(eng_pair.held_ceiling(1, None, 1), eng_takeover.CEILING_S, "never below the default")
+        self.assertEqual(eng_pair.held_ceiling(86400, None, 8), eng_takeover.CEILING_MAX_S)
+        self.assertEqual((eng_pair.CEILING_FLOOR_S, eng_pair.CEILING_MAX_S),
+                         (eng_takeover.CEILING_S, eng_takeover.CEILING_MAX_S))
+
+    def test_a_per_burst_side_asks_for_no_ceiling(self):
+        seen = []
+
+        def popen(argv, **kw):
+            seen.append((argv, kw))
+            raise OSError("stop")
+        with self.assertRaises(OSError):
+            eng_pair.Side("har", "e15", popen=popen)
+        self.assertNotIn("--ceiling-s", seen[0][0][-1])
+        self.assertNotIn("start_new_session", seen[0][1])
+        with self.assertRaises(OSError):
+            eng_pair.Side("har", eng_pair.HOLD, popen=popen, ceiling_s=7200)
+        self.assertIn("--ceiling-s 7200 ", seen[1][0][-1])
+
+    def test_the_held_command_line_parses_through_both_real_parsers(self):
+        words = shlex.split(eng_pair.ENTER_HELD.format(ceiling="7200") + eng_pair.HOLD)
+        o = eng_takeover.parse_args(words[words.index("tools/eng_takeover.py") + 1:])
+        self.assertEqual((o.stdin, o.ceiling_s), (True, 7200.0))
+        self.assertEqual(ed.parse_args(o.cmd[o.cmd.index("tools/eng_direct.py") + 1:]).choice, "e17-hold")
+
+    def test_every_burst_command_parses_in_the_held_session(self):
+        Side, log = fake_held_sides()
+        self.soak(Side, modes=("D3S",), count=1)
+        for e in log:
+            if e[0] == "send" and e[2].startswith("e15-"):
+                a = ed.parse_args(shlex.split(e[2]))
+                self.assertIn(a.choice, ed.HOLD_CHOICES)
+                self.assertTrue(a.payload and a.token)
+
+    def test_a_refusal_mid_run_stops_and_both_stations_leave(self):
+        Side, log = fake_held_sides(refuse_burst=3)
+        rc, lines = self.soak(Side)
+        self.assertEqual(rc, 2)
+        self.assertEqual(len(lines), 4, "three bursts, then the refused one's line")
+        self.assertEqual(json.loads(lines[-1])["exit"], 2)
+        self.assertEqual(sorted(e[1] for e in log if e[0] == "wait"), ["gangleri", "har"])
+        self.assertEqual(sorted(e[1] for e in log if e[0] == "close"), ["gangleri", "har"])
+
+    def test_an_unconfirmed_unkey_exits_5_and_both_leave(self):
+        Side, log = fake_held_sides(key_code=5, rcs={"har": 5})
+        rc, _ = self.soak(Side)
+        self.assertEqual(rc, 5)
+        self.assertEqual(sorted(e[1] for e in log if e[0] == "wait"), ["gangleri", "har"])
+
+    def test_a_leave_that_does_not_verify_is_the_soaks_exit(self):
+        Side, log = fake_held_sides(rcs={"gangleri": 1})
+        rc, _ = self.soak(Side, count=1, modes=("600S",))
+        self.assertEqual(rc, 1)
+
+    def test_an_entry_that_is_refused_runs_nothing_and_leaves_the_other(self):
+        Side, log = fake_held_sides()
+
+        class Refused(Side):
+            def __init__(self, host, args, **kw):
+                super().__init__(host, args, **kw)
+                if host == "gangleri":
+                    self.events = []
+        rc, lines = self.soak(Refused)
+        self.assertEqual((rc, lines[0].startswith("REFUSED")), (2, True))
+        self.assertEqual([e for e in log if e[0] == "send"], [])
+        self.assertEqual(sorted(e[1] for e in log if e[0] == "wait"), ["gangleri", "har"])
+
+    def test_sigint_mid_run_leaves_both(self):
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            with self.subTest(sig=sig):
+                Side, log = fake_held_sides()
+                real = eng_pair.run
+                n = []
+
+                def invoke(**kw):
+                    n.append(1)
+                    if len(n) == 2:
+                        os.kill(os.getpid(), sig)
+                    return real(**kw)
+                before = signal.getsignal(sig)
+                rc, lines = self.soak(Side, invoke=invoke)
+                self.assertEqual(rc, 128 + sig)
+                self.assertEqual(len(lines), 1, "the first burst finished, the second never ran")
+                self.assertEqual(sorted(e[1] for e in log if e[0] == "wait"), ["gangleri", "har"])
+                self.assertEqual(sorted(e[1] for e in log if e[0] == "close"), ["gangleri", "har"])
+                self.assertIs(signal.getsignal(sig), before, "the handler is put back")
+
+    def test_sigint_while_entering_leaves_both(self):
+        Side, log = fake_held_sides()
+
+        class Slow(Side):
+            def event(self, timeout):
+                if self.host == "gangleri":
+                    raise KeyboardInterrupt
+                return super().event(timeout)
+        lines = []
+        rc = eng_pair.soak(["600S"], 1, None, eng_pair.STATIONS, ask=lambda h: True, emit=lines.append,
+                           hold=lambda c: eng_pair.Held.open(c, side=Slow))
+        self.assertEqual(rc, 128 + signal.SIGINT)
+        self.assertEqual(sorted(e[1] for e in log if e[0] == "wait"), ["gangleri", "har"])
+
+
 class Argv(unittest.TestCase):
     """Every built command line parsed by the real parser of the side that receives it."""
 
@@ -1269,6 +1661,71 @@ class Argv(unittest.TestCase):
                 unittest.mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(gale_tx.main(built[0][3:]), 2)
         self.assertEqual((got[0].mode, got[0].level_dbfs, got[0].service), ("600S", -6.0, "drill"))
+
+
+class ModemBinLayouts(unittest.TestCase):
+    """e17 finds each modem binary in rx-sched/bin (Gangleri) or build/rx-bin (Har), and names a missing one."""
+    RX = ("m110a_rx", "appc_rx", "m110d_rx")
+    TX = (("GALE_M110A_TX_FILE", "m110a_tx_file"), ("GALE_APPC_TX", "appc_tx"), ("GALE_M110D_TX", "m110d_tx"))
+
+    def layout(self, populated):
+        root = tempfile.mkdtemp(dir=REPO)
+        self.addCleanup(shutil.rmtree, root, True)
+        dirs = (os.path.join(root, "rx-sched-bin"), os.path.join(root, "rx-bin"))
+        for d in dirs:
+            os.makedirs(d)
+        if populated is not None:
+            for n in self.RX + tuple(b for _, b in self.TX):
+                f = os.path.join(dirs[populated], n)
+                open(f, "w").close()
+                os.chmod(f, 0o755)
+        return dirs
+
+    def air(self, dirs, mode):
+        table = {"service": "drill", "radio": {"payload_modes": [mode]}}
+        with unittest.mock.patch.object(ed, "MODEM_BIN_DIRS", dirs), \
+                unittest.mock.patch.object(ed.services, "step0_service", lambda *a, **k: table):
+            return ed.air_mode(mode, {})
+
+    def test_rx_resolves_in_either_layout(self):
+        import gale_tx
+        for populated in (0, 1):
+            dirs = self.layout(populated)
+            for mode, binary in (("600S", "m110a_rx"), (sorted(gale_tx.APPC_MODES)[0], "appc_rx"),
+                                 (sorted(gale_tx.APPD_MODES)[0], "m110d_rx")):
+                self.assertEqual(self.air(dirs, mode)[2], os.path.join(dirs[populated], binary))
+
+    def test_tx_env_resolves_in_either_layout(self):
+        for populated in (0, 1):
+            dirs = self.layout(populated)
+            seen = []
+            with tempfile.TemporaryDirectory(dir=REPO) as d, \
+                    unittest.mock.patch.object(ed, "MODEM_BIN_DIRS", dirs), \
+                    unittest.mock.patch.dict(os.environ, {}, clear=False):
+                for var, _ in self.TX:
+                    os.environ.pop(var, None)
+                with self.assertRaises(ed.Driver):
+                    ed.gale_tx_wav(d, "600S", b"x", "drill", run=lambda argv, **kw: seen.append(kw["env"]) or
+                                   types.SimpleNamespace(returncode=1))
+            for var, binary in self.TX:
+                self.assertEqual(seen[0][var], os.path.join(dirs[populated], binary))
+
+    def test_missing_everywhere_leaves_env_unset_and_refuses_naming_binary(self):
+        dirs = self.layout(None)
+        seen = []
+        with tempfile.TemporaryDirectory(dir=REPO) as d, \
+                unittest.mock.patch.object(ed, "MODEM_BIN_DIRS", dirs), \
+                unittest.mock.patch.dict(os.environ, {}, clear=False):
+            for var, _ in self.TX:
+                os.environ.pop(var, None)
+            with self.assertRaises(ed.Driver):
+                ed.gale_tx_wav(d, "600S", b"x", "drill", run=lambda argv, **kw: seen.append(kw["env"]) or
+                               types.SimpleNamespace(returncode=1))
+        for var, _ in self.TX:
+            self.assertNotIn(var, seen[0])
+        binary = self.air(dirs, "600S")[2]
+        self.assertFalse(os.access(binary, os.X_OK))
+        self.assertEqual(os.path.basename(binary), "m110a_rx")
 
 
 if __name__ == "__main__":

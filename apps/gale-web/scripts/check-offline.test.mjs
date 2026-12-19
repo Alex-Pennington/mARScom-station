@@ -6,7 +6,7 @@ import { STUB_STATION } from '../src/core/stub';
 import { STUB_AUDIO_MARK } from '../src/core/stub-radio';
 
 // Scratch under the worktree's .tmp/, never /tmp.
-const SCRATCH = join(import.meta.dirname, '..', '..', '..', '.tmp');
+const SCRATCH = join(import.meta.dirname, '..', '.tmp');
 
 function dist(files) {
   mkdirSync(SCRATCH, { recursive: true });

@@ -1112,6 +1112,9 @@ class VoiceLegVerdict(unittest.TestCase):
             self.assertIsNone(voice_leg.melpe_library(d))
             lib = os.path.join(d, "libgale_melpe_stream.so")
             open(lib, "wb").close()
+            os.environ.pop("MARSCOM_PRIVATE_VOICE", None)
+            self.assertIsNone(voice_leg.melpe_library(d))
+            os.environ["MARSCOM_PRIVATE_VOICE"] = "1"
             self.assertEqual(voice_leg.melpe_library(d), lib)
 
     def test_walk_skips_melpe_when_a_station_has_no_library(self):

@@ -19,6 +19,10 @@ const here = dirname(dirname(fileURLToPath(import.meta.url)));
 const JSON_PATH = join(here, 'src/core/core-api.json');
 const GEN_PATH = join(here, 'src/core/core-api.gen.ts');
 const CORE_REL = 'src/appliance-core/api/core-api.json';
+function source(root) {
+  const child = join(root, 'v1/core-api.json');
+  return existsSync(child) ? child : join(root, CORE_REL);
+}
 
 function tsType(t) {
   t = t.trim();
@@ -95,8 +99,8 @@ if (cmd === 'gen') {
   writeFileSync(GEN_PATH, generate(readFileSync(JSON_PATH, 'utf8')));
   console.log(`wrote ${GEN_PATH}`);
 } else if (cmd === 'sync') {
-  if (!arg) throw new Error('sync needs the core checkout (phoenix_nest_mars)');
-  writeFileSync(JSON_PATH, readFileSync(join(arg, CORE_REL), 'utf8'));
+  if (!arg) throw new Error('sync needs mARScom-contracts or the assembled Phoenix tree');
+  writeFileSync(JSON_PATH, readFileSync(source(arg), 'utf8'));
   writeFileSync(GEN_PATH, generate(readFileSync(JSON_PATH, 'utf8')));
   console.log('copied the core\'s contract and wrote the .gen.ts');
 } else if (cmd === 'check') {
@@ -108,7 +112,7 @@ if (cmd === 'gen') {
   }
   const core = arg ?? process.env.GALE_CORE_DIR;
   if (core) {
-    const theirs = join(core, CORE_REL);
+    const theirs = source(core);
     if (!existsSync(theirs)) {
       console.log(`no ${CORE_REL} under ${core}`);
       bad++;

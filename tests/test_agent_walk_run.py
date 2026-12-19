@@ -1349,8 +1349,8 @@ class T1Inputs(unittest.TestCase):
         self.assertEqual(list(m), [self.ti.N_DEPS, self.ti.N_BROWSER, self.ti.N_CORE, self.ti.N_SERVICES, self.ti.N_MODEM])
         self.assertIn("npm ci exit 1", m[self.ti.N_DEPS])
         self.assertIn("gale-web dependencies", m[self.ti.N_BROWSER])
-        self.assertIn("fetch of saga/feat/appliance-core failed", m[self.ti.N_CORE])
-        self.assertIn("fetch of saga/feat/appliance-core failed", m[self.ti.N_SERVICES])
+        self.assertIn("fetch of marscom-release failed", m[self.ti.N_CORE])
+        self.assertIn("fetch of marscom-release failed", m[self.ti.N_SERVICES])
         self.assertEqual(m[self.ti.N_MODEM], "cmake not on PATH: apt install cmake")
         self.assertEqual(str(cm.exception).count("\n  - "), 5)
 

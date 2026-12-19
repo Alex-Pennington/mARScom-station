@@ -14,6 +14,7 @@ export default defineConfig({
     baseURL: live || 'http://127.0.0.1:5173',
     viewport: { width: 1280, height: 720 },
     trace: 'off',
+    ...(process.env.GALE_CHROME ? { launchOptions: { executablePath: process.env.GALE_CHROME } } : {}),
     storageState: live ? { cookies: [], origins: [] } : undefined,
   },
   projects: [{ name: live ? 'first-send-live' : 'chromium', use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 } } }],

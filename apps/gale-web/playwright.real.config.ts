@@ -16,6 +16,7 @@ export default defineConfig({
     baseURL: process.env.GALE_REAL_URL ?? 'http://127.0.0.1:4101',
     viewport: { width: 1280, height: 720 },
     trace: 'off',
+    ...(process.env.GALE_CHROME ? { launchOptions: { executablePath: process.env.GALE_CHROME } } : {}),
   },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 720 } } }],
 });

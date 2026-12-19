@@ -198,6 +198,11 @@ target_link_libraries(appc_tx PRIVATE appc)
 
 include(CTest)
 if(BUILD_TESTING)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME layer_dependencies COMMAND "${Python3_EXECUTABLE}" -B
+             "${CMAKE_CURRENT_SOURCE_DIR}/tests/check_layers.py")
+  endif()
   add_executable(ale_stage1_test tests/ale_stage1_test.cpp)
   target_link_libraries(ale_stage1_test PRIVATE openale_rx)
   add_test(NAME ale_stage1 COMMAND ale_stage1_test)

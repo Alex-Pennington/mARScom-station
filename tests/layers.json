@@ -1,0 +1,212 @@
+{
+  "allowed_external_includes": {
+    "ale_engine.cpp": [
+      "Codec/ale_decoder.h",
+      "data_capture.h",
+      "decode_route.h",
+      "pool.h",
+      "scan_common.h"
+    ],
+    "ale_link.cpp": [
+      "Codec/ale_decoder.h",
+      "ale_receiver.h"
+    ],
+    "ale_link.h": [
+      "FSK/ale_waveform.h",
+      "Modem/ale2g_modem.h",
+      "Word/ale_word.h",
+      "freq_shift.h"
+    ],
+    "ale_multi.cpp": [
+      "Codec/ale_decoder.h",
+      "channelizer.h"
+    ],
+    "ale_receiver.h": [
+      "Modem/ale2g_modem.h",
+      "Word/ale_word.h",
+      "freq_shift.h"
+    ],
+    "ale_rx.cpp": [
+      "Codec/ale_decoder.h"
+    ],
+    "ale_scan.cpp": [
+      "Codec/ale_decoder.h",
+      "cat_audio_source.h",
+      "channelizer.h",
+      "control_socket.h",
+      "decode_route.h",
+      "engine_proto.h",
+      "iq_source.h",
+      "pool.h",
+      "replay_live.h",
+      "rtlsdr_source.h",
+      "wwv_defer.h"
+    ],
+    "cat_audio_source.h": [
+      "iq_source.h"
+    ],
+    "decode_route.h": [
+      "engine_proto.h",
+      "sha256.h"
+    ],
+    "iq_source.h": [
+      "sdr_model.h"
+    ],
+    "replay_live.h": [
+      "iq_source.h",
+      "rsp2_stream.h"
+    ],
+    "rsp2_record.cpp": [
+      "iq_source.h"
+    ],
+    "rsp2_stream.h": [
+      "iq_source.h"
+    ],
+    "rtlsdr_source.h": [
+      "iq_source.h"
+    ],
+    "s5066_channel.cpp": [
+      "s5066_dts.h"
+    ],
+    "s5066_node.cpp": [
+      "s5066_appa.h"
+    ],
+    "scan_common.h": [
+      "ale_receiver.h"
+    ],
+    "sdrplay_source.cpp": [
+      "iq_source.h"
+    ]
+  },
+  "modules": {
+    "ale3g.h": "3G",
+    "ale3g_decode.cpp": "3G",
+    "ale3g_decode.h": "3G",
+    "ale3g_detect.cpp": "3G",
+    "ale3g_encode.h": "3G",
+    "ale3g_gen.cpp": "3G",
+    "ale3g_tables.h": "3G",
+    "ale_aqc.h": "LINK",
+    "ale_engine.cpp": "ENGINE",
+    "ale_link.cpp": "LINK",
+    "ale_link.h": "LINK",
+    "ale_multi.cpp": "ALEPHY",
+    "ale_receiver.h": "ALEPHY",
+    "ale_rx.cpp": "ALEPHY",
+    "ale_scan.cpp": "SCAN",
+    "cat_audio_source.h": "RADIO",
+    "channelizer.h": "DSP",
+    "cic.h": "DSP",
+    "control_socket.h": "ENGINE",
+    "data_capture.h": "CAP",
+    "decode_route.h": "CAP",
+    "engine_proto.h": "ENGINE",
+    "freq_shift.h": "DSP",
+    "iq_source.h": "DSP",
+    "pool.h": "DSP",
+    "replay_live.h": "CAP",
+    "rsp2_record.cpp": "RADIO",
+    "rsp2_record.h": "RADIO",
+    "rsp2_stream.h": "RADIO",
+    "rtlsdr_source.cpp": "RADIO",
+    "rtlsdr_source.h": "RADIO",
+    "s5066_appa.h": "APPA",
+    "s5066_arq.h": "ARQ",
+    "s5066_cas.h": "ARQ",
+    "s5066_channel.cpp": "SIM",
+    "s5066_drc.h": "ARQ",
+    "s5066_dts.h": "ARQ",
+    "s5066_node.cpp": "ARQ",
+    "s5066_sis.h": "ARQ",
+    "scan_common.h": "SCAN",
+    "scan_cue.h": "SCAN",
+    "sdr_model.h": "RADIO",
+    "sdrplay_source.cpp": "RADIO",
+    "sha256.h": "ENGINE",
+    "wwv_defer.h": "CLOCK"
+  },
+  "python_imports": {
+    "tools/arq_ctl.py": [
+      "appa_tx",
+      "collections",
+      "datetime",
+      "hashlib",
+      "math",
+      "os",
+      "re",
+      "signal",
+      "sis",
+      "socket",
+      "struct",
+      "subprocess",
+      "threading",
+      "time"
+    ],
+    "tools/gale_rx.py": [
+      "ale_ctl",
+      "argparse",
+      "arq_ctl",
+      "array",
+      "atexit",
+      "audio_setup",
+      "base64",
+      "binascii",
+      "burst_meta",
+      "cat_guard",
+      "channels",
+      "collections",
+      "concurrent.futures",
+      "content_check",
+      "contextlib",
+      "datetime",
+      "fcntl",
+      "frontend_set",
+      "gale_flac",
+      "gale_voice",
+      "grp",
+      "hashlib",
+      "itertools",
+      "json",
+      "m110a_check",
+      "math",
+      "numpy",
+      "os",
+      "radio_drivers",
+      "radio_head",
+      "radio_mode",
+      "re",
+      "rx_events",
+      "scan_driver",
+      "scipy.io",
+      "scipy.signal",
+      "secrets",
+      "select",
+      "serial",
+      "services",
+      "shutil",
+      "signal",
+      "sis",
+      "socket",
+      "stat",
+      "statistics",
+      "struct",
+      "subprocess",
+      "sys",
+      "tempfile",
+      "termios",
+      "threading",
+      "time",
+      "wave"
+    ],
+    "tools/sis.py": [
+      "collections",
+      "hashlib",
+      "os",
+      "re",
+      "socket",
+      "stat",
+      "struct",
+      "subprocess"
+    ]
+  }
+}

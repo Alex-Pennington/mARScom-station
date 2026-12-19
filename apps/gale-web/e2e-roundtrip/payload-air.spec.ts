@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { createConnection } from 'node:net';
 import { expect, test } from '@playwright/test';
-import amateur from '../../../plans/services/amateur.json' with { type: 'json' };
+import amateur from '../plans/services/amateur.json' with { type: 'json' };
 import { FREQ } from '../src/core/paths';
 import { screenDef } from '../src/screens';
 import { SCREEN_KEYS } from '../src/screens/msg/keys';

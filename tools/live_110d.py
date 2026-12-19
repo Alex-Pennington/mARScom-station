@@ -20,7 +20,7 @@ import numpy as np
 from scipy.signal import resample_poly
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gale_rx import unescape_110d, write_bytes_private
+from modem_payload import unescape_110d, write_bytes_private
 from live_110a import Feed, RATE, Stream, open_rtp
 
 # m110d_rx reads a zero-length data chunk to EOF.

@@ -2621,6 +2621,9 @@ class FakeSaga:
     the wrapper and T2 are recorded, never run; the bare files, their checks and the commits are stubbed."""
 
     def __init__(self, tc):
+        gate = mock.patch.object(fs, "suite_checkout", return_value=False)
+        gate.start()
+        tc.addCleanup(gate.stop)
         config = mock.patch.object(ds, "station_config", return_value=CONFIG)
         config.start()
         tc.addCleanup(config.stop)
@@ -2649,7 +2652,7 @@ class FakeSaga:
         fs.saga_main_refusal = lambda repo, ref="HEAD", *, comparison=False: None
         fs.deploy_commit = lambda repo, head, map_name, **kwargs: ("2" * 40, b"bundle", False)
 
-        def branch_commit(saga_git, head, branch=fs.CORE_BRANCH, repo=fs.CORE_REPO):
+        def branch_commit(saga_git, head, branch=fs.CORE_BRANCH, repo=fs.CORE_REPO, sibling=None):
             digit = {fs.CORE_REPO: "3", fs.DRAWS_REPO: "4", fs.GUIDE_REPO: "5", fs.SUITE_REPO: "6"}[repo]
             return digit * 40, b"bundle", f"refs/heads/{branch}"
         fs.core_commit = branch_commit
@@ -2668,7 +2671,7 @@ class FakeSaga:
         def run(argv, **kw):
             me.calls.append(("run", argv))
             return subprocess.CompletedProcess(argv, 0, "PASS T2\n", "")
-        fs.subprocess = types.SimpleNamespace(run=run, Popen=Proc, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT,
+        fs.subprocess = types.SimpleNamespace(SubprocessError=subprocess.SubprocessError, run=run, Popen=Proc, PIPE=subprocess.PIPE, STDOUT=subprocess.STDOUT,
                                               DEVNULL=subprocess.DEVNULL, CompletedProcess=subprocess.CompletedProcess)
 
     def runs(self):
@@ -2736,6 +2739,8 @@ class SuiteSync(GitPair):
         self.assertEqual(git(self.bare, "show-ref"), before)
         self.assertNotEqual(fs.git_run(self.bare, "cat-file", "-e", self.b)[0], 0)
         self.assertEqual(self.sent["commits"][-1]["sha"], self.a)
+        self.assertFalse(any(c[0] == "popen" for c in self.fake.calls))
+        self.assertIn("No payload sent", log)
 
 
 class OneStationT2(unittest.TestCase):
@@ -2745,6 +2750,30 @@ class OneStationT2(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="fresh-saga.", dir=os.environ.get("TMPDIR") or None)
         self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_published_pair(self):
+        import suite_release as release
+        saga = FakeSaga(self)
+        data = dict(commit="2"*40, base="1"*40, core_commit="3"*40, core_base="1"*40)
+        with mock.patch.object(fs, "suite_checkout", return_value=True), \
+             mock.patch.object(release, "published", return_value=data), \
+             mock.patch.object(release, "check", return_value="/test/core") as check, \
+             mock.patch.object(fs, "saga_main_refusal", side_effect=AssertionError):
+            for dry in (True, False):
+                saga.calls.clear()
+                rc, log = quiet(fs.run, "gangleri", "/nowhere", dry, t2=["T2"], out_dir=self.tmp)
+                self.assertEqual(rc, 0, text(log))
+                self.assertEqual(any(c[0]=="popen" for c in saga.calls), not dry)
+            data["core_commit"] = "9"*40
+            saga.calls.clear()
+            rc, log = quiet(fs.run, "gangleri", "/nowhere", False, t2=["T2"], out_dir=self.tmp)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(any(c[0]=="popen" for c in saga.calls))
+            check.side_effect = ValueError("wrong release")
+            saga.calls.clear()
+            rc, log = quiet(fs.run, "gangleri", "/nowhere", False, t2=["T2"], out_dir=self.tmp)
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(saga.calls)
 
     def test_a_single_station_fresh_never_checks_the_other_station(self):
         for st, other in (("gangleri", "har"), ("har", "gangleri")):

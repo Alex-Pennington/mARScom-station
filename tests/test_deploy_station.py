@@ -997,6 +997,10 @@ class FakeStation(unittest.TestCase):
         isolate_station_files(self, self.tmp)
         self.home = os.path.join(self.tmp, "home")
         self.sys = os.path.join(self.tmp, "sys")
+        # Mock stations must never scan the host process table or invoke sudo.
+        empty = tempfile.mkdtemp(dir=self.tmp)
+        self.addCleanup(setattr, ds, "PROC", ds.PROC)
+        ds.PROC = empty
         co = self.co = os.path.join(self.home, "co")
         os.makedirs(co)
         sh("git", "init", "-q", "-b", "main", cwd=co)
@@ -2800,7 +2804,9 @@ class SagaMainGuard(unittest.TestCase):
         os.environ["GALE_SAGA_REPO"] = self.saga
         try:
             out = tempfile.mkdtemp(prefix="fresh.", dir=self.tmp)
-            rc, log = fs.run("gangleri", "/nowhere", False, repo=REPO, out_dir=out)
+            # Exercise the legacy Saga guard. OneStationT2 covers the paired suite guard.
+            with mock.patch.object(fs, "suite_checkout", return_value=False):
+                rc, log = fs.run("gangleri", "/nowhere", False, repo=REPO, out_dir=out)
             with open(log) as fh:
                 txt = fh.read()
         finally:

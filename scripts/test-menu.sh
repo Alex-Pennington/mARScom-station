@@ -515,6 +515,10 @@ c_t0_t1() {  # reuse proven tiers on this checkout or run them, stopping at the 
     return 0
   fi
   for t in t0 t1; do
+    if [[ -f "$REPO/tools/suite_release.py" ]]; then
+      python3 -IB "$REPO/tools/harness.py" run "$t" --no-table --no-reuse --slot choice6 || { rc=$?; T0_T1="$t exit $rc"; return "$rc"; }
+      continue
+    fi
     if python3 -I "$REPO/tools/test_slot.py" reuse "$REPO" "${t^^}"; then
       continue
     fi
@@ -1299,7 +1303,7 @@ c_idle_cpu() {
   return $rc
 }
 
-# ---- the engineering kiosk: choices e1 to e16 ----
+# ---- the engineering kiosk: choices e1 to e17 ----
 # Alex, 2026-12-04: the onboarding and characterization steps (step 0 checks, passband and carrier-point work, PTT
 # timing, sweep, drive level, radio identify and the like) stay out of the operator appliance; they are the
 # engineering kiosk, choices of this menu, not bound to the agent walk. Each runs on the station named, over ssh, from
@@ -1391,7 +1395,19 @@ c_logs_compare() {
 
 c_eng() {  # eN STATION [--since UTC, e4 only] [--input A|C, e3 only]; e15 takes both stations; e16 runs on saga
   local id=$1 st since= input=
-  case $id in e[1-9]|e1[0-6]) ;; *) echo "REFUSED: engineering: no choice $id: select e1 through e16"; return 2 ;; esac
+  case $id in e[1-9]|e1[0-7]) ;; *) echo "REFUSED: engineering: no choice $id: select e1 through e17"; return 2 ;; esac
+  if [ "$id" = e17 ]; then
+    shift
+    [[ ${1:-} == --payload && $# -ge 4 ]] || return 2
+    engineering_preflight "$id" both || return 2
+    eng_after_reboot gangleri
+    eng_after_reboot har
+    local state
+    state=$(busy) || return 2
+    [ -z "$state" ] || return 2
+    python3 -I "$REPO/tools/eng_pair.py" "$@" < /dev/null
+    return $?
+  fi
   if [ "$id" = e16 ]; then
     if [ $# = 1 ]; then
       c_logs_compare
@@ -1618,10 +1634,15 @@ menu_preflight() {
   if [[ $n = 6 || $n = mode-matrix ]] && [ -z "${T6_NO_T0_T1:-}" ]; then
     local t
     for t in t0 t1; do
+      if [[ -f "$REPO/tools/suite_release.py" ]]; then pending+=("$t"); continue; fi
       python3 -I "$REPO/tools/test_slot.py" reuse "$REPO" "${t^^}" >/dev/null || pending+=("$t")
     done
     if (( ${#pending[@]} )); then
-      python3 -I "$REPO/tools/harness.py" preflight "${pending[@]}" --remote --slot choice6 || return 2
+      if [[ -f "$REPO/tools/suite_release.py" ]]; then
+        python3 -IB "$REPO/tools/harness.py" preflight "${pending[@]}" --slot choice6 || return 2
+      else
+        python3 -I "$REPO/tools/harness.py" preflight "${pending[@]}" --remote --slot choice6 || return 2
+      fi
     fi
   fi
   case $n in 5|9|10) station_lock || return 2 ;; esac
@@ -1774,6 +1795,7 @@ menu() {
   e15  Har's sweep leak on Har's own SDR, else Gangleri's, #133 (tools/eng_pair.py)
        "e15 --cross har" or "--cross gangleri": that station keys, the other station's SDR records (coupling)
   On saga, keying nothing and taking no station over:
+  e17  Modem cross-capture into dummy load: e17 --payload 1200S C3200S D3S --count 1 [--cross har|gangleri]
   e16  Every dev and tester station's ALE word logs compared over the last 24h (tools/station_logs_compare.py);
        "e16 --since 6h" for another delta (m, h or d)
   first-send-live  Manual only. Reboot needs a person at the host for the disk passphrase. Never queue it.
@@ -1806,7 +1828,14 @@ if [[ ${GALE_MENU_PARENT:-} != "$PPID" ]]; then
       exec python3 -I "$REPO/tools/leg_stop.py" bash "$REPO/scripts/test-menu.sh" "$@" ;;
   esac
 fi
-self_update "$@"
+if [[ -f "$REPO/tools/suite_release.py" ]]; then
+  [[ ! -v GALE_CORE_BIN && ! -v GALE_CORE_SERVICES && ! -v T6_NO_T0_T1 ]] || exit 2
+  [[ ! -v GALE_DEPLOY_COMMIT && ${2:-} != --dev-branch ]] || exit 2
+  python3 -IB "$REPO/tools/suite_release.py" || exit 2
+  export GALE_NO_TABLE=1
+else
+  self_update "$@"
+fi
 unset GALE_DEV_BRANCH
 # Alpha comparison only. Keep main's harness, pinned write guards and no-table mode.
 if [[ ${2:-} == --dev-branch ]]; then

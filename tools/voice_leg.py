@@ -458,6 +458,9 @@ def melpe_library(work, given=None):
     """The MELPe streaming library gale_voice uses: given, else GALE_MELPE_STREAM, else the one beside gale_voice,
     else built from third_party/melpe into work. Its path, or None when there is no library and no third_party/melpe
     (MELPe not installed: MARS members side-load it, Alex 2026-12-05)."""
+    # Public station walks never load a private codec, even if installed.
+    if os.environ.get("MARSCOM_PRIVATE_VOICE") != "1":
+        return None
     for p in (given, os.environ.get("GALE_MELPE_STREAM"), os.path.join(HERE, "libgale_melpe_stream.so")):
         if p and os.path.isfile(p):
             return os.path.abspath(p)

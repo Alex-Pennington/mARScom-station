@@ -9,7 +9,7 @@ test.skip(process.env.GALE_REAL_MODE !== 'fresh', 'needs a fresh core in setup m
 
 const CALL = process.env.GALE_FRESH_CALL ?? 'AAM497';
 
-test('a fresh real box: SETUP through the core\'s form, the station starts, then one message sent', async ({ page }) => {
+test('a fresh real box: SETUP through the core\'s form, the station starts, then one message queued', async ({ page }) => {
   const setupKeys: string[] = [];
   const sendKeys: string[] = [];
   const press = async (into: string[], key: string) => {
@@ -34,7 +34,7 @@ test('a fresh real box: SETUP through the core\'s form, the station starts, then
   // fingerprint on STATION (from the core's station_card) until the member moves on (N6).
   await expect(page.getByTestId('screen-STATION')).toBeVisible({ timeout: 20_000 });
   await expect(page.getByTestId('station')).toHaveText(CALL);
-  await expect(page.getByTestId('st-core')).toHaveText('core up');
+  await expect(page.getByTestId('st-core')).toHaveText('connected');
   await expect(page.getByTestId('station-fingerprint')).toHaveText(/^[A-Z0-9]{4}( [A-Z0-9]{4}){3}$/);
   await press(setupKeys, 'Enter');
   await expect(page.getByTestId('screen-MAIN')).toBeVisible();
@@ -52,6 +52,14 @@ test('a fresh real box: SETUP through the core\'s form, the station starts, then
   await press(sendKeys, 'Tab');
   await page.keyboard.type('ALL WELL HERE');
   await press(sendKeys, 'Control+Enter');
+  if (process.env.GALE_DUMMY_TX === '1') {
+    // The disposable host holds the queued message until the channel clears.
+    await expect(page.getByTestId('help-line')).toContainText(new RegExp(`Queued ${CALL}-\\d+ to AAM492`));
+    await expect(page.getByTestId('help-line')).toContainText('until the channel has been quiet');
+    await expect(page.getByTestId('confirm')).toHaveCount(0);
+    expect(sendKeys.length).toBeLessThanOrEqual(9);
+    return;
+  }
   await expect(page.getByTestId('confirm')).toContainText("Queue on the station's outbox as audio (WAV); the radio is not keyed.");
   await page.waitForTimeout(400);
   await press(sendKeys, 'y');

@@ -35,9 +35,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 T = os.path.join(REPO, ".t")
 CI = os.path.join(T, "ci")
 WEB = os.path.join(REPO, "apps", "gale-web")
-CORE_REPO = os.environ.get("CI_CORE_REPO", "/home/rayven/phoenix_nest_mars")
+CORE_REPO = os.path.join(os.path.dirname(REPO), "station-core", "P")
 CORE_SUB = "src/appliance-core"
-DEFAULT_CORE_REF = "saga/feat/appliance-core"  # saga is the source of truth; GitHub mirrors it
+DEFAULT_CORE_REF = "marscom-release"  # generated from the published Apps and Network pins
 # The tests for tools/agent_walk.py: run in their own phase, not with the unittest files.
 WALK_TESTS = ("test_agent_walk_mask.py", "test_agent_walk_run.py", "test_kiosk_walk.py")
 

@@ -36,7 +36,7 @@ offsets() {   # station clock minus this host's, by the smallest round trip of f
     best=9; bo=0
     for _ in 1 2 3 4 5; do
       t0=$(date +%s.%N); ts=$("${SSH[@]}" "$h" 'date +%s.%N'); t1=$(date +%s.%N)
-      rt=$(python3 -c "print($t1-$t0)"); 
+      rt=$(python3 -c "print($t1-$t0)");
       if python3 -c "import sys; sys.exit(0 if $rt < $best else 1)"; then best=$rt; bo=$(python3 -c "print($ts-($t0+$t1)/2)"); fi
     done
     printf '%s %s %s\n' "$h" "$bo" "$best"
