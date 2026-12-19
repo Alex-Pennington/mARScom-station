@@ -1086,6 +1086,58 @@ class AirMetadata(unittest.TestCase):
         self.assertEqual(data["decoder"]["clock_ppm"],0.25)
         self.assertNotIn("omit",json.dumps(data))
 
+    def air_110a(self, res):
+        """air_decode on a 110A mode with m110a_check's result res: (exact, the receive record)."""
+        import m110a_check
+        r = types.SimpleNamespace(rec={}, scratch=tempfile.mkdtemp(dir=os.getcwd()), trash=[])
+        rec = types.SimpleNamespace(sidecar=lambda: {}, cs16="x")
+        a = types.SimpleNamespace(payload="600S")
+        with unittest.mock.patch.object(ed, "clip_count", return_value=(0, 0)), \
+             unittest.mock.patch.object(ed, "beat"), \
+             unittest.mock.patch.object(ed, "capture_audio", return_value=(np.zeros(16000), 8000, 0, 0)), \
+             unittest.mock.patch.object(ed, "write_audio"), \
+             unittest.mock.patch.object(ed, "air_payload", return_value=b"ABC"), \
+             unittest.mock.patch.object(m110a_check, "check", return_value=res):
+            try:
+                exact = ed.air_decode(types.SimpleNamespace(), r, rec, a, "/x/m110a_rx")
+            finally:
+                shutil.rmtree(r.scratch)
+        return exact, r.rec
+
+    def test_110a_no_preamble_is_told_from_a_rejected_decode(self):
+        exact, rec = self.air_110a({"exit": 1, "preambles": 0, "decoded": 0, "messages": []})
+        self.assertFalse(exact)
+        self.assertIs(rec["sync"], False)
+        self.assertEqual(rec["decoder"], {"preambles": 0, "decoded": 0, "exit": 1})
+        self.assertEqual(json.dumps({"event": "decoded", "exact": exact}), '{"event": "decoded", "exact": false}')
+
+    def test_110a_detected_but_rejected_keeps_the_decoder_fields(self):
+        rejected = {"start_s": 3.5, "end_s": 6.25, "mode": "600S", "success": 0, "bytes": 3, "snr_db": 4.5,
+                    "quality_db": 7.5, "eom": 0, "err": "Worst block within the gate", "hex": "00ff00",
+                    "text": "omit"}
+        exact, rec = self.air_110a({"exit": 1, "preambles": 1, "decoded": 0, "messages": [rejected]})
+        self.assertFalse(exact)
+        self.assertIs(rec["sync"], False)
+        d = rec["decoder"]
+        self.assertEqual((d["preambles"], d["decoded"], d["success"], d["mode"]), (1, 0, 0, "600S"))
+        self.assertEqual((d["start_s"], d["end_s"], d["bytes"], d["eom"], d["quality_db"], d["snr_db"]),
+                         (3.5, 6.25, 3, 0, 7.5, 4.5))
+        self.assertEqual(d["err"], "Worst block within the gate")
+        self.assertNotIn("omit", json.dumps(rec))
+        self.assertNotIn("00ff00", json.dumps(rec))
+        self.assertNotEqual(d, {"preambles": 0, "decoded": 0, "exit": 1})
+
+    def test_110a_good_decode_keeps_the_decoder_fields(self):
+        good = {"start_s": 3.5, "end_s": 6.25, "mode": "600S", "success": 1, "bytes": 3, "snr_db": 18.0,
+                "quality_db": 30.0, "eom": 1, "hex": "414243", "text": "ABC"}
+        exact, rec = self.air_110a({"exit": 0, "preambles": 1, "decoded": 1, "messages": [good]})
+        self.assertTrue(exact)
+        self.assertIs(rec["sync"], True)
+        d = rec["decoder"]
+        self.assertEqual((d["preambles"], d["decoded"], d["success"], d["eom"], d["mode"]), (1, 1, 1, 1, "600S"))
+        self.assertEqual((d["quality_db"], d["snr_db"], d["bytes"]), (30.0, 18.0, 3))
+        self.assertNotIn("414243", json.dumps(rec))
+
     def test_record_drive_and_meter(self):
         drv=unittest.mock.Mock()
         drv.read_tx_meter.side_effect=[dict(ptt_tx=False),dict(ptt_tx=True,pwr=9,alc=4,po=7,swr=3)]
