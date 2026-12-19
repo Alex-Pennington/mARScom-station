@@ -220,6 +220,8 @@ def write_record(scratch, rec, name=NAME, results_dir=None):
     """The run's result, kept: result.json in its scratch (0600) and one line in the step's results file."""
     import step0_keyed as s0
     rec = dict(rec, utc=s0.utc(time.time()), status=status_of(rec.get("exit")))
+    if rec.get("choice")=="e17" and rec.get("exact") is False:
+        rec["status"]="red"
     path = os.path.join(scratch, "result.json") if scratch else None
     if path:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
@@ -802,6 +804,8 @@ class Run:
             write_record(self.scratch, self.rec)
         except OSError as e:
             say(f"{self.what}: the result could not be written ({e.strerror})")
+            if self.rec.get("choice")=="e17" and code==EXIT_OK:
+                code=EXIT_DRIVER
         if code == EXIT_DRIVER and any(p.endswith(".cs16") and os.path.exists(p) for p in self.trash):
             kept = [p for p in self.trash if p.endswith(".cs16")]
             say(f"{self.what}: the capture is kept, not analysed: {', '.join(kept)}")
@@ -1415,15 +1419,183 @@ def air_payload(a):
     return f"MODEM TEST {a.payload} {a.token}".encode("ascii")
 
 
+def air_meter(conf, row, scratch, tx, dial=None):
+    """Use the driver's read-only operations. No fallback to raw serial frames."""
+    import radio_head
+    if not tx and read_dial(conf,row) != dial:
+        raise Refused("receiver dial differs from the SDR channel")
+    if is_unit(row):
+        drv = draws_unit(conf)
+        if conf.get("draws-ssh-hold") == "yes":
+            drv.hold = radio_head.Hold(radio_head.hold_path(os.environ.get("XDG_RUNTIME_DIR"),
+                                       scratch, "e17-meter.ssh"), int(conf.get("draws-ssh-persist",900)))
+        if tx and drv.check_tx_meter():
+            raise Refused("no approved held TX meter")
+    else:
+        drv = open_cat(conf, row)
+    return drv
+
+
+def meter_sample(drv, tx):
+    at = time.time()
+    if tx:
+        raw = drv.read_tx_meter()
+        values = {k:raw.get(k) for k in ("ptt_tx","hi_swr","po","pwr","alc","swr","mod","hex","sample_at")}
+    else:
+        b = drv.read_smeter() if hasattr(drv,"read_smeter") else drv.read_rx_status()
+        values = dict(e7=b, s_meter=b & 15, squelch_closed=bool(b & 128))
+    return dict(start_unix=at,end_unix=time.time(),**values)
+
+
+class AirMeter:
+    """Sampling cannot beat the takeover watchdog or control the key."""
+    def __init__(self, record, conf, row, scratch, tx, dial=None):
+        self.stop = threading.Event()
+        self.tx = tx
+        self.drv = None
+        self.data = record["cat"] = dict(samples=[],status="unavailable",failures=0)
+        try:
+            self.drv = air_meter(conf,row,scratch,tx,dial)
+            self.data["before"] = meter_sample(self.drv,tx)
+            if tx and self.data["before"]["ptt_tx"] is not False:
+                self.data["reason"] = "PTT polarity not verified"
+                return
+            self.data["status"] = "ready"
+        except Exception as exc:
+            self.data["reason"] = type(exc).__name__
+            if isinstance(exc,Refused):
+                self.data["reason"] = "meter unavailable or channel not matched"
+
+    def sample(self):
+        while not self.stop.is_set():
+            try:
+                row = meter_sample(self.drv,self.tx)
+                self.data["samples"].append(row)
+            except Exception as exc:
+                self.data["failures"] += 1
+                self.data["reason"] = type(exc).__name__
+                break
+            self.stop.wait(0.5)
+
+    def __enter__(self):
+        self.reader = None
+        if self.data["status"]=="ready":
+            self.reader = threading.Thread(target=self.sample,daemon=True)
+            self.reader.start()
+        return self
+
+    def __exit__(self,*args):
+        self.stop.set()
+        if self.reader:
+            self.reader.join()
+            valid = [v for v in self.data["samples"] if not self.tx or v["ptt_tx"] is True]
+            self.data["status"] = "observed" if valid else "no active sample"
+            if self.data["failures"]:
+                self.data["status"] = "partial" if valid else "unavailable"
+        if self.drv and hasattr(self.drv,"close") and not hasattr(self.drv,"read_smeter"):
+            try:
+                self.drv.close()
+            except Exception:
+                self.data["close_failed"] = True
+
+
+def air_send(s, a, conf, row, st, wav, label, scratch, telemetry):
+    import burst_meta
+    import numpy as np
+    rate, x = st.samples(*eng_gates.read_audio(wav))
+    telemetry.update(audio_s=len(x)/rate,rate=rate,requested_dbfs=-6,
+                     source_peak_dbfs=burst_meta.wav_peak(wav),
+                     rms_dbfs=burst_meta.dbfs(float(np.mean((x.astype(float)/32768)**2))),
+                     drive_dbfs=eng_gates.gale_key.peak_dbfs(x))
+    beat(s)
+    with AirMeter(telemetry,conf,row,scratch,True):
+        beat(s)
+        code, why = eng_gates.key(st,wav,label,scratch)
+    last = st.last or {}
+    tx = last.get("tx") or {}
+    on, off = parse_pi_utc(tx.get("ptt_on")), parse_pi_utc(tx.get("ptt_off"))
+    keyed = off-on if off and on and off>=on else last.get("keyed_s")
+    samples = telemetry["cat"]["samples"]
+    telemetry.update(burst_meta.transmit(samples,telemetry["drive_dbfs"],keyed))
+    telemetry.update(timing=last,exit=code,payload_bytes=len(air_payload(a)) if a else None)
+    for field in ("mod","pwr","po","swr","alc"):
+        active = [v[field] for v in samples if v["ptt_tx"] and v.get(field) is not None]
+        telemetry[field+"_peak"] = max(active, default=None)
+    if code==0 and any(x.get("hi_swr") for x in samples):
+        code, why = EXIT_FAIL, "high SWR observed"
+        telemetry["exit"] = code
+    try:
+        write_record(scratch,telemetry)
+    except OSError:
+        if not code:
+            return EXIT_DRIVER,"measurement write failed"
+    return code,why
+
+
+def air_metrics(rec, data):
+    """Only known numeric decoder fields. Never include text, file names or payloads."""
+    import burst_meta
+    import math
+    keys = ("snr_db","quality_db","sinad_db","eq_snr_db","freq_offset_hz","clock_ppm",
+            "evm_db","probe_quality","reencode_agree","acq_metric","detect_metric",
+            "block_snr_db","block_raw_ber","block_soft_ber","block_erased","reencode_errors",
+            "reencode_compared","probe_sign_errors","slips","frames","bytes","blocks","eom",
+            "start_s","end_s","acq_time_s","superframes","bits_per_symbol")
+    def number(v):
+        try:
+            return float(v) if math.isfinite(float(v)) else None
+        except (ValueError,TypeError):
+            return None
+    metrics = {}
+    for k in keys:
+        if k in data:
+            v = data[k]
+            metrics[k] = list(map(number,v)) if isinstance(v,list) else number(v)
+    rec["decoder"] = metrics
+    rec["snr_db"] = burst_meta.receive(metrics,False)["snr_db"]
+
+
 def air_decode(s, r, rec, a, binary):
     import tempfile
     import m110a_check
     from pathlib import Path
+    import burst_meta
+    import numpy as np
+    side = rec.sidecar()
+    r.rec["sdr"] = {k:side.get(k) for k in ("start_unix","rate","gain","bw_khz","samples","seconds",
+                    "requested_seconds","lost_samples","unsized_gaps","overloads","complete","reason")}
+    _, r.rec["sdr"]["clip_count"] = clip_count(rec.cs16)
+    beat(s)
     x, rate, _, _ = capture_audio(rec, s, need_complete=False)  # e15 deliberately stops after the tail
+    # Measure before write_audio normalizes to -3 dBFS.
+    r.rec["floor_dbfs"] = burst_meta.dbfs(float(np.mean(x[:rate]**2))) if len(x)>=rate else None
+    r.rec["window_dbfs"] = burst_meta.dbfs(float(np.mean(x**2))) if len(x) else None
+    r.rec["peak_dbfs"] = burst_meta.dbfs(float(np.max(x**2))) if len(x) else None
+    # Align to the independently reported key using UTC. Keep the raw clock offsets.
+    last = r.rec.get("tx_timing") or {}
+    start = key_on_unix(last)
+    off = last.get("t_off") or parse_pi_utc((last.get("tx") or {}).get("ptt_off"))
+    r.rec["level_dbfs"] = None
+    if start and off and side.get("start_unix"):
+        lo, hi = [round((v-side["start_unix"])*rate) for v in (start,off)]
+        if 0 <= lo < hi <= len(x):
+            power = float(np.mean(x[lo:hi]**2))
+            r.rec["level_dbfs"] = burst_meta.dbfs(power)
+            noise = float(np.mean(x[:rate]**2))
+            r.rec["estimated_snr_db"] = burst_meta.dbfs(power/noise-1) if noise and power>noise else None
     audio = os.path.join(r.scratch, "air.wav")
     write_audio(audio, x, rate)
     r.trash.extend([audio, audio[:-4]+".m110a.json"])
     payload, mode = air_payload(a), a.payload
+    r.rec.update(payload_bytes=len(payload), decoder_name=os.path.basename(binary))
+    def compare(got, synced, terminated):
+        r.rec.update(sync=bool(synced), terminated=bool(terminated), received_bytes=len(got))
+        if synced and terminated and len(got)==len(payload):
+            r.rec["bit_errors"] = sum(bin(i^j).count("1") for i,j in zip(payload,got))
+            r.rec["byte_errors"] = sum(i!=j for i,j in zip(payload,got))
+            r.rec["ber"] = r.rec["bit_errors"]/(len(payload)*8)
+        return bool(synced and terminated and got==payload)
+
     beat(s)
     with tempfile.TemporaryDirectory(dir=r.scratch) as tmp:
         if mode.startswith("C"):
@@ -1431,21 +1603,28 @@ def air_decode(s, r, rec, a, binary):
                                text=True, timeout=90, check=True)
             rows = [json.loads(line) for line in p.stdout.splitlines()]
             hits = [b for b in rows if b.get("type") == "burst"]
+            air_metrics(r.rec,hits[0] if len(hits)==1 else {})
             files = list(Path(tmp).glob("*.bin"))
-            return (len(hits)==len(files)==1 and hits[0]["mode"]==mode[1:] and hits[0]["eom"]
-                    and files[0].read_bytes()==payload)
+            return compare(files[0].read_bytes() if len(files)==1 else b"",
+                           len(hits)==1 and hits[0]["mode"]==mode[1:],len(hits)==1 and hits[0]["eom"])
         if mode.startswith("D"):
             p = subprocess.run([binary, audio], capture_output=True, text=True, timeout=90, check=True)
             d = dict(line.split("=",1) for line in p.stdout.splitlines() if "=" in line)
+            air_metrics(r.rec,d)
             il = {"U":"ultra-short","S":"short","M":"medium","L":"long"}
-            return (d.get("acquired")=="1" and d.get("wid_checksum")=="ok" and d.get("eom")=="1"
-                    and d.get("wid")==mode[1:-1] and d.get("interleaver")==il[mode[-1]]
-                    and d.get("text")==payload.decode("ascii"))
+            import re
+            got = re.sub(rb"\\x([0-9a-f]{2})",lambda m:bytes([int(m[1],16)]),d.get("text","").encode())
+            sync = (d.get("acquired")=="1" and d.get("wid_checksum")=="ok"
+                    and d.get("wid")==mode[1:-1] and d.get("interleaver")==il[mode[-1]])
+            return compare(got,sync,d.get("eom")=="1")
         old = tempfile.tempdir
         try:
             tempfile.tempdir = tmp
             verdict, msg = decoded(m110a_check.check(binary, audio), payload)
-            return verdict=="PASS" and msg.get("mode")==mode
+            air_metrics(r.rec,msg or {})
+            msg = msg or {}
+            exact = compare(bytes.fromhex(msg.get("hex") or ""),msg.get("mode")==mode,msg.get("eom"))
+            return verdict=="PASS" and exact
         finally:
             tempfile.tempdir = old
 
@@ -1484,7 +1663,12 @@ def c_e15_send(s, a, stdin=None, station=None):
         record_refusal("e15 send (#133)", s.station, "refused: no go came: nothing was keyed", scratch)
         remove([wav])
         return EXIT_REFUSED
-    code, why = eng_gates.key(st, wav, label, scratch)
+    if getattr(a,"payload",None):
+        telemetry = dict(choice="e17",direction="tx",burst=a.token,mode=a.payload,
+                         station=s.station,clock_s=chrony_offset())
+        code, why = air_send(s,a,conf,row,st,wav,label,scratch,telemetry)
+    else:
+        code, why = eng_gates.key(st, wav, label, scratch)
     remove([wav])
     say(json.dumps({"event": "sent", "code": code, "why": why, "last": st.last}))
     return code
@@ -1522,8 +1706,21 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
         rec.start(s)
         r.trash.extend(rec.files())
         sleep_beating(s, LEAD_S)
-        say(json.dumps({"event": "recording", "clock_s": chrony_offset()}))
-        ln = read_line(stdin, s, a.seconds + 40)
+        if getattr(a,"payload",None):
+            r.rec.update(choice="e17",direction="rx",burst=a.token,mode=a.payload,keyer=keyer,
+                         clock_s=chrony_offset(),keyer_clock_s=a.har_clock_s)
+            try:
+                with AirMeter(r.rec,conf,_row,r.scratch,False,dial):
+                    if rec.proc.poll() is not None:
+                        raise Refused("SDR stopped before recording handshake")
+                    say(json.dumps({"event":"recording"}))
+                    ln = read_line(stdin,s,a.seconds+40)
+            except BaseException:
+                rec.stop()
+                raise
+        else:
+            say(json.dumps({"event": "recording", "clock_s": chrony_offset()}))
+            ln = read_line(stdin, s, a.seconds + 40)
         try:
             sent = json.loads(ln) if ln else {}
         except ValueError:
@@ -1531,12 +1728,17 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
         if sent.get("code") == 0:
             sleep_beating(s, 5.0)  # to the order's end plus 5 s
         rec.stop()
+        if getattr(a,"payload",None):
+            r.rec["tx_exit"] = sent.get("code")
+            r.rec["tx_timing"] = sent.get("last")
         if sent.get("code") != 0:
             raise Failed(f"{name} did not send the sweep ({sent.get('why') or 'no result came'}): nothing to read")
         side = rec.sidecar()
         if getattr(a, "payload", None):
+            started = time.monotonic()
             exact = air_decode(s, r, rec, a, binary)
-            r.rec.update(mode=a.payload, exact=exact)
+            r.rec["analysis_s"] = time.monotonic()-started
+            r.rec.update(mode=a.payload, exact=exact, verdict="PASS" if exact else "FAIL")
             say(json.dumps({"event":"decoded", "exact":exact}))
             return EXIT_OK, "payload measured"
         start = float(side.get("start_unix") or 0)

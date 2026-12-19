@@ -139,7 +139,7 @@ def own_sdr(host, run=subprocess.run, ssh=SSH):
     return None
 
 
-def run(popen=subprocess.Popen, out=print, side=Side, ask=own_sdr, keyer=KEYER, cross=False, payload=None, deadline=None, results=None):
+def run(popen=subprocess.Popen, out=print, side=Side, ask=own_sdr, keyer=KEYER, cross=False, payload=None, deadline=None, results=None, token=None):
     """#133: KEYER keys the sweep. Without cross, on its own SDR when it has one (one host), else the other station
     records. With cross, always the other station records (cross-station coupling)."""
     name, rname = keyer.capitalize(), other(keyer).capitalize()
@@ -158,7 +158,10 @@ def run(popen=subprocess.Popen, out=print, side=Side, ask=own_sdr, keyer=KEYER, 
         import re
         if not cross or not re.fullmatch("[CD]?[0-9]{1,5}[A-Z]{1,2}",payload):
             return EXIT_REFUSED
-        suffix = f" --payload {payload} --token {secrets.token_hex(8)}"
+        token = token or secrets.token_hex(8)
+        if not re.fullmatch("[a-f0-9]{16}",token):
+            return EXIT_REFUSED
+        suffix = f" --payload {payload} --token {token}"
     key = side(keyer, "e15-send"+suffix, popen=popen, out=out)
     ready = key.event(READY_S)
     if not ready or ready.get("event") != "ready":
@@ -212,10 +215,11 @@ def soak(modes, count, seconds, keyers, ask=own_sdr, invoke=run, emit=print):
                 if deadline and time.monotonic()>=deadline:
                     return int(failed) if n else EXIT_REFUSED
                 results = []
-                rc = invoke(keyer=k,cross=True,payload=mode,deadline=deadline,results=results,
+                token = secrets.token_hex(8)
+                rc = invoke(token=token,keyer=k,cross=True,payload=mode,deadline=deadline,results=results,
                             out=lambda *a: None)
                 exact = results[0] if results and not rc else None
-                emit(json.dumps(dict(mode=mode,direction=k+"->"+other(k),exact=exact,exit=rc)))
+                emit(json.dumps(dict(burst=token,mode=mode,direction=k+"->"+other(k),exact=exact,exit=rc)))
                 if rc or exact is None:
                     return rc or EXIT_REFUSED
                 failed |= not exact

@@ -1058,6 +1058,58 @@ class E15Own(T):
         self.assertEqual(json.loads(self.text().splitlines()[-1]), {"own_sdr": False})
 
 
+class AirMetadata(unittest.TestCase):
+    def test_separate_native_bars_and_pi_sample_time(self):
+        drv = unittest.mock.Mock()
+        drv.read_tx_meter.return_value = dict(ptt_tx=True,po=3,pwr=9,alc=2,swr=4,mod=5,
+                                              sample_at=123,secret="omit")
+        v = ed.meter_sample(drv,True)
+        self.assertEqual([v[k] for k in ("po","pwr","alc","swr","mod","sample_at")],[3,9,2,4,5,123])
+        self.assertNotIn("secret",v)
+        drv.read_smeter.return_value = 0x8b
+        self.assertEqual(ed.meter_sample(drv,False)["s_meter"],11)
+        local = types.SimpleNamespace(read_rx_status=lambda:0x03)
+        self.assertFalse(ed.meter_sample(local,False)["squelch_closed"])
+
+    def test_missing_meter_is_explicit(self):
+        data={}
+        with unittest.mock.patch.object(ed,"air_meter",side_effect=ed.Refused("sensitive")):
+            with ed.AirMeter(data,{},{},".",True):
+                pass
+        self.assertEqual(data["cat"]["status"],"unavailable")
+        self.assertNotIn("sensitive",json.dumps(data))
+
+    def test_quality_without_payload(self):
+        data={}
+        ed.air_metrics(data,dict(block_snr_db=[10,14],hex="omit",text="omit",clock_ppm="0.25"))
+        self.assertEqual(data["snr_db"],12)
+        self.assertEqual(data["decoder"]["clock_ppm"],0.25)
+        self.assertNotIn("omit",json.dumps(data))
+
+    def test_record_drive_and_meter(self):
+        drv=unittest.mock.Mock()
+        drv.read_tx_meter.side_effect=[dict(ptt_tx=False),dict(ptt_tx=True,pwr=9,alc=4,po=7,swr=3)]
+        st=types.SimpleNamespace(samples=lambda rate,x:(rate,x),last={"keyed_s":0.5})
+        data={}
+        def key(*args):
+            for _ in range(100):
+                if data["cat"]["samples"]:
+                    break
+                time.sleep(.002)
+            return 0,"ok"
+        with tempfile.TemporaryDirectory() as tmp:
+            path=os.path.join(tmp,"x.wav")
+            ed.write_audio(path,np.ones(8000),8000)
+            with unittest.mock.patch.object(ed,"air_meter",return_value=drv), \
+                 unittest.mock.patch.object(ed.eng_gates,"key",side_effect=key), \
+                 unittest.mock.patch.object(ed,"write_record") as write:
+                rc,_=ed.air_send(None,None,None,None,st,path,"test",tmp,data)
+            self.assertEqual(rc,0)
+            write.assert_called_once()
+            self.assertEqual((data["pwr_peak"],data["alc"],data["po"]),(9,4,7))
+            self.assertAlmostEqual(data["drive_dbfs"],-3,delta=.1)
+
+
 class Pair(unittest.TestCase):
     """tools/eng_pair.py: the order of the two sessions."""
 
@@ -1100,7 +1152,9 @@ class Pair(unittest.TestCase):
             self.assertEqual(rc,0)
             self.assertEqual(log[0][2].split("--payload ")[1],log[1][2].split("--payload ")[1])
             self.assertEqual(log[2],("send",keyer,"go"))
-            self.assertEqual(json.loads(lines[0]),dict(direction=keyer+"->"+eng_pair.other(keyer),
+            summary = json.loads(lines[0])
+            self.assertEqual(summary.pop("burst"),log[0][2].split("--token ")[1])
+            self.assertEqual(summary,dict(direction=keyer+"->"+eng_pair.other(keyer),
                                                        mode="D3S",exact=True,exit=0))
 
     def test_payload_refuses_without_far_sdr(self):
