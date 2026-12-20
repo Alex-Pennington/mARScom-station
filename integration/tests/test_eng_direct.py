@@ -1163,6 +1163,150 @@ class AirMetadata(unittest.TestCase):
             self.assertAlmostEqual(data["drive_dbfs"],-3,delta=.1)
 
 
+class FakeMeter:
+    """AirMeter stand-in: the RX S-meter samples a station would have read over the burst."""
+    def __init__(self, record, conf, row, scratch, tx, dial=None):
+        record["cat"] = dict(status="observed", failures=0, samples=[
+            dict(start_unix=T0, end_unix=T0 + .1, e7=0x05, s_meter=5, squelch_closed=False),
+            dict(start_unix=T0 + .5, end_unix=T0 + .6, e7=0x07, s_meter=7, squelch_closed=False)])
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+
+class LiveRecorder(FakeRecorder):
+    """FakeRecorder whose process reads as still recording, as the payload handshake checks."""
+
+    def start(self, session, clock=None):
+        super().start(session, clock)
+        self.proc = types.SimpleNamespace(poll=lambda: None)
+
+
+class E17Forensics(T):
+    """Issue #4: every e17 burst keeps its stream, modem, radio and stage 8 metadata in the private record."""
+    GOOD = {"start_s": 3.5, "end_s": 6.25, "mode": "600S", "success": 1, "bytes": 3, "snr_db": 18.0,
+            "quality_db": 30.0, "eom": 1, "hex": "414243", "text": "SECRETTEXT",
+            "melpe_audio": ["/x/cap.m1.wav"]}
+
+    def record_burst(self, res, keyer="har"):
+        import m110a_check
+        sent = {"event": "sent", "code": 0, "last": {"t_on": T0 + 1.0, "t_off": T0 + 6.5, "keyed_s": 5.5}}
+        a = types.SimpleNamespace(label="TEST2B", seconds=8.0, f0=300.0, f1=3000.0, har_clock_s=0.002,
+                                  keyer=keyer, payload="600S", token="0123456789abcdef")
+        with unittest.mock.patch.object(ed, "station_cat", lambda: ({}, {}, "x", self.row)), \
+                unittest.mock.patch.object(ed, "label_dial", lambda c, l: 14_070_000), \
+                unittest.mock.patch.object(ed, "air_mode", lambda m, c: ("amateur", "110a", sys.executable)), \
+                unittest.mock.patch.object(ed, "AirMeter", FakeMeter), \
+                unittest.mock.patch.object(ed, "clip_count", return_value=(0, 0)), \
+                unittest.mock.patch.object(ed, "capture_audio", return_value=(np.zeros(16000), 8000, 0, 0)), \
+                unittest.mock.patch.object(ed, "write_audio"), \
+                unittest.mock.patch.object(ed, "air_payload", return_value=b"ABC"), \
+                unittest.mock.patch.object(m110a_check, "check", return_value=res), \
+                unittest.mock.patch.object(ed, "sleep_beating", lambda s, t: None):
+            rc = ed.c_e15_record(self.s, a, stdin=Pipe(json.dumps(sent)), recorder_cls=LiveRecorder)
+        self.assertEqual(rc, 0, self.text())
+        d = os.path.dirname(next(p for p in self.removed if p.endswith(".cs16")))
+        return rc, d
+
+    def test_stream_metadata_is_kept_and_the_capture_removed(self):
+        rc, d = self.record_burst({"exit": 0, "preambles": 1, "decoded": 1, "messages": [self.GOOD]})
+        self.assertEqual(rc, 0, self.text())
+        names = sorted(os.listdir(d))
+        self.assertIn("capture.json", names)
+        self.assertIn("capture.log", names)
+        self.assertNotIn("capture.cs16", names)
+        for n in ("capture.json", "capture.log", "result.json", "modem.json"):
+            self.assertEqual(os.stat(os.path.join(d, n)).st_mode & 0o777, 0o600, n)
+        self.assertEqual(self.records()[-1]["stream_files"], ["capture.json", "capture.log"])
+
+    def test_modem_output_is_kept_without_payload(self):
+        rc, d = self.record_burst({"exit": 0, "preambles": 1, "decoded": 1, "messages": [self.GOOD]})
+        with open(os.path.join(d, "modem.json")) as f:
+            text = f.read()
+        m = json.loads(text)["output"]["messages"][0]
+        self.assertEqual((m["mode"], m["snr_db"], m["quality_db"], m["bytes"], m["start_s"]), ("600S", 18.0, 30.0, 3, 3.5))
+        for gone in ("414243", "SECRETTEXT", "melpe", "/x/"):
+            self.assertNotIn(gone, text)
+        with open(os.path.join(d, "result.json")) as f:
+            self.assertEqual(json.load(f)["modem_file"], "modem.json")
+
+    def test_a_rejected_decode_keeps_its_modem_output_too(self):
+        rc, d = self.record_burst({"exit": 1, "preambles": 1, "decoded": 0,
+                                   "messages": [dict(self.GOOD, success=0, err="Worst block")]})
+        with open(os.path.join(d, "modem.json")) as f:
+            self.assertEqual(json.load(f)["output"]["messages"][0]["err"], "Worst block")
+
+    def test_rx_radio_and_stage_8_fields(self):
+        rc, d = self.record_burst({"exit": 0, "preambles": 1, "decoded": 1, "messages": [self.GOOD]})
+        with open(os.path.join(d, "result.json")) as f:
+            rec = json.load(f)
+        sig = rec["radio"]["rx"]["sig"]
+        self.assertEqual((sig["status"], sig["samples"], sig["min"], sig["max"]), ("observed", 2, 5, 7))
+        self.assertEqual(rec["radio"]["rx"]["snr"], {"status": "observed", "db": 18.0, "source": "decoder"})
+        st = rec["stage8"]
+        self.assertEqual(st["band"], "20m")
+        self.assertEqual(st["path"], {"sender": "har", "receiver": "gangleri", "direction": "rx"})
+        self.assertTrue(st["utc_start"].endswith("Z") and st["utc_end"].endswith("Z"))
+        self.assertEqual(st["conditions"]["status"], "unavailable")
+        self.assertIn("reason", st["conditions"])
+
+    def test_band_names(self):
+        self.assertEqual([ed.band_of(h) for h in (1_900_000, 7_100_000, 14_100_000, 28_500_000)],
+                         ["160m", "40m", "20m", "10m"])
+        self.assertIsNone(ed.band_of(4_000_100))
+        self.assertIsNone(ed.band_of(None))
+
+    def test_unreadable_sensors_are_unavailable_never_zero(self):
+        rec = {"cat": dict(status="unavailable", samples=[], reason="meter unavailable or channel not matched")}
+        for tx in (True, False):
+            out = ed.radio_summary(rec, tx)
+            for k in (ed.TX_SENSORS if tx else ("sig", "snr")):
+                self.assertEqual(out[k]["status"], "unavailable", k)
+                self.assertTrue(out[k]["reason"], k)
+                self.assertNotIn("median", out[k])
+
+    def test_tx_sensors_are_summarised_over_the_key_and_a_zero_read_is_flagged_not_hidden(self):
+        samples = [dict(ptt_tx=False, alc=9), dict(ptt_tx=True, alc=0, pwr=6, po=5, swr=0, mod=3, hi_swr=False),
+                   dict(ptt_tx=True, alc=0, pwr=8, po=7, swr=0, mod=None, hi_swr=False)]
+        out = ed.radio_summary({"cat": dict(status="observed", samples=samples)}, True)
+        self.assertEqual((out["alc"]["status"], out["alc"]["samples"], out["alc"]["all_zero"]), ("observed", 2, True))
+        self.assertEqual((out["pwr"]["min"], out["pwr"]["max"], out["pwr"]["median"]), (6, 8, 7))
+        self.assertEqual(out["mod"]["samples"], 1)
+        self.assertEqual(out["hi_swr"], {"status": "observed", "samples": 2, "any": False})
+        self.assertIs(out["samples"], 2)
+
+    def test_tx_burst_carries_stage_8_and_the_radio_summary(self):
+        drv = unittest.mock.Mock()
+        drv.read_tx_meter.side_effect = [dict(ptt_tx=False), dict(ptt_tx=True, pwr=9, alc=4, po=7, swr=3, mod=2)]
+        st = types.SimpleNamespace(samples=lambda rate, x: (rate, x),
+                                   last={"keyed_s": 0.5, "tx": {"ptt_on": "2027-01-15T08:00:12.000Z",
+                                                                  "ptt_off": "2027-01-15T08:00:17.000Z"}})
+        data = {"dial_hz": 7_100_000}
+
+        def key(*args):
+            for _ in range(100):
+                if data["cat"]["samples"]:
+                    break
+                time.sleep(.002)
+            return 0, "ok"
+        with tempfile.TemporaryDirectory(dir=self.d) as tmp:
+            path = os.path.join(tmp, "x.wav")
+            ed.write_audio(path, np.ones(8000), 8000)
+            with unittest.mock.patch.object(ed, "air_meter", return_value=drv), \
+                    unittest.mock.patch.object(ed.eng_gates, "key", side_effect=key), \
+                    unittest.mock.patch.object(ed, "write_record"):
+                ed.air_send(types.SimpleNamespace(beat=lambda: True, station="gangleri"), None, None, None, st,
+                            path, "TEST2B", tmp, data)
+        self.assertEqual(data["stage8"]["band"], "40m")
+        self.assertEqual(data["stage8"]["path"], {"sender": "gangleri", "receiver": "har", "direction": "tx"})
+        self.assertEqual(data["stage8"]["utc_start"], "2027-01-15T08:00:12.000000Z")
+        self.assertEqual(data["radio"]["tx"]["alc"]["max"], 4)
+        self.assertEqual(data["radio"]["tx"]["swr"]["status"], "observed")
+
+
 def fake_held_sides(refuse_burst=None, rcs=None, exact=True, key_code=0):
     """Fake eng_pair.Side for the held soak: a station's session says "held", then answers each burst command as
     eng_direct's e17-hold does. refuse_burst: the n-th send command (from 0) is refused."""
