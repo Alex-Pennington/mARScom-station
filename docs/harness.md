@@ -521,3 +521,30 @@ Match the short JSON line to both stations by its random `burst` ID. The two pri
 * **RX** records the opposite radio's E7 status, S-meter bars and squelch only when its dial matches the SDR channel. The driver never retunes it. S-meter bars are not dBm. The SDR independently supplies gain reduction, LNA, antenna, AGC, sample rate, loss, gaps, overloads and clipping. The recorder stops deliberately after the tail. A false complete flag can reflect this stop. The analysis rejects lost samples or clipping. Audio floor (first second), window RMS, peak, and where UTC permits, keyed-window level and estimated SNR use the signal before normalization. UTC association depends on clock alignment. Retain both clock offsets.
 * **Decoder** records available quality, SNR, acquisition, offset, clock drift, equalization, EVM, probe, block and re-encode measurements alongside sync, termination, length, errors on comparable bytes, and elapsed analysis time. Re-encode error counts differ from payload BER. For 110A it also records, even when the decode is rejected, what `m110a_rx` printed: preambles found and decoded, the reported message's mode, success, EOM, bytes, start and end, SNR, quality and error text, so a missed preamble (`preambles` 0) reads differently from a detected, rejected decode. No raw message or absolute tuning is required in the result line.
 * **Missing data** stays missing. Check cat.status, reason, failures and sample timestamps. A short burst may yield no keyed reading. The Pi TX meter requires an enabled, usable held connection and supported model. No raw CAT fallback, power-setting guess, EEPROM dump or replacement for a missing sensor is used. CAT is sampled on a separate observer with a half-second pause between reads. It cannot issue PTT or heartbeat. Only the bench can confirm live meter availability and calibration.
+
+#### Offline e17 text records and stage 8 hours
+
+Run the projection separately in each station store after the round. Keep the private result, recordings, decoder files and sidecars there. Only the projected JSON line goes to the offline reviewer. No radio, network, deployment, or station lock is needed by this tool.
+
+```sh
+umask 077
+python3 -IB tools/e17_records.py project "$PRIVATE_RUN/result.json" > "$PROJECTION"
+```
+
+On the review host, supply one profile per measured mode and build. Verify both ends used the same modem build. Use the row and settings from the corresponding pinned modem table, the full deployed commit and the actual compiler flags. The example commit below is synthetic. The writer checks field formats and consistency. It cannot verify deployment provenance. Conditions can be quiet, normal, noisy, disturbed, fading or unavailable. Omit them when unknown.
+
+```json
+{"edition":"110B","row_id":"110B-2400L-2f-5ms-1hz","table":"Table XX",
+ "rate_bps":2400,"interleaver":"long","commit":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+ "build_flags":["-O3","-DNDEBUG"],"conditions":"unavailable"}
+```
+
+```sh
+python3 -IB tools/e17_records.py round tx.json rx.json profile.json > records/round-001.json
+python3 -IB tools/e17_records.py hours records/*.json > hours.json
+python3 -IB tests/test_e17_records.py
+```
+
+Use a new output file per burst. The data seed is the 16-hex random burst marker in the known test payload. The writer requires matching mode, marker, band, path and length. It uses TX key-on and key-off UTC, excluding capture lead, processing and station setup. A failed decode stays failed. An unmeasured bit error count is null. The zero-error pass line applies to the exact e17 payload only. A reference table row does not assert that a channel model ran on air.
+
+The log groups actual transmitted microseconds by full modem commit and mode in both directions. Failed decodes contribute airtime and remain separate from successful time. A duplicate marker or overlap within a commit invalidates the log. Compare each final-commit mode against 3,600 seconds. A mode absent from the log has no recorded time. Meeting the airtime target alone cannot qualify a modem. Keep all outputs out of source control.
