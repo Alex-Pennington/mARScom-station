@@ -210,6 +210,20 @@ def remove(paths, run=subprocess.run):
         run(["/bin/rm", "-f", "--", *paths], check=False)
 
 
+def keep_private(paths):
+    """Make each kept forensic file that exists owner-only (0600)."""
+    for p in paths:
+        if p and os.path.lexists(p) and not os.path.islink(p):
+            os.chmod(p, 0o600)
+
+
+def private_write(path, obj):
+    """A JSON file in the private record dir, 0600, never following a link."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=1)
+
+
 def status_of(code):
     """A record's status: ok, refused (exit 2: nothing was keyed or measured) or red (every other exit)."""
     return "ok" if code == EXIT_OK else ("refused" if code == EXIT_REFUSED else "red")
@@ -799,6 +813,8 @@ class Run:
         self.scratch = job_scratch()
         self.rec = {"choice": what, "station": s.station}
         self.trash = []
+        self.keep = []   # forensic files left in the record dir, made 0600 at the finish
+        self.final = []  # callables(rec) run before the record is written, each guarded
 
     def channel(self):
         self.conf, _radios, _name, self.row = station_cat()
@@ -815,6 +831,12 @@ class Run:
 
     def finish(self, code, reason):
         self.rec.update(exit=code, reason=reason)
+        for fn in self.final:
+            try:
+                fn(self.rec)
+            except Exception as e:  # noqa: BLE001 - the forensic summary never decides the run
+                self.rec.setdefault("forensic_error", type(e).__name__)
+        keep_private(self.keep)
         try:
             write_record(self.scratch, self.rec)
         except OSError as e:
@@ -1561,11 +1583,127 @@ def air_send(s, a, conf, row, st, wav, label, scratch, telemetry):
         code, why = EXIT_FAIL, "high SWR observed"
         telemetry["exit"] = code
     try:
+        air_forensics(telemetry, getattr(s, "station", None), "tx", telemetry.get("dial_hz"), label, None, on, off)
+    except Exception as e:  # noqa: BLE001 - the forensic summary never decides the burst
+        telemetry["forensic_error"] = type(e).__name__
+    try:
         write_record(scratch,telemetry)
     except OSError:
         if not code:
             return EXIT_DRIVER,"measurement write failed"
     return code,why
+
+
+# ---- e17 forensic metadata: stage 8 fields, radio sensors, the modem's structured output ---------------------
+
+# Amateur band edges, Hz (an HF table by name; the record's dial picks the name).
+BANDS = ((1800000, 2000000, "160m"), (3500000, 4000000, "80m"), (5250000, 5450000, "60m"),
+         (7000000, 7300000, "40m"), (10100000, 10150000, "30m"), (14000000, 14350000, "20m"),
+         (18068000, 18168000, "17m"), (21000000, 21450000, "15m"), (24890000, 24990000, "12m"),
+         (28000000, 29700000, "10m"), (50000000, 54000000, "6m"))
+TX_SENSORS = ("alc", "pwr", "po", "swr", "mod")
+NO_CONDITIONS = "the station keeps no band-conditions source (no solar, noise or propagation feed)"
+# Decoder output keys that carry the payload or name a file: never kept.
+MODEM_STRIP = {"text", "hex", "payload", "data", "message", "bits", "file", "files", "path", "voice",
+               "melpe_audio", "m110a_rx", "bin", "out", "output"}
+
+
+def band_of(hz):
+    """The amateur band name of a dial in Hz, else None."""
+    try:
+        hz = int(hz)
+    except (TypeError, ValueError):
+        return None
+    return next((name for lo, hi, name in BANDS if lo <= hz <= hi), None)
+
+
+def strip_modem(obj):
+    """A decoder's structured output without payload bytes, text, hex or file names, whatever the nesting."""
+    if isinstance(obj, dict):
+        return {k: strip_modem(v) for k, v in obj.items()
+                if str(k).lower() not in MODEM_STRIP and not str(k).lower().endswith(("_hex", "_text"))}
+    if isinstance(obj, (list, tuple)):
+        return [strip_modem(v) for v in obj]
+    return obj
+
+
+def keep_modem(r, binary, waveform, output):
+    """modem.json in the record dir (0600): the decoder's whole structured output, payload stripped."""
+    private_write(os.path.join(r.scratch, "modem.json"),
+                  {"decoder": os.path.basename(binary), "waveform": waveform, "output": strip_modem(output)})
+    r.rec["modem_file"] = "modem.json"
+
+
+def unavailable(why):
+    return {"status": "unavailable", "reason": why}
+
+
+def sensor_summary(values, why):
+    """One sensor over a burst: its samples' count, min, median and max, or unavailable with the reason."""
+    if not values:
+        return unavailable(why)
+    import statistics
+    return {"status": "observed", "samples": len(values), "min": min(values), "median": statistics.median(values),
+            "max": max(values), "all_zero": all(v == 0 for v in values)}
+
+
+def radio_summary(rec, tx):
+    """Per-sensor radio readings over the burst, from the AirMeter's samples: TX alc, pwr, po, swr, mod (keyed
+    samples only, plus the high-SWR flag); RX sig (the S-meter) and snr. A sensor that was not read is
+    unavailable with the reason, never 0."""
+    cat = rec.get("cat") or {}
+    samples = cat.get("samples") or []
+    base = cat.get("reason") or cat.get("status") or "no meter reading"
+    out = {}
+    if tx:
+        keyed = [v for v in samples if v.get("ptt_tx") is True]
+        why = base if not keyed else "the radio's meter reply carried no value while keyed"
+        for k in TX_SENSORS:
+            vals = [v[k] for v in keyed if isinstance(v.get(k), (int, float)) and not isinstance(v.get(k), bool)]
+            out[k] = sensor_summary(vals, why)
+        flags = [v.get("hi_swr") for v in keyed if v.get("hi_swr") is not None]
+        out["hi_swr"] = ({"status": "observed", "samples": len(flags), "any": any(flags)} if flags
+                         else unavailable(base))
+        out["samples"] = len(keyed)
+    else:
+        sig = [v["s_meter"] for v in samples if isinstance(v.get("s_meter"), int)]
+        out["sig"] = sensor_summary(sig, base)
+        snr, src = rec.get("snr_db"), "decoder"
+        if snr is None:
+            snr, src = rec.get("estimated_snr_db"), "capture estimate"
+        out["snr"] = ({"status": "observed", "db": snr, "source": src} if isinstance(snr, (int, float))
+                      else unavailable("the decoder gave no SNR and the capture gave no estimate"))
+        out["samples"] = len(samples)
+    return out
+
+
+def air_forensics(rec, station, direction, dial, label, keyer=None, on=None, off=None):
+    """The stage 8 fields and the radio summary into the burst's record (private: the dial is real)."""
+    import burst_meta
+    if direction == "rx":
+        tx_timing = rec.get("tx_timing") or {}
+        on = on or key_on_unix(tx_timing)
+        off = off or tx_timing.get("t_off") or parse_pi_utc((tx_timing.get("tx") or {}).get("ptt_off"))
+        sdr = rec.get("sdr") or {}
+        if not on and isinstance(sdr.get("start_unix"), (int, float)):
+            on = sdr["start_unix"]
+            if not off and isinstance(sdr.get("seconds"), (int, float)):
+                off = on + sdr["seconds"]
+        sender, receiver = keyer or "unavailable", station
+    else:
+        other = [k for k in E15_KEYERS if k != station]
+        sender, receiver = station, (other[0] if station in E15_KEYERS and other else "unavailable")
+    t = lambda v: burst_meta.utc(v) if isinstance(v, (int, float)) else "unavailable"  # noqa: E731
+    band = band_of(dial)
+    rec["stage8"] = {
+        "band": band or "unavailable",
+        "band_reason": None if band else "the dial is not in an amateur band",
+        "channel": label, "dial_hz": dial,
+        "utc_start": t(on), "utc_end": t(off),
+        "path": {"sender": sender, "receiver": receiver, "direction": direction},
+        "conditions": unavailable(NO_CONDITIONS),
+    }
+    rec["radio"] = {direction: radio_summary(rec, direction == "tx")}
 
 
 def air_metrics(rec, data):
@@ -1661,6 +1799,7 @@ def air_decode(s, r, rec, a, binary):
                                text=True, timeout=90, check=True)
             rows = [json.loads(line) for line in p.stdout.splitlines()]
             hits = [b for b in rows if b.get("type") == "burst"]
+            keep_modem(r, binary, "110b-appc", rows)
             air_metrics(r.rec,hits[0] if len(hits)==1 else {})
             files = list(Path(tmp).glob("*.bin"))
             return compare(files[0].read_bytes() if len(files)==1 else b"",
@@ -1668,6 +1807,7 @@ def air_decode(s, r, rec, a, binary):
         if mode.startswith("D"):
             p = subprocess.run([binary, audio], capture_output=True, text=True, timeout=90, check=True)
             d = dict(line.split("=",1) for line in p.stdout.splitlines() if "=" in line)
+            keep_modem(r, binary, "110d", d)
             air_metrics(r.rec,d)
             il = {"U":"ultra-short","S":"short","M":"medium","L":"long"}
             import re
@@ -1679,6 +1819,7 @@ def air_decode(s, r, rec, a, binary):
         try:
             tempfile.tempdir = tmp
             res = m110a_check.check(binary, audio)
+            keep_modem(r, binary, "110a", res)
             verdict, msg = decoded(res, payload)
             air_metrics(r.rec,msg or {})
             r.rec["decoder"].update(air_110a_detail(res, msg))
@@ -1725,7 +1866,7 @@ def c_e15_send(s, a, stdin=None, station=None):
         return EXIT_REFUSED
     if getattr(a,"payload",None):
         telemetry = dict(choice="e17",direction="tx",burst=a.token,mode=a.payload,
-                         station=s.station,clock_s=chrony_offset())
+                         station=s.station,clock_s=chrony_offset(),dial_hz=_dial)
         code, why = air_send(s,a,conf,row,st,wav,label,scratch,telemetry)
     else:
         code, why = eng_gates.key(st, wav, label, scratch)
@@ -1764,7 +1905,13 @@ def c_e15_record(s, a, stdin=None, recorder_cls=None):
                 raise Refused(f"decoder unavailable: {os.path.basename(binary)}")
         rec = recorder_cls(r.scratch, dial, LEAD_S + a.seconds + 5 + 30)
         rec.start(s)
-        r.trash.extend(rec.files())
+        if getattr(a, "payload", None):
+            r.trash.append(rec.cs16)  # the capture may go; the recorder's sidecar and log are the stream's metadata
+            r.keep.extend([rec.json, rec.log])
+            r.rec["stream_files"] = [os.path.basename(rec.json), os.path.basename(rec.log)]
+            r.final.append(lambda x: air_forensics(x, s.station, "rx", dial, a.label, keyer))
+        else:
+            r.trash.extend(rec.files())
         sleep_beating(s, LEAD_S)
         if getattr(a,"payload",None):
             r.rec.update(choice="e17",direction="rx",burst=a.token,mode=a.payload,keyer=keyer,
