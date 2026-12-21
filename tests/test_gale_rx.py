@@ -429,7 +429,13 @@ print("message=1")
 print("acquired=1")
 print("wid=3")
 print("bytes=5")
-print('text="WORLD"')
+print("wid_checksum=ok")
+print("dcd=1")
+print("payload=decoded")
+print("eom=1")
+print("text=WORLD")
+print("stream_end_s=12.0")
+print()
 '''
 
 
