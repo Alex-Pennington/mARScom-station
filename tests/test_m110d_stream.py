@@ -89,6 +89,26 @@ class Reports(unittest.TestCase):
             self.assertEqual(out["verdicts"], [])
             self.assertFalse(list(Path(tmp).glob("*.bin")))
 
+    def test_cut_or_negative_count_cannot_hide_the_next_burst(self):
+        import contextlib
+        import io
+        from unittest.mock import Mock
+        raw = report(1, stream_note="cut") + report(2, bytes=-3) + report(3, b"last")
+        messages = rx.m110d_reports(raw)
+        self.assertIn("cut", rx.m110d_payload(messages[0])[1])
+        self.assertIsNone(messages[1]["bytes"])
+        verdicts = [mv.verdicts_110d(m, 0, 6)[0] for m in messages]
+        self.assertEqual([v["success"] for v in verdicts], [0, 0, 1])
+        self.assertEqual(verdicts[2]["_payload"][0], b"last")
+        self.assertGreaterEqual(verdicts[1]["bytes"], 0)
+        log = Mock(stream_label="test")
+        log.emit.side_effect = [ValueError("bad event"), None, None]
+        with contextlib.redirect_stderr(io.StringIO()):
+            mv.log_events(log, Path("20240101T000000Z.wav"),
+                          {"verdicts": verdicts, "programs": {"m110d_rx": "missing"}}, "", "")
+        self.assertEqual(log.emit.call_count, 3)
+        self.assertEqual(log.emit.call_args.kwargs["event"], "decoded")
+
     def test_no_partial_or_duplicate_reports(self):
         self.assertEqual(rx.m110d_reports(""), [])
         for bad in (report(1)[:-1], report(1) + report(1), "file=-\nacquired=0\n",
@@ -142,6 +162,14 @@ class Loopback(unittest.TestCase):
                         self.assertNotIn("payload_file", b)
                 if len(good) == 2:
                     self.assertLess(good[0]["end_s"], good[1]["start_s"])
+
+    def test_long_then_short(self):
+        # The stream decoder's default 120 seconds cut this WID0 after
+        # 1200 bytes. Both offline paths must recover all 1500 and WID7.
+        long, short = (0, "A" * 1500), (7, "second")
+        data = self.tx(*long)
+        self.assertGreater(len(data), 120 * 8000)
+        self.compare("long-pair", np.concatenate([data, self.tx(*short)]), [long, short])
 
     def test_offline(self):
         first, second = (3, "first"), (7, "second")

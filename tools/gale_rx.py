@@ -9263,7 +9263,7 @@ def _start_passes(conf, kind, wav8, run_ale, passes):
     m110d = bin_path(conf, "m110d_rx")
     if os.access(m110d, os.X_OK):
         opts = ["--phase-retry"] if conf.get("m110d-phase-retry") else []
-        runs.append(("m110d", [m110d, "--stream", *opts], wav8))
+        runs.append(("m110d", m110d_offline_args(m110d, *opts), wav8))
     appc = bin_path(conf, "appc_rx")
     if os.access(appc, os.X_OK) and wav_seconds(wav8) <= float(conf["appc-piece-s"]):  # longer: in pieces
         pd = wav8 + APPC_DIR_SUFFIX
@@ -9441,7 +9441,8 @@ def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, pass
             elif why:
                 msg["payload_note"] = why
             msgs.append(msg)
-        res["m110d"] = {"exit": rc, "messages": msgs,
+        res["m110d"] = {"exit": rc, "messages": msgs, "max_message_s": M110D_OFFLINE_MAX_S,
+                        "cuts": sum(m.get("stream_note") == "cut" for m in msgs),
                         "acquired": sum(1 for m in msgs if m.get("acquired") in ("1", "yes", "true"))}
     else:
         res["m110d"] = {"missing": True}
@@ -9573,6 +9574,16 @@ def unescape_110d(text):
     return bytes(out)
 
 
+# DataCapture::MAX_S is 600 s plus 2 s of pre-roll. Allow a small
+# margin for the stream decoder's retry boundary, even on a forced net
+# recording. The live decoder has its own latency and memory policy.
+M110D_OFFLINE_MAX_S = 610
+
+
+def m110d_offline_args(rx, *opts):
+    return [rx, "--stream", *opts, "--max-message", str(M110D_OFFLINE_MAX_S)]
+
+
 def m110d_reports(stdout):
     """Parse the numbered, blank-line-terminated blocks from m110d_rx --stream.
 
@@ -9582,7 +9593,7 @@ def m110d_reports(stdout):
     import math
     fields = {"acquired", "wid", "interleaver", "wid_checksum", "dcd", "payload", "payload_note",
               "eom", "bytes", "acq_time_s", "acq_metric", "stream_start_s", "stream_end_s",
-              "freq_offset_hz", "eq_snr_db", "text"}
+              "freq_offset_hz", "eq_snr_db", "stream_note", "text"}
     msgs, cur, intervals = [], None, {}
     for line in stdout.splitlines():
         if not line:
@@ -9595,6 +9606,8 @@ def m110d_reports(stdout):
                         value = _num(cur[k])
                         if value is None or not math.isfinite(value):
                             cur[k] = None
+                if "bytes" in cur and not re.fullmatch(r"[0-9]{1,20}", cur["bytes"]):
+                    cur["bytes"] = None
                 window = (_num(cur.get("stream_start_s")), _num(cur["stream_end_s"]))
                 # Repeated bytes at another time are a real retransmission. Only a
                 # previously admissible burst can claim this exact stream interval.
@@ -9623,6 +9636,8 @@ def m110d_reports(stdout):
 
 def m110d_payload(msg):
     """The same admission gate for scanner WAVs and recorded radio audio."""
+    if msg.get("stream_note") == "cut":
+        return None, "stream cut at the offline message limit"
     if msg.get("acquired") != "1" or msg.get("payload") != "decoded":
         return None, msg.get("payload_note") or "payload not decoded"
     if msg.get("wid_checksum") != "ok" or msg.get("dcd") != "1":

@@ -116,7 +116,7 @@ fi
 """)
             refused(1, "stream failed")
             receiver.write_text("""#!/bin/sh
-[ "$*" = "--stream --phase-retry" ] || exit 2
+[ "$*" = "--stream --phase-retry --max-message 610" ] || exit 2
 cat >/dev/null
 printf 'message=1\nacquired=1\nwid=10\ninterleaver=short\nstream_start_s=0.2\nwid_checksum=ok\ndcd=1\npayload=decoded\neom=1\nbytes=5\ntext=bench\nstream_end_s=1.4\n\n'
 """)
