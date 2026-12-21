@@ -1,0 +1,51 @@
+{
+  "archive_end_error_ms": {
+    "adjacent": {
+      "5010000": {"hard": [-0.225, 0.275, 0.275, 0.275], "soft": [-0.225, 0.275, 0.275, 0.275]},
+      "5015000": {"hard": [-0.225, 0.275, 0.275, 0.275], "soft": [-0.225, 0.275, 0.275, 0.275]}
+    },
+    "clean": {"5010000": {"hard": [-0.225, 0.275, 0.275, 0.275], "soft": [-0.225, 0.275, 0.275, 0.275]}},
+    "gapped": {"5010000": {"hard": [-0.225, 0.275, 0.275], "soft": [-0.225, 0.275, 0.275, 0.275]}},
+    "offset": {"5010000": {"hard": [0.275, 0.275, 0.275, 0.275], "soft": [0.275, 0.275, 0.275, 0.275]}},
+    "weak": {"5010000": {"hard": [-0.225, -0.225, -0.225, 0.275], "soft": [-0.225, -0.225, -0.225, 0.275]}}
+  },
+  "extended_timing": [{"max_samples": 9, "min_samples": -2, "onset_hits": 16, "onset_trials": 16, "reader": "candidate", "sha256": "679c9ff64f5fa02abd124f5d6f94c87f42a1233dc00a6258a43566ab77c95554", "words": 384}, {"max_samples": 129, "min_samples": 65, "onset_hits": 0, "onset_trials": 16, "reader": "prior", "sha256": "d1a415ae3e39b96ae13ff2b8b3bea97fb63265cd83568fe0615ee3bf6146982b", "words": 384}],
+  "queue_sha256": "43e238f9efe461519e7b3edee654f4666850f49183dba1c83d6b3a3480b63db8",
+  "reference": "receiver-replay.json",
+  "reference_sha256": "29fb57ccf80ad9ccbf15294bbf02bac282fe615475e4be60635399e447d3e7d9",
+  "runs": {
+    "baseline": {
+      "direct_and_queued_sha256": "f788c858616ac89a888e3b5e2ce517b4a157a9c2f6722c21401465012d99afda",
+      "profile_sha256": "d40a5808a6a9cd76fd3a865e5e5c0d686825d3bbbcd0a9429f8e5cff198ef173",
+      "programs": {
+        "ale-engine": "de05082bfb4dfbe9012246572e93bf86aca60de6d6a26c0bf36f6b5267a5ce41",
+        "ale-link": "032139054727c0079c0019b8d49e2e5fa2d3eb41d48b58f330a1e1c793565236",
+        "ale-rx": "679c9ff64f5fa02abd124f5d6f94c87f42a1233dc00a6258a43566ab77c95554",
+        "ale-scan": "5db4fa755ca05815eea44fa5b28bb82c8e51a09e5b78ce107d17cc8532bf3107",
+        "ale3g-decode": "edc17e419e88dc7ea02f88afe0b166bc62f80d1297aa5d347d598d19c89574a4",
+        "ale3g-gen": "a01c0133fcb1669bf9f13475cf04050f8d7b15fa2199f7b4822c1ec6b46a10d8",
+        "appc_rx": "e4d2e6217cfb6e1386680e7a18a01fed27cea1c3456fb0ebba484875d8fe004c",
+        "appc_tx": "7e1d32499e3e3957b98be19745b0d8ca509854a161cd943ccd9dbe2a8633c6a7",
+        "m110a_rx": "711617bf6686131899fa6b800e67034560eb8ddb8ea88786f28bf74d95d92e73",
+        "m110d_rx": "dd390f133b5d2bb9e5ee2b4e8ad2edf09dc5524e2dede85ad2de1eb5a4e05aa4",
+        "m110d_tx": "38fa6e99cd6a97878aa7a09b606757b10abf3abe54a82ae3669371fbc8060e85",
+        "make_ale_wav": "5c156ec4062835c32df7330bab6f3a5d758f1c524a4960def33996b75a13b4fe",
+        "modem_tx_wav": "60ff67027a3efa9184d216d86594b19652407ffd0003a0588ef9d6e8734039da",
+        "receiver_probe": "4df3fe5de0ab6555a405470fc0b679f66eb32442a93d0714e3ca4b6eec73baec",
+        "reencode_check.py": "5cd9b086c67fd6cf3f35214d437eaf107d5b63178dae9cd4832fddcebef494a4"
+      },
+      "verified_publications": 10
+    },
+    "integration": {
+      "changed_programs": {
+        "appc_rx": "31d9f682a9d4b29d2515cde97b03248f914ac85490cf329d028f0f098873eee9",
+        "appc_tx": "ad6b832df64d06262e283c129be5b9f3ceafc3a74ed7c8ba4cc671f0989b6c38",
+        "m110a_rx": "67fba624ac042cda0b16166907463e46bc7f19099b20ba0fee53da1dab2c15a6"
+      },
+      "direct_and_queued_sha256": "8b56f6ef71b6767fccef5f09e7317379b33b29841d73d772c46947746db3dbce",
+      "profile_sha256": "2298ae384ee181796b2e107725a48b2b91e65fa14d19700e155af0a8784c4140",
+      "verified_publications": 10
+    }
+  },
+  "search_sha256": "fcf776e33cbdd03bb5b15138bef138744ac436ab332f790b572bbc6c5d3a2602"
+}

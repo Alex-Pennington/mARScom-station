@@ -25,8 +25,18 @@ The +125 Hz miss follows the offset list. The default local search and link cont
 - **Scanner.** The local and [engine](../src/ale_engine.cpp) readers use Link [`AleReceiver`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_receiver.h#L39). The two engines run on loopback. One is the primary. In the other run a reserved, unlistened primary port forces the real `--overflow-engine` path. Each received all 40,000 channel samples. Engine tags, service, window and dial are checked. The two placements gave identical words, timing, offsets and FEC.
 - **Cues and squelch.** The scanner's [`call_to_own` and `Ring`](../src/scan_cue.h) reprocess the original emitted lines for the synthetic target. Two TO events coalesced to one cue, one surviving TO also yielded one, a missed call yielded none. No neighbor cue or duplicate slot appeared. The test reads no controller socket. `--scan-squelch` applies only to the CAT audio test path. It gates stage-1 detection and the resulting hold. The test used a file, an inert CAT stub and a full four-second dwell. Off and 6 dB produced the same target word sequences as local scanning across all five fixtures. The companion pre-word probe passes the +125 Hz radio samples [2400, 57600) through Channel after the 50 ms CAT settle. At 1.2 s the unsquelched branch reports activity at sample 9200 and meets the default hold condition. At 6 dB it reports none. Both have zero syncs and zero words. This sample-aligned test leaves real dwell scheduling and noise for the bench.
 - **Isolation.** Each 2G run starts under a disposable directory with a synthetic +100 ms WWV correction. Every scanner runs in a clean private directory and must report host time. Both Link rates omit the offsets flag for default runs, as the controller does. The independent Rx reference still selects 0 Hz explicitly.
-- **Archive.** For both hard and soft, [`ale-rx`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_rx.cpp) and [the v3 candidate](https://github.com/Alex-Pennington/mARScom-station/pull/46) produced identical word tuples. The original recorder looked forward 392 ms from the reported word end. This incorrectly marked the first hard word, which ended at 1.408125 s before the gap began at 1.48535 s. The corrected 3,136-sample lookback marks zero hard words and one soft word crossing the gap (`gap_words` in hard, soft order). Hard and soft are separate observations. Count a word in the same channel/time slot once when comparing results.
+- **Archive.** For both hard and soft, [`ale-rx`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_rx.cpp) and [the v3 candidate](https://github.com/Alex-Pennington/mARScom-station/pull/46) produced identical word tuples. The original recorder looked forward 392 ms from the reported word end. This incorrectly marked the first hard word, whose end the earlier decoder reported at 1.408125 s, before the gap began at 1.48535 s. The corrected 3,136-sample lookback marks zero hard words and one soft word crossing the gap (`gap_words` in hard, soft order). Hard and soft are separate observations. Count a word in the same channel/time slot once when comparing results.
 - **Limits.** Match each 24-bit word to the nearest generator slot before checking its bits. Fail on a repeated, reversed, wrong or unexpected slot, an incorrect channel or offset, or end error over 35 ms. The 20 ms scanner and 10 ms link blocks and 8 ms symbol timing motivate a bound far below the 196 ms half-word. The largest error here was 23 ms. The probe subtracts 5.35 ms channel delay and, for 48 kHz, 1 ms link decimator delay. Scanner timestamps already include the channel correction. These are sample times, excluding transport latency.
+
+### Archive word timing after review
+
+[Link #7](https://github.com/Alex-Pennington/mARScom-link/pull/7) changes the sample reported by file and raw `ale-rx`. The earlier reader used the input block boundary. The paired reader reports the exclusive end of the winning 3,136-sample decode window after subtracting the 63-sample frequency-shifter delay. Test loss in `[sample - 3136, sample)`. This estimates symbol alignment. Keep the original profile and reader digests with historical observations.
+
+- A 5 ms gap at samples [8000, 8040) coincided with the first word's start. Generator truth ended at 11136. The earlier report of 11201 missed the gap. The paired report of 11137 flagged only word 1. Hard and soft agreed, including a repeat with 19 samples of leading padding.
+- Across 384 generated word observations the end errors narrowed from +65…+129 to −2…+9 samples. All 16 onset gaps were identified, up from zero. All non-time fields matched. See the [four-seed comparison](https://github.com/Alex-Pennington/mARScom-link/blob/9d73471ebb12e09fdd8da73bd2488f891a7db94a/README.md#file-receiver-timestamps).
+- On the original six channels the maximum absolute archive error fell from 10.775 to 0.275 ms over 47 hard/soft observations. For the 180 ms gap the first reported end changed from 1.408125 to 1.397125 s. Gap counts stayed zero hard and one soft. Local, primary and overflow scanning retained slots 1, 3 and 4, errors of +15, +11 and +19 ms and one cue each. Live callback timing, HOLD and branch choice are unchanged. All 90 signed comparisons matched the original file byte for byte.
+
+The [paired evidence](../verification/receiver-window-replay.json) records the changed measurements and identities for [both builds](#reproduce-the-timing-repeat). All other measurements match the reference, including the channel hashes, BW0 result and recovered engineering payloads. Each build gave identical direct and queued JSON with ten verified publications. This repeat supports the same live search decision.
 
 ## Live search decision
 
@@ -121,6 +131,39 @@ python3 -IB verification/receiver_replay.py --bin "$B/bin" --probe "$B/probe" \
 ```
 
 The probe contains no link controller. The `ale-link` subprocess has a non-addressed test identity, ignores group calls, binds only an ephemeral loopback control port and writes into a captured pipe. Any reply bytes, sent frames or active links fail the run. All scanner and engineering inputs are generated in temporary directories. Never pass a station directory as a build or runtime.
+
+### Reproduce the timing repeat
+
+Use the [original recipe](#reproduce) with these revisions in disposable source trees. Keep each PR's source changes separate from the original snapshots.
+
+1. For Station use #46 `79cac5d9` (already includes the scanner changes from #44 `a146b8d4`). Add the changes from #45 `e3d9cd88`, #47 `97e4fc63`, #48 `51505c44` and #49 `0b3e97e4`, relative to `33268199`. Use this tree for both the scanner build and profile runtime. Supply its `verification` directory to `--queue-dir` on the second run.
+2. Build Link tools at #7 `9d73471e`. Use its ALE headers for the probe. For Station set `-DMARSCOM_LINK` to the copy with both #6 `122aefac` and #7 changes over `576207b3`.
+3. Set `-DMARSCOM_MODEM` to a copy with #52 `cc063310` and #41 `a8cf15fd` changes over `a5ab69c0`. The latter adds loopback tests. Use the #52 runtime checker and its `third_party/m110-modem/test/rx/reencode_check.py` in both builds. Use the modem executables from `0f017ce7` for the baseline and `a5ab69c0` for integration. Rebuild the probe and repeat the signed search. Keep the same pinned engineering comparator.
+
+To verify the stored delta from the Station root, rebuild the two complete JSON records in memory. Each digest covers the original harness output format, including the trailing newline.
+
+```sh
+python3 -IB - <<'PY'
+import hashlib, json
+from pathlib import Path
+root = Path("verification")
+delta = json.loads((root / "receiver-window-replay.json").read_bytes())
+source = (root / delta["reference"]).read_bytes()
+assert hashlib.sha256(source).hexdigest() == delta["reference_sha256"]
+for name, run in delta["runs"].items():
+    result = json.loads(source)
+    del result["integration_repeat"]
+    for case, channels in delta["archive_end_error_ms"].items():
+        for hz, modes in channels.items():
+            for mode, values in modes.items():
+                result["ale2g"][case]["channels"][hz][mode]["end_error_ms"] = values
+    result["programs"] = {**delta["runs"]["baseline"]["programs"], **run.get("changed_programs", {})}
+    result["profile_sha256"] = run["profile_sha256"]
+    raw = (json.dumps(result, sort_keys=True, indent=2) + "\n").encode()
+    assert hashlib.sha256(raw).hexdigest() == run["direct_and_queued_sha256"]
+    print(name, run["direct_and_queued_sha256"])
+PY
+```
 
 ### Signed search and CPU reproduction
 
