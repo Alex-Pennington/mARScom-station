@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Deterministic off-air comparisons. Requires real builds, see docs/receiver-replay.md."""
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import chdir, closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -122,13 +122,15 @@ def scan(args, work, iq, role, *options):
     plan.write_text(f"rate {RATE}\nbw_khz 60\ndwell 9\nwindow {CENTER} {DIAL} {DIAL + 5000}\n")
     own = work / "identity"
     own.write_text("IMT\n")
-    with engine(args, role) as route:
+    # Even --replay --t0 reads local/wwv/clock.json on startup.
+    with tempfile.TemporaryDirectory(dir=work) as private, engine(args, role) as route:
         result = run(args.bin / "ale-scan", "--plan", plan, "--default-service", "fixture",
                      "--own", own, "--replay", f"{CENTER}={iq}", "--t0", str(T0),
-                     "--cycles", "1", "--threads", "2", "-v", *route, *options)
+                     "--cycles", "1", "--threads", "2", "-v", *route, *options, cwd=private)
     if role != "local":
         check(b"engine finished visit 1: 40000 audio samples" in result.stderr, result.stderr[-500:])
     rows = objects(result)
+    check(all(r["clock"] == "host" for r in rows), "ambient scanner clock correction")
     check(all(r["engine"] == role and r["service"] == "fixture" and r["window"] == 1
               for r in rows), "route fallback or wrong service/window")
     # Replay exactly the emitted lines through the scanner's own cue classifier and ring.
@@ -138,9 +140,9 @@ def scan(args, work, iq, role, *options):
     return rows, (seq, count)
 
 
-def reference(args, iq, work, dial, offsets="0"):
+def reference(args, iq, work, dial, offsets=None):
     pcm = work / "channel.raw"
-    lines = run(args.probe, iq, pcm, str(dial), offsets).stdout.decode().splitlines()
+    lines = run(args.probe, iq, pcm, str(dial), offsets or "0").stdout.decode().splitlines()
     delay = float(lines[0].split()[1])
     return pcm, delay, link_result(args, dial, pcm, 8000, offsets, delay, lines)
 
@@ -150,10 +152,13 @@ def link_result(args, dial, pcm, rate, offsets, delay, lines):
              (s.split() for s in lines[1:])]
     # A regular input file keeps all samples in one timebase. No control
     # client, station, playback or radio. Any reply bytes fail this run.
+    # The controller omits --offsets. Compare that actual CLI default to
+    # the explicit single-branch probe, so changing the default is visible.
+    search = [] if offsets is None else ["--offsets", offsets]
     with pcm.open("rb") as audio:
         link = run(args.bin / "ale-link", "--self", "ZZZ", "--control", "127.0.0.1:0",
                    "--ignore-allcall", "--ignore-anycall", "--rate", str(rate), "--channel-hz", str(dial),
-                   "--offsets", offsets, "-v", stdin=audio)
+                   *search, "-v", stdin=audio)
     check(not link.stdout and b", 0 frames sent, 0 link(s) up" in link.stderr, "unexpected ALE response")
     heard = re.findall(r" word (\w+) (...) fec (\d+) votes \d+ sinad \S+ offset (-?\d+)", link.stderr.decode())
     # The seeded generator emits only TO and TIS words, each with three Basic-38 characters.
@@ -165,8 +170,8 @@ def link_result(args, dial, pcm, rate, offsets, delay, lines):
     return probe
 
 
-def link48(args, dial, pcm48, delay, offsets="0"):
-    rows = run(args.probe, "link48", pcm48, offsets).stdout.decode().splitlines()
+def link48(args, dial, pcm48, delay, offsets=None):
+    rows = run(args.probe, "link48", pcm48, offsets or "0").stdout.decode().splitlines()
     lag = delay + float(rows[0].split()[1])
     return link_result(args, dial, pcm48, 48000, offsets, lag, rows)
 
@@ -224,6 +229,7 @@ def two_g(args, work, case, bb):
             check(measure(actual, sent) == row[tag] and manifest["passes"][tag] == len(saved),
                   f"BIGBRAIN and ale-rx {tag} disagree")
         if case == "offset":
+            result["cat_activity"] = cat_activity(args, raw)
             row["link48_grid"] = measure(link48(args, dial, raw, delay, GRID), sent)
             row["link_grid"] = measure(reference(args, iq, work, dial, GRID)[2], sent)
         if dial == DIAL:
@@ -268,6 +274,17 @@ def validate(case, result):
         check(words == expected, f"{case} CAT squelch {margin}: review changed words")
 
 
+def cat_activity(args, raw):
+    lines = run(args.probe, "activity", raw).stdout.splitlines()
+    rows = [tuple(map(int, line.split())) for line in lines]
+    # margin, 8 kHz samples fed, last activity (0 for none), sync, words, hold
+    check(rows == [(-1, 9200, 9200, 0, 0, 1), (6, 9200, 0, 0, 0, 0)],
+          f"unexpected pre-word squelch activity {rows}")
+    return {str(m) if m >= 0 else "off": dict(samples=n, last_activity=last or None,
+                                               sync=bool(sync), words=words, held=bool(held))
+            for m, n, last, sync, words, held in rows}
+
+
 def cat_scan(args, work, raw, margin):
     # The scanner exposes scan squelch only for the CAT audio test path.
     # A file supplies all audio and this test stub accepts one fixture dial.
@@ -291,7 +308,8 @@ for line in sys.stdin:
             "--audio-file", f"{DIAL}={raw}", "--scan-squelch", margin,
             "--cycles", "1", "--threads", "1", "-v", cwd=work)
     rows = objects(p)
-    check(all(r["khz"] == DIAL / 1000 and r["engine"] == "local" for r in rows), "CAT channel")
+    check(all(r["khz"] == DIAL / 1000 and r["engine"] == "local" and r["clock"] == "host"
+              for r in rows), "CAT channel or clock")
     return [r["word"] for r in rows]
 
 
@@ -490,7 +508,18 @@ def main():
     for case in CASES:
         print("2G", case, file=sys.stderr, flush=True)
         with tempfile.TemporaryDirectory() as tmp:
-            results["ale2g"][case] = two_g(args, Path(tmp), case, bb)
+            # A real station directory may contain a persisted +100 ms fix.
+            # Poison only the disposable caller directory and keep all actual
+            # scanner runs isolated. Host time and the 35 ms guard must hold.
+            parent = Path(tmp).resolve()
+            clock = parent / "local/wwv/clock.json"
+            clock.parent.mkdir(parents=True)
+            clock.write_text(json.dumps(dict(confirmed=True, utc_minus_anchor_s=.1,
+                                             sigma_ms=2, t_unix=T0, band_khz=5000)))
+            work = parent / "visit"
+            work.mkdir()
+            with chdir(parent):
+                results["ale2g"][case] = two_g(args, work, case, bb)
     with tempfile.TemporaryDirectory() as tmp:
         print("3G BW0", file=sys.stderr, flush=True)
         results["bw0"] = bw0(args, Path(tmp), bb)

@@ -84,6 +84,10 @@
       "truth": {"5010000": [[1.392, "5266d4"], [1.784, "5266d4"], [2.176, "b0eacc"], [2.568, "b0eacc"]]}
     },
     "offset": {
+      "cat_activity": {
+        "6": {"held": false, "last_activity": null, "samples": 9200, "sync": false, "words": 0},
+        "off": {"held": true, "last_activity": 9200, "samples": 9200, "sync": false, "words": 0}
+      },
       "cat_words": {"6": [], "off": []},
       "channels": {
         "5010000": {
@@ -216,7 +220,7 @@
     "m110d_tx": "38fa6e99cd6a97878aa7a09b606757b10abf3abe54a82ae3669371fbc8060e85",
     "make_ale_wav": "5c156ec4062835c32df7330bab6f3a5d758f1c524a4960def33996b75a13b4fe",
     "modem_tx_wav": "60ff67027a3efa9184d216d86594b19652407ffd0003a0588ef9d6e8734039da",
-    "receiver_probe": "f9dd6b127f2beefd215543c3ca1cfb86465c480d0e1972eae95884fa2986e358",
+    "receiver_probe": "22765d8fa395744512c65c5167eac930042bc389e053b44931d91075562095be",
     "reencode_check.py": "a04cee1580aab5bc0adf2ac621d0ee0d15bd23f0795a1275b81368d078fd0e2d"
   },
   "python": "3.12.14",

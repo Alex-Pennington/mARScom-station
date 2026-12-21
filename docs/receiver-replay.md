@@ -1,6 +1,6 @@
 # Passive receiver replay
 
-**Decision for [index #16](https://github.com/Alex-Pennington/mARScom/issues/16).** Keep the zero-offset live choice explicit until station CPU and acquisition latency are measured. Require a separate passive BW0 pass for any archive advertised as covering 3G. The current five-pass v3 proposal covers 2G ALE. Label 3G **unassessed** when that pass is absent. Keep the engineering decoder as a known-payload bench check, with the operational verdict suite applied to the same derived audio for comparison.
+**Decision for [index #16](https://github.com/Alex-Pennington/mARScom/issues/16).** Keep the current local and Link defaults for this release. The [live search decision](#live-search-decision) below records the evidence and the next qualification test. Require a separate passive BW0 pass for any archive advertised as covering 3G. The current five-pass v3 proposal covers 2G ALE. Label 3G **unassessed** when that pass is absent. Keep the engineering decoder as a known-payload bench check, with the operational verdict suite applied to the same derived audio for comparison.
 
 These are synthetic file and loopback tests on x86-64, run 2026-12-21. No physical receiver, on-air transmission, fleet host, conformance score or installed binary is represented. [Build and fixture evidence](../verification/receiver-replay.json) includes SHA-256 digests, the actual word slots, timing errors, FEC counts, recovered offsets, cue counts, waveform results and program identities.
 
@@ -23,15 +23,48 @@ The +125 Hz miss follows the offset list. The default local search and link cont
 - **Same audio.** [`ale-scan`](../src/ale_scan.cpp) receives the I/Q in replay mode. [The probe](../verification/receiver_probe.cpp) runs the same [`gale::Channel`](https://github.com/Alex-Pennington/mARScom-modem/blob/0f017ce7bb1d23cea02503db9b48a5ccb7f67623/src/channelizer.h#L185) on identical 20 ms blocks. Its 8 kHz mono S16 output feeds the link and archive comparisons. The 48 kHz copy uses polyphase interpolation.
 - **Link.** [`Manager.start_modem`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/tools/ale_ctl.py#L697-L728) normally supplies 48 kHz. [`ale-link`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_link.cpp#L702-L722) uses `Decimator` and [`al::Rx`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_link.h#L338), which admits the first valid branch in a half-word window. Compare actual verbose CLI words, offsets and FEC with the callback measured on 10 ms blocks. The CLI wall clock is unsuitable for accelerated replay.
 - **Scanner.** The local and [engine](../src/ale_engine.cpp) readers use Link [`AleReceiver`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_receiver.h#L39). The two engines run on loopback. One is the primary. In the other run a reserved, unlistened primary port forces the real `--overflow-engine` path. Each received all 40,000 channel samples. Engine tags, service, window and dial are checked. The two placements gave identical words, timing, offsets and FEC.
-- **Cues and squelch.** The scanner's [`call_to_own` and `Ring`](../src/scan_cue.h) reprocess the original emitted lines for the synthetic target. Two TO events coalesced to one cue, one surviving TO also yielded one, a missed call yielded none. No neighbor cue or duplicate slot appeared. The test reads no controller socket. `--scan-squelch` applies only to the CAT audio test path. It gates stage-1 detection and the resulting hold. The test used a file, an inert CAT stub and a full four-second dwell. Off and 6 dB produced the same target word sequences as local scanning across all five fixtures. Short dwell, hold latency and real noise still need bench measurements.
+- **Cues and squelch.** The scanner's [`call_to_own` and `Ring`](../src/scan_cue.h) reprocess the original emitted lines for the synthetic target. Two TO events coalesced to one cue, one surviving TO also yielded one, a missed call yielded none. No neighbor cue or duplicate slot appeared. The test reads no controller socket. `--scan-squelch` applies only to the CAT audio test path. It gates stage-1 detection and the resulting hold. The test used a file, an inert CAT stub and a full four-second dwell. Off and 6 dB produced the same target word sequences as local scanning across all five fixtures. The companion pre-word probe passes the +125 Hz radio samples [2400, 57600) through Channel after the 50 ms CAT settle. At 1.2 s the unsquelched branch reports activity at sample 9200 and meets the default hold condition. At 6 dB it reports none. Both have zero syncs and zero words. This sample-aligned test leaves real dwell scheduling and noise for the bench.
+- **Isolation.** Each 2G run starts under a disposable directory with a synthetic +100 ms WWV correction. Every scanner runs in a clean private directory and must report host time. Both Link rates omit the offsets flag for default runs, as the controller does. The independent Rx reference still selects 0 Hz explicitly.
 - **Archive.** For both hard and soft, [`ale-rx`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_rx.cpp) and [the v3 candidate](https://github.com/Alex-Pennington/mARScom-station/pull/46) produced identical word tuples. The original recorder looked forward 392 ms from the reported word end. This incorrectly marked the first hard word, which ended at 1.408125 s before the gap began at 1.48535 s. The corrected 3,136-sample lookback marks zero hard words and one soft word crossing the gap (`gap_words` in hard, soft order). Hard and soft are separate observations. Count a word in the same channel/time slot once when comparing results.
 - **Limits.** Match each 24-bit word to the nearest generator slot before checking its bits. Fail on a repeated, reversed, wrong or unexpected slot, an incorrect channel or offset, or end error over 35 ms. The 20 ms scanner and 10 ms link blocks and 8 ms symbol timing motivate a bound far below the 196 ms half-word. The largest error here was 23 ms. The probe subtracts 5.35 ms channel delay and, for 48 kHz, 1 ms link decimator delay. Scanner timestamps already include the channel correction. These are sample times, excluding transport latency.
+
+## Live search decision
+
+Keep **0 Hz** on local scan and `ale-link` in this change. Keep the nine offsets on the engines and passive archive. No ALE clause selects a branch grid. The longer-term live choice remains open until one matched, loaded station test shows the acquisition benefit and the available response-time margin. Wider search improves some recoveries, consumes significantly more CPU and still missed a weak word at the specified tolerance.
+
+### Standards and timing
+
+* [MIL-STD-188-141B A.4.2.3, Table A-II, pp. 56–58](https://hflink.com/standards/ALE_standard_188_141B.pdf#page=62) says “Doppler shifts of ±60 Hz shall produce no more than a 1.0 decibel (dB) performance degradation” on the modified CCIR good and poor channels. This is a probability-of-linking test. Use the prescribed Watterson channels, one-word addresses, TO/TIS, ten channels at two and five channels per second, and a maximum 14.000 s from RF start to link plus simulator delay. A single synthetic word count cannot demonstrate this requirement. The ±125 Hz points probe additional operating margin.
+* [A.5.5.3.1–3](https://hflink.com/standards/ALE_standard_188_141B.pdf#page=133) requires the called station to “attempt to detect ALE signaling within its dwell time”. The reply must start arriving [“within its timeout (either Twr or Twrt)”](https://hflink.com/standards/ALE_standard_188_141B.pdf#page=134). [Table A-XV](https://hflink.com/standards/ALE_standard_188_141B.pdf#page=131) gives “Twrt = Twr + Tt”, Tds ≤ 200 ms and Tdrw = 784 ms.
+* [Link configuration](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_link.h#L724-L740) selects 10 Tw for Twr (1306.7 ms), with 8 Tw of tuning time for scanning (Twrt = 2352 ms). [The later decoding deadline](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/src/ale_link.h#L1079-L1082) allows recognition of an on-time reply. It gives the responding station no additional time to start.
+
+### Evidence for the decision
+
+The [signed sweep](../verification/receiver-search.jsonl) compares the actual CLI default, 0/±60 Hz and the nine-branch grid at each signed shift. All three use the same seed-16 CS16. The sweep records any slot outside the 35 ms fixture bound separately. The main five-case regression still fails on any such slot. Generator levels are nominal.
+
+| Test | Local scanner and Link at 8 and 48 kHz |
+|---|---|
+| Clean ±60 Hz | 4/4 on all three grids |
+| Clean ±125 Hz | 0/4 on the defaults, 4/4 on the wider grids |
+| Weak +60 Hz | Default and nine branches missed Link slot 2. On these grids the scanner reported an end timestamp 43 ms late for slot 2. Three branches recovered 4/4 within the bound. |
+| Weak −125 and +125 Hz | Three branches recovered only 3/4 and 2/4 respectively, including late slots. Nine recovered 4/4. |
+
+**Station history.** [Munin i7-9700 at 3 GHz](https://github.com/Alex-Pennington/greybeard-ale-public/blob/76d5c2b940365713f88582571730d332f2f2e8e6/docs/terminal-plan.md#L209-L233) measured 11.8–12.6% of a core per channel for one branch and 49–51% for nine at radio pace. A second set gave 8.9% and 52%. The running nine-offset engine measured 192–223% across the active window. [Har/Gangleri on December 2](https://github.com/Alex-Pennington/greybeard-ale-public/blob/76d5c2b940365713f88582571730d332f2f2e8e6/PROGRESS.md#L3750-L3757) recorded an answer after 1421 ms before an I/O fix, then 1128–1170 ms replies with 233–252 ms from order to PTT. At 1170 ms the nominal difference from Twr is 136.7 ms. These observations came from separate builds and workloads. They establish no guaranteed headroom for extra processing.
+
+**Isolated reproduction.** On one pinned AMD EPYC 9V45 cloud CPU, each cell gives the median CPU percentage of one core at audio rate and pooled nearest-rank p99 thread CPU milliseconds per block. The [probe](../verification/receiver_timing.cpp) rotates configurations for 12 five-second runs after warm-up using the same clean PCM. This excludes channelization, IPC, scheduling delays, retuning and radio turnaround. Host load changes the results. End-to-end station latency requires a separate measurement.
+
+| Decoder | 0 Hz | 0/±60 Hz | Nine through ±500 Hz |
+|---|---:|---:|---:|
+| Link at 48 kHz, 10 ms blocks | 6.83% / 2.020 | 19.71% / 5.089 | 28.30% / 5.497 |
+| Local decoder at 8 kHz, 20 ms blocks | 6.69% / 3.668 | 19.75% / 9.849 | 28.35% / 10.327 |
+
+**Gate for a future change.** On each target class, repeat all grids with the same build, channel plan and competing recorder and scanner load. Measure per-channel and aggregate CPU, acquisition within dwell, overruns, responder turnaround from incoming call end to first RF response, and elapsed time at the caller from the end of its RF call to the start of the returning reply. The latter includes both propagation legs. Count missed Twr/Twrt deadlines. Retain sample counts, failure rates, tail latency and timer settings. Require the applicable link-probability and timing tests before claiming compliance. The replay job has no reason to access a live radio.
 
 ## 3G coverage
 
 The live [`ale_rlsu.py`](https://github.com/Alex-Pennington/mARScom-link/blob/576207b3f7216e993b61c14a666503f24869d431/tools/ale_rlsu.py#L429-L451) path runs `ale3g-decode --bw0-stream RATE --bw0-levels`. Only the decoder was invoked here. A generated RLSU handshake produced one matching CRC-8 frame in file mode, 8 kHz streaming and the 48 kHz live decoder invocation. All gave 0.20–0.81 s within 10 ms. A two-copy 8 kHz stream preserved both frames with one second of silence between fixtures. Four seconds of silence yielded none.
 
-On the identical WAV, v3 completed all five passes with **zero decodes**. A service requiring 3G should get a new profile ID with a required passive stream pass, executable hash, sample times, CRC outcome, frame count and a separate archive artifact. Its validator must reject missing or failed passes. Keep `ale_rlsu`, reply scheduling, `--tx-dir`, SIS, PTT and live event sockets outside the worker. This test neither extends v3 nor demonstrates other 3G waveforms.
+On the identical WAV, v3 completed all five passes with **zero decodes**. Any service claiming 3G archive coverage requires a new profile ID with a required passive stream pass, executable hash, sample times, CRC outcome, frame count and a separate archive artifact. Its validator must reject missing or failed passes. Keep `ale_rlsu`, reply scheduling, `--tx-dir`, SIS, PTT and live event sockets outside the worker. This test neither extends v3 nor demonstrates other 3G waveforms.
 
 ## Engineering SDR comparison
 
@@ -88,6 +121,21 @@ python3 -IB verification/receiver_replay.py --bin "$B/bin" --probe "$B/probe" \
 ```
 
 The probe contains no link controller. The `ale-link` subprocess has a non-addressed test identity, ignores group calls, binds only an ephemeral loopback control port and writes into a captured pipe. Any reply bytes, sent frames or active links fail the run. All scanner and engineering inputs are generated in temporary directories. Never pass a station directory as a build or runtime.
+
+### Signed search and CPU reproduction
+
+Run from the same checkout after building the probe above. Set `CPU` to an available logical CPU. Give `--timing-audio` a new directory path for each repetition. The script creates it.
+
+```sh
+python3 -IB verification/receiver_search.py --bin "$B/bin" --probe "$B/probe" \
+  --timing-audio "$B/clean" > "$B/search.jsonl"
+cmp verification/receiver-search.jsonl "$B/search.jsonl"
+c++ -std=c++17 -O2 -Isrc -I"$L/src" -I"$M/src" -I"$L/third_party/openALE/include" \
+  verification/receiver_timing.cpp "$B/link/libopenale_rx.a" -pthread -o "$B/timing"
+taskset -c "$CPU" "$B/timing" "$B/clean/channel.raw" "$B/clean/radio.raw"
+```
+
+The two clean PCM files must match the `clean` target digests in the main comparison. Compare the CPU rows as measurements. Only the signed fixture results are expected to match byte for byte on the reference build.
 
 ### Optional local publication check
 
