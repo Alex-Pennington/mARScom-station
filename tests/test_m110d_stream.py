@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Scanner and recorder regression. Set M110D_BIN to exercise real offline TX/RX."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -50,6 +51,31 @@ class Reports(unittest.TestCase):
                 self.assertEqual(v["success"], 0)
                 self.assertIsNone(v["_payload"])
                 self.assertEqual(mv.verdicts_110d(b, 0, 10)[0]["success"], 1)
+
+    def test_missing_identity_or_bad_timing_never_admits_data(self):
+        broken = [report(1).replace(f + "\n", "") for f in
+                  ("wid=3", "interleaver=short", "stream_start_s=1")]
+        broken.extend(report(1, **fields) for fields in (
+            dict(wid=-1), dict(wid=14), dict(interleaver="?"), dict(wid=0, interleaver="ultra-short"),
+            dict(stream_start_s=-1), dict(stream_start_s=1.5), dict(stream_end_s=1),
+            dict(stream_start_s="inf"), dict(stream_end_s="nan")))
+        for first in broken:
+            with self.subTest(first=first):
+                a, b = rx.m110d_reports(first + report(2))
+                self.assertIsNone(rx.m110d_payload(a)[0])
+                v, = mv.verdicts_110d(a, 0, 10)
+                self.assertEqual(v["success"], 0)
+                self.assertIsNone(v["_payload"])
+                json.dumps(v, allow_nan=False)
+                self.assertEqual(mv.verdicts_110d(b, 0, 10)[0]["success"], 1)
+
+    def test_same_interval_once_but_retransmission_survives(self):
+        same = report(2, stream_start_s=1.0, stream_end_s=1.5)
+        msgs = rx.m110d_reports(report(1) + same + report(3))
+        self.assertEqual([bool(rx.m110d_payload(m)[0]) for m in msgs], [True, False, True])
+        self.assertIn("duplicate", rx.m110d_payload(msgs[1])[1])
+        msgs = rx.m110d_reports(report(1, eom=0) + same)
+        self.assertEqual([bool(rx.m110d_payload(m)[0]) for m in msgs], [False, True])
 
     def test_process_error_does_not_publish_partial_output(self):
         with tempfile.TemporaryDirectory() as tmp:

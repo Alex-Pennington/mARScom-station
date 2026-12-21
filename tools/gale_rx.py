@@ -9579,15 +9579,29 @@ def m110d_reports(stdout):
     An incomplete report (or a binary that ignores --stream) is a failed pass.
     Parse the whole output before writing anything. Only text= can carry bytes.
     """
+    import math
     fields = {"acquired", "wid", "interleaver", "wid_checksum", "dcd", "payload", "payload_note",
               "eom", "bytes", "acq_time_s", "acq_metric", "stream_start_s", "stream_end_s",
               "freq_offset_hz", "eq_snr_db", "text"}
-    msgs, cur = [], None
+    msgs, cur, intervals = [], None, {}
     for line in stdout.splitlines():
         if not line:
             if cur is not None:
-                if "acquired" not in cur or "stream_end_s" not in cur:
+                if cur.get("acquired") not in ("0", "1") or "stream_end_s" not in cur:
                     raise ValueError("incomplete 110D report")
+                # A bad measurement must not poison JSON for the following bursts.
+                for k in ("stream_start_s", "stream_end_s", "acq_time_s", "freq_offset_hz", "eq_snr_db"):
+                    if k in cur:
+                        value = _num(cur[k])
+                        if value is None or not math.isfinite(value):
+                            cur[k] = None
+                window = (_num(cur.get("stream_start_s")), _num(cur["stream_end_s"]))
+                # Repeated bytes at another time are a real retransmission. Only a
+                # previously admissible burst can claim this exact stream interval.
+                if None not in window and window in intervals and m110d_payload(intervals[window])[0]:
+                    cur.update(payload="skipped", payload_note="duplicate stream interval")
+                elif None not in window:
+                    intervals[window] = cur
                 msgs.append(cur)
                 cur = None
             continue
@@ -9615,6 +9629,14 @@ def m110d_payload(msg):
         return None, "invalid WID or carrier indication"
     if msg.get("eom") != "1":
         return None, "missing end of message"
+    # Match the stream writer's interleaver_params and Table D-XVI names.
+    wid, il = msg.get("wid", ""), msg.get("interleaver")
+    if (not re.fullmatch(r"[0-9]|1[0-3]", wid) or il not in ("ultra-short", "short", "medium", "long")
+            or (wid == "0" and il == "ultra-short")):
+        return None, "invalid waveform or interleaver"
+    start, end = _num(msg.get("stream_start_s")), _num(msg.get("stream_end_s"))
+    if start is None or end is None or not 0 <= start < end < float("inf"):
+        return None, "invalid stream interval"
     text = msg.get("text", "")
     if re.search(r"[^\x20-\x7e]|\\(?!x[0-9a-fA-F]{2})", text):
         return None, "invalid payload escape"
