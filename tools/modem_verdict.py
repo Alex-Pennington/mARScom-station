@@ -417,14 +417,11 @@ def log_events(log, wav, out, m110a, appc):
 # listed payload file. Its verdict says so, in the words gale-rx uses (feat/v02-gale-rx-store,
 # publish_capture), so the two radios' listings read alike.
 WITHHELD_WHY = "content wrong: marked, never sent on; the payload stays beside the recording"
-# A burst whose payload starts with the STANAG 5066 D_PDU sync (0x90 0xEB, tools/arq_ctl.py encode) is a 5066 node's
-# traffic: the link's node took it live, and the core never does (docs/station-controller.md, "Receive": a burst that
-# holds D_PDUs goes to the node, never to the core). Kept beside the capture, never listed, so the core neither stores
-# it nor counts it as air heard now (choice 6b, 2026-12-02: a listing landing a minute after the air restarted the
-# core's send gap and held a receipt past the kiosk's write wait). The core's frames start with SOH, and text with
-# ASCII, so neither starts with 0x90.
+# Reserve leading sync and 110A D_PDU headers after padding for the link.
+# Keep the bytes beside the capture even if the node is absent, the segment
+# CRC fails or its trailer is missing. A scanner listing cannot reassemble them.
 DPDU_SYNC = b"\x90\xeb"
-DPDU_WHY = "5066 D_PDUs: the link's node took them live, never the core; the payload stays beside the recording"
+DPDU_WHY = "5066 framing is reserved for the link node. The payload stays beside the recording."
 
 
 def mark(v):
@@ -458,7 +455,7 @@ def write_payloads(wav, verdicts):
         if v.get("result") == content_check.CONTENT_WRONG:
             v["withheld"] = {"payload_bytes": len(data), "why": WITHHELD_WHY}
             continue
-        if data.startswith(DPDU_SYNC):
+        if data.startswith(DPDU_SYNC) or (v["waveform"].upper() == "110A" and gale_rx.node_payload(data)):
             v["withheld"] = {"payload_bytes": len(data), "why": DPDU_WHY}
             continue
         v.update({"payload_file": dst.name, "payload_bytes": len(data),

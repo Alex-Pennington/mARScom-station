@@ -853,7 +853,7 @@ carries, and nothing more:
 | SIS | Here |
 |---|---|
 | bound SAP | **The client application**, with its Annex F meaning. Annex F Table F-1 assigns 0 to 9 (3 is HMTP, 5 is the operator orderwire), reserves 10 and 11 "for future assignment", and leaves 12 to 15 "available for arbitrary use" [9, table F-1]. The core's frames are none of the assigned protocols, so the core's operator sender binds 13 (`sap-operator`) and its automatic sender (routing, machine answers, ACKs) binds 14 (`sap-automatic`), each on its own connection to the service's socket. Any other SAP is rejected with reason 2 (invalid SAP), and a SAP already bound on that socket with reason 3. A second bind on a bound connection is rejected with reason 0: a client changes its bind only by unbinding first [8, A.2.2.3]. The SAP is not the service: once a 5066 node carries traffic, it goes on the air in the S_PDU. `S_BIND_ACCEPTED` gives the MTU, 2048. A U_PDU from a connection not yet bound is rejected with reason 0 |
-| U_PDU | One frame. It becomes one burst (below). A U_PDU larger than 2048 bytes is rejected with reason 4 |
+| U_PDU | One frame per outgoing request. It becomes one burst (below). A request larger than 2048 U_PDU bytes is rejected with reason 4 |
 | destination address | The all-stations address, unread. Stage 1 makes no link, so it needs no link-level addressee: a 110A burst is heard by every station on the channel, and the frame's header names the addressee, as on every path today. 28 bits cannot carry an ALE address. The ALE link brings its own address map into the link controller, as s5066-node's `ale_peer` does [5] |
 | priority | The core's 5066 mapping from precedence (Z 15, O 10, P 5, R 0) [6]. It orders waiting sends of equal table priority. The table decides the claim (Priority, below) |
 | TTL | How long the controller may hold the message before its key starts, in units of 2 s [8, A.2.2.20, figure A-20]. Once it passes, the message is rejected with reason 1. A key under way is never cut. A TTL of 0 has no limit of its own [8, A.2.1.6], so `send-wait-s` bounds the wait |
@@ -1000,25 +1000,41 @@ indication by the U_PDU's sha256.
 **The order.** The entry is written to `heard` first, then the indication is sent, then
 `delivered` is set to its result. A core that reads `status` when the indication arrives finds the
 entry there. The indication never waits on the entry or on a `status` read. A burst not sent up
-(heard while keyed, no service, no SIS socket, over the MTU) gets no entry. Its line is in the
+(heard while keyed, no service, no SIS socket, over the indication capacity) gets no entry. Its line is in the
 log as `live-burst`.
+
+**Receive admission.** An explicit modem refusal, malformed bytes, or the station's
+own transmission cannot deliver a U_PDU. Only 110A currently offers bursts to
+`arq_ctl.heard_burst` on the active 5066 link. Consumed and withheld D_PDUs stop
+there. Other 110A data, complete Appendix C and complete Appendix D bursts go to
+the service's SIS socket as one indication per burst. Appendix C and D require a true
+`complete` flag even if a sender mistakenly labels a prefix accepted. Current
+senders omit `eom`. If supplied alongside `complete`, it must also indicate the
+end of the message (boolean true or integer 1). The 110A
+Appendix A feed retains its existing prefix and voice behavior. The scanner
+and live paths reserve 110A bursts starting with the 5066 sync for the link
+node. At an interior sync, check the header length and CRC as Link's deframer
+does. This works even without the optional node module. A missing trailer or
+bad segment CRC cannot authorize raw delivery to an application. The scanner keeps withheld bytes as evidence.
+
+[STANAG 5066 v1.2, Annex A, A.2.1.3(4–7)](http://www.n2ckh.com/MARS_ALE_FORUM/S5066AnnexA_v1_2.pdf#page=7)
+sets the general-purpose request MTU at 2048 bytes. U_PDUs received by radio
+shall “be delivered to clients regardless of size”. A.2.1.9(1,3) sends an
+indication to the client bound at the destination SAP. For modes 1 and 2 the
+A.2.2.21 encoding takes 13 bytes of the 65535-byte primitive, leaving 65522
+bytes per indication. The same limit applies to this controller's bare-burst
+convention. Refuse an unrepresentable burst whole and retain the diagnostics.
+Older Link servers lack `MAX_INDICATION_UPDU` and can accept only 2048 bytes.
+Upgrade Link with Station to remove that receive limitation.
 
 A SIS payload send selected with a `C<rate><interleaver>` mode renders through
 `gale-tx --waveform 110b-appc`. For receive, live-110a gives the same 48 kHz
-PCM stream to m110_lan and the Appendix C burst buffer. The buffer keeps
-200 ms of audio before an energy rise and starts a background appc_rx decode
-after roughly 160 ms at idle power. `--appc-rx` or `GALE_APPC_RX` can select the
-decoder. The default is `~/.local/lib/greybeard-ale/rx-sched/bin/appc_rx`.
-
-Each Appendix C detection appears in `events.jsonl`. Clean bursts with EOM
-and payload bytes take the live feed to SIS, with the modem's sample offsets
-mapped through RTCP when available. The earliest delivery is one burst
-duration from the start, plus the quiet interval, decoding and feed time.
-The local shared-stream test checks delivery less than two seconds after
-the decoded end of an over-eight-second C3200VL burst. Timing depends on the
-host and channel. The energy cut needs a detectable rise and a return to
-idle. Sustained energy can defer decode until the 120 s capture limit, and
-an overloaded decoder queue logs dropped captures.
+PCM stream to m110_lan and an independent `appc_rx --stream-48k` subprocess.
+Select the binary with `--appc-rx` or `GALE_APPC_RX`. Its default is
+`~/.local/lib/greybeard-ale/rx-sched/bin/appc_rx`. Clean Appendix C bursts
+with EOM and payload bytes take the live feed to SIS. Sample offsets use RTCP
+when available. Check `events.jsonl` for `appc-unavailable`, `appc-error` and
+`appc-drop` even when live-110a is active.
 
 **Departures.**
 - The times are upper bounds, not the sample times of the events themselves, until the modem
@@ -1349,7 +1365,7 @@ released for its `hold_s`, however long the link has been up. Before it holds a 
 `hold_s` still bounds it. Every message on the link, sent or heard, tells ale-link of the traffic (`ACTIVITY`), so Twa
 starts over: A.5.5.3.5.2 ends a link when "no voice, data, or control traffic is sent or received by a station within
 ... Twa". A message this station sent counts when its key ends (`ACTIVITY`, `UNHOLD`). A burst decoded on the link's
-radio counts when it is decoded, whether or not the core takes it up (over the MTU, no SIS socket, the core not
+radio counts when it is decoded, whether or not the core takes it up (over indication capacity, no SIS socket, the core not
 bound); a burst that was our own transmission (its air time overlaps our key's, `docs/live-110a.md`), or heard on another radio, does not. ale-link itself starts Twa over on
 every ALE frame from the peer.
 
