@@ -115,8 +115,12 @@ def validate_job(job, context, approved):
     require(job["start_utc"].endswith("Z") and datetime.fromisoformat(job["start_utc"]).tzinfo, "need UTC")
     require(type(job["input_bytes"]) is int and job["input_bytes"] >= 0 and SHA.fullmatch(job["input_sha256"]),
             "invalid source identity")
-    require(set(context) == {"ale_offset_hz", "overruns", "live"} and digest(context) == job["context_sha256"],
+    fields = {"ale_offset_hz", "overruns", "live"}
+    require(set(context) in (fields, fields | {"source_frames"}) and digest(context) == job["context_sha256"],
             "different observation set")
+    if "source_frames" in context:
+        n = context["source_frames"]
+        require(type(n) is int and n >= 0 and (job["input_bytes"] or n == 0), "invalid source frame count")
 
 
 def check_words(path, count, samples):
@@ -135,6 +139,75 @@ def check_words(path, count, samples):
                     "invalid or inconsistent ALE word")
             seen += 1
     require(seen == count, "inconsistent word file")
+
+
+def check_modem_reports(report, manifest, directory):
+    """Do not promote a cut, missing check or unaccounted success to a complete result."""
+    a, d, c = (report[k] for k in ("m110a", "m110d", "appc"))
+    limit = manifest["profile"].get("flags", {}).get("m110d-max-message-s")
+    require(type(limit) is int and limit > 0 and d.get("max_message_s") == limit
+            and type(d.get("cuts")) is int and d["cuts"] == 0
+            and all(row.get("stream_note") != "cut" for row in d["messages"]), "incomplete Appendix D stream")
+    require(sum(row.get("acquired") == "1" for row in d["messages"]) == d["acquired"],
+            "inconsistent Appendix D acquisitions")
+    require(all(row.get("payload_file") or row.get("payload") != "decoded" or row.get("eom") != "1"
+                for row in d["messages"]), "missing Appendix D payload")
+    require(all(row.get("clean") is row.get("received") and type(row.get("clean")) is bool
+                and (not row["clean"] or row.get("eom") is True) for row in c["bursts"]),
+            "inconsistent Appendix C evidence")
+    successful = [row for row in a["messages"] if row.get("success") == 1]
+    acquired = [row for row in d["messages"] if row.get("payload_file")]
+    received = [row for row in c["bursts"] if row.get("received")]
+    require(len(successful) == a["decoded"] and len(received) == c["received"],
+            "inconsistent modem count")
+    for name, rows in (("m110a", successful), ("m110d", acquired), ("appc", received)):
+        verdicts = [v for v in manifest["verdicts"] if v["success"] and RECEIVER[v["waveform"]] == name]
+        require(len(rows) == len(verdicts), "unaccounted modem success")
+        for row, verdict in zip(rows, verdicts):
+            size = row.get("payload_bytes")
+            require(type(size) is int and size > 0, "missing modem byte count")
+            if "withheld" in verdict:
+                require(size == verdict["withheld"]["payload_bytes"], "inconsistent withheld size")
+            else:
+                require(row.get("payload_file") == verdict["payload_file"] and size == verdict["payload_bytes"]
+                        and row.get("payload_sha256") == verdict["sha256"][:16], "mismatched modem payload")
+            if name != "m110a":
+                require(verdict.get("result") == "UNVERIFIED", "unsupported modem assurance")
+                continue
+            check = row.get("content", {})
+            n, prefix = check.get("report_bytes"), check.get("report_sha256_prefix")
+            require(check.get("exit") == 0 and type(n) is int and 0 < n <= size
+                    and isinstance(prefix, str) and re.fullmatch("[0-9a-f]{12}", prefix),
+                    "missing 110A checker evidence")
+            if "withheld" in verdict:
+                require(check.get("verdict") == "content wrong", "inconsistent withheld evidence")
+                continue
+            require(check.get("verdict") != "content wrong", "unwithheld wrong payload")
+            if n == size:
+                actual = verdict["sha256"]
+            else:
+                with regular(directory / verdict["payload_file"], MAX_BUNDLE) as stream:
+                    actual = prefix_hash(stream, n)
+            require(actual.startswith(prefix), "mismatched 110A checker digest")
+            verified = check.get("verdict") == "content ok"
+            if verified:
+                blocks = len(check.get("blocks", [])) + len(check.get("tail_blocks", []))
+                windows = check.get("window_verdicts")
+                require(n == size and type(check.get("verified_bytes")) is int
+                        and check["verified_bytes"] == check.get("payload_bytes") == size and blocks > 0
+                        and windows == {str(i + 1): "real" for i in range(blocks)},
+                        "incomplete 110A verification")
+            require(verdict.get("result") == ("real" if verified else "UNVERIFIED"), "invalid 110A assurance")
+
+
+def prefix_hash(stream, n):
+    h = hashlib.sha256()
+    while n:
+        block = stream.read(min(n, 1 << 20))
+        require(block, "short checked payload")
+        h.update(block)
+        n -= len(block)
+    return h.hexdigest()
 
 
 def bundle(directory, job, target=None):
@@ -179,6 +252,12 @@ def bundle(directory, job, target=None):
             payloads[name] = (v["payload_bytes"], v["sha256"])
     require(payloads == {k: a for k, a in files.items() if k not in REPORTS}, "unbound payload")
     counts = m["passes"]
+    samples = m["samples_8k"]
+    require(type(samples) is int and samples >= 0, "bad sample count")
+    if "source_frames" in m["context"]:
+        frames = m["context"]["source_frames"]
+        require(samples == (frames if job["format"] == "wav" else (frames + 5) // 6),
+                "inconsistent source frame count")
     if m["outcome"] == "empty-audio":
         require(not counts and not files and not m["verdicts"] and m["samples_8k"] == 0, "invalid empty result")
     else:
@@ -198,6 +277,7 @@ def bundle(directory, job, target=None):
             # more successful verdicts than the corresponding receiver saw.
             require(type(report[name][counter]) is int and report[name][counter] == counts[name]
                     and successes[name] <= counts[name], "inconsistent modem count")
+        check_modem_reports(report, m, target or directory)
         for tag in ("hard", "soft"):
             p = report["ale"][tag]
             require(p["exit"] == 0 and p["words"] == counts[tag], "inconsistent ALE pass")
@@ -334,6 +414,8 @@ class Queue:
         side = dict(closed=True, decode_pending=job["input_sha256"], start_utc=job["start_utc"],
                     radio=job["radio"], ale_offset_hz=ctx["ale_offset_hz"], overruns=ctx["overruns"],
                     fallback_live=ctx["live"])
+        if "source_frames" in ctx:
+            side["frames"] = ctx["source_frames"]
         write(destination / "audio.json", canonical(side))
         return job, source
 
@@ -364,13 +446,28 @@ class Queue:
             try:
                 receipt = bundle(incoming, job, stage)
                 require(bundle(stage, job) == receipt, "stage failed readback")
-                outcome = json.loads(read(stage / "result.json", MAX_MANIFEST))["outcome"]
+                result = json.loads(read(stage / "result.json", MAX_MANIFEST))
+                outcome = result["outcome"]
                 if job["input_bytes"] == 0:
                     require(outcome == "empty-audio", "nonempty result for empty input")
-                elif outcome == "empty-audio":
-                    require(job["format"] == "wav", "unexpected empty recording")
+                elif job["format"] == "wav":
                     with wave.open(str(saved)) as f:
-                        require(f.getnframes() == 0, "false empty result")
+                        frames = f.getnframes()
+                        require((f.getnchannels(), f.getframerate(), f.getsampwidth()) == (1, 8000, 2),
+                                "invalid scanner format")
+                    require(frames == result["samples_8k"], "false empty or inconsistent WAV sample count")
+                    if not frames:
+                        # DataCapture writes a canonical 44-byte empty PCM WAV.
+                        require(job["input_bytes"] == 44, "unexpected bytes in empty scanner recording")
+                else:
+                    require(outcome != "empty-audio", "unexpected empty recording")
+                    with regular(saved) as f:
+                        header = f.read(26)
+                    require(len(header) == 26 and header[:4] == b"fLaC", "invalid FLAC header")
+                    total = int.from_bytes(header[18:26], "big") & ((1 << 36) - 1)
+                    expected = result["context"].get("source_frames", total)
+                    require(expected > 0 and (not total or total == expected)
+                            and (expected + 5) // 6 == result["samples_8k"], "inconsistent FLAC sample count")
                 sync_dir(base)
                 with self.transaction() as c:
                     self.owner(lease)  # recheck after all copying, under the writer lock

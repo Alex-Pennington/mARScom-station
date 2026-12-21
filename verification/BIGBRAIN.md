@@ -24,7 +24,9 @@ the database or the publication tree.
 2. `Queue.submit` accepts only the closed, approved v3 description and its
    observation context. ID = SHA-256 of canonical job JSON. It binds site,
    radio, UTC, input format, bytes and SHA-256, profile and context digests.
-   The profile covers the complete set of passes. Preserve each independent
+   If the owner supplies a source frame count or a scanner duration,
+   preserve the normalized `source_frames` field in the context. The
+   profile covers the complete set of passes. Preserve each independent
    reception and each changed profile. Resubmitting an existing ID cannot
    reset its state. The controller fsyncs the private input copy, links it
    without clobbering a prior copy, checks it back and commits the ledger.
@@ -37,7 +39,9 @@ the database or the publication tree.
    Keep the clock synchronized and pause on a clock step. The token stays
    with the controller's attempt record.
 4. `export` rechecks the bytes and creates a new private package containing
-   only `audio.wav` or `audio.flac` and `audio.json`. Ansible can stage a
+   only `audio.wav` or `audio.flac` and `audio.json`. The sidecar carries
+   `source_frames` as `frames` so the worker recomputes the original
+   context digest. Ansible can stage a
    single attempt to a unique private directory. Use a fixed, reviewed
    worker command with a local copy of the qualified profile. The worker
    returns the result bundle to a private controller drop. It has no archive
@@ -50,7 +54,11 @@ the database or the publication tree.
    count (maximum 4 KiB per word). Successful verdicts must fit the
    corresponding receiver count and supply a payload from that receiver
    or the 110A content check's withholding record. A failed content check
-   cannot publish a payload. The controller rejects symlinks, extra files,
+   cannot publish a payload. Check the receiver rows against the payloads,
+   including checker lengths and digest prefixes. Require all block verdicts
+   for a verified 110A claim. Reject any D cut or a different maximum
+   message duration. Recheck normalized sample counts against the retained
+   input and any supplied source frame count. The controller rejects symlinks, extra files,
    malformed results and false empty claims. It copies, fsyncs and reads
    back the files, then checks
    the token **again** while holding the writer lock.
@@ -112,9 +120,12 @@ BIGBRAIN_RUNTIME=/path/to/station46/build/runtime BIGBRAIN_BIN=/path/to/bin \
   python3 -IB verification/test_bigbrain_queue.py -v
 ```
 
-The second command also renders a synthetic D3S file, plans it, exports an
-attempt, executes the v3 worker in a subprocess and verifies the published
-payload. The first command skips that one test. Separate processes synchronize
+The second command also renders D3S WAV and 600S FLAC fixtures, plans them,
+exports each attempt, executes the v3 worker in a subprocess and verifies
+the published bytes, assurance and retry receipt. Use the strict
+[Modem #52](https://github.com/Alex-Pennington/mARScom-modem/pull/52) driver
+and checker with the revised Station #46 runtime. The first command skips
+both real-worker tests. Separate processes synchronize
 on a barrier and race for one input. The test terminates the winner, advances
 a simulated controller clock, retries and drops an acknowledgment. Other
 cases inject ENOSPC, an absent or wrong store, a crash before rename and
