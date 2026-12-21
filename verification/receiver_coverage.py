@@ -5,6 +5,7 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shlex
@@ -20,18 +21,75 @@ BINARIES = ("m110_lan", "appc_rx", "m110d_rx", "m110a_rx", "ale-link", "ale-rx",
 WORKER_TOOLS = ("ale-rx", "appc_rx", "m110a_rx", "m110d_rx", "modem_tx_wav", "reencode_check.py")
 
 
-def option(argv, flag):
+def option(argv, flag, default=None):
+    """argparse stores the last value, including --flag=value."""
+    value = default
     for i, arg in enumerate(argv):
         if arg.startswith(flag + "="):
-            return arg[len(flag) + 1:]
-        if arg == flag and i + 1 < len(argv):
-            return argv[i + 1]
-    return None
+            value = arg[len(flag) + 1:]
+        if arg == flag:
+            if i + 1 == len(argv) or argv[i + 1].startswith("--"):
+                raise ValueError("option without a value")
+            value = argv[i + 1]
+    return value
 
 
 def source(argv):
-    return (option(argv, "--group") or "239.192.85.7", option(argv, "--port") or "5004",
-            option(argv, "--iface") or "")
+    port = int(option(argv, "--port", "5004"))
+    group = option(argv, "--group", "239.192.85.7")
+    if not group or not 1 <= port < 65535:  # RTCP also needs port + 1
+        raise ValueError("invalid RTP source")
+    return group, port, option(argv, "--iface", "")
+
+
+def route(argv):
+    # The Python wrappers permit unambiguous abbreviations. Require
+    # complete option names in evidence so a later --ifa or --po cannot
+    # silently override an earlier --iface or --port in our comparison.
+    flags = ("--group", "--port", "--iface", "--feed", "--radio", "--no-110d")
+    for arg in argv:
+        name = arg.partition("=")[0]
+        if name.startswith("--") and any(flag.startswith(name) and flag != name for flag in flags):
+            raise ValueError("abbreviated route option")
+    return source(argv), option(argv, "--feed"), option(argv, "--radio")
+
+
+def arguments(row, key):
+    args = row.get(key)
+    return args if isinstance(args, list) and all(isinstance(v, str) for v in args) else []
+
+
+def feed_events(row, label, issues):
+    """Keep transport failures separate from normal modem refusals."""
+    entries = row.get("events")
+    counts = Counter()
+    if not isinstance(entries, list):
+        issues.append(label + "-events-unknown")
+        return counts
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("event"), str):
+            counts["invalid"] += 1
+            continue
+        event = entry["event"]
+        if event in EVENTS:
+            counts[event] += 1
+        elif event == "feed":
+            why = entry.get("why")
+            if entry.get("ok") is True:
+                counts["accepted"] += 1
+            elif entry.get("ok") is not False:
+                counts["invalid"] += 1
+            elif why == "the feed queue is full":
+                counts["queue-full"] += 1
+            elif isinstance(why, str) and re.fullmatch(
+                    r"live modem did not verify the burst \((quality-rejected|decode-failed|aborted|no-eom)\)", why):
+                counts["refused"] += 1
+            else:
+                counts["error"] += 1
+    for error in ("queue-full", "error", "invalid"):
+        if counts[error]:
+            issues.append(label + "-feed-" + error)
+    return counts
 
 
 def unit_argv(path):
@@ -73,23 +131,35 @@ def example(station):
 def evaluate(snapshot):
     """Allowlist output. Use observations from the same radio and time interval."""
     issues = []
-    a, d = snapshot.get("parent", {}), snapshot.get("companion", {})
-    args, dargs = a.get("argv", []), d.get("argv", [])
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    a, d = (snapshot[k] if isinstance(snapshot.get(k), dict) else {} for k in ("parent", "companion"))
+    args, dargs = arguments(a, "argv"), arguments(d, "argv")
+    modem = arguments(a, "modem_argv")
     enabled = {name: entry.get("enabled") if type(entry.get("enabled")) is bool else None
                for name, entry in (("parent", a), ("companion", d))}
-    status = a.get("status", {})
+    status = a["status"] if isinstance(a.get("status"), dict) else {}
     if not (a.get("active") is True and a.get("fresh") is True and status.get("modem_alive") is True
-            and status.get("dte_up") is True and "--rx-fast" in a.get("modem_argv", [])):
+            and status.get("dte_up") is True and "--rx-fast" in modem):
         issues.append("110A-unconfirmed")
-    if not option(args, "--feed") or not option(args, "--radio"):
-        issues.append("missing-live-feed")
-    counts = Counter(e.get("event") for e in a.get("events", []) if isinstance(e, dict))
+    # m110_lan has a literal two-argument --rx-in option. Fast disables
+    # pacing, but without stdin selected no live PCM reaches this receiver.
+    inputs = [modem[i + 1:i + 2] for i, word in enumerate(modem) if word == "--rx-in"]
+    if not inputs or inputs[-1] != ["-"] or any(v.startswith("--rx-in=") for v in modem):
+        issues.append("110A-live-input-unconfirmed")
+    try:
+        parent_route = route(args)
+        if not all(parent_route[1:]):
+            issues.append("missing-live-feed")
+    except ValueError:
+        parent_route = None
+        issues.append("invalid-live-route")
+    counts = feed_events(a, "parent", issues)
     for event in EVENTS:
         if counts[event]:
             issues.append(event)
-    if "--stream-48k" not in a.get("appc_argv", []):
+    if "--stream-48k" not in arguments(a, "appc_argv"):
         issues.append("appc-child-unconfirmed")
-    combined = "--rx-110d" in a.get("modem_argv", [])
+    combined = "--rx-110d" in modem
     if combined != ("--no-110d" not in args):
         issues.append("110D-mode-mismatch")
     companion = d.get("active") is True
@@ -97,24 +167,44 @@ def evaluate(snapshot):
         issues.append("110D-double-receiver")
     if combined and type(d.get("active")) is not bool:
         issues.append("110D-companion-state-unknown")
-    if not combined and not (companion and d.get("fresh") is True and "--stream" in d.get("modem_argv", [])):
+    if not combined and not (companion and d.get("fresh") is True and "--stream" in arguments(d, "modem_argv")):
         issues.append("110D-companion-unconfirmed")
-    if companion and (source(args) != source(dargs) or any(option(args, k) != option(dargs, k)
-                                                          for k in ("--feed", "--radio"))):
-        issues.append("110D-route-mismatch")
+    feeds = {"parent": counts}
+    if companion:
+        feeds["companion"] = feed_events(d, "companion", issues)
+        try:
+            if parent_route != route(dargs):
+                issues.append("110D-route-mismatch")
+        except ValueError:
+            issues.append("invalid-companion-route")
     counters = {}
     for label, row in (("parent", a), ("companion", d)):
         if label == "companion" and not companion:
             continue
-        c = row.get("status", {})
-        counters[label] = {k: c[k] for k in COUNTERS if type(c.get(k)) is int and c[k] >= 0}
-        if not counters[label].get("received"):
+        c = row["status"] if isinstance(row.get("status"), dict) else {}
+        valid = counters[label] = {k: c[k] for k in COUNTERS if type(c.get(k)) is int and c[k] >= 0}
+        # Stream counts a packet before rejecting it as too late to play.
+        if valid.get("received", 0) <= valid.get("late", 0):
             issues.append(label + "-no-rtp-evidence")
-        if any(counters[label].get(k) for k in ("gaps", "zero_frames", "lost", "modem_queue_drops", "resyncs")):
+        if label == "parent":
+            if not valid.get("fed_frames"):
+                issues.append("parent-no-modem-progress")
+            required = {"gaps", "zero_frames", "lost", "late", "modem_queue_drops", "resyncs", "appa_crc_drops"}
+            if not required.issubset(valid):
+                issues.append("parent-counters-incomplete")
+        # The companion emits a sparse Stream Counter. A supplied negative
+        # or noninteger value is invalid even for an optional counter.
+        if any(k in c and k not in valid for k in COUNTERS):
+            issues.append(label + "-invalid-counter")
+        if valid.get("appa_crc_drops"):
+            issues.append(label + "-appa-crc-drops")
+        if any(valid.get(k) for k in ("gaps", "zero_frames", "lost", "late", "modem_queue_drops", "resyncs", "malformed")):
             issues.append(label + "-loss")
     return {"coverage": "degraded" if issues else "observed", "reasons": issues, "enabled": enabled,
             "combined": combined, "companion_active": d.get("active") if type(d.get("active")) is bool else None,
             "counters": counters,
+            "feed_events": {label: {k: values[k] for k in ("accepted", "refused", "queue-full", "error", "invalid")}
+                            for label, values in feeds.items()},
             "appc_events": {k: counts[k] for k in EVENTS}}
 
 
@@ -122,7 +212,7 @@ def identities(directory):
     result = {}
     for name in BINARIES:
         path = directory / name
-        if path.is_file():
+        if path.is_file() and os.access(path, os.R_OK):
             with path.open("rb") as stream:
                 h = hashlib.sha256()
                 for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -141,9 +231,13 @@ def main():
         result["snapshot"] = evaluate(json.loads(args.snapshot.read_text()))
     if args.fixture_bin:
         result["fixture_sha256"] = identities(args.fixture_bin)
-        result["missing_worker_tools"] = sorted(set(WORKER_TOOLS) - result["fixture_sha256"].keys())
+        present = [name for name in WORKER_TOOLS if (args.fixture_bin / name).is_file()]
+        result["missing_worker_tools"] = sorted(set(WORKER_TOOLS) - set(present))
+        result["unusable_worker_tools"] = sorted(name for name in present
+            if name not in result["fixture_sha256"]
+            or (not name.endswith(".py") and not os.access(args.fixture_bin / name, os.X_OK)))
     print(json.dumps(result, sort_keys=True, indent=2))
-    return int(bool(result.get("missing_worker_tools")) or
+    return int(bool(result.get("missing_worker_tools") or result.get("unusable_worker_tools")) or
                result.get("snapshot", {}).get("coverage") == "degraded")
 
 

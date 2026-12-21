@@ -110,7 +110,8 @@
       "modem_tx_wav": "60ff67027a3efa9184d216d86594b19652407ffd0003a0588ef9d6e8734039da",
       "reencode_check.py": "a04cee1580aab5bc0adf2ac621d0ee0d15bd23f0795a1275b81368d078fd0e2d"
     },
-    "missing_worker_tools": []
+    "missing_worker_tools": [],
+    "unusable_worker_tools": []
   },
   "python": "3.12.14",
   "scope": "Offline examples and replay fixture binaries only. Current station and worker state unknown."

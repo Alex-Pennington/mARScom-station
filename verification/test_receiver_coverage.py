@@ -17,6 +17,8 @@ import receiver_coverage as audit
 runtime = Path(sys.argv.pop(1))
 sys.path.insert(0, str(runtime / "tools"))
 import gale_rx
+import receiver_audio
+import rtp_send
 import live_110a as live
 import live_110d as appd
 
@@ -24,9 +26,12 @@ import live_110d as appd
 def fixture():
     args = ["--radio", "private-radio", "--feed", "/secret/live.sock", "--iface", "private-lan"]
     return {"parent": dict(active=True, enabled=True, fresh=True, argv=[*args, "--no-110d"],
-                           modem_argv=["--rx-fast"], appc_argv=["--stream-48k"], events=[],
-                           status=dict(modem_alive=True, dte_up=True, received=100, gaps=0, hostname="secret")),
-            "companion": dict(active=True, fresh=True, argv=args, modem_argv=["--stream"], status=dict(received=100))}
+                           modem_argv=["--rx-in", "-", "--rx-fast"], appc_argv=["--stream-48k"], events=[],
+                           status=dict(modem_alive=True, dte_up=True, received=100, fed_frames=48000, gaps=0,
+                                       zero_frames=0, lost=0, late=0, resyncs=0, modem_queue_drops=0, appa_crc_drops=0,
+                                       hostname="secret")),
+            "companion": dict(active=True, fresh=True, argv=args, modem_argv=["--stream"], events=[],
+                              status=dict(received=100))}
 
 
 class Coverage(unittest.TestCase):
@@ -104,7 +109,8 @@ class Coverage(unittest.TestCase):
         self.assertIn("parent-loss", report["reasons"])
         self.assertNotIn("secret", json.dumps(report))
         self.assertNotIn("private", json.dumps(report))
-        self.assertEqual(audit.evaluate({})["coverage"], "degraded")
+        for unknown in ({}, None, dict(fixture(), parent=None), dict(fixture(), companion=None)):
+            self.assertEqual(audit.evaluate(unknown)["coverage"], "degraded")
 
     def test_archived_package_cannot_establish_check_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,6 +121,137 @@ class Coverage(unittest.TestCase):
                 self.assertEqual(audit.main(), 1)
                 self.assertEqual(json.loads(out.getvalue())["missing_worker_tools"], ["modem_tx_wav"])
                 self.assertNotIn(tmp, out.getvalue())
+
+    def test_modem_requires_stdin_and_interval_progress(self):
+        for combined in (False, True):
+            for args, count in (([], 1), (["--rx-in", "secret.raw"], 1), (["--rx-in=-"], 1),
+                                (["--rx-in", "-", "--rx-in", "other"], 1), (["--rx-in", "-"], 0),
+                                (["--rx-in", "-"], True), (["--rx-in", "-"], None)):
+                snap = fixture()
+                parent = snap["parent"]
+                parent["modem_argv"] = ["--rx-fast", *args]
+                if count is None:
+                    del parent["status"]["fed_frames"]
+                else:
+                    parent["status"]["fed_frames"] = count
+                if combined:
+                    parent["argv"].remove("--no-110d")
+                    parent["modem_argv"].append("--rx-110d")
+                    snap["companion"]["active"] = False
+                with self.subTest(combined=combined, args=args, count=count):
+                    report = audit.evaluate(snap)
+                    self.assertEqual(report["coverage"], "degraded")
+                    self.assertNotIn("secret", json.dumps(report))
+                    self.assertTrue(set(report["reasons"]) & {"110A-live-input-unconfirmed",
+                                                               "parent-no-modem-progress"})
+
+    def test_feed_queue_overflow_and_refusal_are_distinct(self):
+        for label in ("parent", "companion"):
+            snap = fixture()
+            events = snap[label]["events"]
+            events.append(dict(event="feed", ok=False, why="live modem did not verify the burst (quality-rejected)"))
+            good = audit.evaluate(snap)
+            self.assertEqual(good["coverage"], "observed")
+            self.assertEqual(good["feed_events"][label]["refused"], 1)
+            feed = object.__new__(live.Feed)
+            feed.q, feed.event = queue.Queue(maxsize=1), events.append
+            feed.put({"burst": 1})
+            feed.put({"burst": 2})
+            self.assertEqual(audit.evaluate(snap)["reasons"], [label + "-feed-queue-full"])
+            events[:] = [dict(event="feed", ok=False, why="private details")]
+            report = audit.evaluate(snap)
+            self.assertEqual(report["reasons"], [label + "-feed-error"])
+            self.assertNotIn("private", json.dumps(report))
+            del snap[label]["events"]
+            self.assertEqual(audit.evaluate(snap)["reasons"], [label + "-events-unknown"])
+
+    def test_failures_and_unreported_counters(self):
+        for name in ("appa_crc_drops", "modem_queue_drops", "lost", "late", "resyncs", "zero_frames", "gaps"):
+            for value in (1, False, -1, None):
+                snap = fixture()
+                c = snap["parent"]["status"]
+                if value is None:
+                    del c[name]
+                else:
+                    c[name] = value
+                with self.subTest(name=name, value=value):
+                    self.assertEqual(audit.evaluate(snap)["coverage"], "degraded")
+        snap = fixture()
+        snap["parent"]["status"]["appa_crc_drops"] = 1
+        self.assertEqual(audit.evaluate(snap)["reasons"], ["parent-appa-crc-drops"])
+
+    def test_received_but_late_packets_do_not_prove_coverage(self):
+        stream = live.Stream()
+        pcm = bytes(480 * 2)
+        stream.on_rtp(rtp_send.rtp_pack(100, 48000, 6, pcm))
+        self.assertEqual(len(list(stream.take())), 1)  # drain the priming packet before the interval
+        before = stream.c.copy()
+        for i in range(100):
+            stream.on_rtp(rtp_send.rtp_pack(i, i * 480, 6, pcm))
+            self.assertFalse(list(stream.take()))
+        delta = stream.c - before
+        self.assertEqual((delta["received"], delta["late"]), (100, 100))
+        for name in ("parent", "companion"):
+            snap = fixture()
+            snap[name]["status"].update(delta)
+            faults = audit.evaluate(snap)["reasons"]
+            self.assertIn(name + "-no-rtp-evidence", faults)
+            self.assertIn(name + "-loss", faults)
+
+    def test_effective_options_and_numeric_ports(self):
+        snap = fixture()
+        snap["parent"]["argv"] += ["--port", "05004"]
+        snap["companion"]["argv"] += ["--port=5004"]
+        self.assertEqual(audit.evaluate(snap)["coverage"], "observed")
+        for args in (["--iface=other"], ["--feed=other"], ["--radio", "other"], ["--group=other"],
+                     ["--port=5005"], ["--port=invalid"], ["--port", "65535"], ["--iface"]):
+            one = fixture()
+            one["companion"]["argv"] += args
+            with self.subTest(args=args):
+                self.assertEqual(audit.evaluate(one)["coverage"], "degraded")
+        for label in ("parent", "companion"):
+            for args in (["--ifa=other"], ["--fee=other"], ["--rad", "other"], ["--po", "5008"],
+                         ["--gro=other"], ["--no-11"]):
+                one = fixture()
+                one[label]["argv"] += args
+                with self.subTest(label=label, args=args):
+                    self.assertEqual(audit.evaluate(one)["coverage"], "degraded")
+        snap["companion"]["argv"] += ["--iface=other", "--iface", "private-lan"]
+        self.assertEqual(audit.evaluate(snap)["coverage"], "observed")
+
+    def test_worker_usability_independent_of_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in audit.WORKER_TOOLS:
+                path = Path(tmp) / name
+                path.write_bytes(b"identical")
+                path.chmod(0o600 if name.endswith(".py") else 0o700)
+
+            def inspect():
+                with patch.object(sys, "argv", ["audit", "--fixture-bin", tmp]), \
+                        patch.object(sys, "stdout", new_callable=io.StringIO) as out:
+                    code = audit.main()
+                    return code, json.loads(out.getvalue())
+
+            code, before = inspect()
+            self.assertEqual(code, 0)
+            (Path(tmp) / "modem_tx_wav").chmod(0o600)
+            code, after = inspect()
+            self.assertEqual(code, 1)
+            self.assertEqual(before["fixture_sha256"], after["fixture_sha256"])
+            self.assertEqual(after["missing_worker_tools"], [])
+            self.assertEqual(after["unusable_worker_tools"], ["modem_tx_wav"])
+
+    def test_audio_reference_is_independent_of_the_sender(self):
+        # Substitute the file PCM at its input boundary. No audio device.
+        with patch.object(receiver_audio, "virtual_capture", side_effect=lambda _w, data, _s: data):
+            for drop in (None, 24000):
+                good = receiver_audio.compare(None, rtp_send, live, drop)
+                self.assertTrue(good["identical"])
+                with patch.object(rtp_send, "le_to_be", side_effect=lambda data: data):
+                    bad = receiver_audio.compare(None, rtp_send, live, drop)
+                self.assertFalse(bad["identical"])
+                self.assertEqual(good["loop_dbfs"], bad["loop_dbfs"])
+                self.assertNotEqual(bad["direct_dbfs"], bad["loop_dbfs"])
 
     def test_stale_sibling_and_different_stream(self):
         snap = fixture()

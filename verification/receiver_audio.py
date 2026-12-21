@@ -54,14 +54,15 @@ def compare(work, sender, live, drop=None):
     stream = live.Stream()
     stream.on_rtcp(sender.rtcp_sr(ssrc, t0, ts0, 0, 0, "fixture", "time=NTP"))
     direct, gaps = [], set()
-    # A time-indexed, initially silent bridge gives the virtual ALSA input
-    # an independent reference. A skipped RTP packet remains zero here.
-    reference = np.zeros_like(x)
+    # The ALSA reference never sees a wire packet. Check byte order against
+    # the seeded PCM and zero only the gap deliberately omitted from RTP.
+    reference = x.copy()
+    if drop is not None:
+        reference[drop:drop + STEP] = 0
     for i in range(0, len(x), STEP):
         if i == drop:
             continue
         packet = sender.rtp_pack(i // STEP, ts0 + i, ssrc, sender.le_to_be(x[i:i + STEP].tobytes()))
-        reference[i:i + STEP] = np.frombuffer(packet[12:], dtype=">i2")
         stream.on_rtp(packet)
         direct.extend(stream.take(gaps))
     pcm = b"".join(b for _, b in direct)
