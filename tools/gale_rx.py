@@ -6669,6 +6669,11 @@ class Runner:
             verdict = "missing-verdict"
         if m.get("err") or ("success" in m and not modem_success(m) and verdict in (None, "accepted")):
             verdict = "decode-failed"
+        # These two burst receivers deliver only whole messages. The 110A
+        # Appendix A feed also carries prefixes, including voice evidence.
+        if (m.get("waveform") in ("110D", APPC_WAVEFORM) and m.get("complete") is not True
+                and verdict in (None, "accepted")):
+            verdict = "no-eom"
         self.observe_rx(m, bool(data) and verdict in (None, "accepted") and m.get("complete", True) is True)
         if verdict is not None and verdict != "accepted":
             if verdict not in ("quality-rejected", "decode-failed", "aborted", "missing-verdict", "no-eom"):

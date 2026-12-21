@@ -1003,22 +1003,22 @@ entry there. The indication never waits on the entry or on a `status` read. A bu
 (heard while keyed, no service, no SIS socket, over the MTU) gets no entry. Its line is in the
 log as `live-burst`.
 
+**Receive admission.** An explicit modem refusal, malformed bytes, or the station's
+own transmission cannot deliver a U_PDU. Only 110A currently offers bursts to
+`arq_ctl.heard_burst` on the active 5066 link. Consumed and withheld D_PDUs stop
+there. Other 110A data, complete Appendix C and complete Appendix D bursts go to
+the service's SIS socket subject to its MTU. Appendix C and D require a true
+`complete` flag even if a sender mistakenly labels a prefix accepted. The 110A
+Appendix A feed retains its existing prefix and voice behavior.
+
 A SIS payload send selected with a `C<rate><interleaver>` mode renders through
 `gale-tx --waveform 110b-appc`. For receive, live-110a gives the same 48 kHz
-PCM stream to m110_lan and the Appendix C burst buffer. The buffer keeps
-200 ms of audio before an energy rise and starts a background appc_rx decode
-after roughly 160 ms at idle power. `--appc-rx` or `GALE_APPC_RX` can select the
-decoder. The default is `~/.local/lib/greybeard-ale/rx-sched/bin/appc_rx`.
-
-Each Appendix C detection appears in `events.jsonl`. Clean bursts with EOM
-and payload bytes take the live feed to SIS, with the modem's sample offsets
-mapped through RTCP when available. The earliest delivery is one burst
-duration from the start, plus the quiet interval, decoding and feed time.
-The local shared-stream test checks delivery less than two seconds after
-the decoded end of an over-eight-second C3200VL burst. Timing depends on the
-host and channel. The energy cut needs a detectable rise and a return to
-idle. Sustained energy can defer decode until the 120 s capture limit, and
-an overloaded decoder queue logs dropped captures.
+PCM stream to m110_lan and an independent `appc_rx --stream-48k` subprocess.
+Select the binary with `--appc-rx` or `GALE_APPC_RX`. Its default is
+`~/.local/lib/greybeard-ale/rx-sched/bin/appc_rx`. Clean Appendix C bursts
+with EOM and payload bytes take the live feed to SIS. Sample offsets use RTCP
+when available. Check `events.jsonl` for `appc-unavailable`, `appc-error` and
+`appc-drop` even when live-110a is active.
 
 **Departures.**
 - The times are upper bounds, not the sample times of the events themselves, until the modem

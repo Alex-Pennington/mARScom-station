@@ -9734,6 +9734,53 @@ class Heard(unittest.TestCase):
     def send(self, r, data=b"ZCZC 1\r\nNNNN\r\n", **over):
         return r.live_burst(dict(self.MSG, data_b64=base64.b64encode(data).decode(), **over))
 
+    def test_live_routes_and_rejections(self):
+        for waveform in ("110A", "110D", "110B-AppC"):
+            with self.subTest(waveform=waveform):
+                sis_calls, node = [], []
+                r = self.runner(lambda _, svc, sap, data: sis_calls.append((svc, sap, data)) or 1)
+                r.recent_payload_copies, r.sends = [], {}
+                r.arq = types.SimpleNamespace(heard_burst=lambda *args: node.append(args[1]) or False,
+                                              live_carrier=lambda *a, **kw: None)
+                good = dict(waveform=waveform, complete=True, modem_verdict="accepted")
+                bad = [dict(good, modem_verdict="no-eom"), dict(good, success=False)]
+                if waveform != "110A":
+                    bad += [dict(good, complete=False), dict(good, complete=None),
+                            dict(waveform=waveform, modem_verdict="accepted")]
+                for fields in bad:
+                    self.assertFalse(self.send(r, **fields)[0])
+                r.claims = {"r1": {"keyed": True}}
+                self.assertFalse(self.send(r, **good)[0])
+                r.claims = {}
+                self.assertEqual(node, [])
+                self.assertFalse(self.send(r, bytes(sis.MTU + 1), **good)[0])
+                self.assertEqual((sis_calls, r.heard), ([], []))
+                node.clear()
+                self.assertTrue(self.send(r, b"payload", **good)[0])
+                self.assertEqual(sis_calls, [(SVC_A, 13, b"payload")])
+                self.assertEqual(node, [b"payload"] if waveform == "110A" else [])
+
+    def test_node_consumption_or_refusal_never_falls_through_to_sis(self):
+        for decision in (True, "withheld"):
+            r = self.runner(lambda *args: self.fail("node traffic reached SIS"))
+            r.recent_payload_copies, r.sends = [], {}
+            r.arq = types.SimpleNamespace(heard_burst=lambda *args: decision)
+            self.assertTrue(self.send(r, b"\x90\xebpayload", complete=True, modem_verdict="accepted")[0])
+            self.assertEqual(r.heard, [])
+            self.assertEqual(r.events[-1][1]["to"], "5066 node" if decision is True else "withheld")
+
+    def test_invalid_base64_stays_on_live_socket(self):
+        r = self.runner(lambda *args: self.fail("invalid bytes reached SIS"))
+        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with sender, receiver:
+            sender.settimeout(2)
+            r.live = None
+            r.live_conns = {receiver.fileno(): receiver}
+            sender.send(json.dumps(dict(self.MSG, data_b64="*")).encode())
+            r.serve_live([receiver.fileno()])
+            self.assertFalse(json.loads(sender.recv(1024))["ok"])
+            self.assertEqual(r.heard, [])
+
     def test_appendix_d_reaches_sis_with_preamble_mode(self):
         data = b"X" * 26
         received = []
