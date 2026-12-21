@@ -40,13 +40,18 @@ def stop(_signum, _frame):
 
 def decode(base, conf, directory):
     """Run the decoder and its subprocesses on the worker's CPU set with one deadline."""
+    run_bounded(directory, rx._decode, str(base) + ".flac", str(directory / "decode.wav"), conf)
+
+
+def run_bounded(directory, worker, *args):
+    """One deadline and process group for all children of a replay."""
     pid = os.fork()
     if pid == 0:
         try:
             os.setpgid(0, 0)
             os.environ["TMPDIR"] = str(directory)
             tempfile.tempdir = str(directory)
-            rx._decode(str(base) + ".flac", str(directory / "decode.wav"), conf)
+            worker(*args)
         except subprocess.CalledProcessError as exc:
             path = exc.cmd[0]
             error = exc.stderr or b""
