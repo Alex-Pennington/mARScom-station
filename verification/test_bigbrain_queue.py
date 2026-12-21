@@ -62,7 +62,7 @@ class Ownership(unittest.TestCase):
                              passes=dict(m110a=0, appc=0, m110d=0, hard=0, soft=0))
         details = dict(m110a=dict(decoded=0, checks_failed=0, messages=[]), appc=dict(received=0, ok=True, bursts=[]),
                        m110d=dict(acquired=0, exit=0, cuts=0, max_message_s=610, messages=[]),
-                       ale={k: dict(exit=0, words=0) for k in ("hard", "soft")})
+                       ale={k: dict(exit=0, words=0, types={}, words_in_overrun=0) for k in ("hard", "soft")})
         for name in sorted(bq.REPORTS):
             data = bq.canonical(details) if name.endswith(".json") else b""
             (self.incoming / name).write_bytes(data)
@@ -252,6 +252,29 @@ class Ownership(unittest.TestCase):
             self.q.publish(lease, self.incoming)
         self.assertEqual(self.q.metrics()["done"], 0)
 
+    def test_claimed_frame_count_cannot_hide_a_bad_container(self):
+        self.q.claim("earlier")
+        wav = self.original
+
+        def info(rate):
+            audio = (rate << 44) | (15 << 36) | 48000
+            return b"fLaC\x80\0\0\x22" + bytes(10) + audio.to_bytes(8, "big") + bytes(16)
+
+        # All headers claim exactly 8000 normalized samples. Bind each
+        # changed input to its actual digest, as a fresh submitter would.
+        for fmt, data in (("wav", wav[:-1200]), ("wav", wav[:4] + (36).to_bytes(4, "little") + wav[8:]),
+                          ("wav", wav[:40] + (16001).to_bytes(4, "little") + wav[44:]),
+                          ("flac", info(8000) + b"\xff\xf8" + bytes(32)), ("flac", info(48000))):
+            self.source.write_bytes(data)
+            self.job.update(format=fmt, input_bytes=len(data), input_sha256=hashlib.sha256(data).hexdigest())
+            self.manifest["job_id"] = self.submit()
+            self.save(self.manifest)
+            lease = self.q.claim("worker")
+            with self.subTest(fmt=fmt, size=len(data)), self.assertRaises(ValueError):
+                self.q.publish(lease, self.incoming)
+            self.assertFalse((self.archive / lease.job_id).exists())
+        self.assertEqual(self.q.metrics()["done"], 0)
+
     def test_payload_success_requires_evidence(self):
         lease = self.q.claim("worker")
         for record in (dict(success=1, waveform="110A"), dict(success=1, withheld=True),
@@ -262,7 +285,7 @@ class Ownership(unittest.TestCase):
                     self.q.publish(lease, self.incoming)
                 self.assertFalse((self.archive / self.key).exists())
         self.assertEqual(self.q.metrics()["leased"], 1)
-        withheld = dict(success=1, waveform="110A", result="content wrong",
+        withheld = dict(success=1, waveform="110A", result="content wrong", sources=["archive"],
                         withheld={"payload_bytes": 8, "why": "content check failed"})
         self.manifest["verdicts"] = [withheld]
         self.save(self.manifest)
@@ -286,7 +309,9 @@ class Ownership(unittest.TestCase):
         (self.incoming / filename).write_bytes(data)
         self.manifest["artifacts"].append(dict(file=filename))
         self.manifest.update(outcome="decoded")
-        record = dict(success=1, waveform="110B-AppC", payload_file=filename, result="UNVERIFIED",
+        record = dict(success=1, waveform="110B-AppC", mode="3200S", bytes=len(data),
+                      payload_file=filename, result="UNVERIFIED",
+                      eom=True, sources=["archive"],
                       payload_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
         self.manifest["verdicts"] = [record]
         self.refresh_artifacts()
@@ -295,11 +320,13 @@ class Ownership(unittest.TestCase):
         self.manifest["passes"]["appc"] = 1
         report = self.incoming / "audio.results.json"
         details = json.loads(report.read_bytes())
-        details["appc"].update(received=1, bursts=[dict(clean=True, received=True, eom=True, payload_file=filename,
+        details["appc"].update(received=1, bursts=[dict(clean=True, received=True, mode="3200S", eom=True,
+                                      payload_file=filename,
                                       payload_bytes=len(data), payload_sha256=record["sha256"][:16])])
         report.write_bytes(bq.canonical(details))
         self.refresh_artifacts()
-        for diff in (dict(waveform="110D"), dict(waveform="unknown"), dict(result="content wrong")):
+        for diff in (dict(waveform="110D"), dict(waveform="unknown"), dict(result="content wrong"),
+                     dict(bytes=3), dict(mode="1200S")):
             self.save(dict(self.manifest, verdicts=[dict(record, **diff)]))
             with self.subTest(diff=diff), self.assertRaisesRegex(ValueError, "payload"):
                 self.q.publish(lease, self.incoming)
@@ -348,6 +375,91 @@ class Ownership(unittest.TestCase):
         self.assertEqual(self.q.metrics()["leased"], 1)
         self.assertFalse((self.archive / self.key).exists())
 
+    def test_d_requires_complete_consistent_receiver_evidence(self):
+        lease = self.q.claim("local")
+        payload = b"same bytes"
+        name = "audio.m110d.1.bin"
+        sha = hashlib.sha256(payload).hexdigest()
+        (self.incoming / name).write_bytes(payload)
+        self.manifest["artifacts"].append(dict(file=name))
+        record = dict(success=1, waveform="110D", mode="WID3 short", result="UNVERIFIED",
+                      payload_file=name, payload_bytes=len(payload), sha256=sha, eom=1, sources=["archive"])
+        self.manifest.update(outcome="decoded", verdicts=[record])
+        self.manifest["passes"]["m110d"] = 1
+        report = self.incoming / "audio.results.json"
+        details = json.loads(report.read_bytes())
+        row = dict(acquired="1", payload="decoded", eom="1", dcd="1", wid_checksum="ok",
+                   wid="3", interleaver="short", bytes=str(len(payload)), stream_start_s="0.2",
+                   stream_end_s="0.8", payload_file=name, payload_bytes=len(payload), payload_sha256=sha[:16])
+        for changes in (dict(eom="0"), dict(dcd="0"), dict(wid_checksum="bad"), dict(bytes="1"),
+                        dict(payload="failed"), dict(wid="14"), dict(wid="0", interleaver="ultra-short"),
+                        dict(stream_end_s="0.2"), dict(stream_start_s="nan"), dict(wid="4"), {}):
+            details["m110d"].update(acquired=1, messages=[dict(row, **changes)])
+            report.write_bytes(bq.canonical(details))
+            self.refresh_artifacts()
+            if changes:
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    self.q.publish(lease, self.incoming)
+            else:
+                self.q.publish(lease, self.incoming)
+        self.durable()
+
+    def test_no_success_from_missing_receiver_or_failed_verdict(self):
+        lease = self.q.claim("local")
+        failure = dict(success=0, waveform="110D", result="real", sources=["archive"])
+        self.save(dict(self.manifest, verdicts=[failure]))
+        with self.assertRaises(ValueError):
+            self.q.publish(lease, self.incoming)
+        path = self.incoming / "audio.results.json"
+        details = json.loads(path.read_bytes())
+        details["m110a"]["missing"] = True
+        path.write_bytes(bq.canonical(details))
+        self.refresh_artifacts()
+        with self.assertRaises(ValueError):
+            self.q.publish(lease, self.incoming)
+        self.assertFalse((self.archive / self.key).exists())
+
+    def test_live_observations_must_be_conserved(self):
+        lease = self.q.claim("worker")
+        event = dict(waveform="110D", mode="D3S", sample_utc=self.job["start_utc"], sha256="a"*64, bytes=10)
+        self.save(dict(self.manifest, live_only=[event]))
+        with self.assertRaises(ValueError):
+            self.q.publish(lease, self.incoming)
+        self.assertFalse((self.archive / self.key).exists())
+        # The first matching observation belongs to the payload. Retain
+        # a genuine later reception and a conflicting byte count separately.
+        repeat = dict(event, sample_utc="2026-01-01T00:00:01Z")
+        conflict = dict(event, bytes=11)
+        row = dict(waveform="110D", mode="WID3 short", sha256=event["sha256"],
+                   payload_bytes=10, live=event, sources=["archive", "live"])
+        good = dict(context=dict(live=[conflict, event, repeat]), live_only=[conflict, repeat], verdicts=[row])
+        bq.check_live(good)
+        for change in (dict(live_only=[]), dict(live_only=[event, repeat]), dict(verdicts=[row, row]),
+                       dict(verdicts=[dict(row, live=repeat)]), dict(verdicts=[dict(row, mode="WID7 short")]),
+                       dict(verdicts=[dict(row, sources=["archive"])])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bq.check_live(dict(good, **change))
+
+    def test_ale_counts_follow_word_windows_and_types(self):
+        lease = self.q.claim("local")
+        report = self.incoming / "audio.results.json"
+        details = json.loads(report.read_bytes())
+        self.manifest.update(outcome="decoded")
+        self.manifest["passes"]["hard"] = 1
+        word = dict(type="TO", word="5266d4", t=.75, sample=6000)
+        path = self.incoming / "audio.ale-hard.jsonl"
+        path.write_bytes(bq.canonical(word) + b"\n")
+        for types, lost in (({"TO": 1}, 1), ({"TIS": 1}, 0), ({"TO": 1}, 0)):
+            details["ale"]["hard"].update(words=1, types=types, words_in_overrun=lost)
+            report.write_bytes(bq.canonical(details))
+            self.refresh_artifacts()
+            if lost or "TIS" in types:
+                with self.subTest(types=types, lost=lost), self.assertRaises(ValueError):
+                    self.q.publish(lease, self.incoming)
+            else:
+                self.q.publish(lease, self.incoming)
+        self.durable()
+
     def test_check_report_must_match_payload_and_claim(self):
         lease = self.q.claim("local")
         filename = "audio.m110a.1.bin"
@@ -356,6 +468,7 @@ class Ownership(unittest.TestCase):
         (self.incoming / filename).write_bytes(payload)
         self.manifest["artifacts"].append(dict(file=filename))
         record = dict(success=1, waveform="110A", payload_file=filename, payload_bytes=len(payload),
+                      sources=["archive"],
                       sha256=sha, result="UNVERIFIED")
         self.manifest.update(outcome="decoded", verdicts=[record])
         self.manifest["passes"]["m110a"] = 1
@@ -366,7 +479,8 @@ class Ownership(unittest.TestCase):
         msg = dict(success=1, payload_bytes=len(payload), payload_file=filename, payload_sha256=sha[:16])
         details["m110a"].update(decoded=1, messages=[msg])
         for change in (dict(exit=2), dict(report_bytes=0), dict(report_sha256_prefix="1"),
-                       dict(report_sha256_prefix=sha[:12]), dict(verdict="content wrong")):
+                       dict(report_sha256_prefix=sha[:12]), dict(verdict="content wrong"),
+                       dict(verdict="unknown"), dict(verdict="not checked", why="check failed: missing")):
             msg["content"] = dict(check, **change)
             report.write_bytes(bq.canonical(details))
             self.refresh_artifacts()
@@ -387,6 +501,49 @@ class Ownership(unittest.TestCase):
         record["result"] = "UNVERIFIED"
         self.refresh_artifacts()
         self.q.publish(lease, self.incoming)
+        self.durable()
+
+    def test_receiver_cannot_drop_a_tail_block_and_its_verdict(self):
+        # One 45-byte block covers the payload but cannot also contain
+        # the EOM. Acknowledging an unchecked tail is valid in this case.
+        whole = dict(checked_blocks=1, checked_bytes=45, window_verdicts={"1": "real"},
+                     blocks=[dict(probe_agreement=1., data_agreement=1.)])
+        bq.check_verified_blocks(dict(whole, tail="not checked"), "600S", 45)
+        with self.assertRaises(ValueError):
+            bq.check_verified_blocks(dict(whole, tail="covered by the blocks"), "600S", 45)
+        # A real 26-byte 600S message needs two tail blocks once the
+        # 32-bit EOM and 144-bit coder flush are included.
+        payload = b"a" * 26
+        sha = hashlib.sha256(payload).hexdigest()
+        name = "audio.m110a.1.bin"
+        (self.incoming / name).write_bytes(payload)
+        self.manifest["artifacts"].append(dict(file=name))
+        verdict = dict(success=1, waveform="110A", mode="600S", bytes=26, payload_bytes=26,
+                       payload_file=name, sha256=sha, result="real", sources=["archive"])
+        self.manifest.update(outcome="decoded", verdicts=[verdict])
+        self.manifest["passes"]["m110a"] = 1
+        path = self.incoming / "audio.results.json"
+        details = json.loads(path.read_bytes())
+        row = dict(success=1, mode="600S", eom=1, bytes=26, payload_bytes=26, payload_file=name,
+                   payload_sha256=sha[:16], real=True)
+        details["m110a"].update(decoded=1, messages=[row])
+        blocks = [dict(block=i, probe_agreement=1., data_agreement=1.) for i in (1, 2)]
+        check = dict(exit=0, verdict="content ok", report_bytes=26, report_sha256_prefix=sha[:12],
+                     verified_bytes=26, payload_bytes=26, checked_bytes=26, checked_blocks=0,
+                     blocks=[], tail="checked", tail_blocks=blocks, window_verdicts={"1": "real", "2": "real"})
+        lease = self.q.claim("local")
+        for changes in (dict(tail_blocks=blocks[:1], window_verdicts={"1": "real"}),
+                        dict(tail_blocks=[dict(blocks[0], block=4), blocks[1]]),
+                        dict(tail_blocks=[dict(blocks[0], probe_agreement=42.), blocks[1]]),
+                        dict(checked_bytes=1), dict(tail=None), {}):
+            row["content"] = dict(check, **changes)
+            path.write_bytes(bq.canonical(details))
+            self.refresh_artifacts()
+            if changes:
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    self.q.publish(lease, self.incoming)
+            else:
+                self.q.publish(lease, self.incoming)
         self.durable()
 
     def test_declared_word_lines_must_be_valid(self):

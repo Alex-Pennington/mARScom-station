@@ -12,15 +12,16 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import struct
 import tempfile
 import time
-import wave
 
 SHA = re.compile("[0-9a-f]{64}")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 PAYLOAD = re.compile(r"audio\.(m110a|m110d|appc)\.[1-9][0-9]*\.bin")
 RECEIVER = {"110A": "m110a", "110B-AppC": "appc", "110D": "m110d"}
 REPORTS = {"audio.results.json", "audio.ale-hard.jsonl", "audio.ale-soft.jsonl"}
+CHECKED_MODE = re.compile(r"(150|300|600|1200|2400)[SL]")
 JOB_FIELDS = {"site", "radio", "start_utc", "format", "input_sha256", "input_bytes", "profile",
               "profile_sha256", "context_sha256"}
 MAX_MANIFEST = 16 << 20
@@ -123,9 +124,65 @@ def validate_job(job, context, approved):
         require(type(n) is int and n >= 0 and (job["input_bytes"] or n == 0), "invalid source frame count")
 
 
-def check_words(path, count, samples):
+def source_samples(saved, job, context):
+    """Check the retained container independently of the worker's sample count.
+
+    Read only headers here. Decoding all FLAC frames and checking their
+    stream checksum remain the paired receiver's responsibility.
+    """
+    size = job["input_bytes"]
+    if not size:
+        return 0
+    with regular(saved, size) as f:
+        if job["format"] == "wav":
+            head = f.read(12)
+            require(head[:4] == b"RIFF" and head[8:] == b"WAVE"
+                    and int.from_bytes(head[4:8], "little") + 8 == size, "invalid WAV extent")
+            fmt, frames = False, None
+            while f.tell() < size:
+                chunk = f.read(8)
+                require(len(chunk) == 8, "truncated WAV header")
+                tag, length = struct.unpack("<4sI", chunk)
+                end = f.tell() + length + (length & 1)
+                require(end <= size, "truncated WAV chunk")
+                if tag == b"fmt ":
+                    require(not fmt and length >= 16 and f.read(16) == struct.pack("<HHIIHH", 1, 1, 8000, 16000, 2, 16),
+                            "invalid scanner format")
+                    fmt = True
+                elif tag == b"data":
+                    require(fmt and frames is None and length % 2 == 0, "invalid scanner data")
+                    frames = length // 2
+                f.seek(end)
+            require(frames is not None and (frames or size == 44), "missing or invalid empty WAV data")
+            return frames
+
+        head = f.read(42)
+        require(len(head) == 42 and head[:4] == b"fLaC" and head[4] & 127 == 0
+                and int.from_bytes(head[5:8], "big") == 34, "invalid FLAC STREAMINFO")
+        info = int.from_bytes(head[18:26], "big")
+        require(info >> 44 == 48000 and (info >> 36) & 31 == 15, "invalid radio recording format")
+        total = info & ((1 << 36) - 1)
+        expected = context.get("source_frames", total)
+        require(expected > 0 and (not total or total == expected), "inconsistent FLAC sample count")
+        # Skip all optional metadata. A STREAMINFO total alone cannot
+        # establish that even one compressed frame is present.
+        last = head[4] & 128
+        while not last:
+            meta = f.read(4)
+            require(len(meta) == 4 and 0 < (meta[0] & 127) < 127, "invalid FLAC metadata")
+            last = meta[0] & 128
+            f.seek(int.from_bytes(meta[1:4], "big"), os.SEEK_CUR)
+        require(f.read(2) in (b"\xff\xf8", b"\xff\xf9"), "missing first FLAC frame")
+        return (expected + 5) // 6
+
+
+def check_words(path, count, samples, stats, gaps):
     """Read back the declared ALE events, bounding memory even on malformed output."""
-    seen = 0
+    seen, hit, types = 0, 0, {}
+    # Same half-open window as gale_rx.overlapping. Legacy timestamps
+    # with no explicit loss interval carry a second of slack on each side.
+    windows = [gap.get("window_s") or (gap["s"] - 1, gap["s"] + 1 + (gap.get("ms") or 0) / 1000)
+               for gap in gaps]
     with regular(path, MAX_BUNDLE) as stream:
         while line := stream.readline(4097):
             require(len(line) <= 4096 and line.endswith(b"\n"), "invalid word line")
@@ -138,7 +195,82 @@ def check_words(path, count, samples):
                     and isinstance(word.get("type"), str) and word["type"] not in ("", "?"),
                     "invalid or inconsistent ALE word")
             seen += 1
-    require(seen == count, "inconsistent word file")
+            types[word["type"]] = types.get(word["type"], 0) + 1
+            start, stop = (sample - 3136) / 8000, sample / 8000
+            hit += any(lo < stop and start < hi for lo, hi in windows)
+    require(seen == count and stats.get("types") == types and stats.get("words_in_overrun") == hit,
+            "inconsistent ALE word count, types or loss attribution")
+
+
+def check_live(manifest):
+    """Repeat v3's first-match join. A second hearing must remain separately accounted for."""
+    def mode(record):
+        name = record.get("mode") or ""
+        if record["waveform"] == "110D":
+            m = re.fullmatch(r"WID(\d+) ([A-Za-z])[a-z -]*", name)
+            if m:
+                return "D" + m[1] + m[2].upper()
+        return name.removeprefix("C") if record["waveform"] == "110B-AppC" else name
+
+    remaining = list(manifest["context"]["live"])
+    for record in manifest["verdicts"]:
+        event = None
+        if record.get("sha256"):
+            for i, item in enumerate(remaining):
+                if (item["sha256"] == record["sha256"] and item["waveform"] == record["waveform"]
+                        and item.get("bytes") in (None, record.get("payload_bytes"))
+                        and mode(item) == mode(record)):
+                    event = remaining.pop(i)
+                    break
+        require(record.get("sources") == (["archive", "live"] if event else ["archive"])
+                and record.get("live") == event, "inconsistent live attribution")
+    require(manifest.get("live_only") == remaining, "unaccounted or unexpected live observation")
+
+
+def check_d_payload(row, verdict, size):
+    """Recheck the station's D stream admission metadata after transport."""
+    wid, interleaver = row.get("wid", ""), row.get("interleaver")
+    try:
+        start, end = float(row["stream_start_s"]), float(row["stream_end_s"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("missing Appendix D interval") from None
+    require(row.get("acquired") == "1" and row.get("payload") == "decoded" and row.get("eom") == "1"
+            and row.get("dcd") == "1" and row.get("wid_checksum") == "ok" and row.get("bytes") == str(size)
+            and 0 <= start < end < float("inf") and isinstance(wid, str) and re.fullmatch(r"[0-9]|1[0-3]", wid)
+            and interleaver in ("ultra-short", "short", "medium", "long")
+            and (wid, interleaver) != ("0", "ultra-short")
+            and verdict.get("mode") == f"WID{wid} {interleaver}" and verdict.get("eom") == 1,
+            "inconsistent Appendix D payload")
+
+
+def check_verified_blocks(check, mode, size):
+    """A real 110A claim needs every expected row, even if a whole row/verdict pair vanished."""
+    require(isinstance(mode, str) and CHECKED_MODE.fullmatch(mode),
+            "incomplete 110A verification mode")
+    bits = int(mode[:-1]) * (48 if mode.endswith("L") else 6) // 10
+    # The helper counts whole blocks in bytes, then accounts for EOM
+    # (32 bits) and coder flush (144 bits) using exact interleaver bits.
+    whole, remainder = divmod(size, bits // 8)
+    total = (size * 8 + 32 + 144 + bits - 1) // bits
+    blocks, tails = check.get("blocks"), check.get("tail_blocks", [])
+    require(isinstance(blocks, list) and isinstance(tails, list) and len(blocks) == whole
+            and check.get("checked_blocks") == whole and check.get("checked_bytes") == size,
+            "incomplete 110A verification length")
+    if tails:
+        require(check.get("tail") == "checked" and whole + len(tails) == total
+                and [b.get("block") for b in tails] == list(range(whole + 1, total + 1)),
+                "incomplete 110A verification tail")
+    else:
+        if check.get("tail") == "covered by the blocks":
+            require(total <= whole, "incomplete 110A verification coverage")
+        else:
+            require(check.get("tail") in (None, "not checked") and not remainder,
+                    "incomplete 110A verification coverage")
+    rows = blocks + tails
+    require(rows and all(type(b.get(k)) in (int, float) and 0 <= b[k] <= 1
+                         for b in rows for k in ("probe_agreement", "data_agreement"))
+            and check.get("window_verdicts") == {str(i + 1): "real" for i in range(len(rows))},
+            "incomplete 110A verification windows")
 
 
 def check_modem_reports(report, manifest, directory):
@@ -166,6 +298,9 @@ def check_modem_reports(report, manifest, directory):
         for row, verdict in zip(rows, verdicts):
             size = row.get("payload_bytes")
             require(type(size) is int and size > 0, "missing modem byte count")
+            require(verdict.get("bytes", size) == size and
+                    (name == "m110d" or row.get("mode") == verdict.get("mode")),
+                    "inconsistent payload size or mode")
             if "withheld" in verdict:
                 require(size == verdict["withheld"]["payload_bytes"], "inconsistent withheld size")
             else:
@@ -173,12 +308,24 @@ def check_modem_reports(report, manifest, directory):
                         and row.get("payload_sha256") == verdict["sha256"][:16], "mismatched modem payload")
             if name != "m110a":
                 require(verdict.get("result") == "UNVERIFIED", "unsupported modem assurance")
+                if name == "m110d":
+                    check_d_payload(row, verdict, size)
+                else:
+                    require(verdict.get("eom") is True, "inconsistent Appendix C completion")
                 continue
             check = row.get("content", {})
             n, prefix = check.get("report_bytes"), check.get("report_sha256_prefix")
             require(check.get("exit") == 0 and type(n) is int and 0 < n <= size
                     and isinstance(prefix, str) and re.fullmatch("[0-9a-f]{12}", prefix),
                     "missing 110A checker evidence")
+            require(check.get("verdict") in {"content wrong", "content ok", "content ok on a prefix",
+                    "content ok on the whole blocks only", "content not verifiable", "not checked"}
+                    and not str(check.get("why", "")).startswith("check failed"),
+                    "failed or unknown 110A check")
+            if (n == size and row.get("eom") == 1
+                    and CHECKED_MODE.fullmatch(row.get("mode") or "")):
+                require(check.get("tail") in ("checked", "covered by the blocks", "not checked"),
+                        "missing 110A EOM tail report")
             if "withheld" in verdict:
                 require(check.get("verdict") == "content wrong", "inconsistent withheld evidence")
                 continue
@@ -190,13 +337,12 @@ def check_modem_reports(report, manifest, directory):
                     actual = prefix_hash(stream, n)
             require(actual.startswith(prefix), "mismatched 110A checker digest")
             verified = check.get("verdict") == "content ok"
+            require(row.get("real", verified) is verified, "inconsistent 110A assurance flag")
             if verified:
-                blocks = len(check.get("blocks", [])) + len(check.get("tail_blocks", []))
-                windows = check.get("window_verdicts")
                 require(n == size and type(check.get("verified_bytes")) is int
-                        and check["verified_bytes"] == check.get("payload_bytes") == size and blocks > 0
-                        and windows == {str(i + 1): "real" for i in range(blocks)},
+                        and check["verified_bytes"] == check.get("payload_bytes") == size,
                         "incomplete 110A verification")
+                check_verified_blocks(check, row.get("mode"), size)
             require(verdict.get("result") == ("real" if verified else "UNVERIFIED"), "invalid 110A assurance")
 
 
@@ -235,6 +381,10 @@ def bundle(directory, job, target=None):
         require(type(v.get("success")) is int and v["success"] in (0, 1), "invalid payload outcome")
         receiver = RECEIVER.get(v.get("waveform"))
         require(receiver and (v["success"] or "withheld" not in v), "invalid payload verdict")
+        require(v["success"] or (v.get("result") == "no decode" and "sha256" not in v),
+                "invalid failed payload verdict")
+        if "content" in v:
+            require(v["content"].get("verdict") == v.get("result"), "inconsistent payload result")
         successes[receiver] += v["success"]
         if v["success"] and "payload_file" not in v:
             withheld = v.get("withheld")
@@ -270,7 +420,8 @@ def bundle(directory, job, target=None):
         verify(directory / name, size, sha, target / name if target else None)
     if counts:
         report = json.loads(read((target or directory) / "audio.results.json", MAX_MANIFEST))
-        require(report["m110a"]["checks_failed"] == 0 and report["m110d"]["exit"] == 0
+        require(not any(report[name].get("missing") for name in RECEIVER.values())
+                and report["m110a"]["checks_failed"] == 0 and report["m110d"]["exit"] == 0
                 and report["appc"]["ok"] is True, "unsuccessful receiver pass")
         for name, counter in (("m110a", "decoded"), ("m110d", "acquired"), ("appc", "received")):
             # Acquisitions (D) can include an incomplete burst. Never allow
@@ -281,7 +432,9 @@ def bundle(directory, job, target=None):
         for tag in ("hard", "soft"):
             p = report["ale"][tag]
             require(p["exit"] == 0 and p["words"] == counts[tag], "inconsistent ALE pass")
-            check_words((target or directory) / f"audio.ale-{tag}.jsonl", counts[tag], m["samples_8k"])
+            check_words((target or directory) / f"audio.ale-{tag}.jsonl", counts[tag], samples,
+                        p, m["context"]["overruns"])
+    check_live(m)
     if target:
         write(target / "result.json", raw)
         sync_dir(target)
@@ -447,27 +600,8 @@ class Queue:
                 receipt = bundle(incoming, job, stage)
                 require(bundle(stage, job) == receipt, "stage failed readback")
                 result = json.loads(read(stage / "result.json", MAX_MANIFEST))
-                outcome = result["outcome"]
-                if job["input_bytes"] == 0:
-                    require(outcome == "empty-audio", "nonempty result for empty input")
-                elif job["format"] == "wav":
-                    with wave.open(str(saved)) as f:
-                        frames = f.getnframes()
-                        require((f.getnchannels(), f.getframerate(), f.getsampwidth()) == (1, 8000, 2),
-                                "invalid scanner format")
-                    require(frames == result["samples_8k"], "false empty or inconsistent WAV sample count")
-                    if not frames:
-                        # DataCapture writes a canonical 44-byte empty PCM WAV.
-                        require(job["input_bytes"] == 44, "unexpected bytes in empty scanner recording")
-                else:
-                    require(outcome != "empty-audio", "unexpected empty recording")
-                    with regular(saved) as f:
-                        header = f.read(26)
-                    require(len(header) == 26 and header[:4] == b"fLaC", "invalid FLAC header")
-                    total = int.from_bytes(header[18:26], "big") & ((1 << 36) - 1)
-                    expected = result["context"].get("source_frames", total)
-                    require(expected > 0 and (not total or total == expected)
-                            and (expected + 5) // 6 == result["samples_8k"], "inconsistent FLAC sample count")
+                require(source_samples(saved, job, result["context"]) == result["samples_8k"],
+                        "false empty or inconsistent source sample count")
                 sync_dir(base)
                 with self.transaction() as c:
                     self.owner(lease)  # recheck after all copying, under the writer lock

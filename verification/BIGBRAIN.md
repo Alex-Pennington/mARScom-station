@@ -51,17 +51,27 @@ the database or the publication tree.
    hidden staging directory there. It checks ownership, archive-only schema,
    job identity, profile, context, pass counts, file allowlist, lengths and
    digests. It checks each ALE word, its end sample and time, and the line
-   count (maximum 4 KiB per word). Successful verdicts must fit the
+   count (maximum 4 KiB per word). Recount word types and loss against
+   each 3,136-sample window ending at the reported sample. Reconstruct the
+   first matching live observation for each archived payload from the
+   approved context. Preserve every remaining observation in order.
+   Successful verdicts must fit the
    corresponding receiver count and supply a payload from that receiver
    or the 110A content check's withholding record. A failed content check
    cannot publish a payload. Check the receiver rows against the payloads,
    including checker lengths and digest prefixes. Require all block verdicts
-   for a verified 110A claim. Reject any D cut or a different maximum
-   message duration. Recheck normalized sample counts against the retained
-   input and any supplied source frame count. The controller rejects symlinks, extra files,
-   malformed results and false empty claims. It copies, fsyncs and reads
-   back the files, then checks
-   the token **again** while holding the writer lock.
+   for a verified 110A claim. Derive the whole block count from the mode
+   and byte count. For a checked tail, include the EOM and 144-bit flush
+   when counting interleaver blocks. Reject a missing 110A receiver, a
+   D cut, a changed maximum message duration or a successful D payload
+   without matching carrier, WID, interleaver, end marker and interval.
+   Check the retained WAV chunk boundaries or the FLAC STREAMINFO,
+   recording format and first frame sync. Compare normalized sample counts
+   with the result and any supplied source frame count. The worker performs
+   full FLAC decoding and checksum verification. The controller rejects
+   symlinks, extra files, malformed results and false empty claims. It
+   copies, fsyncs and reads back the files, then checks the token **again**
+   while holding the writer lock.
 6. A durable `publishing` intent records the staging name and result
    manifest SHA-256. Only the controller can rename that directory to the
    job ID. It verifies the final bytes and syncs the directory before
@@ -130,5 +140,7 @@ on a barrier and race for one input. The test terminates the winner, advances
 a simulated controller clock, retries and drops an acknowledgment. Other
 cases inject ENOSPC, an absent or wrong store, a crash before rename and
 after rename, stale attempts during copying, an impostor result, traversal,
-symlinks, inconsistent counts, corrupted artifacts and an empty-result claim.
+symlinks, false live matches, missing tail evidence, inconsistent loss
+counts, damaged audio containers and an empty-result claim. The tests
+recompute digests after changing the reports to exercise the evidence checks.
 No worker or station address is needed.
