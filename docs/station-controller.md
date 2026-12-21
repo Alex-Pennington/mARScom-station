@@ -162,14 +162,15 @@ once, at start, so a changed `recordings_dir` takes effect at the next restart o
 
 ### The recorder on a stream (Physical, the patch)
 
-Fan-out F2 of `docs/live-receive-plan.md` 4.3: every radio is an RTP L16 source, so the recorder
-and the live decoders read the same stream and none of them holds the card. gale-rx.conf's
-`audio-source` (`tools/gale_rx.py:203`) says which:
+The live receivers can join the radio's RTP L16 stream directly. The recorder's
+tap depends on the effective `audio-source` in `gale-rx.conf`. Check
+`tools/gale_rx.py` (`audio_source` and `recorder_argv`) and the
+[receiver inventory](receiver-inventory.md) before assuming the taps match.
 
-| `audio-source` | The recorder's capture child |
+| `audio-source` | Recorder child |
 |---|---|
-| empty (the default) | `arecord` on `audio-card`, as before (`recorder_argv`, `tools/gale_rx.py:2131`) |
-| `rtp:GROUP:PORT[:IFACE]` | `tools/live_110a.py cat` on that multicast group (`audio_source` `:2119`; `cat`, `tools/live_110a.py:495`). `channels` must be 1 |
+| empty (the default) | `arecord` on `audio-card` |
+| `rtp:GROUP:PORT[:IFACE]` | Modem's `tools/live_110a.py cat` joins the group. Requires `channels = 1`. |
 
 The child writes what `arecord` writes, raw S16_LE 48 kHz mono on stdout, and gale-rx reads it the
 same way (`pump_audio`). Both inputs use the same FLAC naming and sidecar schema. The log keeps the `arecord-start`, `arecord-retry` and `arecord-ended` event names for
@@ -2255,9 +2256,11 @@ The dry run is a host setting for dev work, not part of the gate. The gate is th
 interlock above. While it is `yes`, `steps` says so in `note`, and nothing keys whatever the
 interlock says.
 
-**Receive.** The unit streams its receive audio by RTP into this host's `Draws857` ALSA loopback
-(the unit's README, "Live receive over RTP"). The controller records it as any card, with
-`audio-card = Draws857`, mono S16_LE 48 kHz. Its unit needs the `audio` group for the device.
+**Receive.** The unit streams audio over Ethernet using RTP. The Har example supplies
+`audio-card = Draws857` for ALSA loopback capture with an empty `audio-source`.
+That route requires access to the audio device. With a multicast `audio-source`,
+the recorder joins RTP directly. Both routes provide mono S16_LE at 48 kHz.
+The presence of the loopback service alone does not identify the recorder tap.
 
 **Preflight and check.** No SCU-17, CAT port or PTT line is on this host, so the preflight checks
 the group (no gale-ptt), the capture node, the unit's settings file (it sets `DRAWS_PI_HOST`),

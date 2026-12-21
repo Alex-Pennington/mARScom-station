@@ -1,0 +1,118 @@
+{
+  "architecture": "x86_64",
+  "audio_fixture": {
+    "clean": {
+      "direct_dbfs": -13.47951,
+      "direct_samples": 96000,
+      "gap_starts": [],
+      "gaps": 0,
+      "identical": true,
+      "lag_ms": 0.0,
+      "lag_samples": 0,
+      "loop_dbfs": -13.47951,
+      "loop_samples": 96000,
+      "packet_count": 200,
+      "pcm_sha256": "707e4cefe1e253d1b267610e39989b09c7a2a57a87a67d113d29b4edb65b617e",
+      "sample_span_s": 2.0,
+      "zero_frames": 0
+    },
+    "one_loss": {
+      "direct_dbfs": -13.501757,
+      "direct_samples": 96000,
+      "gap_starts": [
+        24000
+      ],
+      "gaps": 1,
+      "identical": true,
+      "lag_ms": 0.0,
+      "lag_samples": 0,
+      "loop_dbfs": -13.501757,
+      "loop_samples": 96000,
+      "packet_count": 199,
+      "pcm_sha256": "a308d700d687f7f69418c011f9f09ee30ad58e48677a328131388a7cff225744",
+      "sample_span_s": 2.0,
+      "zero_frames": 480
+    }
+  },
+  "build_mode": "Release, GALE_REPLAY_ONLY=ON for Station",
+  "builds": {
+    "mARScom-link": "576207b3f7216e993b61c14a666503f24869d431",
+    "mARScom-modem": "0f017ce7bb1d23cea02503db9b48a5ccb7f67623",
+    "mARScom-station": "33268199d5adfd41db22998ca9b36fce94910b3b"
+  },
+  "inventory": {
+    "examples": [
+      {
+        "appc_path_declared": true,
+        "companion_wanted": true,
+        "enabled": null,
+        "evidence": "example",
+        "input_and_feed_agree": true,
+        "mapped": {
+          "ale-engine.service": true,
+          "ale-scan.service": true,
+          "gale-live-110a-ft897d.service": true,
+          "gale-live-110d-ft897d.service": true,
+          "gale-rtp-send-ft897d.service": true,
+          "gale-rx.service": true
+        },
+        "parent_no_110d": true,
+        "radio": "ft897d",
+        "radio_table_matches": true,
+        "runtime": null,
+        "scanner": true,
+        "scanner_description": "SDRplay RSPdx-R2, the ALE scanner",
+        "scanner_id": "rsp2",
+        "scanner_input": "A",
+        "station": "gangleri",
+        "store_example": "rx897",
+        "transport": "loopback-RTP",
+        "worker_selection_in_map": false
+      },
+      {
+        "appc_path_declared": true,
+        "companion_wanted": true,
+        "enabled": null,
+        "evidence": "example",
+        "input_and_feed_agree": true,
+        "mapped": {
+          "ale-engine.service": true,
+          "ale-scan.service": true,
+          "draws-rtprecv.service": true,
+          "gale-live-110a.service": true,
+          "gale-live-110d.service": true,
+          "gale-rx.service": true
+        },
+        "parent_no_110d": true,
+        "radio": "draws857",
+        "radio_table_matches": true,
+        "runtime": null,
+        "scanner": true,
+        "scanner_description": "SDRplay RSP2, the ALE scanner",
+        "scanner_id": "rsp2",
+        "scanner_input": "H",
+        "station": "har",
+        "store_example": "rx857draws",
+        "transport": "LAN-RTP",
+        "worker_selection_in_map": false
+      }
+    ],
+    "fixture_sha256": {
+      "ale-engine": "ec60ae455b4fbb2a3c26ad186e75634e38da78da862dc898d2bf1fab83c5a364",
+      "ale-link": "032139054727c0079c0019b8d49e2e5fa2d3eb41d48b58f330a1e1c793565236",
+      "ale-rx": "d1a415ae3e39b96ae13ff2b8b3bea97fb63265cd83568fe0615ee3bf6146982b",
+      "ale-scan": "a65306b8be89dd73a7a8dc949552e96f1cbaa9f976d5b287025279aa46206611",
+      "ale3g-decode": "edc17e419e88dc7ea02f88afe0b166bc62f80d1297aa5d347d598d19c89574a4",
+      "appc_rx": "e4d2e6217cfb6e1386680e7a18a01fed27cea1c3456fb0ebba484875d8fe004c",
+      "m110_lan": "6daed691cced526bf68679be63bbe730788a2e0af582b26617aee5c0b33b057d",
+      "m110a_rx": "711617bf6686131899fa6b800e67034560eb8ddb8ea88786f28bf74d95d92e73",
+      "m110d_rx": "dd390f133b5d2bb9e5ee2b4e8ad2edf09dc5524e2dede85ad2de1eb5a4e05aa4",
+      "modem_tx_wav": "60ff67027a3efa9184d216d86594b19652407ffd0003a0588ef9d6e8734039da",
+      "reencode_check.py": "a04cee1580aab5bc0adf2ac621d0ee0d15bd23f0795a1275b81368d078fd0e2d"
+    },
+    "missing_worker_tools": [],
+    "unusable_worker_tools": []
+  },
+  "python": "3.12.14",
+  "scope": "Offline examples and replay fixture binaries only. Current station and worker state unknown."
+}

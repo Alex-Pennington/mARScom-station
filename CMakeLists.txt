@@ -149,6 +149,8 @@ if(BUILD_TESTING)
   add_test(NAME cat_sideband COMMAND cat_audio_test sideband)
   add_test(NAME cat_clock COMMAND cat_audio_test clock)
   add_test(NAME control_socket COMMAND control_socket_test)
+  add_test(NAME receiver_coverage COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/verification/test_receiver_coverage.py" "${runtime}")
   add_test(NAME decode_route COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/route_scratch.py" $<TARGET_FILE:decode_route_unit>)
   add_test(NAME retune_recovery COMMAND "${Python3_EXECUTABLE}" -IB
