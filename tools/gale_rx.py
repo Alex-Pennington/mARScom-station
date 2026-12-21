@@ -8952,8 +8952,12 @@ def decode(flac48, pdir, conf, ale=True, log=None, recover=False):
 
 
 def _decode(flac48, wav8, conf, run_ale=True, log=None):
-    base = flac48[:-5]
-    x = to_8k_mono(flac48, wav8)
+    return decode_audio(flac48, wav8, conf, to_8k_mono(flac48, wav8), run_ale, log)
+
+
+def decode_audio(source, wav8, conf, x, run_ale=True, log=None):
+    """Common passes. The private WAV and the sample array must contain identical mono S16 audio."""
+    base = os.path.splitext(source)[0]
     try:
         with open(base + ".json", encoding="utf-8") as f:
             side = json.load(f)
@@ -8961,7 +8965,7 @@ def _decode(flac48, wav8, conf, run_ale=True, log=None):
         side = {}
     kind = side.get("kind", "park")
     overruns = [o for o in side.get("overruns", []) if isinstance(o, dict) and "s" in o]
-    res = {"file": os.path.basename(flac48), "kind": kind, "overruns": len(overruns), "modem_commit": conf.get("modem-commit") or None,
+    res = {"file": os.path.basename(source), "kind": kind, "overruns": len(overruns), "modem_commit": conf.get("modem-commit") or None,
            "decoded_utc": utc_text()}
     if not side.get("closed"):
         res["note"] = ("recording not closed cleanly (gale-rx stopped or crashed while it was open): "
@@ -8977,14 +8981,14 @@ def _decode(flac48, wav8, conf, run_ale=True, log=None):
     current = current_payloads(base)
     if current is None:  # results there but unreadable: what they name is unknown, so nothing goes
         if log:
-            log("payload-clear-skipped", file=os.path.basename(flac48), why="results unreadable")
+            log("payload-clear-skipped", file=os.path.basename(source), why="results unreadable")
     else:
         clear_payloads(base, current)  # before this decode numbers its own
     payloads = []
     passes = {}
     try:
         _start_passes(conf, kind, wav8, run_ale, passes)
-        _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, passes, base, kind, x)
+        _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, passes, base, kind, x)
     finally:
         for _, (p, out, err) in passes.items():  # anything left after a failure: stopped, its file removed
             if p.poll() is None:
@@ -8997,8 +9001,8 @@ def _decode(flac48, wav8, conf, run_ale=True, log=None):
             except OSError:
                 pass
         remove_appc_dir(wav8)  # appc_rx's payload files never outlive the decode in the work dir
-    if not os.path.exists(flac48):
-        # The FLAC left during the decode: results beside it would be an orphan nothing reads.
+    if not os.path.exists(source):
+        # The input left during the decode: results beside it would be an orphan nothing reads.
         raise FileNotFoundError("recording gone during decode")
     gap = gap_spans(res)
     redecoded = prev_gap in (GAP_PENDING, GAP_DONE)
@@ -9009,7 +9013,7 @@ def _decode(flac48, wav8, conf, run_ale=True, log=None):
     write_json(base + ".results.json", res)
     drop_unnamed(payloads, res)
     if redecoded and gap and log:
-        log("decode-gap-kept", file=os.path.basename(flac48), spans=gap)
+        log("decode-gap-kept", file=os.path.basename(source), spans=gap)
     return res
 
 
@@ -9042,12 +9046,12 @@ def wav_seconds(path, sr=8000):
     return max(0, os.path.getsize(path) - 44) / (2 * sr)
 
 
-def appc_lines(stdout, pd, offset, overruns, until=None):
+def appc_lines(stdout, pd, offset, overruns, until=None, *, require_summary=False):
     """One appc_rx run's output: (burst records, lines not JSON, burst cap reached). Times are moved
     by offset s; with until, only bursts that start before it. A clean burst's payload (a file
     appc_rx wrote into pd, and nowhere else) is read into the record's "_data", for appc_result to
     keep. A clean burst is received unless its payload write failed."""
-    out, bad, summary = [], 0, None
+    out, bad, summary, count = [], 0, None, 0
     for ln in stdout.splitlines():
         if not ln.strip():
             continue
@@ -9058,11 +9062,16 @@ def appc_lines(stdout, pd, offset, overruns, until=None):
         if not isinstance(b, dict):
             bad += 1
             continue
+        if require_summary and summary is not None:
+            raise ValueError("unexpected data after Appendix C summary")
         if b.get("type") == "summary":
             summary = b
             continue
         if b.get("type") != "burst":
+            if require_summary:
+                raise ValueError("unrecognized Appendix C output")
             continue
+        count += 1  # include the overlap even if the next piece owns this burst
         rec = {k: b[k] for k in APPC_KEYS if k in b}
         for k in ("start_s", "end_s"):
             if isinstance(rec.get(k), (int, float)):
@@ -9096,6 +9105,8 @@ def appc_lines(stdout, pd, offset, overruns, until=None):
                     rec["received"] = False
         mark_overruns(rec, rec.get("start_s", 0.0), rec.get("end_s", rec.get("start_s", 0.0) + 1.0), overruns)
         out.append(rec)
+    if require_summary and (not summary or type(summary.get("bursts")) is not int or summary["bursts"] != count):
+        raise ValueError("missing or inconsistent Appendix C summary")
     cap = isinstance(summary, dict) and isinstance(summary.get("bursts"), int) and summary["bursts"] >= APPC_MAX_BURSTS
     return out, bad, cap
 
@@ -9178,7 +9189,7 @@ def _wait_pass(p, err, t0):
         raise subprocess.CalledProcessError(p.returncode, p.args, stderr=err.readline())
 
 
-def appc_in_pieces(rx, wav8, x, overruns, t0, piece_s, overlap_s, sr=8000, strict=False):
+def appc_in_pieces(rx, wav8, x, overruns, t0, piece_s, overlap_s, sr=8000, strict=False, *, require_summary=False):
     """appc_rx over a long recording in pieces of piece_s overlapping by overlap_s: each piece a
     private WAV in the work dir, removed by exact path after its run, as is appc_rx's payload
     directory. Returns the runs for appc_result. A timeout or any other failure removes the piece's
@@ -9216,7 +9227,8 @@ def appc_in_pieces(rx, wav8, x, overruns, t0, piece_s, overlap_s, sr=8000, stric
                 text = f.read()
             # a burst starting in the overlap belongs to the next piece, which holds more of it
             recs, bad, cap = appc_lines(text, pd, start, overruns,
-                                        until=None if last else start + step + APPC_EDGE_S)
+                                        until=None if last else start + step + APPC_EDGE_S,
+                                        require_summary=require_summary)
             runs.append((start, min(start + piece_s, total), p.returncode, recs, bad, cap))
         finally:
             if err:
@@ -9297,7 +9309,7 @@ def _pass_output(passes, tag, t0):
     return p.returncode, text
 
 
-def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, passes, base, kind, x):
+def _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, passes, base, kind, x):
     import m110a_check as mc  # noqa: E402  (the repo's 110A wrapper: run_rx, parse)
     t0 = time.monotonic()
 
@@ -9311,6 +9323,7 @@ def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, pass
     # 110A: find preambles, then decode a copy cut 0.1 s before each (m110a_rx AUTO fails when
     # the preamble starts more than about 0.2 s into its buffer), with the offset search.
     strict = conf.get("strict-decoders", False)
+    reports = conf.get("require-pass-reports", False)
     rx = bin_path(conf, "m110a_rx")
     a = {"rx": "m110a_rx", "candidates": [], "messages": []}
     if os.access(rx, os.X_OK):
@@ -9322,8 +9335,11 @@ def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, pass
             if len(piece) < sr:
                 break
             _, text = mc.run_rx(rx, piece, sr, 0.0, strict=strict)
+            parsed = mc.parse(text)
+            if reports:
+                check_110a_report(text, parsed)
             found += [(m["start_s"] + start / sr, m.get("end_s", m["start_s"] + 1.0) + start / sr)
-                      for m in mc.parse(text) if "start_s" in m]
+                      for m in parsed if "start_s" in m]
         spans = bursts(x, sr)
         cands = []
         for t, e, src in sorted([(t, e, "preamble") for t, e in found] + [(t, e, "burst") for t, e in spans]):
@@ -9345,14 +9361,14 @@ def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, pass
                 continue
             full = min(len(x) / sr, t + max_s)
             end = cut_end(t, spans, max_s, len(x) / sr)
-            best = decode_cut(mc, rx, x, sr, a0, end, offsets, offset_jobs, strict)
+            best = decode_cut(mc, rx, x, sr, a0, end, offsets, offset_jobs, strict, require_summary=reports)
             recut = end < full and best and not complete(best, end)
             if recut:
                 # m110a_rx saw 110A in the shorter copy but did not decode it whole: the copy may
                 # have cut the message short, so the full copy decides. A copy in which it saw
                 # nothing at any offset is not cut again: the full copy starts on the same samples.
                 end = full
-                best = decode_cut(mc, rx, x, sr, a0, end, offsets, offset_jobs, strict)
+                best = decode_cut(mc, rx, x, sr, a0, end, offsets, offset_jobs, strict, require_summary=reports)
             if best is None:
                 silent.append((a0, end))
             span_end = max([t_end] + [m.get("end_s", t) for m in best or []])
@@ -9412,6 +9428,8 @@ def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, pass
             res["ale"][tag] = {"missing": True}
             continue
         rc, stdout = _pass_output(passes, tag, t0)
+        if reports and any(ln.strip() and not ln.startswith("{") for ln in stdout.splitlines()):
+            raise ValueError("unrecognized ALE output")
         words = [ln for ln in stdout.splitlines() if ln.startswith("{")]
         out = f"{base}.ale-{tag}.jsonl"
         write_private(out, "\n".join(words) + ("\n" if words else ""))
@@ -9452,12 +9470,14 @@ def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, pass
     # payload is kept, as STEM.appc.N.bin; results report it by size and sha256 prefix.
     if "appc" in passes:
         rc, stdout = _pass_output(passes, "appc", t0)
-        recs, bad, cap = appc_lines(stdout, wav8 + APPC_DIR_SUFFIX, 0.0, overruns)
+        recs, bad, cap = appc_lines(stdout, wav8 + APPC_DIR_SUFFIX, 0.0, overruns,
+                                   require_summary=reports)
         remove_appc_dir(wav8)
         res["appc"] = appc_result([(0.0, len(x) / 8000, rc, recs, bad, cap)], keep)
     elif os.access(bin_path(conf, "appc_rx"), os.X_OK):
         piece_s, overlap_s = float(conf["appc-piece-s"]), float(conf["appc-overlap-s"])
-        runs = appc_in_pieces(bin_path(conf, "appc_rx"), wav8, x, overruns, t0, piece_s, overlap_s, strict=strict)
+        runs = appc_in_pieces(bin_path(conf, "appc_rx"), wav8, x, overruns, t0, piece_s, overlap_s,
+                              strict=strict, require_summary=reports)
         res["appc"] = {**appc_result(runs, keep), "pieces": len(runs), "piece_s": piece_s, "overlap_s": overlap_s}
     else:
         res["appc"] = {"missing": True}
@@ -9482,7 +9502,17 @@ def in_silent_copy(t, a0, silent):
     return any(s0 <= a0 and t + SILENT_GUARD_S <= s1 for s0, s1 in silent)
 
 
-def decode_cut(mc, rx, x, sr, a0, end, offsets, offset_jobs=1, strict=False):
+def check_110a_report(text, messages):
+    summary = re.search(r"m110a_rx: \d+ preamble\(s\) found, (\d+) decoded with success\n?\Z", text)
+    if not summary or int(summary[1]) != sum(m.get("success") == 1 for m in messages):
+        raise ValueError("missing or inconsistent 110A pass summary")
+    for m in messages:
+        if m.get("success") and ("start_s" not in m or not m.get("hex") or
+                                 m.get("bytes") != len(bytes.fromhex(m["hex"]))):
+            raise ValueError("invalid successful 110A report")
+
+
+def decode_cut(mc, rx, x, sr, a0, end, offsets, offset_jobs=1, strict=False, *, require_summary=False):
     """m110a_rx over the copy [a0, end) s with the offset search: the first offset's successes, else
     the first offset's messages, else None. Times are in the recording's seconds."""
     piece = x[int(a0 * sr):int(end * sr)]
@@ -9490,6 +9520,8 @@ def decode_cut(mc, rx, x, sr, a0, end, offsets, offset_jobs=1, strict=False):
     def run_offset(off):
         _, text = mc.run_rx(rx, piece, sr, off, strict=strict)
         ms = mc.parse(text)
+        if require_summary:
+            check_110a_report(text, ms)
         for m in ms:
             for k in ("start_s", "end_s"):
                 if k in m:
