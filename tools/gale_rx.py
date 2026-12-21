@@ -6694,8 +6694,12 @@ class Runner:
         digest = hashlib.sha256(data).hexdigest()
         info = {"radio": radio, "burst": m.get("burst"), "waveform": m.get("waveform"), "bytes": len(data),
                 "sha256": digest[:16], "lag_s": lag}
+        # The live senders use complete alone. If EOM is also supplied,
+        # require agreement for C/D, including the value logged for D.
+        eom = m.get("eom", True)
+        complete = m.get("complete") is True and (eom is True or (type(eom) is int and eom == 1))
         if m.get("waveform") == "110D":
-            info.update(mode=m.get("mode"), eom=m.get("complete") is True)
+            info.update(mode=m.get("mode"), eom=complete)
             for field in ("carrier_sample_utc", "snr_db", "evm_db", "input_level_dbfs", "wid",
                           "modem_lines_skipped", "rate", "bf"):
                 if type(m.get(field)) in (int, float):
@@ -6707,7 +6711,7 @@ class Runner:
             verdict = "decode-failed"
         # These two burst receivers deliver only whole messages. The 110A
         # Appendix A feed also carries prefixes, including voice evidence.
-        if (m.get("waveform") in ("110D", APPC_WAVEFORM) and m.get("complete") is not True
+        if (m.get("waveform") in ("110D", APPC_WAVEFORM) and not complete
                 and verdict in (None, "accepted")):
             verdict = "no-eom"
         self.observe_rx(m, bool(data) and verdict in (None, "accepted") and m.get("complete", True) is True)

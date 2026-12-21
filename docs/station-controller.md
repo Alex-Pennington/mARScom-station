@@ -1008,7 +1008,9 @@ own transmission cannot deliver a U_PDU. Only 110A currently offers bursts to
 `arq_ctl.heard_burst` on the active 5066 link. Consumed and withheld D_PDUs stop
 there. Other 110A data, complete Appendix C and complete Appendix D bursts go to
 the service's SIS socket as one indication per burst. Appendix C and D require a true
-`complete` flag even if a sender mistakenly labels a prefix accepted. The 110A
+`complete` flag even if a sender mistakenly labels a prefix accepted. Current
+senders omit `eom`. If supplied alongside `complete`, it must also indicate the
+end of the message (boolean true or integer 1). The 110A
 Appendix A feed retains its existing prefix and voice behavior. The scanner
 and live paths reserve 110A bursts starting with the 5066 sync for the link
 node. At an interior sync, check the header length and CRC as Link's deframer

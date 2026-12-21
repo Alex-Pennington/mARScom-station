@@ -9767,6 +9767,25 @@ class Heard(unittest.TestCase):
                 self.assertEqual(sis_calls, [(SVC_A, 13, payload)])
                 self.assertEqual(node, [payload] if waveform == "110A" else [])
 
+    def test_explicit_end_must_agree_with_complete_for_c_and_d(self):
+        calls = []
+        r = self.runner(lambda _, svc, sap, data: calls.append(data) or 1)
+        r.recent_payload_copies, r.sends = [], {}
+        r.arq = None
+        for waveform in ("110B-AppC", "110D"):
+            good = dict(waveform=waveform, modem_verdict="accepted", complete=True)
+            for eom in (False, 0, None, "0", "1", 2, []):
+                with self.subTest(waveform=waveform, eom=eom):
+                    self.assertFalse(self.send(r, eom=eom, **good)[0])
+                    if waveform == "110D":
+                        self.assertIs(r.events[-1][1]["eom"], False)
+            # Current live senders only provide complete. If EOM is also
+            # supplied, accept the boolean and integer forms used on disk.
+            for extra in ({}, {"eom": True}, {"eom": 1}):
+                self.assertTrue(self.send(r, **good, **extra)[0])
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(r.heard), 6)
+
     def test_waveform_spelling_cannot_bypass_completion(self):
         calls = []
         r = self.runner(lambda _, svc, sap, data: calls.append(data) or 1)
