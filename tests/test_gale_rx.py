@@ -428,6 +428,8 @@ sys.stdin.buffer.read()
 print("message=1")
 print("acquired=1")
 print("wid=3")
+print("interleaver=short")
+print("stream_start_s=10.0")
 print("bytes=5")
 print("wid_checksum=ok")
 print("dcd=1")
@@ -4046,7 +4048,7 @@ class Store(Base):
                                                   "20261123T010100Z#110B-AppC.1", "20261123T010100Z#110B-AppC.2"])
         self.assertTrue(all(e["stream"] == "ft897d:pnet:2" for e in ev))
         self.assertEqual({e["decoder"] for e in ev}, {"m110a_rx@unknown", "m110d_rx@unknown", "appc_rx@unknown"})
-        self.assertEqual((ev[0]["mode"], ev[2]["mode"]), ("300L", "WID3"))
+        self.assertEqual((ev[0]["mode"], ev[2]["mode"]), ("300L", "WID3 short"))
         self.assert_no_frequency_written()
 
     def test_a_failed_publish_is_retried_by_the_next_pass(self):

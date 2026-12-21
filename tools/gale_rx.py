@@ -8372,14 +8372,17 @@ def sha_prefix(b):
     return hashlib.sha256(b).hexdigest()[:16]
 
 
-def to_8k_mono(flac48, out):
+def to_8k_mono(flac48, out, *, strict=False, expected_frames=None):
     """The recording as 8 kHz mono S16 WAV at out (the decoders' input): channels averaged,
     then resampled 1:6."""
     import numpy as np
     from scipy.io import wavfile
     from scipy.signal import resample_poly
     import gale_flac
-    sr, x = gale_flac.read_flac(flac48)
+    if strict:
+        sr, x = gale_flac.read_flac(flac48, strict=True, expected_frames=expected_frames)
+    else:
+        sr, x = gale_flac.read_flac(flac48)
     if sr != RATE:
         raise ValueError("not a 48 kHz recording")
     x = x.astype(float).mean(axis=1)
@@ -9051,7 +9054,7 @@ def appc_lines(stdout, pd, offset, overruns, until=None, *, require_summary=Fals
     by offset s; with until, only bursts that start before it. A clean burst's payload (a file
     appc_rx wrote into pd, and nowhere else) is read into the record's "_data", for appc_result to
     keep. A clean burst is received unless its payload write failed."""
-    out, bad, summary, count = [], 0, None, 0
+    out, bad, summary, count, clean = [], 0, None, 0, 0
     for ln in stdout.splitlines():
         if not ln.strip():
             continue
@@ -9072,11 +9075,17 @@ def appc_lines(stdout, pd, offset, overruns, until=None, *, require_summary=Fals
                 raise ValueError("unrecognized Appendix C output")
             continue
         count += 1  # include the overlap even if the next piece owns this burst
+        if require_summary and (type(b.get("clean")) is not bool or type(b.get("eom")) is not bool
+                                or type(b.get("bytes")) is not int or b["bytes"] < 0
+                                or (b["clean"] and (not b["eom"] or not b["bytes"]))):
+            raise ValueError("invalid Appendix C burst report")
+        clean += b.get("clean") is True
         rec = {k: b[k] for k in APPC_KEYS if k in b}
         for k in ("start_s", "end_s"):
             if isinstance(rec.get(k), (int, float)):
                 rec[k] = round(rec[k] + offset, 3)
-        if until is not None and isinstance(rec.get("start_s"), (int, float)) and rec["start_s"] >= until:
+        in_overlap = until is not None and isinstance(rec.get("start_s"), (int, float)) and rec["start_s"] >= until
+        if in_overlap and not require_summary:
             continue
         rec["clean"] = b.get("clean") is True
         rec["payload_bytes"] = b.get("bytes")
@@ -9103,9 +9112,14 @@ def appc_lines(stdout, pd, offset, overruns, until=None, *, require_summary=Fals
                 else:
                     rec["payload_note"] = "payload empty"
                     rec["received"] = False
+            if require_summary and "_data" not in rec:
+                raise ValueError("missing or inconsistent Appendix C payload")
+        if in_overlap:
+            continue
         mark_overruns(rec, rec.get("start_s", 0.0), rec.get("end_s", rec.get("start_s", 0.0) + 1.0), overruns)
         out.append(rec)
-    if require_summary and (not summary or type(summary.get("bursts")) is not int or summary["bursts"] != count):
+    if require_summary and (bad or not summary or type(summary.get("bursts")) is not int or summary["bursts"] != count
+                            or type(summary.get("clean")) is not int or summary["clean"] != clean):
         raise ValueError("missing or inconsistent Appendix C summary")
     cap = isinstance(summary, dict) and isinstance(summary.get("bursts"), int) and summary["bursts"] >= APPC_MAX_BURSTS
     return out, bad, cap
@@ -9275,7 +9289,7 @@ def _start_passes(conf, kind, wav8, run_ale, passes):
     m110d = bin_path(conf, "m110d_rx")
     if os.access(m110d, os.X_OK):
         opts = ["--phase-retry"] if conf.get("m110d-phase-retry") else []
-        runs.append(("m110d", [m110d, "--stream", *opts], wav8))
+        runs.append(("m110d", m110d_offline_args(m110d, *opts), wav8))
     appc = bin_path(conf, "appc_rx")
     if os.access(appc, os.X_OK) and wav_seconds(wav8) <= float(conf["appc-piece-s"]):  # longer: in pieces
         pd = wav8 + APPC_DIR_SUFFIX
@@ -9466,6 +9480,9 @@ def _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, pass
         msgs = []
         for msg in m110d_reports(stdout) if rc == 0 else ():
             data, why = m110d_payload(msg)
+            lo, hi = _num(msg.get("stream_start_s")), _num(msg.get("stream_end_s"))
+            if lo is not None and hi is not None and 0 <= lo < hi:
+                mark_overruns(msg, lo, hi, overruns, half_open=True)
             # text= is escaped binary, never metadata for the results or logs.
             msg.pop("text", None)
             if data:
@@ -9473,7 +9490,8 @@ def _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, pass
             elif why:
                 msg["payload_note"] = why
             msgs.append(msg)
-        res["m110d"] = {"exit": rc, "messages": msgs,
+        res["m110d"] = {"exit": rc, "messages": msgs, "max_message_s": M110D_OFFLINE_MAX_S,
+                        "cuts": sum(m.get("stream_note") == "cut" for m in msgs),
                         "acquired": sum(1 for m in msgs if m.get("acquired") in ("1", "yes", "true"))}
     else:
         res["m110d"] = {"missing": True}
@@ -9496,6 +9514,7 @@ def _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, pass
     else:
         res["appc"] = {"missing": True}
     res["unreliable"] = sum(1 for m in res["m110a"].get("messages", []) + res["m110a"].get("candidates", [])
+                            + res["m110d"].get("messages", []) + res["appc"].get("bursts", [])
                             if m.get("unreliable"))
 
 
@@ -9517,12 +9536,17 @@ def in_silent_copy(t, a0, silent):
 
 
 def check_110a_report(text, messages):
-    summary = re.search(r"m110a_rx: \d+ preamble\(s\) found, (\d+) decoded with success\n?\Z", text)
-    if not summary or int(summary[1]) != sum(m.get("success") == 1 for m in messages):
+    summary = re.search(r"(?m)^m110a_rx: (\d+) preamble\(s\) found, (\d+) decoded with success\n?\Z", text)
+    # AUTO can acquire a final preamble without enough samples to try a
+    # 0.5 s decode. Such a preamble counts but emits no message row.
+    if (not summary or int(summary[1]) < len(messages)
+            or int(summary[2]) != sum(m.get("success") == 1 for m in messages)):
         raise ValueError("missing or inconsistent 110A pass summary")
     for m in messages:
-        if m.get("success") and ("start_s" not in m or not m.get("hex") or
-                                 m.get("bytes") != len(bytes.fromhex(m["hex"]))):
+        if type(m.get("success")) is not int or m["success"] not in (0, 1) or "start_s" not in m:
+            raise ValueError("invalid 110A message report")
+        if m["success"] and (not m.get("hex") or type(m.get("bytes")) is not int or m["bytes"] <= 0
+                             or m["bytes"] != len(bytes.fromhex(m["hex"]))):
             raise ValueError("invalid successful 110A report")
 
 
@@ -9597,12 +9621,37 @@ def overlapping(lo, hi, overruns, *, half_open=False):
     return out
 
 
-def mark_overruns(rec, lo, hi, overruns):
+def mark_overruns(rec, lo, hi, overruns, *, half_open=False):
     """Mark a burst, preamble or message whose time span overlaps an overrun as unreliable."""
-    hit = overlapping(lo, hi, overruns)
+    hit = overlapping(lo, hi, overruns, half_open=half_open)
     if hit:
         rec["unreliable"] = "overrun"
         rec["overruns"] = hit
+
+
+def unescape_110d(text):
+    out, i = bytearray(), 0
+    while i < len(text):
+        if text[i] == "\\" and text[i + 1:i + 2] == "x":
+            try:
+                out.append(int(text[i + 2:i + 4], 16))
+                i += 4
+                continue
+            except ValueError:
+                pass
+        out.extend(text[i].encode("utf-8", "replace"))
+        i += 1
+    return bytes(out)
+
+
+# DataCapture::MAX_S is 600 s plus 2 s of pre-roll. Allow a small
+# margin for the stream decoder's retry boundary, even on a forced net
+# recording. The live decoder has its own latency and memory policy.
+M110D_OFFLINE_MAX_S = 610
+
+
+def m110d_offline_args(rx, *opts):
+    return [rx, "--stream", *opts, "--max-message", str(M110D_OFFLINE_MAX_S)]
 
 
 def m110d_reports(stdout):
@@ -9611,15 +9660,31 @@ def m110d_reports(stdout):
     An incomplete report (or a binary that ignores --stream) is a failed pass.
     Parse the whole output before writing anything. Only text= can carry bytes.
     """
+    import math
     fields = {"acquired", "wid", "interleaver", "wid_checksum", "dcd", "payload", "payload_note",
               "eom", "bytes", "acq_time_s", "acq_metric", "stream_start_s", "stream_end_s",
-              "freq_offset_hz", "eq_snr_db", "text"}
-    msgs, cur = [], None
+              "freq_offset_hz", "eq_snr_db", "stream_note", "text"}
+    msgs, cur, intervals = [], None, {}
     for line in stdout.splitlines():
         if not line:
             if cur is not None:
-                if "acquired" not in cur or "stream_end_s" not in cur:
+                if cur.get("acquired") not in ("0", "1") or "stream_end_s" not in cur:
                     raise ValueError("incomplete 110D report")
+                # A bad measurement must not poison JSON for the following bursts.
+                for k in ("stream_start_s", "stream_end_s", "acq_time_s", "freq_offset_hz", "eq_snr_db"):
+                    if k in cur:
+                        value = _num(cur[k])
+                        if value is None or not math.isfinite(value):
+                            cur[k] = None
+                if "bytes" in cur and not re.fullmatch(r"[0-9]{1,20}", cur["bytes"]):
+                    cur["bytes"] = None
+                window = (_num(cur.get("stream_start_s")), _num(cur["stream_end_s"]))
+                # Repeated bytes at another time are a real retransmission. Only a
+                # previously admissible burst can claim this exact stream interval.
+                if None not in window and window in intervals and m110d_payload(intervals[window])[0]:
+                    cur.update(payload="skipped", payload_note="duplicate stream interval")
+                elif None not in window:
+                    intervals[window] = cur
                 msgs.append(cur)
                 cur = None
             continue
@@ -9641,16 +9706,26 @@ def m110d_reports(stdout):
 
 def m110d_payload(msg):
     """The same admission gate for scanner WAVs and recorded radio audio."""
+    if msg.get("stream_note") == "cut":
+        return None, "stream cut at the offline message limit"
     if msg.get("acquired") != "1" or msg.get("payload") != "decoded":
         return None, msg.get("payload_note") or "payload not decoded"
     if msg.get("wid_checksum") != "ok" or msg.get("dcd") != "1":
         return None, "invalid WID or carrier indication"
     if msg.get("eom") != "1":
         return None, "missing end of message"
+    # Match the stream writer's interleaver_params and Table D-XVI names.
+    wid, il = msg.get("wid", ""), msg.get("interleaver")
+    if (not re.fullmatch(r"[0-9]|1[0-3]", wid) or il not in ("ultra-short", "short", "medium", "long")
+            or (wid == "0" and il == "ultra-short")):
+        return None, "invalid waveform or interleaver"
+    start, end = _num(msg.get("stream_start_s")), _num(msg.get("stream_end_s"))
+    if start is None or end is None or not 0 <= start < end < float("inf"):
+        return None, "invalid stream interval"
     text = msg.get("text", "")
     if re.search(r"[^\x20-\x7e]|\\(?!x[0-9a-fA-F]{2})", text):
         return None, "invalid payload escape"
-    data = re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m[1], 16)]), text.encode("ascii"))
+    data = unescape_110d(text)
     if not data or len(data) != _num(msg.get("bytes"), int):
         return None, "empty payload or byte count mismatch"
     return data, None

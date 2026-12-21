@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -34,7 +35,7 @@ class Bench(unittest.TestCase):
         for name in bb.PROGRAMS:
             self.stub(name, "exit 0")
         self.stub("m110a_rx", "echo 'm110a_rx: 0 preamble(s) found, 0 decoded with success' >&2\nexit 1")
-        self.stub("appc_rx", """echo '{"type":"summary","bursts":0}'""")
+        self.stub("appc_rx", """echo '{"type":"summary","bursts":0,"clean":0}'""")
 
     def stub(self, name, script):
         path = self.bin / name
@@ -96,6 +97,7 @@ class Bench(unittest.TestCase):
         for name, side, expected in [
             ("inside", dict(lost=[[0.40, 0.02]]), 1),
             ("before", dict(overruns=[{"s": .34, "window_s": [.34, .358]}]), 0),
+            ("sample-edge", dict(lost=[[.000375, .357625]]), 0),
             ("after", dict(lost=[[.75, .02]]), 0),
             ("window", dict(overruns=[{"window_s": [.61, .62]}]), 1),
         ]:
@@ -163,6 +165,181 @@ echo 'm110a_rx: 1 preamble(s) found, 1 decoded with success' >&2""")
         with self.assertRaises(RuntimeError):
             self.run_one()
         self.assertFalse(list(self.out.iterdir()))
+
+    def test_wave_container_and_frame_count(self):
+        original = self.audio.read_bytes()
+        for pos, width, value in ((4, 4, 0), (34, 2, 12), (32, 2, 1), (28, 4, 8000),
+                                  (40, 4, 15999), (40, 4, 0), (40, 4, 16002)):
+            changed = bytearray(original)
+            changed[pos:pos + width] = value.to_bytes(width, "little")
+            self.audio.write_bytes(changed)
+            with self.subTest(pos=pos, value=value), self.assertRaises(RuntimeError):
+                self.run_one()
+        self.audio.write_bytes(original)
+        for fields in (dict(frames=False), dict(frames=-1), dict(frames=7999), dict(seconds=1.01),
+                       dict(frames=8001, seconds=1)):
+            with self.subTest(fields=fields), self.assertRaises((ValueError, RuntimeError)):
+                self.run_one(**fields)
+        self.audio.write_bytes(b"")
+        with self.assertRaises(ValueError):
+            self.run_one(frames=1)
+        self.assertFalse(list(self.out.iterdir()))
+        self.audio.write_bytes(original)
+        self.assertEqual(self.run_one(frames=8000, seconds=1)["context"]["source_frames"], 8000)
+
+    def test_flac_must_decode_the_committed_recording(self):
+        self.audio = self.home / "bench.flac"
+        x = np.random.default_rng(3).integers(-8000, 8000, 144000, dtype="<i2")
+        w = gale_flac.FlacWriter(str(self.audio), 48000, 1)
+        try:
+            w.write(x.tobytes())
+        finally:
+            w.close()
+        original = self.audio.read_bytes()
+        # Recompute the file digest after every change, just like a copy of
+        # a recording truncated before the source owner marked it closed.
+        for fraction in (.9, .01):
+            self.audio.write_bytes(original[:int(fraction * len(original))])
+            for fields in (dict(frames=len(x)), {}):
+                with self.subTest(fraction=fraction, fields=fields), self.assertRaises(RuntimeError):
+                    self.run_one(**fields)
+        damaged = bytearray(original)
+        damaged[26] ^= 1
+        self.audio.write_bytes(damaged)
+        with self.assertRaises(RuntimeError):
+            self.run_one()
+        self.audio.write_bytes(original)
+        with self.assertRaises(RuntimeError):
+            self.run_one(frames=len(x) - 1)
+        self.assertFalse(list(self.out.iterdir()))
+        self.assertEqual(self.run_one(frames=len(x))["samples_8k"], 24000)
+
+    def test_event_partition_uses_utc(self):
+        live = dict(src="live", event="decoded", stream="r1:live", eom=True,
+                    sample_utc="2026-12-01T23:01:01Z", waveform="110A", payload_sha256="a"*64, bytes=1)
+        (self.home / "rx-20261201.jsonl").write_text(json.dumps(live) + "\n")
+        side = self.side(start_utc="2026-12-02T00:01:00+01:00", end_utc="2026-12-02T00:02:00+01:00")
+        same = self.side(start_utc="2026-12-01T23:01:00Z", end_utc="2026-12-01T23:02:00Z")
+        job = bb.plan(self.audio, side, "bench", self.bin, self.home)
+        self.assertEqual(job, bb.plan(self.audio, same, "bench", self.bin, self.home))
+        self.assertEqual(job[2]["live"][0]["sample_utc"], live["sample_utc"])
+        row = job[2]["live"][0]
+        stale = [dict(row, sample_utc=t) for t in ("2020-12-01T23:01:01Z", same["end_utc"])]
+        context = bb.context_for(dict(side, fallback_live=stale + [row]), self.home)
+        self.assertEqual(context["live"], [row])
+        v = dict(waveform=row["waveform"], mode=row["mode"], sha256=row["sha256"], payload_bytes=1)
+        wrong = dict(row, bytes=999)
+        self.assertEqual(bb.join_live([v], [wrong, row]), [wrong])
+        self.assertEqual(v["live"], row)
+        for bad in ("?", "2026-12-01T23:02:00", "2026-12-01T23:00:59Z", "2026-12-02T23:01:01Z"):
+            with self.subTest(end=bad), self.assertRaises(ValueError):
+                bb.plan(self.audio, dict(side, end_utc=bad), "bench", self.bin, self.home)
+
+    def test_appc_counts_before_piece_selection(self):
+        payload = self.home / "received.bin"
+        payload.write_bytes(b"abc")
+        good = dict(type="burst", clean=True, eom=True, bytes=3, payload_file=str(payload), start_s=.8, end_s=1.)
+        summary = dict(type="summary", bursts=1, clean=1)
+
+        def run(burst, counts, until=None):
+            log = "\n".join(json.dumps(x) for x in [burst, counts] if x is not None)
+            return bb.rx.appc_lines(log, self.home, 0., [], until=until, require_summary=True)
+
+        self.assertEqual(run(good, summary)[0][0]["_data"], b"abc")
+        self.assertEqual(run(good, summary, .5)[0], [])
+        for change in (dict(bytes="999"), dict(bytes=2), dict(bytes=True), dict(clean=1),
+                       dict(eom=False), dict(payload_file=""), dict(bytes=None)):
+            burst = dict(good, **change)
+            if burst["bytes"] is None:
+                del burst["bytes"]
+            for until in (None, .5):
+                with self.subTest(change=change, until=until), self.assertRaises(ValueError):
+                    run(burst, summary, until)
+        for counts in (dict(summary, clean=0), dict(summary, clean=True), dict(summary, bursts=2),
+                       dict(type="summary", bursts=1)):
+            with self.subTest(counts=counts), self.assertRaises(ValueError):
+                run(good, counts, .5)
+        with self.assertRaises(ValueError):
+            run(None, dict(summary, bursts=0, clean=2))
+
+    def test_a_report_counts_and_checker_evidence(self):
+        msg = dict(start_s=.1, success=1, hex="ab", bytes=1)
+        good = "m110a_rx: 1 preamble(s) found, 1 decoded with success\n"
+        bb.rx.check_110a_report(good, [msg])
+        bb.rx.check_110a_report(good.replace("1 preamble", "2 preamble"), [msg])
+        bb.rx.check_110a_report(good.replace("1 decoded", "0 decoded"), [])
+        for bad in (good.replace("1 preamble", "0 preamble"), good.replace("1 decoded", "0 decoded")):
+            with self.assertRaises(ValueError):
+                bb.rx.check_110a_report(bad, [msg])
+        for change in (dict(success=True), dict(bytes=True), dict(bytes=2)):
+            with self.assertRaises(ValueError):
+                bb.rx.check_110a_report(good, [dict(msg, **change)])
+        self.stub("m110a_rx", """echo 'msg=1 start_s=0.1 end_s=0.8 mode=600S success=1 bytes=2 eom=1'
+echo '  hex=abcd'
+echo 'm110a_rx: 1 preamble(s) found, 1 decoded with success' >&2""")
+        for text in ("", "garbage", "cut.wav: 600S start 0.1 s success=0 bytes=2 sha256 1: not checked (short)"):
+            (self.bin / "reencode_check.py").write_text("print(" + repr(text) + ")\n")
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "check failed"):
+                self.run_one()
+        self.assertFalse(list(self.out.iterdir()))
+
+    def test_d_cut_is_incomplete_and_loss_is_reported(self):
+        fields = dict(message=1, acquired=1, wid=3, wid_checksum="ok", dcd=1, interleaver="short",
+                      payload="decoded", eom=1, bytes=3, text="abc", stream_start_s=.4, stream_end_s=.8)
+
+        def report(**changes):
+            lines = "".join(f"{k}={v}\n" for k, v in dict(fields, **changes).items())
+            self.stub("m110d_rx", "printf '%s\\n' " + shlex.quote(lines))
+
+        for bad in (dict(stream_note="cut", eom=0), dict(stream_note="cut"), dict(bytes=2)):
+            report(**bad)
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Appendix D"):
+                self.run_one()
+        self.assertFalse(list(self.out.iterdir()))
+        report()
+        result = self.run_one(lost=[[.6, .001]])
+        self.assertIn("overrun", result["verdicts"][0]["why"])
+        self.assertEqual(result["profile"]["flags"]["m110d-max-message-s"], 610)
+        self.assertIn("m110d_rx --stream --phase-retry --max-message 610", result["profile"]["passes"])
+        self.assertNotIn("overrun", self.run_one("edge", lost=[[.8, .001]])["verdicts"][0]["why"])
+
+    @unittest.skipUnless(os.environ.get("BIGBRAIN_BIN"), "requires real 600S fixture tools")
+    def test_nested_receiver_failure_after_successful_output(self):
+        real = Path(os.environ["BIGBRAIN_BIN"]).resolve()
+        payload = self.home / "in.bin"
+        payload.write_bytes(b"MODEM REPLAY BENCH 123 ABCDEFGHIJKL 0123456789")
+        subprocess.run([real / "modem_tx_wav", "--mode", "600S", "--lead", ".4", "--tail", ".6",
+                        payload, self.audio], capture_output=True, check=True, timeout=30)
+        sr, x = wavfile.read(self.audio)
+        if sr == 48000:
+            x = np.clip(np.round(resample_poly(x.astype(float), 1, 6)), -32768, 32767).astype("<i2")
+            wavfile.write(self.audio, 8000, x)
+        for name in bb.PROGRAMS:
+            if name != "m110a_rx":
+                (self.bin / name).unlink()
+                (self.bin / name).symlink_to(real / name)
+        flag = self.home / "nested.exit"
+        self.stub("m110a_rx", f"""{shlex.quote(str(real / 'm110a_rx'))} "$@"
+rc=$?
+case " $* " in
+  *" --dump-audio "*) echo "$rc" > {shlex.quote(str(flag))}; exit 2;;
+  *) exit "$rc";;
+esac""")
+        with self.assertRaisesRegex(ValueError, "check failed"):
+            self.run_one()
+        self.assertEqual(flag.read_text().strip(), "0")
+        self.assertFalse(list(self.out.iterdir()))
+
+        # The second acquisition lacks a full decode window. Its preamble
+        # may count in AUTO's summary without any corresponding msg= row.
+        trailing = np.concatenate((x, np.zeros(8000, dtype="<i2"), x[:5200]))
+        wavfile.write(self.audio, 8000, trailing)
+        self.bin = real
+        completed = self.run_one()
+        self.assertEqual(completed["passes"]["m110a"], 1)
+        good, = [v for v in completed["verdicts"] if v["waveform"] == "110A" and v["success"]]
+        self.assertEqual(good["result"], "real")
+        self.assertEqual((self.out / "bundle" / good["payload_file"]).read_bytes(), payload.read_bytes())
 
     def test_live_same_modes_and_repeats(self):
         for wf, on_disk, on_air in (("110D", "WID7 short", "D7S"), ("110B-AppC", "3200S", "C3200S"),

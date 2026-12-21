@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Plan or replay ONE closed radio FLAC or scanner WAV in a private offline directory."""
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import signal
 import stat
+import struct
 import sys
 import tempfile
 import wave
@@ -34,6 +35,7 @@ ALE_OFFSETS = "0,-125,125,-250,250,-375,375,-500,500"
 FLAGS = {"m110a-offsets": ",".join(map(str, worker.OFFSETS)), "m110a-offset-jobs": 1,
          "m110a-max-message-s": "300", "m110d-phase-retry": True, "ale-offsets-net": ALE_OFFSETS,
          "ale-offsets-park": ALE_OFFSETS, "appc-piece-s": "1800", "appc-overlap-s": "600",
+         "m110d-max-message-s": rx.M110D_OFFLINE_MAX_S,
          "strict-decoders": True, "require-pass-reports": True}
 
 
@@ -53,7 +55,7 @@ def profile(binaries):
             raise ValueError("required receiver or check missing: " + name)
         programs[name] = rx.sha256_file(path)[0]
     return {"name": PROFILE, "flags": FLAGS, "programs": programs,
-            "passes": ["m110a_rx AUTO + reencode", "m110d_rx --stream --phase-retry",
+            "passes": ["m110a_rx AUTO + reencode", " ".join(rx.m110d_offline_args("m110d_rx", "--phase-retry")),
                        "appc_rx --out-dir", "ale-rx", "ale-rx --soft"],
             "drivers": {n: rx.sha256_file(HERE / (n + ".py"))[0] for n in DRIVERS},
             "python": sys.version.split()[0], "numpy": np.__version__, "scipy": scipy.__version__}
@@ -70,6 +72,13 @@ def context_for(side, events=None):
     offset = side.get("ale_offset_hz", 0)
     if type(offset) not in (int, float) or not math.isfinite(offset) or abs(offset) >= 4000:
         raise ValueError("invalid measured offset")
+    first_utc = datetime.fromisoformat(utc(side["start_utc"]))
+    last_utc = None
+    if "end_utc" in side:
+        last_utc = datetime.fromisoformat(utc(side["end_utc"]))
+        if not timedelta(0) <= last_utc - first_utc <= timedelta(days=1):
+            raise ValueError("invalid recording time interval")
+        side = dict(side, start_utc=first_utc.isoformat(), end_utc=last_utc.isoformat())
     seen = {}
     live = list(side.get("fallback_live", []))
     if events is not None:
@@ -81,6 +90,11 @@ def context_for(side, events=None):
             raise ValueError("invalid live digest")
         obs = {k: ev.get(k) for k in ("waveform", "mode", "sha256", "bytes")}
         obs["sample_utc"] = utc(ev["sample_utc"])
+        sample = datetime.fromisoformat(obs["sample_utc"])
+        if sample < first_utc or (last_utc is not None and sample >= last_utc):
+            continue
+        if obs["bytes"] is not None and (type(obs["bytes"]) is not int or obs["bytes"] < 0):
+            raise ValueError("invalid live byte count")
         key = tuple(obs[k] for k in ("sample_utc", "waveform", "mode", "sha256"))
         seen[key] = obs
 
@@ -103,7 +117,12 @@ def context_for(side, events=None):
     for start, duration in side.get("lost", []):  # scanner data_capture.h, seconds
         if not elapsed(start) or not elapsed(duration) or duration == 0:
             raise ValueError("invalid scanner loss interval")
-        gaps.append({"s": start, "ms": 1000 * duration, "window_s": [start, start + duration]})
+        # DataCapture serializes each count separately in seconds. Sum
+        # integer samples so two adjacent windows never intersect by an ulp.
+        first, count = round(start * 8000), round(duration * 8000)
+        if count < 1:
+            raise ValueError("scanner loss shorter than one sample")
+        gaps.append({"s": first / 8000, "ms": count / 8, "window_s": [first / 8000, (first + count) / 8000]})
     return {"ale_offset_hz": float(offset) if offset else 0, "overruns": gaps,
             "live": sorted(seen.values(), key=lambda ev: (datetime.fromisoformat(ev["sample_utc"]), canonical(ev)))}
 
@@ -123,6 +142,20 @@ def plan(source, side, site, binaries, events=None):
         stamp = datetime.fromtimestamp(side["utc_start_unix"], tz=timezone.utc)
         side = dict(side, start_utc=stamp.isoformat())
     context = context_for(side, events)
+    if "frames" in side:
+        if type(side["frames"]) is not int or side["frames"] < 0:
+            raise ValueError("invalid source frame count")
+        context["source_frames"] = side["frames"]
+    if source.suffix == ".wav" and "seconds" in side:
+        # DataCapture writes exact duration to six places at 8 kHz.
+        seconds = side["seconds"]
+        if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("invalid scanner duration")
+        n = round(seconds * 8000)
+        if context.setdefault("source_frames", n) != n:
+            raise ValueError("scanner duration and frame count disagree")
+    if not size and context.get("source_frames"):
+        raise ValueError("empty file for non-empty recording")
     spec = profile(binaries)
     job = {"site": site, "radio": side["radio"], "start_utc": utc(side["start_utc"]),
            "format": source.suffix[1:], "input_sha256": sha, "input_bytes": size,
@@ -130,22 +163,47 @@ def plan(source, side, site, binaries, events=None):
     return job, spec, context
 
 
-def run_passes(source, conf, offset):
+def scanner_pcm(source, expected_frames):
+    """Validate the RIFF container as well as its PCM before any pass runs."""
+    size = source.stat().st_size
+    with source.open("rb") as f:
+        header = f.read(12)
+        if (len(header) != 12 or header[:4] != b"RIFF" or header[8:] != b"WAVE"
+                or int.from_bytes(header[4:8], "little") + 8 != size):
+            raise ValueError("invalid scanner RIFF size or format")
+        fmt, count = False, None
+        while f.tell() < size:
+            chunk = f.read(8)
+            if len(chunk) != 8:
+                raise ValueError("truncated WAV chunk header")
+            tag, length = struct.unpack("<4sI", chunk)
+            end = f.tell() + length + (length & 1)
+            if end > size:
+                raise ValueError("truncated WAV chunk")
+            if tag == b"fmt ":
+                if (fmt or length < 16 or struct.unpack("<HHIIHH", f.read(16)) !=
+                        (1, 1, 8000, 16000, 2, 16)):
+                    raise ValueError("need an 8 kHz mono S16 PCM scanner capture")
+                fmt = True
+            elif tag == b"data":
+                if not fmt or count is not None or length % 2 or (length == 0 and end != size):
+                    raise ValueError("invalid WAV data chunk")
+                count = length // 2
+                data = f.read(length)
+                if len(data) != length:
+                    raise ValueError("truncated WAV data")
+            f.seek(end)
+    if count is None or (expected_frames is not None and count != expected_frames):
+        raise ValueError("missing or inconsistent WAV frame count")
+    return np.frombuffer(data, dtype="<i2")
+
+
+def run_passes(source, conf, offset, expected_frames=None):
     wav = str(source.parent / "decode.wav")
     if source.suffix == ".flac":
-        with source.open("rb") as f:
-            if f.read(4) != b"fLaC":
-                raise ValueError("not a FLAC recording")
-        x = rx.to_8k_mono(str(source), wav)
+        x = rx.to_8k_mono(str(source), wav, strict=True, expected_frames=expected_frames)
     else:
-        with wave.open(str(source)) as f:
-            if (f.getnchannels(), f.getframerate(), f.getsampwidth()) != (1, 8000, 2):
-                raise ValueError("need an 8 kHz mono S16 scanner capture")
-            n = f.getnframes()
-            data = f.readframes(n)
-            if len(data) != 2 * n:
-                raise ValueError("truncated WAV")
-            x = np.frombuffer(data, dtype="<i2")
+        x = scanner_pcm(source, expected_frames)
     if len(x) == 0:
         rx.write_json(str(source.with_suffix(".results.json")), {"empty": True})
         return
@@ -161,10 +219,23 @@ def check_passes(res):
     if a.get("missing") or a.get("checks_failed") != 0:
         raise ValueError("110A scan or content check failed")
     for m in a["messages"]:
-        if rx.modem_success(m) and (not m.get("payload_file") or m.get("content", {}).get("exit") != 0):
-            raise ValueError("110A payload or check unavailable")
+        if not rx.modem_success(m):
+            continue
+        check = m.get("content", {})
+        n, prefix = check.get("report_bytes"), check.get("report_sha256_prefix")
+        if (not m.get("payload_file") or check.get("exit") != 0 or type(n) is not int
+                or not 0 < n <= m["payload_bytes"] or not isinstance(prefix, str)
+                or not re.fullmatch("[0-9a-f]{12}", prefix)
+                or (n == m["payload_bytes"] and not m["payload_sha256"].startswith(prefix))):
+            raise ValueError("110A payload or matching check unavailable")
     if d.get("exit") != 0 or c.get("ok") is not True:
         raise ValueError("incomplete Appendix D or C pass")
+    if d.get("max_message_s") != rx.M110D_OFFLINE_MAX_S or d.get("cuts") != 0:
+        raise ValueError("incomplete Appendix D stream")
+    for m in d["messages"]:
+        if m.get("stream_note") == "cut" or (m.get("payload") == "decoded" and m.get("eom") == "1"
+                                               and not m.get("payload_file")):
+            raise ValueError("inconsistent Appendix D payload")
     for b in c["bursts"]:
         if b.get("clean") and (b.get("eom") is not True or not b.get("payload_file")):
             raise ValueError("inconsistent clean Appendix C burst")
@@ -193,6 +264,8 @@ def join_live(verdicts, live):
         if not v.get("sha256"):
             continue
         for index, event in enumerate(unmatched):
+            if event.get("bytes") is not None and event["bytes"] != v.get("payload_bytes", v.get("bytes")):
+                continue
             if (v["waveform"], mode_key(v), v["sha256"]) == (event["waveform"], mode_key(event), event["sha256"]):
                 v["sources"].append("live")
                 v["live"] = unmatched.pop(index)
@@ -224,7 +297,8 @@ def replay(source, side, site, binaries, output, events=None):
         closed = {"radio": radio, "start_utc": job["start_utc"], "closed": True, "overruns": context["overruns"]}
         rx.write_json(str(work / "audio.json"), closed)
         if job["input_bytes"]:
-            worker.run_bounded(work, run_passes, private, conf, context["ale_offset_hz"])
+            worker.run_bounded(work, run_passes, private, conf, context["ale_offset_hz"],
+                               context.get("source_frames"))
             with (work / "audio.results.json").open() as stream:
                 result = json.load(stream)
         else:

@@ -10,7 +10,11 @@ and recording timers in their current configuration during review.
 Use the [replay build](../README.md#replay-build) and a directory of reviewed
 executables. The profile requires `m110a_rx`, `m110d_rx`, `appc_rx`, `ale-rx`,
 `modem_tx_wav` and a readable `reencode_check.py`. The last two compare 110A
-bytes with the input signal using a file in private scratch.
+bytes with the input signal using a file in private scratch. Pair the revised
+[Modem #52](https://github.com/Alex-Pennington/mARScom-modem/pull/52)
+`tools/content_check.py` and `reencode_check.py`. The strict caller passes
+`--require-rx-success` to the checker and requires its matching digest
+evidence. An older checker cannot qualify a successful 110A result.
 
 Use a **closed manifest from the source owner**. The recording sidecar already
 uses `closed`, `decode_pending` (SHA-256 over the exact file), `radio` and
@@ -35,17 +39,26 @@ Optional `--events DIR` reads a **snapshot** of matching live event files
 between `start_utc` and `end_utc`, combined with embedded `fallback_live`.
 No credentials, station configuration or event transport is needed. A changed
 evidence set makes a new job. Pass the same snapshot to both commands.
+Normalize both endpoints to UTC before choosing daily files. An explicit
+end must be timezone-aware, at or after the start and within one day.
+
+A matching file hash identifies the staged bytes. Independently check the
+source frame count before decoding. Preserve radio `frames` when present.
+For a scanner, convert the DataCapture `seconds` field to 8 kHz samples.
+The optional `context.source_frames` binds this check to the job. A physical
+zero-byte input or a valid empty PCM WAV may return `empty-audio` only
+when there is no conflicting frame count.
 
 ## One sample stream, five passes
 
 | Stage | Decision |
 | --- | --- |
-| Radio | Require 48 kHz FLAC. Average channels in float, resample 1:6 with the station polyphase filter, round and saturate to signed 16-bit. |
-| Scanner | Require complete 8 kHz mono signed 16-bit PCM WAV. Preserve the samples. Translate scanner `lost` intervals into overrun windows. |
+| Radio | Require 48 kHz 16-bit FLAC. Check decoder errors, STREAMINFO count, optional PCM checksum and sidecar count. A stream with unknown length requires an independent positive frame count. Average channels in float, resample 1:6 with the station polyphase filter, round and saturate to signed 16-bit. |
+| Scanner | Require complete 8 kHz mono signed 16-bit PCM WAV. Check RIFF size, PCM format, alignment and the full data chunk. Preserve the samples. Convert each `lost` start and duration separately to integer samples before adding. |
 | Both | Correct the measured `ale_offset_hz` once by shifting by its negative, zero if absent. The WAV and array sent to all passes carry the same PCM. The bundle records its WAV digest and sample count. |
-| 110A | Use the recording worker's preamble and energy searches, 300 s chunks with 20 s overlap, 300 s maximum cut, residual offsets 0 then ±25 through ±200 Hz, negative first. Recut as needed. Require a valid scan summary and the matching re-encode check for successful payloads. |
-| Appendix D | Use the #11 numbered `m110d_rx --stream` parser with `--phase-retry`. Require acquisition, decoded payload, valid WID, DCD, EOM and consistent byte count. |
-| Appendix C | Use `appc_rx --out-dir`. Above 1800 s, use 600 s overlap, a 0.5 s edge and the existing 1 s inter-piece duplicate rule. Require each piece's summary, no cap or parse failure, clean EOM and a readable payload of the declared size. |
+| 110A | Use the recording worker's preamble and energy searches, 300 s chunks with 20 s overlap, 300 s maximum cut, residual offsets 0 then ±25 through ±200 Hz, negative first. Recut as needed. Match the success count exactly. AUTO may count a final preamble without a 0.5 s decode window. Require a successful nested receiver and matching mode, position, byte count and 12-digit SHA-256 prefix for the bytes reported by the checker. |
+| Appendix D | Use the #11 numbered `m110d_rx --stream` parser with `--phase-retry --max-message 610`. Require acquisition, decoded payload, valid WID, DCD, EOM and consistent byte count. A cut fails the job. Overlapping audio loss is flagged on the individual burst. |
+| Appendix C | Use `appc_rx --out-dir`. Above 1800 s, use 600 s overlap, a 0.5 s edge and the existing 1 s inter-piece duplicate rule. Validate raw burst and clean counts and typed lengths before overlap filtering. Reject a cap or parse failure. Each clean burst requires EOM and a readable payload of the declared size. |
 | 2G ALE | Run `ale-rx` hard and `--soft`, each searching 0, ±125, ±250, ±375 and ±500 Hz. Keep both word streams. Validate each 24-bit word and its timestamp. Count gaps against the 3,136 samples ending at the reported sample, excluding a gap that only touches an endpoint. No 3G or link controller is implied. |
 
 Both formats call `gale_rx.decode_audio`, `_start_passes`, `_decode_all` and
@@ -62,12 +75,14 @@ Never feed its payloads to the live message handler, even for D_PDUs.
   profile name and SHA-256, and context SHA-256. `job_id` is its digest.
 - `profile` holds the options, pass names, program and driver SHA-256 values
   and Python, NumPy and SciPy versions. `context` preserves the effective
-  measured offset, gap windows and live observations.
+  measured offset, gap windows, optional source frame count and live observations.
 - `passes` counts 110A decodes, D acquisitions, C clean receipts, hard words
   and soft words. `verdicts` carry the modes, timings, EOM, quality, payload
   references, evidence and withholding reasons. `live_only` preserves unmatched
   evidence. A byte digest and compatible waveform/mode use up at most one
-  live observation per burst. Equal repeated payloads pair in order. This
+  live observation per burst. Exclude fallback samples outside the available
+  time bounds. A conflicting byte count stays unmatched. Equal repeated
+  payloads pair in order. This
   is evidence correlation, never permission to respond.
 - `artifacts` lists each regular file beside the manifest with basename,
   bytes and SHA-256. The detailed results and two ALE logs accompany any

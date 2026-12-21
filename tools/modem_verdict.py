@@ -123,7 +123,8 @@ def run_m110d(rx, wav, offset_hz=0.0):
             path = os.path.join(d, "shifted.wav")
             wavfile.write(path, sr, shift_audio(x, -offset_hz, sr))
         with open(path, "rb") as audio:
-            p = subprocess.run([rx, "--stream"], stdin=audio, capture_output=True, text=True, timeout=1800)
+            p = subprocess.run(gale_rx.m110d_offline_args(rx), stdin=audio, capture_output=True,
+                               text=True, timeout=1800)
     if p.returncode:
         raise ValueError(f"m110d_rx --stream exited {p.returncode}")
     return gale_rx.m110d_reports(p.stdout)
@@ -316,7 +317,8 @@ def verdict(wav, m110a=M110A, m110d=M110D, offset_hz=None, appc=APPC, events=Non
             for msg in messages:
                 out["verdicts"] += verdicts_110d(msg, off, secs)
                 msg.pop("text", None)
-            out["m110d"] = {"exit": 0, "messages": messages,
+            out["m110d"] = {"exit": 0, "messages": messages, "max_message_s": gale_rx.M110D_OFFLINE_MAX_S,
+                            "cuts": sum(m.get("stream_note") == "cut" for m in messages),
                             "acquired": sum(m["acquired"] == "1" for m in messages)}
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
             out["m110d"] = {"error": f"{type(e).__name__}: {e}"[:200]}
@@ -377,14 +379,14 @@ def stream_of(wav, label):
 
 def log_events(log, wav, out, m110a, appc):
     """One "decoded" or "failed" line per burst in out's verdicts, and a "checked" line for each
-    decoded 110A burst. A failed write is said on stderr and stops the lines for this capture."""
+    decoded 110A burst. A malformed event is reported without suppressing later bursts."""
     stream = stream_of(wav, getattr(log, "stream_label", "scan"))
     ref = capture_ref(wav)
     dec = {"110A": decoder_id(m110a, "MODEM_COMMIT"), "110D": decoder_id(out["programs"]["m110d_rx"], "MODEM_COMMIT"),
            APPC_WAVEFORM: decoder_id(appc or "appc_rx", "ALE_ENGINE_COMMIT")}
     count = {}
-    try:
-        for v in out["verdicts"]:
+    for v in out["verdicts"]:
+        try:
             wf = v["waveform"]
             count[wf] = n = count.get(wf, 0) + 1
             eom = v.get("eom")
@@ -407,8 +409,8 @@ def log_events(log, wav, out, m110a, appc):
                 log.emit(event="checked", result=v["result"], why=rx_events.plain(v["why"]), **base)
             else:
                 log.emit(event="decoded", result=v["result"], why=rx_events.plain(v["why"]), **base)
-    except (OSError, ValueError) as e:
-        print(f"{wav.name[:16]}: RX event not written: {e}"[:200], file=sys.stderr)
+        except (OSError, ValueError) as e:
+            print(f"{wav.name[:16]}: RX event not written: {e}"[:200], file=sys.stderr)
 
 
 # A "content wrong" burst's payload is written and kept, and never listed: the core takes every
