@@ -10,7 +10,7 @@ CAPTURE.json sidecar it writes CAPTURE.modems.json:
    "verdicts": [{"waveform": "110A"|"110D", "mode", "start_s", "end_s", "offset_hz",
                  "quality_db", "eom", "bytes", "success",
                  "payload_file", "payload_bytes", "sha256", "payload_kind"}, ...],
-   "m110a": {preambles, decoded, exit}, "m110d": {acquired, wid, interleaver, ..., text},
+   "m110a": {preambles, decoded, exit}, "m110d": {acquired, messages, exit},
    "programs": {...}, "voice": {"coder": bool, "note"}, "elapsed_s": T}
 
 one verdict per burst found (interface 3 of the plan). Every verdict has "result" and "why"
@@ -41,10 +41,8 @@ audio is shifted down by F first.
         burst's payload is written and kept, never listed: no payload_file, and "withheld"
         ({payload_bytes, why}) instead, as gale-rx's listing has it. So is a payload of 5066
         D_PDUs (it starts with the D_PDU sync): the link's node took it live, never the core.
-  110D  m110d_rx in file mode on the (shifted) WAV: one burst per capture, the first.
-        Streaming: when m110d_rx takes a live stream (modem repo feat/110d-stream), the
-        engine can pipe channel audio to `m110d_rx -` while the capture is open and this
-        step reads that output instead; run_m110d() is the one place to change.
+  110D  m110d_rx --stream over the (shifted) WAV. The same report parser and complete
+        payload checks as the recording worker. Each acquired burst gets its own verdict.
   110B Appendix C  appc_rx (third_party/m110b-appc) as gale-rx runs it, through gale-rx's
         own functions (appc_lines, appc_result, appc_in_pieces): one verdict per burst,
         waveform "110B-AppC", success only for a burst appc_rx calls clean whose payload
@@ -116,25 +114,20 @@ def run_m110a(rx, wav, offset_hz=0.0):
     return m110a_check.check(rx, str(wav), offset_hz)
 
 
-KV = re.compile(r"^(\w+)=(.*)$")
-
-
 def run_m110d(rx, wav, offset_hz=0.0):
-    """m110d_rx (file mode) over the capture, shifted down by offset_hz; its key=value output."""
-    sr, x = wavfile.read(wav)
+    """Feed the complete capture through the streaming decoder, including its EOF flush."""
     with tempfile.TemporaryDirectory() as d:
-        path = str(wav)
+        path = wav
         if offset_hz:
+            sr, x = wavfile.read(wav)
             path = os.path.join(d, "shifted.wav")
             wavfile.write(path, sr, shift_audio(x, -offset_hz, sr))
-        p = subprocess.run([rx, path], capture_output=True, text=True, timeout=1800)
-    kv = {}
-    for line in p.stdout.splitlines():
-        m = KV.match(line)
-        if m and m.group(1) != "file":
-            kv[m.group(1)] = m.group(2)
-    kv["exit"] = p.returncode
-    return kv
+        with open(path, "rb") as audio:
+            p = subprocess.run(gale_rx.m110d_offline_args(rx), stdin=audio, capture_output=True,
+                               text=True, timeout=1800)
+    if p.returncode:
+        raise ValueError(f"m110d_rx --stream exited {p.returncode}")
+    return gale_rx.m110d_reports(p.stdout)
 
 
 def num(v, f=float):
@@ -166,20 +159,6 @@ def payload_110a(m):
             return data, "harris stream, no header", None
         return v[0], "harris vocoder", v[1]
     return data, "user data", None
-
-
-def unescape_110d(text):
-    """m110d_rx's text= value back to bytes: printable ASCII as is, every other byte (and the
-    backslash) as \\xNN."""
-    out, i = bytearray(), 0
-    while i < len(text):
-        if text[i] == "\\" and text[i + 1:i + 2] == "x":
-            out.append(int(text[i + 2:i + 4], 16))
-            i += 4
-        else:
-            out.append(ord(text[i]))
-            i += 1
-    return bytes(out)
 
 
 def m110a_copy(start_s, secs):
@@ -230,25 +209,17 @@ def verdicts_110a(res, off, x=None, rx=None, sr=8000):
 def verdicts_110d(kv, off, secs):
     if kv.get("acquired") != "1":
         return []
-    ok = kv.get("payload") == "decoded" and kv.get("wid_checksum") == "ok"
-    n = num(kv.get("bytes"), int)
-    pl = None
-    if ok and n is not None and "text" in kv:
-        try:
-            data = unescape_110d(kv["text"])
-            pl = (data, "user data", None) if len(data) == n else None
-        except ValueError:
-            pass
+    data, why = gale_rx.m110d_payload(kv)
     v = {"waveform": "110D", "mode": f"WID{kv.get('wid')} {kv.get('interleaver')}",
-         "start_s": num(kv.get("acq_time_s")), "end_s": secs,
+         "start_s": num(kv.get("stream_start_s", kv.get("acq_time_s"))),
+         "end_s": num(kv.get("stream_end_s", secs)),
          "offset_hz": off + (num(kv.get("freq_offset_hz")) or 0.0),
          "quality_db": num(kv.get("eq_snr_db")), "eom": num(kv.get("eom"), int),
-         "bytes": num(kv.get("bytes"), int) or 0, "success": int(ok and n is not None), "_payload": pl}
+         "bytes": num(kv.get("bytes"), int) or 0, "success": int(data is not None),
+         "_payload": (data, "user data", None) if data else None}
     v["result"], v["why"] = content_check.burst_result(v["success"])
-    if not v["success"]:
-        v["why"] = ("acquired, payload not decoded" if kv.get("payload") != "decoded" else
-                    "acquired, WID checksum failed" if kv.get("wid_checksum") != "ok" else
-                    "acquired, byte count not read")
+    if why:
+        v["why"] = why
     return [v]
 
 
@@ -342,10 +313,13 @@ def verdict(wav, m110a=M110A, m110d=M110D, offset_hz=None, appc=APPC, events=Non
         out["m110a"] = {"missing": True}
     if os.access(m110d, os.X_OK):
         try:
-            kv = run_m110d(m110d, wav, off)
-            out["m110d"] = {k: kv[k] for k in ("acquired", "wid", "interleaver", "payload", "eom", "bytes",
-                                               "freq_offset_hz", "eq_snr_db", "text", "exit") if k in kv}
-            out["verdicts"] += verdicts_110d(kv, off, secs)
+            messages = run_m110d(m110d, wav, off)
+            for msg in messages:
+                out["verdicts"] += verdicts_110d(msg, off, secs)
+                msg.pop("text", None)
+            out["m110d"] = {"exit": 0, "messages": messages, "max_message_s": gale_rx.M110D_OFFLINE_MAX_S,
+                            "cuts": sum(m.get("stream_note") == "cut" for m in messages),
+                            "acquired": sum(m["acquired"] == "1" for m in messages)}
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
             out["m110d"] = {"error": f"{type(e).__name__}: {e}"[:200]}
     else:
@@ -405,14 +379,14 @@ def stream_of(wav, label):
 
 def log_events(log, wav, out, m110a, appc):
     """One "decoded" or "failed" line per burst in out's verdicts, and a "checked" line for each
-    decoded 110A burst. A failed write is said on stderr and stops the lines for this capture."""
+    decoded 110A burst. A malformed event is reported without suppressing later bursts."""
     stream = stream_of(wav, getattr(log, "stream_label", "scan"))
     ref = capture_ref(wav)
     dec = {"110A": decoder_id(m110a, "MODEM_COMMIT"), "110D": decoder_id(out["programs"]["m110d_rx"], "MODEM_COMMIT"),
            APPC_WAVEFORM: decoder_id(appc or "appc_rx", "ALE_ENGINE_COMMIT")}
     count = {}
-    try:
-        for v in out["verdicts"]:
+    for v in out["verdicts"]:
+        try:
             wf = v["waveform"]
             count[wf] = n = count.get(wf, 0) + 1
             eom = v.get("eom")
@@ -435,8 +409,8 @@ def log_events(log, wav, out, m110a, appc):
                 log.emit(event="checked", result=v["result"], why=rx_events.plain(v["why"]), **base)
             else:
                 log.emit(event="decoded", result=v["result"], why=rx_events.plain(v["why"]), **base)
-    except (OSError, ValueError) as e:
-        print(f"{wav.name[:16]}: RX event not written: {e}"[:200], file=sys.stderr)
+        except (OSError, ValueError) as e:
+            print(f"{wav.name[:16]}: RX event not written: {e}"[:200], file=sys.stderr)
 
 
 # A "content wrong" burst's payload is written and kept, and never listed: the core takes every

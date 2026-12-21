@@ -497,7 +497,20 @@ decoder then runs these passes:
   - Net recordings get `ale-offsets-net`, empty by default, which means ale-rx's own 9-offset
     search (the net-rx pass).
   - Park recordings get `ale-offsets-park`, default `0`.
-- **110D (m110d_rx --stream)** over the whole file.
+- **110D (m110d_rx --stream --max-message 610)** over the whole file. Both offline
+  paths allow a 600-second scanner capture, two seconds of pre-roll and eight
+  seconds of margin. A forced net recording may last longer. A decoder
+  `stream_note=cut` is retained and counted. Its bytes stay withheld even if
+  the report also claims EOM. The live limit stays unchanged.
+  The scanner hook also uses stream mode
+  on its closed WAV after correcting the ALE offset. Both paths keep per-burst times, WID,
+  interleaver, quality and EOM. The scanner's former single-message summary is now
+  `m110d.messages[]` with an acquisition count in `m110d.acquired`. Read payloads through
+  `verdicts[]`. Only a decoded block with valid WID, DCD, EOM and matching nonzero byte count
+  can supply a payload. Missing EOM stays visible as a failed verdict. No payload text appears
+  in the report. A malformed block sequence fails the pass.
+  Set `M110D_BIN` to the absolute directory containing `m110d_rx` and `m110d_tx` when running
+  `ctest -R m110d_stream` to include the generated WAV/FLAC replay.
 - **110B Appendix C (appc_rx)** over the whole file: the receiver in `third_party/m110b-appc`,
   built here as the `appc_rx` target and installed by `scripts/install_rx_sched.sh`. It runs when
   `appc_rx` is in `bin-dir`; without it the results say `"appc": {"missing": true}`.

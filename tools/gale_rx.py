@@ -8695,7 +8695,8 @@ def recording_bursts(res):
             continue
         ok = bool(m.get("payload_file"))
         b = {"waveform": "110D", "mode": f"WID{m['wid']} {m.get('interleaver', '')}".strip() if m.get("wid") else None,
-             "start_s": _num(m.get("acq_time_s")), "end_s": None, "quality_db": None, "eom": _num(m.get("eom"), int),
+             "start_s": _num(m.get("stream_start_s", m.get("acq_time_s"))), "end_s": _num(m.get("stream_end_s")),
+             "quality_db": _num(m.get("eq_snr_db")), "eom": _num(m.get("eom"), int),
              "bytes": _num(m.get("bytes"), int) or m.get("payload_bytes") or 0, "success": int(ok)}
         b["result"], b["why"] = _cc.burst_result(b["success"])
         if not ok:
@@ -9262,7 +9263,7 @@ def _start_passes(conf, kind, wav8, run_ale, passes):
     m110d = bin_path(conf, "m110d_rx")
     if os.access(m110d, os.X_OK):
         opts = ["--phase-retry"] if conf.get("m110d-phase-retry") else []
-        runs.append(("m110d", [m110d, "--stream", *opts], wav8))
+        runs.append(("m110d", m110d_offline_args(m110d, *opts), wav8))
     appc = bin_path(conf, "appc_rx")
     if os.access(appc, os.X_OK) and wav_seconds(wav8) <= float(conf["appc-piece-s"]):  # longer: in pieces
         pd = wav8 + APPC_DIR_SUFFIX
@@ -9430,26 +9431,18 @@ def _decode_all(flac48, wav8, conf, run_ale, res, side, overruns, payloads, pass
     # 110D: m110d_rx --stream over the whole file (started by _start_passes).
     if "m110d" in passes:
         rc, stdout = _pass_output(passes, "m110d", t0)
-        msgs, cur = [], None
-        for ln in stdout.splitlines():
-            k, sep, v = ln.strip().partition("=")
-            if not sep:
-                continue
-            if k == "message":
-                cur = {"message": v}
-                msgs.append(cur)
-                continue
-            if cur is None:
-                cur = {}
-                msgs.append(cur)
-            if k == "text":
-                data = unescape_110d(v.strip().strip('"'))
-                if data:
-                    cur.update(keep("m110d", data))
-            elif k in ("acquired", "wid", "interleaver", "eom", "bytes", "acq_time_s", "freq_offset_hz",
-                       "acq_metric", "payload_note"):
-                cur[k] = v
-        res["m110d"] = {"exit": rc, "messages": msgs,
+        msgs = []
+        for msg in m110d_reports(stdout) if rc == 0 else ():
+            data, why = m110d_payload(msg)
+            # text= is escaped binary, never metadata for the results or logs.
+            msg.pop("text", None)
+            if data:
+                msg.update(keep("m110d", data))
+            elif why:
+                msg["payload_note"] = why
+            msgs.append(msg)
+        res["m110d"] = {"exit": rc, "messages": msgs, "max_message_s": M110D_OFFLINE_MAX_S,
+                        "cuts": sum(m.get("stream_note") == "cut" for m in msgs),
                         "acquired": sum(1 for m in msgs if m.get("acquired") in ("1", "yes", "true"))}
     else:
         res["m110d"] = {"missing": True}
@@ -9579,6 +9572,93 @@ def unescape_110d(text):
         out.extend(text[i].encode("utf-8", "replace"))
         i += 1
     return bytes(out)
+
+
+# DataCapture::MAX_S is 600 s plus 2 s of pre-roll. Allow a small
+# margin for the stream decoder's retry boundary, even on a forced net
+# recording. The live decoder has its own latency and memory policy.
+M110D_OFFLINE_MAX_S = 610
+
+
+def m110d_offline_args(rx, *opts):
+    return [rx, "--stream", *opts, "--max-message", str(M110D_OFFLINE_MAX_S)]
+
+
+def m110d_reports(stdout):
+    """Parse the numbered, blank-line-terminated blocks from m110d_rx --stream.
+
+    An incomplete report (or a binary that ignores --stream) is a failed pass.
+    Parse the whole output before writing anything. Only text= can carry bytes.
+    """
+    import math
+    fields = {"acquired", "wid", "interleaver", "wid_checksum", "dcd", "payload", "payload_note",
+              "eom", "bytes", "acq_time_s", "acq_metric", "stream_start_s", "stream_end_s",
+              "freq_offset_hz", "eq_snr_db", "stream_note", "text"}
+    msgs, cur, intervals = [], None, {}
+    for line in stdout.splitlines():
+        if not line:
+            if cur is not None:
+                if cur.get("acquired") not in ("0", "1") or "stream_end_s" not in cur:
+                    raise ValueError("incomplete 110D report")
+                # A bad measurement must not poison JSON for the following bursts.
+                for k in ("stream_start_s", "stream_end_s", "acq_time_s", "freq_offset_hz", "eq_snr_db"):
+                    if k in cur:
+                        value = _num(cur[k])
+                        if value is None or not math.isfinite(value):
+                            cur[k] = None
+                if "bytes" in cur and not re.fullmatch(r"[0-9]{1,20}", cur["bytes"]):
+                    cur["bytes"] = None
+                window = (_num(cur.get("stream_start_s")), _num(cur["stream_end_s"]))
+                # Repeated bytes at another time are a real retransmission. Only a
+                # previously admissible burst can claim this exact stream interval.
+                if None not in window and window in intervals and m110d_payload(intervals[window])[0]:
+                    cur.update(payload="skipped", payload_note="duplicate stream interval")
+                elif None not in window:
+                    intervals[window] = cur
+                msgs.append(cur)
+                cur = None
+            continue
+        key, sep, value = line.partition("=")  # quotes, spaces and further '=' are data
+        if not sep:
+            raise ValueError("invalid 110D report")
+        if key == "message":
+            if cur is not None or value != str(len(msgs) + 1):
+                raise ValueError("invalid 110D message sequence")
+            cur = {"message": value}
+        elif cur is None or key in cur:
+            raise ValueError("unexpected 110D field")
+        elif key in fields:
+            cur[key] = value
+    if cur is not None:
+        raise ValueError("unterminated 110D report")
+    return msgs
+
+
+def m110d_payload(msg):
+    """The same admission gate for scanner WAVs and recorded radio audio."""
+    if msg.get("stream_note") == "cut":
+        return None, "stream cut at the offline message limit"
+    if msg.get("acquired") != "1" or msg.get("payload") != "decoded":
+        return None, msg.get("payload_note") or "payload not decoded"
+    if msg.get("wid_checksum") != "ok" or msg.get("dcd") != "1":
+        return None, "invalid WID or carrier indication"
+    if msg.get("eom") != "1":
+        return None, "missing end of message"
+    # Match the stream writer's interleaver_params and Table D-XVI names.
+    wid, il = msg.get("wid", ""), msg.get("interleaver")
+    if (not re.fullmatch(r"[0-9]|1[0-3]", wid) or il not in ("ultra-short", "short", "medium", "long")
+            or (wid == "0" and il == "ultra-short")):
+        return None, "invalid waveform or interleaver"
+    start, end = _num(msg.get("stream_start_s")), _num(msg.get("stream_end_s"))
+    if start is None or end is None or not 0 <= start < end < float("inf"):
+        return None, "invalid stream interval"
+    text = msg.get("text", "")
+    if re.search(r"[^\x20-\x7e]|\\(?!x[0-9a-fA-F]{2})", text):
+        return None, "invalid payload escape"
+    data = unescape_110d(text)
+    if not data or len(data) != _num(msg.get("bytes"), int):
+        return None, "empty payload or byte count mismatch"
+    return data, None
 
 
 def write_bytes_private(path, data):

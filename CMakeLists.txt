@@ -168,6 +168,8 @@ if(BUILD_TESTING)
   endforeach()
 endif()
 if(BUILD_TESTING)
+  add_test(NAME m110d_stream COMMAND "${Python3_EXECUTABLE}" -IB
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_m110d_stream.py" "${runtime}")
   add_test(NAME schedule COMMAND "${Python3_EXECUTABLE}" -IB
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_slot_boundaries.py" "${runtime}")
 endif()
