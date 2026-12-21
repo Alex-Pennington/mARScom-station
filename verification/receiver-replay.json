@@ -6,6 +6,7 @@
         "5010000": {
           "archive_counts": {"appc": 0, "hard": 4, "m110a": 0, "m110d": 0, "soft": 4},
           "delay_ms": 5.35,
+          "gap_words": [0, 0],
           "hard": {"end_error_ms": [10.775, 10.775, 10.775, 10.775], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
           "link": {"end_error_ms": [12.65, 10.65, 8.65, 16.65], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
           "link48": {"end_error_ms": [11.65, 9.65, 17.65, 15.65], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
@@ -19,6 +20,7 @@
         "5015000": {
           "archive_counts": {"appc": 0, "hard": 4, "m110a": 0, "m110d": 0, "soft": 4},
           "delay_ms": 5.35,
+          "gap_words": [0, 0],
           "hard": {"end_error_ms": [10.775, 10.775, 10.775, 10.775], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
           "link": {"end_error_ms": [12.65, 10.65, 8.65, 16.65], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
           "link48": {"end_error_ms": [11.65, 9.65, 17.65, 15.65], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
@@ -43,6 +45,7 @@
         "5010000": {
           "archive_counts": {"appc": 0, "hard": 4, "m110a": 0, "m110d": 0, "soft": 4},
           "delay_ms": 5.35,
+          "gap_words": [0, 0],
           "hard": {"end_error_ms": [10.775, 10.775, 10.775, 10.775], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
           "link": {"end_error_ms": [12.65, 10.65, 8.65, 16.65], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
           "link48": {"end_error_ms": [11.65, 9.65, 17.65, 15.65], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
@@ -64,6 +67,7 @@
         "5010000": {
           "archive_counts": {"appc": 0, "hard": 3, "m110a": 0, "m110d": 0, "soft": 4},
           "delay_ms": 5.35,
+          "gap_words": [0, 1],
           "hard": {"end_error_ms": [10.775, 10.775, 10.775], "fec": [0, 0, 0], "offsets_hz": [0, 0, 0], "slots": [1, 3, 4]},
           "link": {"end_error_ms": [12.65, 8.65, 16.65], "fec": [0, 0, 0], "offsets_hz": [0, 0, 0], "slots": [1, 3, 4]},
           "link48": {"end_error_ms": [11.65, 17.65, 15.65], "fec": [0, 0, 0], "offsets_hz": [0, 0, 0], "slots": [1, 3, 4]},
@@ -85,6 +89,7 @@
         "5010000": {
           "archive_counts": {"appc": 0, "hard": 4, "m110a": 0, "m110d": 0, "soft": 4},
           "delay_ms": 5.35,
+          "gap_words": [0, 0],
           "hard": {"end_error_ms": [10.775, 10.775, 10.775, 10.775], "fec": [0, 0, 0, 0], "offsets_hz": [125, 125, 125, 125], "slots": [1, 2, 3, 4]},
           "link": {"end_error_ms": [], "fec": [], "offsets_hz": [], "slots": []},
           "link48": {"end_error_ms": [], "fec": [], "offsets_hz": [], "slots": []},
@@ -109,6 +114,7 @@
         "5010000": {
           "archive_counts": {"appc": 0, "hard": 4, "m110a": 0, "m110d": 0, "soft": 4},
           "delay_ms": 5.35,
+          "gap_words": [0, 0],
           "hard": {"end_error_ms": [10.775, 10.775, 10.775, 10.775], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
           "link": {"end_error_ms": [12.65, 10.65, 8.65, 16.65], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
           "link48": {"end_error_ms": [11.65, 9.65, 7.65, 15.65], "fec": [0, 0, 0, 0], "offsets_hz": [0, 0, 0, 0], "slots": [1, 2, 3, 4]},
@@ -144,7 +150,7 @@
       "appc_tx": "ad6b832df64d06262e283c129be5b9f3ceafc3a74ed7c8ba4cc671f0989b6c38",
       "m110a_rx": "67fba624ac042cda0b16166907463e46bc7f19099b20ba0fee53da1dab2c15a6"
     },
-    "profile_sha256": "841ed1f6d7869b4bbbc1da74407514280a1672f0a9f72612a63631f5491eb823",
+    "profile_sha256": "797ce2e10faa9a6458cc4d8c0bca94947bcdb265812181c8c43fd89c5b4cb263",
     "same_fields": ["ale2g", "architecture", "bw0", "eng_direct", "iq", "numpy", "python", "scipy"]
   },
   "iq": {
@@ -195,7 +201,7 @@
     }
   },
   "numpy": "2.3.5",
-  "profile_sha256": "6f245e455bf4d0618c6218aa01b952a4da0b2228f0290fde02ff76579956dcba",
+  "profile_sha256": "3145d0375af1f1f31f729dd2204e6fdbdf77f340cc5ca178c20205811a13fc9a",
   "programs": {
     "ale-engine": "ec60ae455b4fbb2a3c26ad186e75634e38da78da862dc898d2bf1fab83c5a364",
     "ale-link": "032139054727c0079c0019b8d49e2e5fa2d3eb41d48b58f330a1e1c793565236",

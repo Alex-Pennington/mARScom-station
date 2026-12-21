@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Deterministic off-air comparisons. Requires real builds, see docs/receiver-replay.md."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 from pathlib import Path
@@ -211,8 +211,12 @@ def two_g(args, work, case, bb):
         path = work / str(dial)
         path.mkdir()
         wavfile.write(path / "channel.wav", 8000, np.fromfile(pcm, "<i2"))
-        manifest, dest = archive(bb, args, path, path / "channel.wav")
+        lost = [[1.48 + delay, .18]] if case == "gapped" else []
+        manifest, dest = archive(bb, args, path, path / "channel.wav", lost=lost)
         row["archive_counts"] = manifest["passes"]
+        report = json.loads((dest / "audio.results.json").read_text())
+        row["gap_words"] = [report["ale"][tag]["words_in_overrun"] for tag in ("hard", "soft")]
+        check(row["gap_words"] == [0, int(case == "gapped")], "wrong ALE gap attribution")
         check(not any(manifest["passes"][k] for k in ("m110a", "m110d", "appc")), "false modem detection")
         for tag in ("hard", "soft"):
             saved = (dest / f"audio.ale-{tag}.jsonl").read_text().splitlines()
@@ -296,13 +300,45 @@ def audio48(pcm):
     return np.clip(np.rint(y), -32768, 32767).astype("<i2")
 
 
-def archive(bb, args, work, source):
+def queued_replay(bb, args, work, source, side, dest):
+    """Use a fresh local #47 ledger and store for this fixture. No external adapter."""
+    import bigbrain_queue as bq
+    root, store = work / "ledger", work / "store"
+    root.mkdir(mode=0o700)
+    store.mkdir(mode=0o700)
+    identity = "8" * 64
+    (store / ".store-id").write_text(identity + "\n")
+    job, profile, context = bb.plan(source, side, "bench", args.bin)
+    with closing(bq.Queue(root, store, identity, bb.digest(profile), create=True)) as queue:
+        key = queue.submit(job, context, source, closed=side["closed"])
+        lease = queue.claim("fixture")
+        exported, audio = queue.export(lease, work / "package")
+        check(exported == job and sha(audio) == job["input_sha256"], "wrong export")
+        metadata = json.loads(audio.with_suffix(".json").read_text())
+        result = bb.replay(audio, metadata, "bench", args.bin, dest)
+        check(result["job_id"] == key, "job identity changed in transit")
+        receipt = queue.publish(lease, dest)
+        check(queue.publish(lease, dest) == receipt == sha(dest / "result.json"), "lost reply mismatch")
+        check(queue.metrics()["done"] == 1 and {p.name for p in store.iterdir()} == {".store-id", key},
+              "expected one publication")
+        check({p.name: sha(p) for p in dest.iterdir()} == {p.name: sha(p) for p in (store / key).iterdir()},
+              "published bytes differ")
+        check(sha(root / "inputs" / job["input_sha256"]) == sha(source) == job["input_sha256"],
+              "original or retained input changed")
+    print("verified publication", key, file=sys.stderr, flush=True)
+    return result
+
+
+def archive(bb, args, work, source, *, lost=None):
     private = work / "private"
     private.mkdir(mode=0o700)
     side = dict(closed=True, radio="fixture", start_utc="2026-12-01T01:02:03Z",
-                decode_pending=sha(source))
+                decode_pending=sha(source), lost=lost or [])
     dest = private / "results"
-    result = bb.replay(source, side, "bench", args.bin, dest)
+    if args.queue_dir:
+        result = queued_replay(bb, args, work, source, side, dest)
+    else:
+        result = bb.replay(source, side, "bench", args.bin, dest)
     check(set(result["passes"]) == {"m110a", "appc", "m110d", "hard", "soft"}, "incomplete profile")
     return result, dest
 
@@ -429,6 +465,7 @@ def main():
     p.add_argument("--runtime", type=Path, required=True, help="Station replay runtime with bigbrain.py")
     p.add_argument("--pinned-eng", type=Path, required=True, help="Station eba03e7 eng_direct.py")
     p.add_argument("--probe", type=Path, required=True, help="compiled receiver_probe.cpp")
+    p.add_argument("--queue-dir", type=Path, help="optional Station #47 verification directory")
     args = p.parse_args()
     args.bin = args.bin.resolve()
     args.probe = args.probe.resolve()
@@ -444,6 +481,12 @@ def main():
     results = dict(architecture=platform.machine(), python=platform.python_version(),
                    numpy=np.__version__, scipy=scipy.__version__, programs=programs,
                    eng_direct=drivers, profile_sha256=bb.digest(bb.profile(args.bin)), ale2g={}, iq={})
+    if args.queue_dir:
+        folder = args.queue_dir.resolve()
+        sys.path.insert(0, str(folder))
+        import bigbrain_queue
+        check(Path(bigbrain_queue.__file__).resolve() == folder / "bigbrain_queue.py", "wrong queue module")
+        print("local queue SHA-256", sha(folder / "bigbrain_queue.py"), file=sys.stderr)
     for case in CASES:
         print("2G", case, file=sys.stderr, flush=True)
         with tempfile.TemporaryDirectory() as tmp:
