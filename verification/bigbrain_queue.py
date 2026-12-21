@@ -1,0 +1,381 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Controller-side ownership prototype. No network, fleet commands or station integration."""
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import tempfile
+import time
+import wave
+
+SHA = re.compile("[0-9a-f]{64}")
+LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+PAYLOAD = re.compile(r"audio\.(m110a|m110d|appc)\.[1-9][0-9]*\.bin")
+REPORTS = {"audio.results.json", "audio.ale-hard.jsonl", "audio.ale-soft.jsonl"}
+JOB_FIELDS = {"site", "radio", "start_utc", "format", "input_sha256", "input_bytes", "profile",
+              "profile_sha256", "context_sha256"}
+MAX_MANIFEST = 16 << 20
+MAX_BUNDLE = 1 << 30
+
+
+class Stale(Exception):
+    """The lease expired, was fenced, or belongs to another attempt."""
+
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def digest(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def private(path):
+    st = path.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700,
+            "expected an owner-only directory")
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def regular(path, limit=None):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and (limit is None or st.st_size <= limit), "invalid input file")
+        yield stream
+
+
+def read(path, limit):
+    with regular(path, limit) as f:
+        b = f.read(limit + 1)
+    require(len(b) <= limit, "file grew during read")
+    return b
+
+
+def write(path, data):
+    with path.open("xb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def verify(src, size, sha, dst=None):
+    """Bound reads by the admitted size. Never link a worker inode into the archive."""
+    require(type(size) is int and size >= 0 and SHA.fullmatch(sha), "bad artifact description")
+    h = hashlib.sha256()
+    with regular(src, size) as f:
+        tmp = dst.open("xb") if dst else None
+        try:
+            if tmp:
+                os.fchmod(tmp.fileno(), 0o600)
+            remaining = size
+            while block := f.read(min(1 << 20, remaining + 1)):
+                remaining -= len(block)
+                require(remaining >= 0, "oversized file")
+                h.update(block)
+                if tmp:
+                    tmp.write(block)
+            require(remaining == 0 and h.hexdigest() == sha, "artifact size or digest mismatch")
+            if tmp:
+                tmp.flush()
+                os.fsync(tmp.fileno())
+        finally:
+            if tmp:
+                tmp.close()
+
+
+def validate_job(job, context, approved):
+    require(set(job) == JOB_FIELDS and job["profile"] == "bigbrain-v3" and job["profile_sha256"] == approved,
+            "unapproved job or profile")
+    require(job["format"] in ("wav", "flac") and LABEL.fullmatch(job["radio"]) and LABEL.fullmatch(job["site"]),
+            "bad input description")
+    require(job["start_utc"].endswith("Z") and datetime.fromisoformat(job["start_utc"]).tzinfo, "need UTC")
+    require(type(job["input_bytes"]) is int and job["input_bytes"] >= 0 and SHA.fullmatch(job["input_sha256"]),
+            "invalid source identity")
+    require(set(context) == {"ale_offset_hz", "overruns", "live"} and digest(context) == job["context_sha256"],
+            "different observation set")
+
+
+def bundle(directory, job, target=None):
+    """Validate the v3 whitelist. Copy only regular, declared and verified files."""
+    private(directory)
+    raw = read(directory / "result.json", MAX_MANIFEST)
+    m = json.loads(raw)
+    require(raw == canonical(m) + b"\n", "noncanonical manifest")
+    require(m["schema"] == "bigbrain-result/1" and m["archive_only"] is True, "not archive evidence")
+    require(m["job"] == job and m["job_id"] == digest(job) and digest(m["profile"]) == job["profile_sha256"]
+            and digest(m["context"]) == job["context_sha256"], "result belongs to a different job")
+    files = {}
+    total = len(raw)
+    for a in m["artifacts"]:
+        name = a["file"]
+        require((name in REPORTS or PAYLOAD.fullmatch(name)) and name not in files, "unknown or duplicate artifact")
+        require(type(a["bytes"]) is int and a["bytes"] >= 0, "invalid size")
+        total += a["bytes"]
+        require(total <= MAX_BUNDLE, "bundle too large")
+        files[name] = (a["bytes"], a["sha256"])
+    require({p.name for p in directory.iterdir()} == set(files) | {"result.json"}, "unexpected bundle contents")
+    payloads = {}
+    for v in m["verdicts"]:
+        if "payload_file" in v:
+            name = v["payload_file"]
+            require(PAYLOAD.fullmatch(name) and v["success"] == 1 and not v.get("withheld") and name not in payloads,
+                    "invalid payload reference")
+            payloads[name] = (v["payload_bytes"], v["sha256"])
+    require(payloads == {k: a for k, a in files.items() if k not in REPORTS}, "unbound payload")
+    counts = m["passes"]
+    if m["outcome"] == "empty-audio":
+        require(not counts and not files and not m["verdicts"] and m["samples_8k"] == 0, "invalid empty result")
+    else:
+        require(set(counts) == {"m110a", "appc", "m110d", "hard", "soft"} and REPORTS <= files.keys()
+                and all(type(n) is int and n >= 0 for n in counts.values()), "missing pass or report")
+        require(m["samples_8k"] >= 8000 and SHA.fullmatch(m["pcm_wav_sha256"]), "missing PCM evidence")
+        expected = "decoded" if payloads or counts["hard"] or counts["soft"] else "no-decodes"
+        require(m["outcome"] == expected, "inconsistent result")
+    for name, (size, sha) in files.items():
+        verify(directory / name, size, sha, target / name if target else None)
+    if counts:
+        report = json.loads(read((target or directory) / "audio.results.json", MAX_MANIFEST))
+        require(report["m110a"]["checks_failed"] == 0 and report["m110d"]["exit"] == 0
+                and report["appc"]["ok"] is True, "unsuccessful receiver pass")
+        for name, counter in (("m110a", "decoded"), ("m110d", "acquired"), ("appc", "received")):
+            require(report[name][counter] == counts[name], "inconsistent modem count")
+        for tag in ("hard", "soft"):
+            p = report["ale"][tag]
+            require(p["exit"] == 0 and p["words"] == counts[tag], "inconsistent ALE pass")
+            with regular((target or directory) / f"audio.ale-{tag}.jsonl", MAX_BUNDLE) as stream:
+                require(sum(1 for line in stream) == counts[tag], "inconsistent word file")
+    if target:
+        write(target / "result.json", raw)
+        sync_dir(target)
+    return hashlib.sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True)
+class Lease:
+    job_id: str
+    worker: str
+    token: str
+    expires: float
+
+
+class Queue:
+    """Use one connection per controller process, on its local disk only."""
+
+    def __init__(self, root, archive, store_id, approved, *, create=False, clock=time.time):
+        private(root)
+        require(SHA.fullmatch(store_id) and SHA.fullmatch(approved), "expected provisioned identities")
+        self.root, self.archive, self.store_id, self.approved = root, archive, store_id, approved
+        self.clock = clock
+        db = root / "jobs.sqlite"
+        if create:
+            with self.store():
+                pass
+            (root / "inputs").mkdir(mode=0o700)
+            write(db, b"")
+        private(root / "inputs")
+        require(stat.S_ISREG(db.lstat().st_mode), "no local ledger")
+        self.db = sqlite3.connect(db, timeout=30, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA synchronous=FULL")
+        if create:
+            with self.transaction() as c:
+                c.execute("CREATE TABLE settings (store TEXT, profile TEXT, paused INTEGER)")
+                c.execute("INSERT INTO settings VALUES (?, ?, 0)", (store_id, approved))
+                c.execute("""CREATE TABLE jobs (
+                    id TEXT PRIMARY KEY, job BLOB NOT NULL, context BLOB NOT NULL, submitted REAL,
+                    state TEXT, attempts INTEGER DEFAULT 0, worker TEXT, token TEXT, until REAL,
+                    temp TEXT, receipt TEXT)""")
+            sync_dir(root)
+        if tuple(self.db.execute("SELECT store, profile FROM settings").fetchone()) != (store_id, approved):
+            self.close()
+            raise ValueError("wrong archive or profile for this queue")
+
+    def close(self):
+        self.db.close()
+
+    @contextmanager
+    def transaction(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield self.db
+            self.db.commit()
+        except BaseException:
+            self.db.rollback()
+            raise
+
+    @contextmanager
+    def store(self):
+        # Pin the directory before checking its independently provisioned ID.
+        # Unmounting must never redirect writes into the local mount point.
+        fd = os.open(self.archive, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        try:
+            base = Path(f"/proc/self/fd/{fd}")
+            st = os.fstat(fd)
+            require(st.st_uid == os.getuid() and stat.S_IMODE(st.st_mode) == 0o700, "invalid archive owner or mode")
+            require(read(base / ".store-id", 65) == (self.store_id + "\n").encode(), "wrong result store")
+            yield base
+        finally:
+            os.close(fd)
+
+    def submit(self, job, context, source, *, closed):
+        require(closed is True, "open input")
+        validate_job(job, context, self.approved)
+        key = digest(job)
+        inputs = self.root / "inputs"
+        saved = inputs / job["input_sha256"]
+        if saved.exists():
+            verify(source, job["input_bytes"], saved.name)
+        else:
+            with tempfile.TemporaryDirectory(dir=inputs) as tmp:
+                copy = Path(tmp) / "source"
+                verify(source, job["input_bytes"], saved.name, copy)
+                try:
+                    os.link(copy, saved)  # never replace an earlier submitter's bytes
+                except FileExistsError:
+                    pass
+                sync_dir(inputs)
+        verify(saved, job["input_bytes"], saved.name)
+        with self.transaction() as c:
+            c.execute("""INSERT OR IGNORE INTO jobs(id, job, context, submitted, state)
+                         VALUES (?, ?, ?, ?, 'queued')""", (key, canonical(job), canonical(context), self.clock()))
+        return key
+
+    def claim(self, worker):
+        require(LABEL.fullmatch(worker), "bad worker label")
+        with self.store(), self.transaction() as c:
+            if c.execute("SELECT paused FROM settings").fetchone()[0]:
+                return None
+            now = self.clock()
+            c.execute("""UPDATE jobs SET state=CASE WHEN attempts >= 3 THEN 'failed' ELSE 'queued' END
+                         WHERE state='leased' AND until <= ?""", (now,))
+            row = c.execute("SELECT id FROM jobs WHERE state='queued' ORDER BY submitted, id LIMIT 1").fetchone()
+            if row is None:
+                return None
+            lease = Lease(row[0], worker, secrets.token_hex(32), now + 4500)
+            c.execute("""UPDATE jobs SET state='leased', attempts=attempts+1, worker=?, token=?, until=?
+                         WHERE id=?""", (worker, lease.token, lease.expires, lease.job_id))
+            return lease
+
+    def owner(self, lease, retry=False):
+        row = self.db.execute("SELECT * FROM jobs WHERE id=?", (lease.job_id,)).fetchone()
+        if not row or (row["token"], row["worker"]) != (lease.token, lease.worker):
+            raise Stale
+        if retry and row["state"] in ("publishing", "done"):
+            return row
+        if row["state"] != "leased" or row["until"] <= self.clock():
+            raise Stale
+        return row
+
+    def export(self, lease, destination):
+        """Build the one private attempt package for the controller's trusted transport."""
+        row = self.owner(lease)
+        job, ctx = json.loads(row["job"]), json.loads(row["context"])
+        destination.mkdir(mode=0o700)
+        source = destination / ("audio." + job["format"])
+        verify(self.root / "inputs" / job["input_sha256"], job["input_bytes"], job["input_sha256"], source)
+        side = dict(closed=True, decode_pending=job["input_sha256"], start_utc=job["start_utc"],
+                    radio=job["radio"], ale_offset_hz=ctx["ale_offset_hz"], overruns=ctx["overruns"],
+                    fallback_live=ctx["live"])
+        write(destination / "audio.json", canonical(side))
+        return job, source
+
+    def fail(self, lease):
+        with self.transaction() as c:
+            row = self.owner(lease)
+            c.execute("UPDATE jobs SET state=? WHERE id=?",
+                      ("failed" if row["attempts"] >= 3 else "queued", lease.job_id))
+
+    def pause(self, paused=True, fence=False):
+        with self.transaction() as c:
+            c.execute("UPDATE settings SET paused=?", (int(paused),))
+            if paused and fence:
+                c.execute("""UPDATE jobs SET state=CASE WHEN attempts >= 3 THEN 'failed' ELSE 'queued' END
+                             WHERE state='leased'""")
+
+    def publish(self, lease, incoming):
+        row = self.owner(lease, retry=True)
+        job = json.loads(row["job"])
+        if row["state"] != "leased":
+            # Retry after a lost reply. Do not accept different bytes, even from the winner.
+            require(bundle(incoming, job) == row["receipt"], "different result for committed job")
+            return self.finish(lease.job_id)
+        saved = self.root / "inputs" / job["input_sha256"]
+        verify(saved, job["input_bytes"], saved.name)
+        with self.store() as base:
+            stage = Path(tempfile.mkdtemp(prefix=".incoming-", dir=base))
+            try:
+                receipt = bundle(incoming, job, stage)
+                require(bundle(stage, job) == receipt, "stage failed readback")
+                outcome = json.loads(read(stage / "result.json", MAX_MANIFEST))["outcome"]
+                if job["input_bytes"] == 0:
+                    require(outcome == "empty-audio", "nonempty result for empty input")
+                elif outcome == "empty-audio":
+                    require(job["format"] == "wav", "unexpected empty recording")
+                    with wave.open(str(saved)) as f:
+                        require(f.getnframes() == 0, "false empty result")
+                sync_dir(base)
+                with self.transaction() as c:
+                    self.owner(lease)  # recheck after all copying, under the writer lock
+                    c.execute("UPDATE jobs SET state='publishing', temp=?, receipt=? WHERE id=?",
+                              (stage.name, receipt, lease.job_id))
+            except BaseException:
+                # Never remove a directory referenced by a durable publish intent.
+                if not self.db.execute("SELECT 1 FROM jobs WHERE temp=?", (stage.name,)).fetchone():
+                    shutil.rmtree(stage)
+                raise
+        return self.finish(lease.job_id)
+
+    def finish(self, key):
+        """Resume on either side of the one directory rename. No other writer may replace a result."""
+        with self.store() as base, self.transaction() as c:
+            row = c.execute("SELECT * FROM jobs WHERE id=?", (key,)).fetchone()
+            require(row and row["state"] in ("publishing", "done"), "no publish intent")
+            job = json.loads(row["job"])
+            final = base / key
+            if row["state"] == "publishing" and not os.path.lexists(final):
+                stage = base / row["temp"]
+                require(bundle(stage, job) == row["receipt"], "unverified stage")
+                os.rename(stage, final)
+            require(bundle(final, job) == row["receipt"], "published digest mismatch")
+            sync_dir(base)
+            c.execute("UPDATE jobs SET state='done', temp=NULL WHERE id=?", (key,))
+            return row["receipt"]
+
+    def recover(self):
+        keys = self.db.execute("SELECT id FROM jobs WHERE state='publishing'").fetchall()
+        for row in keys:
+            self.finish(row["id"])
+
+    def metrics(self):
+        counts = dict.fromkeys(("queued", "leased", "publishing", "done", "failed"), 0)
+        counts.update(dict(self.db.execute("SELECT state, count(*) FROM jobs GROUP BY state")))
+        now = self.clock()
+        row = self.db.execute("""SELECT COALESCE(sum(attempts),0),
+            COALESCE(sum(state='leased' AND until <= ?),0),
+            min(CASE WHEN state NOT IN ('done','failed') THEN submitted END) FROM jobs""", (now,)).fetchone()
+        counts.update(attempts=row[0], expired=row[1], oldest_s=0 if row[2] is None else max(0, now - row[2]),
+                      paused=bool(self.db.execute("SELECT paused FROM settings").fetchone()[0]))
+        return counts
