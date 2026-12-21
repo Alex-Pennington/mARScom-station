@@ -46,7 +46,7 @@ evidence set makes a new job. Pass the same snapshot to both commands.
 | 110A | Use the recording worker's preamble and energy searches, 300 s chunks with 20 s overlap, 300 s maximum cut, residual offsets 0 then ±25 through ±200 Hz, negative first. Recut as needed. Require a valid scan summary and the matching re-encode check for successful payloads. |
 | Appendix D | Use the #11 numbered `m110d_rx --stream` parser with `--phase-retry`. Require acquisition, decoded payload, valid WID, DCD, EOM and consistent byte count. |
 | Appendix C | Use `appc_rx --out-dir`. Above 1800 s, use 600 s overlap, a 0.5 s edge and the existing 1 s inter-piece duplicate rule. Require each piece's summary, no cap or parse failure, clean EOM and a readable payload of the declared size. |
-| 2G ALE | Run `ale-rx` hard and `--soft`, each searching 0, ±125, ±250, ±375 and ±500 Hz. Keep both word streams. No 3G or link controller is implied. |
+| 2G ALE | Run `ale-rx` hard and `--soft`, each searching 0, ±125, ±250, ±375 and ±500 Hz. Keep both word streams. Validate each 24-bit word and its timestamp. Count gaps against the 3,136 samples ending at the reported sample, excluding a gap that only touches an endpoint. No 3G or link controller is implied. |
 
 Both formats call `gale_rx.decode_audio`, `_start_passes`, `_decode_all` and
 `capture_listing`. A 110A check that verifies every byte can mark it `real`.

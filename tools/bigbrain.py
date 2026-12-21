@@ -83,9 +83,25 @@ def context_for(side, events=None):
         obs["sample_utc"] = utc(ev["sample_utc"])
         key = tuple(obs[k] for k in ("sample_utc", "waveform", "mode", "sha256"))
         seen[key] = obs
-    gaps = [{k: gap[k] for k in ("s", "ms", "window_s") if k in gap} for gap in side.get("overruns", [])]
+
+    def elapsed(value):
+        return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+    gaps = []
+    for gap in side.get("overruns", []):
+        item = {k: gap[k] for k in ("s", "ms", "window_s") if k in gap}
+        if "window_s" in item:
+            window = item["window_s"]
+            if not (isinstance(window, list) and len(window) == 2 and all(map(elapsed, window))
+                    and window[0] < window[1]):
+                raise ValueError("invalid recording gap window")
+            # gale_rx reads gaps carrying an offset, including exact RTP windows.
+            item.setdefault("s", window[0])
+        if not elapsed(item.get("s")) or (item.get("ms") is not None and not elapsed(item["ms"])):
+            raise ValueError("invalid recording gap")
+        gaps.append(item)
     for start, duration in side.get("lost", []):  # scanner data_capture.h, seconds
-        if start < 0 or duration <= 0:
+        if not elapsed(start) or not elapsed(duration) or duration == 0:
             raise ValueError("invalid scanner loss interval")
         gaps.append({"s": start, "ms": 1000 * duration, "window_s": [start, start + duration]})
     return {"ale_offset_hz": float(offset) if offset else 0, "overruns": gaps,

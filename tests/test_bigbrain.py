@@ -90,6 +90,33 @@ class Bench(unittest.TestCase):
         wavfile.write(expected, 8000, bb.modem_verdict.shift_audio(x, -50))
         self.assertEqual(got["pcm_wav_sha256"], bb.rx.sha256_file(expected)[0])
 
+    def test_ale_loss_looks_back_from_word_end(self):
+        # 3136 samples ending at 6000 cover [0.358, 0.750) seconds.
+        self.stub("ale-rx", """echo '{"type":"TO","word":"5266d4","sample":6000,"t":0.75}'""")
+        for name, side, expected in [
+            ("inside", dict(lost=[[0.40, 0.02]]), 1),
+            ("before", dict(overruns=[{"s": .34, "window_s": [.34, .358]}]), 0),
+            ("after", dict(lost=[[.75, .02]]), 0),
+            ("window", dict(overruns=[{"window_s": [.61, .62]}]), 1),
+        ]:
+            with self.subTest(name=name):
+                result = self.run_one(name, **side)
+                report = json.loads((self.out / name / "audio.results.json").read_text())
+                for tag in ("hard", "soft"):
+                    self.assertEqual(result["passes"][tag], 1)
+                    self.assertEqual(report["ale"][tag]["words_in_overrun"], expected)
+
+    def test_reject_malformed_gaps_and_partial_ale_words(self):
+        for fields in (dict(lost=[[.1, 0]]), dict(lost=[[True, .5]]), dict(overruns=[{}]),
+                       dict(overruns=[{"window_s": [.6, .4]}]), dict(overruns=[{"s": -1}])):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                self.run_one(**fields)
+        for entry in ({"type": "TO"}, {"word": "5266d4", "type": "TO", "t": .5, "sample": 6000}):
+            self.stub("ale-rx", "echo '" + json.dumps(entry) + "'")
+            with self.subTest(entry=entry), self.assertRaises(RuntimeError):
+                self.run_one()
+        self.assertFalse(list(self.out.iterdir()))
+
     def test_each_dependency_is_required(self):
         for name in bb.PROGRAMS:
             program = self.bin / name

@@ -9441,8 +9441,22 @@ def _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, pass
                 w = {}
             ty = w.get("type", "?")
             types[ty] = types.get(ty, 0) + 1
-            if isinstance(w.get("t"), (int, float)) and overlapping(w["t"], w["t"] + 0.392, overruns):
-                in_overrun += 1  # an ALE word lasts 392 ms (49 symbols of 8 ms)
+            # ale-rx timestamps the END of an ALE word. Each word spans 49
+            # symbols of 64 samples. Prefer the exact sample to the rounded t.
+            sample, t = w.get("sample"), w.get("t")
+            if reports and not (type(sample) is int and 0 <= sample <= len(x)
+                                and type(t) in (int, float) and abs(t - sample / 8000) <= .000501
+                                and isinstance(ty, str) and ty and ty != "?"
+                                and re.fullmatch(r"[0-9a-fA-F]{6}", w.get("word", ""))):
+                raise ValueError("incomplete or inconsistent ALE word")
+            if type(sample) is int:
+                lo, hi = (sample - 3136) / 8000, sample / 8000
+            elif type(t) in (int, float):  # legacy word records without sample
+                lo, hi = t - .392, t
+            else:
+                continue
+            if overlapping(lo, hi, overruns, half_open=True):
+                in_overrun += 1
         res["ale"][tag] = {"exit": rc, "words": len(words), "types": types, "file": os.path.basename(out),
                            "words_in_overrun": in_overrun}
 
@@ -9571,13 +9585,14 @@ def cut_end(t, intervals, max_s, total_s):
     return min(total_s, t + max_s, max(t + CUT_MIN_S, e + CUT_PAD_S))
 
 
-def overlapping(lo, hi, overruns):
-    """The overruns whose window overlaps [lo, hi] s, as {offset_s, ms}. An overrun from an older
+def overlapping(lo, hi, overruns, *, half_open=False):
+    """Windows crossing [lo, hi] s (or [lo, hi) for exact sample spans) as {offset_s, ms}. An older
     sidecar without a window gets OVERRUN_SLACK_S each side of its offset."""
     out = []
     for o in overruns:
         w = o.get("window_s") or [o["s"] - OVERRUN_SLACK_S, o["s"] + OVERRUN_SLACK_S + (o.get("ms") or 0) / 1000]
-        if w[0] <= hi and lo <= w[1]:
+        hit = w[0] < hi and lo < w[1] if half_open else w[0] <= hi and lo <= w[1]
+        if hit:
             out.append({"offset_s": o["s"], "ms": o.get("ms")})
     return out
 
