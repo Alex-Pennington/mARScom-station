@@ -442,6 +442,30 @@ def live_checked_event(far, record):
     return {k: v for k, v in ev.items() if v is not None}
 
 
+def node_payload(data):
+    """Reserve leading sync and padded D_PDU headers for the link."""
+    sync = b"\x90\xeb"
+    if data.startswith(sync):
+        return True
+    # Match Link's arq_ctl.Deframer up to its header check, even without
+    # that optional module. Waiting for the segment/trailer would expose
+    # the inner message of a truncated frame to the bare-burst path.
+    i = data.find(sync, 1)
+    while i >= 0 and i + 6 <= len(data):
+        m, h = data[i + 5] >> 5, data[i + 5] & 31
+        end = i + 2 + m + h
+        if m and h >= 6 and end <= len(data):
+            crc = 0
+            for byte in data[i + 2:end - 2]:
+                crc ^= byte
+                for _ in range(8):
+                    crc = (crc >> 1) ^ (0x9299 if crc & 1 else 0)
+            if crc == int.from_bytes(data[end - 2:end], "little"):
+                return True
+        i = data.find(sync, i + 1)
+    return False
+
+
 def heard_entry(seq, boot, data, service, channel, radio, m):
     """One status.heard entry (docs/station-controller.md, "Heard"): what was heard, on which
     channel, by which radio, with the modem's mode and the rate and interleave from its carrier detect
@@ -6649,9 +6673,21 @@ class Runner:
 
     def live_burst(self, m):
         """One burst from a live decoder: up to the core as one S_UNIDATA_INDICATION on the SIS
-        socket of the service the radio is on now; a burst over the MTU is not sent up. (ok, why)."""
+        socket of the current service, within the installed SIS encoder capacity. (ok, why)."""
         radio = str(m.get("radio") or "")
         data = base64.b64decode(m.get("data_b64") or "", validate=True)
+        # Legacy Appendix A senders may omit the waveform. Normalize
+        # explicit names before selecting completion and node policy.
+        waveform = m.get("waveform")
+        if waveform is not None:
+            forms = {"110A": "110A", "110D": "110D", APPC_WAVEFORM.upper(): APPC_WAVEFORM}
+            canonical = forms.get(waveform.strip().upper()) if isinstance(waveform, str) else None
+            if canonical is None:
+                why = "unknown live waveform"
+                self.log("live-burst", ok=False, radio=radio, why=why)
+                return False, why
+            if canonical != waveform:
+                m = dict(m, waveform=canonical)
         lag = None
         if isinstance(m.get("no_carrier_sample_utc"), (int, float)):
             lag = round(time.time() - m["no_carrier_sample_utc"], 3)
@@ -6701,7 +6737,8 @@ class Runner:
                 # it up: MIL-STD-188-141B A.5.5.3.5.2, "If no voice, data, or control traffic is sent or received
                 # by a station within ... Twa". ale-link is told (ACTIVITY), so its Twa starts over.
                 self.ale.heard(svc)
-            took = not keyed and m.get("waveform") not in ("110D", APPC_WAVEFORM) and getattr(self, "arq", None) is not None and \
+            node_waveform = m.get("waveform") not in ("110D", APPC_WAVEFORM)
+            took = not keyed and node_waveform and getattr(self, "arq", None) is not None and \
                 self.arq.heard_burst(radio, data, m.get("carrier_sample_utc"), m.get("rate"), m.get("quality_db"))
             if took == "withheld":
                 # the 5066 sync, and no D_PDU deframes: never to the core, and said so (issue #96)
@@ -6711,6 +6748,11 @@ class Runner:
                 # 5066 D_PDUs: to the node, never to the core (tools/arq_ctl.py heard_burst)
                 self.log("live-burst", ok=True, service=svc, to="5066 node", **info)
                 return True, None
+            if not keyed and node_waveform and node_payload(data):
+                # A stopped/unbound node cannot turn a D_PDU into a U_PDU.
+                self.log("live-burst", ok=False, service=svc, to="withheld",
+                         why="5066 framing on a radio without an accepting node", **info)
+                return True, None
             if self.sis is None:
                 why = self.sis_why or "no SIS server"
             elif keyed:
@@ -6719,10 +6761,12 @@ class Runner:
                 why = "the radio is on no channel of a service"
             elif svc not in self.sis.services():
                 why = f"{svc} has no SIS socket on this station"
-            elif len(data) > sis.MTU:
-                # One whole U_PDU per S_UNIDATA_INDICATION, up to the bound MTU (Annex A A.2.2.21,
-                # A.2.1.2): a larger burst is not sent up in pieces. live-110a keeps its bytes.
-                why = f"the burst is {len(data)} bytes, over the MTU of {sis.MTU}: not sent up, kept for debug"
+            elif len(data) > getattr(sis, "MAX_INDICATION_UPDU", sis.MTU):
+                # A.2.1.3(6) excludes received traffic from the request MTU.
+                # Older Link servers still refuse larger indications. Keep a
+                # burst whole and report their limit instead of splitting it.
+                limit = getattr(sis, "MAX_INDICATION_UPDU", sis.MTU)
+                why = f"the burst is {len(data)} bytes, over the SIS indication capacity of {limit}: kept for debug"
             else:
                 # The entry is written first, then the indication, then its result: the core reads
                 # the details from status by the U_PDU's sha256. The indication never waits on it.

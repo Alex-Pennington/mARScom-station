@@ -6634,13 +6634,18 @@ class Controller(Base):
                          [(2, SVC_A, "N1", "ft897d", 1, hashlib.sha256(data).hexdigest()),
                           (1, SVC_A, "N1", "ft897d", 0, hashlib.sha256(data).hexdigest())])
         self.assertEqual((heard[0]["mode"], heard[0]["rate_bps"], heard[0]["interleave"]), ("600S", 600, "S"))
-        # One whole U_PDU per indication: exactly the MTU goes up; one byte more is not sent up.
+        # The request MTU is independent of receive indication capacity.
         full = bytes(range(256)) * 8
         self.assertTrue(self.live(live, dict(burst, burst=2, data_b64=base64.b64encode(full).decode()))["ok"])
         self.assertEqual(op.read(timeout=5)["updu"], full)
         over = self.live(live, dict(burst, burst=3, data_b64=base64.b64encode(full + b"x").decode()))
-        self.assertEqual(over, {"ok": False,
-                                "why": "the burst is 2049 bytes, over the MTU of 2048: not sent up, kept for debug"})
+        sizes = [len(data), len(full)]
+        if hasattr(sis, "MAX_INDICATION_UPDU"):
+            self.assertTrue(over["ok"], over)
+            self.assertEqual(op.read(timeout=5)["updu"], full + b"x")
+            sizes.append(2049)
+        else:
+            self.assertFalse(over["ok"], "old Link cannot deliver above 2048 bytes")
         self.assertIsNone(op.read(timeout=0.5), "nothing in pieces")
         # Refused: an unknown radio, no bytes, a message that is not one.
         self.assertEqual(self.live(live, dict(burst, radio="nope", data_b64="aGk="))["why"],
@@ -6651,8 +6656,7 @@ class Controller(Base):
         logged = [e for e in self.log_events() if e["event"] == "live-burst"]
         ok = [e for e in logged if e["ok"]]
         self.assertEqual([(e["service"], e["channel"], e["delivered"], e["bytes"]) for e in ok],
-                         [(SVC_A, "N1", 1, len(data)), (SVC_A, "N1", 1, len(full))])
-        self.assertIn(2049, [e.get("bytes") for e in logged if not e["ok"]], "the burst over the MTU is logged with its size")
+                         [(SVC_A, "N1", 1, n) for n in sizes])
         self.assertLess(ok[0]["lag_s"], 30)
         self.assertNotIn("data_b64", json.dumps(logged), "no payload in the log")
         self.assertFalse(os.path.exists(live), "removed at stop")
@@ -9753,12 +9757,54 @@ class Heard(unittest.TestCase):
                 self.assertFalse(self.send(r, **good)[0])
                 r.claims = {}
                 self.assertEqual(node, [])
-                self.assertFalse(self.send(r, bytes(sis.MTU + 1), **good)[0])
+                limit = getattr(sis, "MAX_INDICATION_UPDU", sis.MTU)
+                self.assertFalse(self.send(r, bytes(limit + 1), **good)[0])
+                self.assertIn("indication capacity", r.events[-1][1]["why"])
                 self.assertEqual((sis_calls, r.heard), ([], []))
                 node.clear()
-                self.assertTrue(self.send(r, b"payload", **good)[0])
-                self.assertEqual(sis_calls, [(SVC_A, 13, b"payload")])
-                self.assertEqual(node, [b"payload"] if waveform == "110A" else [])
+                payload = b"a" * limit
+                self.assertTrue(self.send(r, payload, **good)[0])
+                self.assertEqual(sis_calls, [(SVC_A, 13, payload)])
+                self.assertEqual(node, [payload] if waveform == "110A" else [])
+
+    def test_waveform_spelling_cannot_bypass_completion(self):
+        calls = []
+        r = self.runner(lambda _, svc, sap, data: calls.append(data) or 1)
+        r.recent_payload_copies, r.sends = [], {}
+        r.arq = types.SimpleNamespace(heard_burst=lambda *args: self.fail("not Appendix A"))
+        for name in ("110d", "110B-APPC", " 110b-appc "):
+            self.assertFalse(self.send(r, waveform=name, complete=False, modem_verdict="accepted")[0])
+            self.assertTrue(self.send(r, waveform=name, complete=True, modem_verdict="accepted")[0])
+        for name in ("", "unknown", 110, []):
+            self.assertFalse(self.send(r, waveform=name, complete=True, modem_verdict="accepted")[0])
+        self.assertEqual(len(calls), 3)
+
+    def test_padded_node_traffic_never_becomes_a_bare_indication_or_scanner_message(self):
+        import modem_verdict
+        # Link DATA-ONLY with a valid header, CPDU, SPDU and a PNA1 message.
+        frame = bytes.fromhex("90eb0000012932e0370006160000dd8001504e4131204d534720445044552d302046"
+                              "415253544e204141412052203420394539422031464133364232300a444154410478abd39d")
+        calls = []
+        r = self.runner(lambda _, svc, sap, data: calls.append(data) or 1)
+        r.arq = None
+        r.recent_payload_copies, r.sends = [], {}
+        with tempfile.TemporaryDirectory() as tmp:
+            for data in (frame, b"\0" + frame, b"\0" + frame[:-1] + bytes([frame[-1] ^ 1]), b"\x90\xebshort",
+                         b"\0" + frame[:-1], b"\0" + frame[:-4], b"\x00\x90\xebnoise" + frame[:-4]):
+                for wf in ("110A", None, "110a"):
+                    self.assertTrue(self.send(r, data, waveform=wf, complete=False)[0])
+                    self.assertEqual(r.events[-1][1]["to"], "withheld")
+                self.assertTrue(self.send(r, data, complete=True)[0])
+                self.assertEqual(r.events[-1][1]["to"], "withheld")
+                rec = dict(waveform="110A", _payload=(data, "user data", None))
+                wav = pathlib.Path(tmp) / "cap.wav"
+                modem_verdict.write_payloads(wav, [rec])
+                self.assertIn("withheld", rec)
+                self.assertNotIn("payload_file", rec)
+                self.assertEqual(wav.with_suffix(".m110a.1.bin").read_bytes(), data)
+        plain = b"ordinary \x90\xeb bytes"
+        self.assertTrue(self.send(r, plain)[0])
+        self.assertEqual(calls, [plain])
 
     def test_node_consumption_or_refusal_never_falls_through_to_sis(self):
         for decision in (True, "withheld"):
@@ -9890,21 +9936,21 @@ class Heard(unittest.TestCase):
         r.claims = {"r1": {"keyed": True}}
         self.assertFalse(self.send(r)[0])
         r.claims = {}
-        self.assertFalse(self.send(r, bytes(2049))[0])
+        self.assertFalse(self.send(r, bytes(getattr(sis, "MAX_INDICATION_UPDU", sis.MTU) + 1))[0])
         self.assertEqual((r.heard, r.heard_seq), ([], 0))
 
     def test_data_received_on_the_link_s_radio_is_activity_whether_or_not_the_core_takes_it(self):
         """MIL-STD-188-141B A.5.5.3.5.2: "If no voice, data, or control traffic is sent or received by a station
         within ... Twa": a burst decoded on the ALE link's radio tells ale-link (ACTIVITY, through ale_ctl heard),
-        also when it is not sent up (over the MTU, no SIS socket, the core not bound); never our own transmission,
+        also when it is not sent up (over indication capacity, no SIS socket, the core not bound); never our own transmission,
         nor a burst on another radio."""
         heard = []
         r = self.runner(lambda r, svc, sap, data: 0)
         r.ale = types.SimpleNamespace(radio=lambda: ("r1", None), heard=heard.append)
         self.send(r)
         self.assertEqual(heard, [SVC_A], "sent up, the core not bound")
-        self.send(r, bytes(2049))
-        self.assertEqual(len(heard), 2, "over the MTU: not sent up, still received")
+        self.send(r, bytes(getattr(sis, "MAX_INDICATION_UPDU", sis.MTU) + 1))
+        self.assertEqual(len(heard), 2, "too large for one indication, still received")
         r.sis.services = lambda: []
         self.send(r)
         self.assertEqual(len(heard), 3, "no SIS socket for the service: still received")
