@@ -9558,6 +9558,21 @@ def mark_overruns(rec, lo, hi, overruns):
         rec["overruns"] = hit
 
 
+def unescape_110d(text):
+    out, i = bytearray(), 0
+    while i < len(text):
+        if text[i] == "\\" and text[i + 1:i + 2] == "x":
+            try:
+                out.append(int(text[i + 2:i + 4], 16))
+                i += 4
+                continue
+            except ValueError:
+                pass
+        out.extend(text[i].encode("utf-8", "replace"))
+        i += 1
+    return bytes(out)
+
+
 def m110d_reports(stdout):
     """Parse the numbered, blank-line-terminated blocks from m110d_rx --stream.
 
@@ -9603,7 +9618,7 @@ def m110d_payload(msg):
     text = msg.get("text", "")
     if re.search(r"[^\x20-\x7e]|\\(?!x[0-9a-fA-F]{2})", text):
         return None, "invalid payload escape"
-    data = re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m[1], 16)]), text.encode("ascii"))
+    data = unescape_110d(text)
     if not data or len(data) != _num(msg.get("bytes"), int):
         return None, "empty payload or byte count mismatch"
     return data, None

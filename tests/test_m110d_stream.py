@@ -29,6 +29,10 @@ def report(n, data=b' "a=\\\x00" ', **changes):
 
 
 class Reports(unittest.TestCase):
+    def test_legacy_unescape_import_is_still_available(self):
+        # The assembled live-110d regression imports this helper from gale_rx.
+        self.assertEqual(rx.unescape_110d(r"\x00A\xff\\xzz"), b"\x00A\xff\\\\xzz")
+
     def test_preserve_binary_whitespace_and_delimiters(self):
         data = bytes(range(256)) + b'"\\xFF"  '
         a, b = rx.m110d_reports(report(1, data) + report(2))
