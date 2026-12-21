@@ -78,6 +78,12 @@ class Ownership(unittest.TestCase):
     def save(self, m):
         (self.incoming / "result.json").write_bytes(bq.canonical(m) + b"\n")
 
+    def refresh_artifacts(self):
+        for a in self.manifest["artifacts"]:
+            data = (self.incoming / a["file"]).read_bytes()
+            a.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        self.save(self.manifest)
+
     def durable(self):
         self.assertEqual(self.source.read_bytes(), self.original)
         self.assertEqual((self.root / "inputs" / self.job["input_sha256"]).read_bytes(), self.original)
@@ -244,6 +250,78 @@ class Ownership(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "false empty"):
             self.q.publish(lease, self.incoming)
         self.assertEqual(self.q.metrics()["done"], 0)
+
+    def test_payload_success_requires_evidence(self):
+        lease = self.q.claim("worker")
+        for record in (dict(success=1, waveform="110A"), dict(success=1, withheld=True),
+                       dict(success=1, waveform="110D", withheld={"payload_bytes": 8})):
+            with self.subTest(record=record):
+                self.save(dict(self.manifest, verdicts=[record]))
+                with self.assertRaisesRegex(ValueError, "payload"):
+                    self.q.publish(lease, self.incoming)
+                self.assertFalse((self.archive / self.key).exists())
+        self.assertEqual(self.q.metrics()["leased"], 1)
+        withheld = dict(success=1, waveform="110A", result="content wrong",
+                        withheld={"payload_bytes": 8, "why": "content check failed"})
+        self.manifest["verdicts"] = [withheld]
+        self.save(self.manifest)
+        with self.assertRaisesRegex(ValueError, "modem count"):
+            self.q.publish(lease, self.incoming)
+        self.manifest["passes"]["m110a"] = 1
+        report = self.incoming / "audio.results.json"
+        details = json.loads(report.read_bytes())
+        details["m110a"]["decoded"] = 1
+        report.write_bytes(bq.canonical(details))
+        self.refresh_artifacts()
+        self.q.publish(lease, self.incoming)
+        self.durable()
+
+    def test_payload_must_belong_to_its_pass(self):
+        lease = self.q.claim("worker")
+        filename = "audio.appc.1.bin"
+        data = b"example"
+        (self.incoming / filename).write_bytes(data)
+        self.manifest["artifacts"].append(dict(file=filename))
+        self.manifest.update(outcome="decoded")
+        record = dict(success=1, waveform="110B-AppC", payload_file=filename,
+                      payload_bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        self.manifest["verdicts"] = [record]
+        self.refresh_artifacts()
+        with self.assertRaisesRegex(ValueError, "modem count"):
+            self.q.publish(lease, self.incoming)
+        self.manifest["passes"]["appc"] = 1
+        report = self.incoming / "audio.results.json"
+        details = json.loads(report.read_bytes())
+        details["appc"]["received"] = 1
+        report.write_bytes(bq.canonical(details))
+        self.refresh_artifacts()
+        for diff in (dict(waveform="110D"), dict(waveform="unknown"), dict(result="content wrong")):
+            self.save(dict(self.manifest, verdicts=[dict(record, **diff)]))
+            with self.subTest(diff=diff), self.assertRaisesRegex(ValueError, "payload"):
+                self.q.publish(lease, self.incoming)
+            self.assertFalse((self.archive / self.key).exists())
+        self.save(self.manifest)
+        self.q.publish(lease, self.incoming)
+        self.durable()
+
+    def test_declared_word_lines_must_be_valid(self):
+        lease = self.q.claim("worker")
+        details = json.loads((self.incoming / "audio.results.json").read_bytes())
+        details["ale"]["hard"].update(words=1, types={"TO": 1})
+        (self.incoming / "audio.results.json").write_bytes(bq.canonical(details))
+        self.manifest.update(outcome="decoded")
+        self.manifest["passes"]["hard"] = 1
+        word = dict(type="TO", word="5266d4", t=.75, sample=6000)
+        for row in ({}, dict(word, t=.4), dict(word, sample=9000, t=1.125), dict(word, word="??"), word):
+            (self.incoming / "audio.ale-hard.jsonl").write_bytes(bq.canonical(row) + b"\n")
+            self.refresh_artifacts()
+            if row == word:
+                self.q.publish(lease, self.incoming)
+            else:
+                with self.subTest(row=row), self.assertRaisesRegex(ValueError, "word"):
+                    self.q.publish(lease, self.incoming)
+                self.assertFalse((self.archive / self.key).exists())
+        self.durable()
 
     def test_expiry_during_copy_is_fenced(self):
         old = self.q.claim("one")

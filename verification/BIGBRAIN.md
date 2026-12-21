@@ -46,8 +46,13 @@ the database or the publication tree.
    open descriptor, checks its independent 64-hex `.store-id` and creates a
    hidden staging directory there. It checks ownership, archive-only schema,
    job identity, profile, context, pass counts, file allowlist, lengths and
-   digests. It rejects symlinks, extra files, malformed results and false
-   empty claims. It copies, fsyncs and reads back the files, then checks
+   digests. It checks each ALE word, its end sample and time, and the line
+   count (maximum 4 KiB per word). Successful verdicts must fit the
+   corresponding receiver count and supply a payload from that receiver
+   or the 110A content check's withholding record. A failed content check
+   cannot publish a payload. The controller rejects symlinks, extra files,
+   malformed results and false empty claims. It copies, fsyncs and reads
+   back the files, then checks
    the token **again** while holding the writer lock.
 6. A durable `publishing` intent records the staging name and result
    manifest SHA-256. Only the controller can rename that directory to the

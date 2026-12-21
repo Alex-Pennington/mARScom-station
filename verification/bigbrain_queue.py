@@ -19,6 +19,7 @@ import wave
 SHA = re.compile("[0-9a-f]{64}")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
 PAYLOAD = re.compile(r"audio\.(m110a|m110d|appc)\.[1-9][0-9]*\.bin")
+RECEIVER = {"110A": "m110a", "110B-AppC": "appc", "110D": "m110d"}
 REPORTS = {"audio.results.json", "audio.ale-hard.jsonl", "audio.ale-soft.jsonl"}
 JOB_FIELDS = {"site", "radio", "start_utc", "format", "input_sha256", "input_bytes", "profile",
               "profile_sha256", "context_sha256"}
@@ -118,6 +119,24 @@ def validate_job(job, context, approved):
             "different observation set")
 
 
+def check_words(path, count, samples):
+    """Read back the declared ALE events, bounding memory even on malformed output."""
+    seen = 0
+    with regular(path, MAX_BUNDLE) as stream:
+        while line := stream.readline(4097):
+            require(len(line) <= 4096 and line.endswith(b"\n"), "invalid word line")
+            word = json.loads(line)
+            require(isinstance(word, dict), "invalid ALE word")
+            sample, end = word.get("sample"), word.get("t")
+            require(type(sample) is int and 0 <= sample <= samples
+                    and type(end) in (int, float) and abs(end - sample / 8000) <= .000501
+                    and isinstance(word.get("word"), str) and re.fullmatch("[0-9a-fA-F]{6}", word["word"])
+                    and isinstance(word.get("type"), str) and word["type"] not in ("", "?"),
+                    "invalid or inconsistent ALE word")
+            seen += 1
+    require(seen == count, "inconsistent word file")
+
+
 def bundle(directory, job, target=None):
     """Validate the v3 whitelist. Copy only regular, declared and verified files."""
     private(directory)
@@ -138,10 +157,24 @@ def bundle(directory, job, target=None):
         files[name] = (a["bytes"], a["sha256"])
     require({p.name for p in directory.iterdir()} == set(files) | {"result.json"}, "unexpected bundle contents")
     payloads = {}
+    successes = dict.fromkeys(RECEIVER.values(), 0)
     for v in m["verdicts"]:
+        require(type(v.get("success")) is int and v["success"] in (0, 1), "invalid payload outcome")
+        receiver = RECEIVER.get(v.get("waveform"))
+        require(receiver and (v["success"] or "withheld" not in v), "invalid payload verdict")
+        successes[receiver] += v["success"]
+        if v["success"] and "payload_file" not in v:
+            withheld = v.get("withheld")
+            require(v.get("waveform") == "110A" and v.get("result") == "content wrong"
+                    and isinstance(withheld, dict) and type(withheld.get("payload_bytes")) is int
+                    and withheld["payload_bytes"] > 0 and isinstance(withheld.get("why"), str)
+                    and withheld["why"].strip(), "missing payload evidence")
         if "payload_file" in v:
             name = v["payload_file"]
-            require(PAYLOAD.fullmatch(name) and v["success"] == 1 and not v.get("withheld") and name not in payloads,
+            match = PAYLOAD.fullmatch(name)
+            require(match and match[1] == receiver and v["success"] == 1 and "withheld" not in v
+                    and v.get("result") != "content wrong" and name not in payloads
+                    and type(v.get("payload_bytes")) is int and v["payload_bytes"] > 0,
                     "invalid payload reference")
             payloads[name] = (v["payload_bytes"], v["sha256"])
     require(payloads == {k: a for k, a in files.items() if k not in REPORTS}, "unbound payload")
@@ -161,12 +194,14 @@ def bundle(directory, job, target=None):
         require(report["m110a"]["checks_failed"] == 0 and report["m110d"]["exit"] == 0
                 and report["appc"]["ok"] is True, "unsuccessful receiver pass")
         for name, counter in (("m110a", "decoded"), ("m110d", "acquired"), ("appc", "received")):
-            require(report[name][counter] == counts[name], "inconsistent modem count")
+            # Acquisitions (D) can include an incomplete burst. Never allow
+            # more successful verdicts than the corresponding receiver saw.
+            require(type(report[name][counter]) is int and report[name][counter] == counts[name]
+                    and successes[name] <= counts[name], "inconsistent modem count")
         for tag in ("hard", "soft"):
             p = report["ale"][tag]
             require(p["exit"] == 0 and p["words"] == counts[tag], "inconsistent ALE pass")
-            with regular((target or directory) / f"audio.ale-{tag}.jsonl", MAX_BUNDLE) as stream:
-                require(sum(1 for line in stream) == counts[tag], "inconsistent word file")
+            check_words((target or directory) / f"audio.ale-{tag}.jsonl", counts[tag], m["samples_8k"])
     if target:
         write(target / "result.json", raw)
         sync_dir(target)
