@@ -31,7 +31,7 @@ not have ended: an unconfirmed block runs up to 25 min and gale-rx holds a decod
 ### What did not run
 
 - `unit:rx`, `unit:radio`, `unit:controller-layers`: started through `suite-harness.sh` on Gangleri for `cand/1222-a1`
-  and stopped on order while the load guard waited for load under 5. No target finished. Nothing started on
+  and stopped on order after load waits, during the harness's program build. No test file ran. Nothing started on
   `cand/1222-base`. There is no harness result, fix or base.
 - T0: preflight needs `~/phoenix_nest_mars`, which Gangleri lacks. No check ran.
 - T1: kept off Gangleri, a live station. Whole T1 also reads both stations over ssh (`tools/station_tables.py`).
