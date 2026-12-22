@@ -655,7 +655,7 @@ class Station:
                     "ale-rlsu-order-lead-ms": "155" if self.head else "115"}
         self.rx_conf = {
             **head, **rlsu, "scu17-serial": "TEST0000", "audio-card": "CODEC",
-            "decode": "no", "decode-unit": "none", "schedule-host": "local", "schedule-path": p("sched"),
+            "decode": "no", "decode-unit": "none", "mover-unit": "no", "schedule-host": "local", "schedule-path": p("sched"),
             "store": p("store"), "terminal": f"rt-{self.k}", "min-free-gb": "0", "host-conf": p("gk/gale-key.conf"),
             "claim-max-s": str(CLAIM_MAX_S),
             "gale-key-socket": self.key_sock, "services-dir": p("etc/services"), "radio-table": p("etc/radios.json"),

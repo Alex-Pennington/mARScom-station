@@ -874,6 +874,7 @@ class Base(unittest.TestCase):
              "cat-retry-s": "1", "frontend-set": "no", "min-free-gb": "0", "schedule-refresh-h": "1000",
              "bin-dir": os.path.dirname(self.fakes["m110a_rx"]),
              "decode-unit": "none",  # the decode unit is tested on its own (Recorder.test_decode_unit_*)
+             "mover-unit": "no",  # and the mover unit on its own (MoverHold.test_*mover_unit*)
              # The data store is a scratch folder, unusable unless GALE_RX_TEST_STORE_USABLE=1; the
              # terminal is fixed, so no test depends on this host's name.
              "store": os.path.join(self.d, "store"), "terminal": "testterm", "host-conf": self.host_conf,
@@ -4622,7 +4623,8 @@ class MoverHold(unittest.TestCase):
     class R(gale_rx.Runner):
         def __init__(self, t):
             self.t = t
-            self.conf = {"store-check-s": "60"}
+            self.conf = {"store-check-s": "60", "mover-unit": "no"}  # a sleeping child, never systemd-run
+            self.mover_in_unit, self.mover_unit_wait = False, 0.0
             self.store, self.store_logged, self.store_next = {"ok": True}, None, 0.0
             self.probe, self.stuck, self.event_writers = None, [], []
             self.recorded_evidence = gale_rx.deque(maxlen=gale_rx.HEARD_MAX)
@@ -4693,6 +4695,101 @@ class MoverHold(unittest.TestCase):
         self.assertEqual(os.path.basename(argv[0]), "systemd-run")
         for arg in ("--user", "--unit=gale-rx-mover", "Nice=19", "IOSchedulingClass=idle", "CPUQuota=50%"):
             self.assertIn(arg, argv[:argv.index("--")])
+
+    # -- the mover unit (issue #14): by default the mover runs outside the live receiver's cgroup
+    def start_with(self, sr="/usr/bin/systemd-run", mono=None, **env):
+        """One mover start with systemd-run at sr (None: not found) and FlushProcess a mock; its argv and kwargs."""
+        with unittest.mock.patch.dict(os.environ, env), \
+                unittest.mock.patch.object(gale_rx, "systemd_bin", lambda name: sr), \
+                unittest.mock.patch.object(gale_rx, "FlushProcess") as proc:
+            self.r.poll_store(self.T if mono is None else mono)
+            self.r.mover = None
+        if not proc.call_args:
+            return None, None
+        return proc.call_args.args[0], proc.call_args.kwargs
+
+    def assert_unit(self, argv):
+        self.assertEqual(argv[0], "/usr/bin/systemd-run")
+        head = argv[:argv.index("--")]
+        for arg in ("--user", "--pipe", "--wait", "--unit=gale-rx-mover", "Nice=19", "IOSchedulingClass=idle",
+                    "CPUQuota=50%", "--setenv=GALE_RX_MOVER_PIPE=yes"):
+            self.assertIn(arg, head)
+        self.assertEqual(argv[argv.index("--") + 1:], self.r.child_argv("flush-buffer"))
+
+    def assert_child(self, argv, kw):
+        self.assertNotIn("/usr/bin/systemd-run", argv)
+        self.assertEqual(argv[-len(self.r.child_argv("flush-buffer")):], self.r.child_argv("flush-buffer"))
+        self.assertIs(kw["preexec_fn"], gale_rx.background_preexec)
+
+    def test_mover_unit_is_the_default(self):
+        self.assertEqual(gale_rx.DEFAULTS["mover-unit"], "yes")
+        del self.r.conf["mover-unit"]  # nothing set: the default
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("GALE_RX_BACKGROUND_UNITS", None)
+            argv, _ = self.start_with()
+        self.assert_unit(argv)
+        self.assertTrue(self.r.mover_in_unit)
+        self.assertIn(("buffer-flush-start", {"count": 0, "unit": True}), self.r.events)
+
+    def test_mover_unit_no_runs_the_mover_as_a_child(self):
+        argv, kw = self.start_with()  # the class's conf: mover-unit = no
+        self.assert_child(argv, kw)
+        self.assertFalse(self.r.mover_in_unit)
+        self.assertIn(("buffer-flush-start", {"count": 0, "unit": False}), self.r.events)
+
+    def test_station_units_ignore_mover_unit_no(self):
+        argv, _ = self.start_with(GALE_RX_BACKGROUND_UNITS="yes")
+        self.assert_unit(argv)
+
+    def test_without_systemd_run_the_default_mover_falls_back_to_a_child(self):
+        self.r.conf["mover-unit"] = "yes"
+        argv, kw = self.start_with(sr=None)
+        self.assert_child(argv, kw)
+        self.assertIn("mover-unit-unavailable", self.events())
+
+    def test_station_units_defer_the_mover_without_systemd_run(self):
+        argv, _ = self.start_with(sr=None, GALE_RX_BACKGROUND_UNITS="yes")
+        self.assertIsNone(argv)
+        self.assertIn(("buffer-flush-deferred", {"why": "no systemd-run"}), self.r.events)
+
+    def test_a_mover_unit_that_fails_to_start_backs_off_to_a_child(self):
+        self.r.conf["mover-unit"] = "yes"
+        failed = unittest.mock.Mock(returncode=1, worker_pid=None)
+        failed.poll.return_value = 1
+        self.r.mover, self.r.mover_in_unit = failed, True
+        argv, kw = self.start_with(mono=self.T)  # reaps the failed run, then starts the next one as a child
+        self.assertIn(("mover-unit-failed", {"exit": 1, "retry_s": gale_rx.UNIT_RETRY_S}), self.r.events)
+        self.assert_child(argv, kw)
+        self.r.store_next = 0.0
+        argv, _ = self.start_with(mono=self.T + gale_rx.UNIT_RETRY_S + 1)  # after the back-off: the unit again
+        self.assert_unit(argv)
+
+    def test_a_mover_that_ran_in_its_unit_and_failed_is_no_unit_failure(self):
+        self.r.conf["mover-unit"] = "yes"
+        failed = unittest.mock.Mock(returncode=1, worker_pid=4242)  # the worker reported: flush-buffer failed
+        failed.poll.return_value = 1
+        self.r.mover, self.r.mover_in_unit = failed, True
+        argv, _ = self.start_with()
+        self.assertNotIn("mover-unit-failed", self.events())
+        self.assert_unit(argv)
+
+    def test_mover_unit_settings(self):
+        """mover-unit is a host setting (GALE_RX_MOVER_UNIT wins over gale-rx.conf), forced on by the station
+        units, and refused unless yes or no."""
+        self.assertEqual(gale_rx.HOST_ENV["mover-unit"], "GALE_RX_MOVER_UNIT")
+        d = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(shutil.rmtree, d, True)
+        write(os.path.join(d, "gale-rx.conf"), "mover-unit = no\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("GALE_RX_MOVER_UNIT", "GALE_RX_BACKGROUND_UNITS")}
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual(gale_rx.load_conf(d)["mover-unit"], "no")
+            os.environ["GALE_RX_MOVER_UNIT"] = "yes"
+            self.assertEqual(gale_rx.load_conf(d)["mover-unit"], "yes")
+            os.environ["GALE_RX_MOVER_UNIT"] = "no"
+            os.environ["GALE_RX_BACKGROUND_UNITS"] = "yes"
+            self.assertEqual(gale_rx.load_conf(d)["mover-unit"], "yes")
+        with open(TOOL) as f:
+            self.assertIn('raise Refused("mover-unit must be yes or no")', f.read())
 
     def test_a_running_mover_stops_at_the_order_and_goes_on_after_the_key(self):
         self.started()

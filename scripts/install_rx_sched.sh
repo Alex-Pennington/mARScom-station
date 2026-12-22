@@ -69,7 +69,8 @@
 #   --decode-cpu-quota P%    the decode unit's CPUQuota
 #   --defer-load L           no decode starts while the 1-minute load average is over L
 #   --defer-lag-s S --scanner-lag-file F   nor while the scanner's decode lag in F is over S
-#   --unit-cpu-quota P%      gale-rx.service's own CPUQuota (recorder, mover, probes)
+#   --unit-cpu-quota P%      gale-rx.service's own CPUQuota (recorder, probes; the mover and
+#                            the decoder run in their own user units, outside it: issue #14)
 #   --wireplumber            install tools/wireplumber/51-greybeard-scu17-off.lua for this user:
 #                            the SCU-17's CODEC disabled in PipeWire, the internal card the
 #                            default sink (install_rx_root_gangleri.sh installs it system-wide
@@ -225,7 +226,7 @@ env_host GALE_RX_DEFER_LAG_S "$DEFER_LAG"
 env_host GALE_RX_SCANNER_LAG_FILE "$LAG_FILE"
 env_host GALE_RX_CORE_PORT "$CORE_PORT"
 # A system unit runs as this user, with the CODEC's group added, and reaches this user's systemd
-# manager (the decode unit: systemd-run --user) through its runtime directory.
+# manager (the decode and mover units: systemd-run --user) through its runtime directory.
 LIBX='%h/.local/lib/greybeard-ale/rx-sched'
 SYS_LINES= TARGET=default.target
 if [ -n "$SYS_GROUP" ]; then
