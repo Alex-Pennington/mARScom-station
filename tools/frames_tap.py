@@ -11,6 +11,9 @@ The tap is passive. It sends only Page.captureScreenshot, with ids from FIRST_ID
 Node tap). Their answers go to the tap's own wait slots in the walk's `waiting` table, so the walk's handlers never see
 them, and the walk's own ids, timing and verdicts are untouched. Any tap failure is a line in frames.jsonl, never the walk's.
 
+Between walks, and in a leg with none, tools/frames_record.py takes the frames, and it alone writes the record of gaps
+(capture-events.jsonl, tools/capture_events.py), from the rows of every writer.
+
 The format is the Node recorder's (frames.mjs FrameRecorder), one writer's worth of it, so tools/t6_video.py reads both:
   GALE_FRAMES_DIR/frames.jsonl           one JSON line per frame: {station, at, req, done, file}, or {station, at, error}
   GALE_FRAMES_DIR/<station>/<at>.jpg     the frame; at is epoch ms, the middle of the request and its answer
