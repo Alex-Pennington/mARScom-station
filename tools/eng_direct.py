@@ -87,10 +87,10 @@ EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_DRIVER, EXIT_PTT = 0, 1, 2, 3, 5
 NAME = "eng-direct"
 ENG_ROOT = os.path.join(REPO, "local", "eng")
 RSP2_RECORD = os.path.join(REPO, "build", "rsp2-record")
-M110A_RX = os.path.expanduser("~/.local/lib/greybeard-ale/rx-sched/bin/m110a_rx")
 # A station's modem binaries sit in the rx-scheduler's bin dir (Gangleri) or the repo's build/rx-bin (Har), in that
 # order; docs/live-110a.md. No MIL-STD or STANAG governs this lookup.
-MODEM_BIN_DIRS = (os.path.dirname(M110A_RX), os.path.join(REPO, "build", "rx-bin"))
+MODEM_BIN_DIRS = (os.path.expanduser("~/.local/lib/greybeard-ale/rx-sched/bin"),
+                  os.path.join(REPO, "build", "rx-bin"))
 TX_ENV = (("GALE_M110A_TX_FILE", "m110a_tx_file"), ("GALE_APPC_TX", "appc_tx"), ("GALE_M110D_TX", "m110d_tx"))
 STORE = "/srv/greybeard-store"
 BEAT_S = 2.0            # the heartbeat, well inside eng_takeover.HEARTBEAT_STALE_S
@@ -1181,8 +1181,9 @@ def c_e11(s, a, **kw):
         modes = [m for m in facts["payload_modes"] if not a.mode or m in a.mode]
         if not modes:
             raise Refused(f"the {facts['service']} table lists no payload mode to send")
-        if not os.access(M110A_RX, os.X_OK):
-            raise Refused("m110a_rx is not installed for the station user (rx-sched/bin/m110a_rx)")
+        rx = modem_bin("m110a_rx")
+        if rx is None:
+            raise Refused("m110a_rx is not installed for the station user (neither rx-sched/bin nor build/rx-bin has it)")
         rows = []
         for mode in modes:
             payload = payload_of(mode)
@@ -1201,7 +1202,7 @@ def c_e11(s, a, **kw):
             tempfile.tempdir = r.scratch  # m110a_check's cf32 goes in the job's scratch, never /tmp
             try:
                 beat(s)
-                res = m110a_check.check(M110A_RX, audio)
+                res = m110a_check.check(rx, audio)
             finally:
                 tempfile.tempdir = old
             remove(rec.files())
