@@ -1901,6 +1901,14 @@ def keyer_guard(path):
 CLAIM_MAX_CAP_S = 120
 SEND_WAIT_CAP_S = 600
 ORDER_TIMEOUT_S = 150  # transport recovery and stale spool cleanup only
+# The tuner around a key (TunerKey; docs/ldg-tuner.md 5.7).
+TUNER_PRE_TIMEOUT_S = 30.0  # docs/ldg-tuner.md 5.6: a client reads for at least 30 s
+TUNER_LOCK_S = 60.0  # how long a key waits for the one before it to give the tuner back
+TUNER_POST_TRIES, TUNER_POST_FIRST_S, TUNER_POST_MAX_S = 8, 0.25, 4.0  # as the core's TunerKeying
+TUNER_POST_RETRY = ("refused-keyed", "busy")
+TUNER_POST_AGAIN_S = 10.0  # an owed tuner_post_tx is asked again this often
+TUNER_STOP_WAIT_S = 10.0  # at a stop: how long a key under way is waited for
+TUNER_RX_ON_TX = "the receiver may still be on the transmit antenna"
 # A claim is never released while a key under it is under way: the release waits for the key to end, so the radio is
 # never retuned to the schedule under a burst (choice 6, 2026-12-01: Har's courtesy TWAS after Twa was keying through
 # draws-send when the claim was released at UNLINKED, the 857Draws unit was tuned to its park under it, draws-send
@@ -10086,15 +10094,6 @@ def tuner_request(path, cmd, args=None, timeout=CORE_TIMEOUT_S):
     code, reason = err.get("code"), err.get("reason")
     code = (str(code) if isinstance(code, str) and DESIGNATOR_RE.fullmatch(code) else "refused")[:40]
     return False, code, " ".join(reason.split())[:200] if isinstance(reason, str) else "", r
-
-
-TUNER_PRE_TIMEOUT_S = 30.0  # docs/ldg-tuner.md 5.6: a client reads for at least 30 s
-TUNER_LOCK_S = 60.0  # how long a key waits for the one before it to give the tuner back
-TUNER_POST_TRIES, TUNER_POST_FIRST_S, TUNER_POST_MAX_S = 8, 0.25, 4.0  # as the core's TunerKeying
-TUNER_POST_RETRY = ("refused-keyed", "busy")
-TUNER_POST_AGAIN_S = 10.0  # an owed tuner_post_tx is asked again this often
-TUNER_STOP_WAIT_S = 10.0  # at a stop: how long a key under way is waited for
-TUNER_RX_ON_TX = "the receiver may still be on the transmit antenna"
 
 
 class TunerKey:
