@@ -8879,6 +8879,9 @@ class UnitAleGrant(unittest.TestCase):
         self.assertEqual(c["ale"], "ending")
         go.set()
         n = self.twas_tx(m)
+        end = time.time() + 5
+        while not sent and time.time() < end:  # the key is ordered from a thread
+            time.sleep(0.01)
         self.assertEqual(len(sent), 1)
         self.twas_done(n)
         self.assertFalse(self.r.claims)

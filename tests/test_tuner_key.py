@@ -454,7 +454,8 @@ class RadioHeadGatesAgain(rx.UnitAleGrant):
                                            "automatic", "ale", "TESTCALL1"))
 
     def ale(self):
-        self.r.unit_ale_order(7, self.held_claim, self.order(self.frame()))
+        order = dict(self.order(self.frame()), channel="C1")  # as ale_ctl's order_frame names it
+        self.r.unit_ale_order(7, self.held_claim, order)
 
     ttd = None
 
