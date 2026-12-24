@@ -72,4 +72,6 @@ jobs:
           python -I tests/test_m110d_stream.py -v
       - name: gale-rx recorded path
         working-directory: station
-        run: python -I tests/test_gale_rx.py -v -k content -k modems_json -k recording_events
+        run: |
+          python -I tests/test_gale_rx.py -v -k content
+          python -I tests/test_gale_rx_store.py -v -k 110d_and_appc -k content_wrong_is_marked -k modems_json -k recording_events
