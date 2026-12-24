@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 env:
-  MODEM_REF: 521ac0669153fc0c280043bd0fe132ebabaa54d8
+  MODEM_REF: cb681d9344030f9b2ef2cc95a340688c1df60beb
 jobs:
   check:
     strategy:
