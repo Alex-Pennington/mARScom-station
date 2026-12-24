@@ -511,7 +511,7 @@ class Mounts(Case):
 
 
 class Real(Case):
-    """The #13 worker and the real decoders, one D3S scanner WAV and one 600S radio FLAC."""
+    """The worker and the real decoders, one D3S scanner WAV and one 600S radio FLAC."""
 
     @classmethod
     def setUpClass(cls):
@@ -528,7 +528,7 @@ class Real(Case):
         rig.serial += 1
         audio = rig.home / f"fixture{rig.serial}.wav"
         if form == "wav":
-            text, assurance = b"LOCAL D3S FIXTURE", "UNVERIFIED"
+            text, assurance = b"LOCAL D3S FIXTURE", "real"
             subprocess.run([OPT / "bin/m110d_tx", "--wid", "3", "--interleaver", "s", "--rate", "8000",
                             "--lead", ".4", "--tail", ".6", "--text", text.decode(), "-o", audio],
                            check=True, capture_output=True, timeout=30)

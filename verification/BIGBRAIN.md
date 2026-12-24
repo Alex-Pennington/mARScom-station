@@ -98,17 +98,11 @@ image are still required. A manifest cannot prove that a decoder actually ran.
 **Known limit.** An altered byte in an Appendix C or 110D payload can stay
 listed as `UNVERIFIED`. The check does not call it `real`, but it cannot always
 prove it wrong, so the queue does not withhold the file. A consumer must not
-treat an `UNVERIFIED` payload as checked. Measured on clean synthetic audio:
-
-- One bit altered at 10 spread positions of a 46-byte payload: D3S gave 6
-  `content wrong` and 4 `content not verifiable`; C3200S gave 8 and 2. Both
-  architectures gave the same split (`e2e_bigbrain_queue.py` prints it).
-- One bit, the first, middle or last byte altered
-  ([docs/bigbrain.md](../docs/bigbrain.md)): 46-byte C3200S gave 2 of 4
-  `content not verifiable`; 200 and 600 byte C3200S and D3S of 46, 200 and
-  1500 bytes gave none.
-
-No altered payload was `real` in either measurement.
+treat an `UNVERIFIED` payload as checked. On clean synthetic audio, with one
+bit altered at 10 spread positions of a 46-byte payload, D3S gave 6
+`content wrong` and 4 `content not verifiable`, and C3200S gave 8 and 2
+(`e2e_bigbrain_queue.py` prints it). None was `real`.
+[docs/bigbrain.md](../docs/bigbrain.md) records the limit for the worker.
 
 ## Limits and operations
 
@@ -117,10 +111,12 @@ limits, metrics, recovery, stop, drain and rollback. The controller limits a
 manifest or detailed report to 16 MiB and a returned bundle to 1 GiB. No worker
 writes to the live network.
 
-- Activation requires #10 admission review (#11 and #12), paired #13
-  qualification on target builds, #15 deployed route evidence and #16 ALE
-  scope, plus review and registration by the cluster maintainer. No soak
-  or enrollment is implied.
+- The #13 profile is qualified on hosted x86_64 and arm64 runners only
+  ([docs/bigbrain.md](../docs/bigbrain.md)). The target boards and real
+  recordings still wait.
+- Activation requires #10 admission review (#11 and #12), that target-board
+  qualification, #15 deployed route evidence and #16 ALE scope, plus review and
+  registration by the cluster maintainer. No soak or enrollment is implied.
 
 ## Tests
 
@@ -134,8 +130,8 @@ BIGBRAIN_RUNTIME=/path/to/station/build/runtime BIGBRAIN_BIN=/path/to/bin \
 
 The second command also plans, exports, decodes and publishes a D3S WAV and a
 600S FLAC. These tests simulate full disks and missing mounts.
-`verification/e2e_bigbrain_queue.py` runs the worker that carries the 110D and
-Appendix C check through this queue on each synthetic fixture, including results
+`verification/e2e_bigbrain_queue.py` runs the worker, with its 110D and
+Appendix C check, through this queue on each synthetic fixture, including results
 the real checker finds wrong, and measures 300 s inputs.
 
 `verification/fault_bigbrain_queue.py` uses real faults: two worker accounts, one

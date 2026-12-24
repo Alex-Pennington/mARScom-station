@@ -773,7 +773,7 @@ class Ownership(unittest.TestCase):
                         decode_pending=hashlib.sha256(src.read_bytes()).hexdigest())
         with wave.open(str(src)) as f:
             recorded["seconds"] = f.getnframes() / 8000
-        self.roundtrip(bb, tools, binaries, src, recorded, b"LOCAL D3S FIXTURE", "UNVERIFIED")
+        self.roundtrip(bb, tools, binaries, src, recorded, b"LOCAL D3S FIXTURE", "real")
 
     @unittest.skipUnless(os.environ.get("BIGBRAIN_RUNTIME") and os.environ.get("BIGBRAIN_BIN"),
                          "requires the Station #46 runtime and reviewed offline binaries")

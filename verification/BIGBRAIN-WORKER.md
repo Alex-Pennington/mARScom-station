@@ -2,8 +2,9 @@
 
 **Proposal for review, mARScom #14.** Nothing here is installed. There is no
 playbook, inventory entry, job file or submission. Cluster maintainer review and
-the owner's go for a pilot come first. Items marked **WAITS FOR #13** need a
-qualified profile. The ownership rules are in [BIGBRAIN.md](BIGBRAIN.md).
+the owner's go for a pilot come first. The #13 profile is qualified on hosted
+runners only. Items marked **WAITS FOR TARGET QUALIFICATION** need it on the
+target boards. The ownership rules are in [BIGBRAIN.md](BIGBRAIN.md).
 
 ## Fit with the existing controller
 
@@ -18,7 +19,8 @@ take this workload as they stand:
 - Private task input is arm64 only, at most 128 MiB.
 - A Pi task has no memory cgroup and no filesystem confinement.
 - The x86 slot limits are one core and `MemoryMax=512M`. A 60 s input fits under
-  that figure in the measurements below. A 300 s input does not.
+  that figure in the measurements below, taken before the 110D and Appendix C
+  check joined the worker. A 300 s input does not.
 - No task may be projected to run longer than one hour, and each job states its
   measured peak memory.
 
@@ -34,7 +36,7 @@ private inventory.
    versions, so a differing host produces a different job.
 3. Install the qualified runtime and binaries root-owned and read-only. Verify
    their digests, then run `bigbrain.py --plan` on a synthetic input and require
-   the approved profile digest. **WAITS FOR #13.**
+   the approved profile digest. **WAITS FOR TARGET QUALIFICATION.**
 4. Create a local scratch directory, 0700, owned by the account. Use no shared
    filesystem.
 5. For each attempt the controller copies the export package to a new private
@@ -71,7 +73,9 @@ peak and includes scratch pages. Scratch is sampled, so a short spike can be mis
 | 300 s scanner WAV | 85-118 s | 1.56-1.65 GB | 240 MB | 8 | 5 KB |
 | 300 s radio FLAC | 86-118 s | 1.64-1.73 GB | 251 MB | 9 | 5 KB |
 
-These rows are from the worker without the 110D and Appendix C re-encode check.
+These rows were measured before the 110D and Appendix C re-encode check joined
+the worker. The `real-decoders` jobs measure the same inputs with it and store
+the figures in their `summary.json` artifacts.
 
 With the check, one 300 s input each as WAV and as FLAC, same unit limits and
 `MemoryMax=2G`. Every run fitted and published. Values are the range over both
@@ -79,10 +83,10 @@ formats and architectures.
 
 | Bursts in the 300 s input | Wall time | Peak memory | Scratch high water | Tasks |
 | --- | --- | --- | --- | --- |
-| D3S, 2.6 s | 88-138 s | 1.57-1.66 GB | 240-241 MB | 8 |
+| D3S, 2.6 s | 88-140 s | 1.57-1.66 GB | 240-241 MB | 8 |
 | C3200S, 1.7 s | 88-138 s | 1.57-1.63 GB | 240-241 MB | 8 |
-| D3S and C3200S | 89-137 s | 1.57-1.63 GB | 240-241 MB | 8 |
-| WID0 long, 1500 bytes, 163 s | 284-325 s | 1.62-1.71 GB | 240-243 MB | 8 |
+| D3S and C3200S | 89-142 s | 1.57-1.63 GB | 240-241 MB | 8 |
+| WID0 long, 1500 bytes, 163 s | 284-340 s | 1.62-1.71 GB | 240-243 MB | 8 |
 
 - A 1 GiB cap kills both 300 s inputs. A 24 MiB cap kills a 60 s input. Each
   leaves no bundle.
@@ -95,7 +99,7 @@ formats and architectures.
   16 MiB per manifest or detailed report.
 - Lease 4,500 s, unit deadline 3,600 s, three attempts, one job per host at pilot.
 
-These numbers size a pilot. They are not capacity figures. **WAITS FOR #13** for
+These numbers size a pilot. They are not capacity figures. **WAITS FOR TARGET QUALIFICATION** for
 runs of the qualified profile on the target boards and on real recordings.
 
 ## Queue metrics and alerts

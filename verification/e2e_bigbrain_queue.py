@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The #13 worker with its D and C content check, end to end through this queue.
+"""The worker with its D and C content check, end to end through this queue.
 
   BIGBRAIN_CHECKOUT  station checkout of the worker; its qualification script renders the fixtures
   BIGBRAIN_RUNTIME   that checkout's assembled runtime
