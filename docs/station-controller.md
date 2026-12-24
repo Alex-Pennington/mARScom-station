@@ -25,8 +25,8 @@ networking controller, which uses one or more link controllers, which use the ra
 - **The service tables** are Network management, the station's data fill [3].
 
 A program talks only to the layer next to it. The core never talks to gale-key and never reaches
-CAT or PTT. The controller orders gale-key, and it tells the tuner daemon the channel (both
-Physical).
+CAT or PTT. The controller orders gale-key, it tells the tuner daemon the channel, and around
+every key it has the daemon select the transmit port and go back (all Physical; "The tuner").
 
 **All digital traffic is upper sideband** (Alex, 2026-11-26, #18). Mode is part of each channel's
 setup: the controller sets DIG by CAT on every tune and reads the mode back. The radio's DIG MODE
@@ -2023,7 +2023,7 @@ Physical, and step 6 hands down to gale-key (Physical).
    control `automatic` with `standing` naming its mode, as gale-key's standing order is today. The
    TTL is checked once more here: a message whose TTL has run out is rejected, not ordered. gale-key runs its own gates (below).
    Just before PTT it asks `radio`, and it keys only when the dial, mode, channel, service and
-   claim are the order's.
+   claim are the order's. With a tuner fitted, the order waits for `tuner_pre_tx` ("The tuner").
 7. **The key result.** gale-key keys, writes its result file beside the WAV and replies when the
    key ends. The controller answers the message on SIS: the local transmission indication for `keyed`,
    `S_UNIDATA_REQUEST_REJECTED` for anything else. `status.last` shows it.
@@ -2079,6 +2079,48 @@ logged, never on a command line, and the daemon's reply carries none.
   any still pending. Nothing keys while it runs: the tuner moves its relays only with RF off.
   The daemon can take 30 s; a request not answered in 40 s, refused, or to a socket that does
   not answer, is logged by its code (`tuner-channel ok=False why_code=...`), and the tune stands.
+- **Around every key** (`docs/ldg-tuner.md`, 5.7). With a tuner fitted, which is a socket at
+  `tuner-socket`, every on-air key the controller orders is bracketed: a message's burst, a
+  5066 frame, an ALE frame and the `first_on_air` step, through gale-key or draws-send.
+  - **Before**, with RF off, `tuner_pre_tx`. The key is ordered only when the daemon answers `ok`
+    with the channel's `ant_tx`. Any refusal, any error and no answer all mean no key, also on a
+    channel with one port for both: 5.7 step 1 says not to key without `ok`, and a port last
+    moved by the operator or at power-up is not the channel's. The send is rejected, the ALE
+    frame fails or the step is refused with `the tuner did not confirm the transmit antenna
+    (<command>: <code>: <the daemon's reason>): not keyed`, and `tuner-pre-tx ok=False` is
+    logged. A message's time to live is checked again after the wait.
+  - When the daemon has not accepted the channel's own `tuner_channel` (it failed, timed out or
+    the daemon was restarted), it is sent again first, so the daemon never switches to another
+    channel's port.
+  - **After** the key's answer, `tuner_post_tx`. On `refused-keyed` or `busy` it is tried 8
+    times, 0.25 s apart, doubling to 4 s. A return that still fails is logged (`tuner-post-tx
+    ok=False`: the receiver may still be on the transmit antenna), shown as `status.tuner`
+    (`since`, `why_code`, `why`), and asked again every 10 s while no key holds the tuner. A
+    `tuner_channel` that the daemon accepts clears it. A stop waits up to 10 s for a key under
+    way, so that its return runs; a key longer than that leaves the return to the next tune.
+  - The commands run in the thread that orders the key, one key at a time. The controller's loop
+    never waits for the tuner.
+  - **After the wait, before the order.** A radio head has no gale-key, so each of its gates is
+    made again: EMCON, the dummy-load interlock, the standing grant, a halted send, the shutdown
+    mark, the burst's sha256, an ALE frame's own refusal and slot, and an ARQ frame's go file.
+    A claim released during the wait, or a message's time to live run out, keys nothing. On
+    either PTT owner, a controller that is stopping orders no key.
+  - **An order that reaches gale-key while the controller stops** is refused there: gale-key asks
+    the controller for the radio just before PTT on, and gets no answer once the loop has left
+    (`not keyed`). A key past that check is not recalled by the stop.
+  - **The bench step** keys on the port the channel receives on, as `tuner_channel` left it
+    (the dummy load): neither command is sent. It is refused only while an earlier return is
+    owed and cannot be made. The tune walk keys through that step, with the daemon stopped.
+  - **What it costs.** With one port for both, the daemon sends nothing to the tuner: the cost
+    is two socket exchanges and a wait for a meter poll under way. With two ports, each of
+    `tuner_pre_tx` and `tuner_post_tx` switches a relay and recalls, about 1.5 s with a stored
+    memory (the driver's timing constants; not measured on a tuner). A recall is needed on
+    every switch, and the port does not stay on `ant_tx` between frames, because the station
+    receives there. So **two-port channels cannot meet the 141B answer windows**: ALE answers
+    inside Twr, RLSU replies and slotted responses ("Keying inside 141B timing"). Antenna
+    switching has no clause of its own in MIL-STD-188-141 or STANAG 5066.
+  - With `tuner-via-core = yes` the core holds the ports: the controller sends neither
+    `tuner_channel` to the daemon nor checks which port `tuner_pre_tx` names.
 - **A tune is a transmit, and the controller orders it only as the bench step's key.** The tuner
   daemon's own `tuner_tune` is always refused on a real port. A tune runs only from
   `tools/ldg_tune_walk.py`, on the carrier of the bench step this section's steps run: 1000 Hz for
