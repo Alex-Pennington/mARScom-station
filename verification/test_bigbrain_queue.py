@@ -404,6 +404,133 @@ class Ownership(unittest.TestCase):
                 self.q.publish(lease, self.incoming)
         self.durable()
 
+    def serial(self, waveform, required=False):
+        """One fresh claimed job whose decoded 110D or Appendix C burst carries a re-encode record."""
+        if required:  # a profile whose worker has the check installed
+            self.profile = dict(self.profile, programs={"reencode_serial.py": "0" * 64})
+            ledger = self.home / "required"
+            ledger.mkdir(mode=0o700)
+            self.args = (ledger, self.archive, self.identity, bq.digest(self.profile))
+            self.open(create=True)
+        self.job = dict(self.job, radio="c" + waveform[-1], profile_sha256=bq.digest(self.profile))
+        key = self.submit()
+        lease = self.q.claim("local")
+        while lease.job_id != key:
+            lease = self.q.claim("local")
+        payload = b"checked bytes"
+        sha = hashlib.sha256(payload).hexdigest()
+        tag = "m110d" if waveform == "110D" else "appc"
+        name = f"audio.{tag}.1.bin"
+        (self.incoming / name).write_bytes(payload)
+        record = dict(success=1, waveform=waveform, result="UNVERIFIED", payload_file=name,
+                      payload_bytes=len(payload), sha256=sha, sources=["archive"])
+        row = dict(payload_file=name, payload_bytes=len(payload), payload_sha256=sha[:16])
+        report = self.incoming / "audio.results.json"
+        details = json.loads(report.read_bytes())
+        if waveform == "110D":
+            record.update(mode="WID3 short", eom=1)
+            row.update(acquired="1", payload="decoded", eom="1", dcd="1", wid_checksum="ok", wid="3",
+                       interleaver="short", bytes=str(len(payload)), stream_start_s="0.2", stream_end_s="0.8")
+            details["m110d"].update(acquired=1, messages=[row])
+        else:
+            record.update(mode="3200S", eom=True)
+            row.update(clean=True, received=True, mode="3200S", eom=True)
+            details["appc"].update(received=1, bursts=[row])
+        self.manifest.update(job=self.job, job_id=key, profile=self.profile, outcome="decoded", verdicts=[record])
+        self.manifest["artifacts"] = [a for a in self.manifest["artifacts"] if a["file"] in bq.REPORTS]
+        self.manifest["artifacts"].append(dict(file=name))
+        self.manifest["passes"][tag] = 1
+        check = dict(verdict="content ok", why="every block fits", exit=0, report_bytes=len(payload),
+                     report_sha256_prefix=sha[:12], payload_bytes=len(payload), verified_bytes=len(payload),
+                     blocks=[dict(block=1, verdict="real"), dict(block=2, verdict="real")])
+
+        def hand_in(content, result, real=None, withheld=False):
+            verdict = dict(record, result=result)
+            entry = dict(row)
+            if content is not None:
+                entry.update(content=content, real=content.get("verdict") == "content ok" if real is None else real)
+            if withheld:
+                verdict["withheld"] = {"payload_bytes": verdict.pop("payload_bytes"), "why": "content wrong"}
+                del verdict["payload_file"], verdict["sha256"]
+                (self.incoming / name).unlink(missing_ok=True)
+            else:
+                (self.incoming / name).write_bytes(payload)
+            details["m110d" if tag == "m110d" else "appc"]["messages" if tag == "m110d" else "bursts"] = [entry]
+            report.write_bytes(bq.canonical(details))
+            self.manifest["verdicts"] = [verdict]
+            self.manifest["artifacts"] = [a for a in self.manifest["artifacts"]
+                                          if a["file"] in bq.REPORTS or not withheld]
+            self.refresh_artifacts()
+            return self.q.publish(lease, self.incoming)
+
+        return key, check, hand_in
+
+    def accept(self, content, result, withheld=False, required=False):
+        for waveform in ("110D", "110B-AppC"):
+            with self.subTest(waveform=waveform):
+                if waveform == "110B-AppC":
+                    self.doCleanups()
+                    self.setUp()
+                key, check, hand_in = self.serial(waveform, required)
+                record = None if content is None else dict(check, **content)
+                receipt = hand_in(record, result, withheld=withheld)
+                stored = self.archive / key
+                self.assertEqual(receipt, hashlib.sha256((stored / "result.json").read_bytes()).hexdigest())
+                self.assertEqual(any(stored.glob("*.bin")), not withheld)
+
+    def test_serial_without_a_record_is_unverified_under_an_older_profile(self):
+        self.accept(None, "UNVERIFIED")
+
+    def test_serial_verified_bytes_are_real(self):
+        self.accept({}, "real", required=True)
+
+    def test_serial_unverifiable_stays_unverified(self):
+        self.accept(dict(verdict="content not verifiable", verified_bytes=0,
+                         blocks=[dict(block=1, verdict="NOT VERIFIABLE")]), "UNVERIFIED", required=True)
+
+    def test_serial_wrong_content_is_withheld(self):
+        self.accept(dict(verdict="content wrong", verified_bytes=0, blocks=[dict(block=1, verdict="NOT REAL")]),
+                    "content wrong", withheld=True, required=True)
+
+    def test_serial_refusals(self):
+        good = dict(block=1, verdict="real")
+        wrong = dict(verdict="content wrong", verified_bytes=0, blocks=[dict(block=1, verdict="NOT REAL")])
+        for waveform in ("110D", "110B-AppC"):
+            if waveform == "110B-AppC":
+                self.doCleanups()
+                self.setUp()
+            key, check, hand_in = self.serial(waveform, required=True)
+            full = "incomplete re-encode verification"
+            evidence = "missing or mismatched re-encode evidence"
+            cases = [
+                ("no record", None, "UNVERIFIED", {}, "lacks the required check"),
+                ("not checked", dict(verdict="not checked", why="re-encode check not installed"), "UNVERIFIED",
+                 {}, evidence),
+                ("exit", dict(check, exit=1), "real", {}, evidence),
+                ("length", dict(check, report_bytes=12), "real", {}, evidence),
+                ("wrong prefix", dict(check, report_sha256_prefix="0" * 12), "UNVERIFIED", {}, evidence),
+                ("short prefix", dict(check, report_sha256_prefix=check["report_sha256_prefix"][:4]), "real", {},
+                 evidence),
+                ("unknown verdict", dict(check, verdict="content ok on a prefix"), "UNVERIFIED", {},
+                 "failed or unknown re-encode check"),
+                ("failed", dict(check, verdict="content not verifiable", why="check failed: x"), "UNVERIFIED", {},
+                 "failed or unknown re-encode check"),
+                ("bad block", dict(check, blocks=[good, dict(block=2, verdict="NOT REAL")]), "real", {}, full),
+                ("no blocks", dict(check, blocks=[]), "real", {}, full),
+                ("block gap", dict(check, blocks=[good, dict(block=3, verdict="real")]), "real", {}, full),
+                ("too few verified", dict(check, verified_bytes=12), "real", {}, full),
+                ("short payload count", dict(check, payload_bytes=12), "real", {}, full),
+                ("row flag", check, "real", dict(real=False), "inconsistent re-encode assurance flag"),
+                ("real from unverifiable", dict(check, verdict="content not verifiable"), "real", {},
+                 "invalid re-encode assurance"),
+                ("unwithheld wrong", dict(check, **wrong), "UNVERIFIED", {}, "inconsistent re-encode withholding"),
+                ("withheld good", check, "content wrong", dict(withheld=True), "inconsistent re-encode withholding"),
+            ]
+            for name, content, result, extra, reason in cases:
+                with self.subTest(waveform=waveform, case=name), self.assertRaisesRegex(ValueError, reason):
+                    hand_in(content, result, **extra)
+                self.assertFalse((self.archive / key).exists())
+
     def test_no_success_from_missing_receiver_or_failed_verdict(self):
         lease = self.q.claim("local")
         failure = dict(success=0, waveform="110D", result="real", sources=["archive"])
@@ -635,6 +762,37 @@ class Ownership(unittest.TestCase):
         recorded = dict(closed=True, radio="r1", start_utc=self.job["start_utc"], frames=len(x),
                         decode_pending=hashlib.sha256(src.read_bytes()).hexdigest())
         self.roundtrip(bb, tools, binaries, src, recorded, data.read_bytes(), "real")
+
+    @unittest.skipUnless(os.environ.get("BIGBRAIN_SERIAL_CHECK"),
+                         "requires the 110D and Appendix C check (Station #63, Modem #78)")
+    def test_real_serial_check(self):
+        tools = Path(os.environ["BIGBRAIN_RUNTIME"]).resolve() / "tools"
+        sys.path.insert(0, str(tools))
+        import bigbrain as bb
+        binaries = Path(os.environ["BIGBRAIN_BIN"]).resolve()
+        data = self.home / "input.bin"
+        for waveform, payload in (("110D", b"LOCAL D3S FIXTURE"), ("110B-AppC", b"LOCAL C3200S FIXTURE")):
+            if waveform == "110B-AppC":
+                self.doCleanups()
+                self.setUp()
+                data = self.home / "input.bin"
+            data.write_bytes(payload)
+            src = self.home / "test.wav"
+            command = (["m110d_tx", "--wid", "3", "--interleaver", "s", "--rate", "8000", "--lead", ".4",
+                        "--tail", ".6", "--text", payload.decode(), "-o"] if waveform == "110D" else
+                       ["appc_tx", "--mode", "3200S", "--out-rate", "8000", "--in", data, "--out"])
+            subprocess.run([binaries / command[0], *command[1:], src], check=True, capture_output=True, timeout=60)
+            recorded = dict(closed=True, radio="r2", start_utc=self.job["start_utc"],
+                            decode_pending=hashlib.sha256(src.read_bytes()).hexdigest())
+            with wave.open(str(src)) as f:
+                recorded["seconds"] = f.getnframes() / 8000
+            with self.subTest(waveform=waveform):
+                self.roundtrip(bb, tools, binaries, src, recorded, payload, "real")
+                stored, = [p for p in self.archive.iterdir() if p.is_dir()]
+                report = json.loads((stored / "audio.results.json").read_bytes())
+                row, = (report["m110d"]["messages"] if waveform == "110D" else report["appc"]["bursts"])
+                print("\nSERIAL", waveform, json.dumps(row["content"], sort_keys=True), flush=True)
+                self.assertEqual((row["content"]["verdict"], row["real"]), ("content ok", True))
 
     def roundtrip(self, bb, tools, binaries, src, recorded, expected, assurance):
         job, spec, context = bb.plan(src, recorded, "test", binaries)

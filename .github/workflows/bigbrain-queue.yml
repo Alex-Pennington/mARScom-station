@@ -11,6 +11,58 @@ on:
 permissions:
   contents: read
 jobs:
+  serial-check:
+    # The queue against the 110D and Appendix C content check: real D3S and C3200S, end to end.
+    name: serial-check (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mARScom-station
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 67b0def9f85110f0c272b592fe4faa4b4728a6b0  # Station PR 63
+          path: station-check
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-modem
+          ref: 521ac0669153fc0c280043bd0fe132ebabaa54d8  # Modem PR 78
+          path: mARScom-modem
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-link
+          ref: 1d8ad137de130b47bdbf216404d180f5545ff232
+          path: mARScom-link
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y python3-numpy python3-scipy python3-serial libsndfile1
+      - name: Build the decoders and assemble the runtime
+        run: |
+          set -eu
+          cmake -S mARScom-modem -B bmodem -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build bmodem -j4 --target appc_rx appc_tx
+          cmake -S mARScom-modem/third_party/m110-modem -B bm110 -DCMAKE_BUILD_TYPE=Release
+          cmake --build bm110 -j4 --target m110a_rx modem_tx_wav m110d_rx m110d_tx
+          cmake -S mARScom-link -B blink -DCMAKE_BUILD_TYPE=Release
+          cmake --build blink -j4 --target ale-rx
+          cmake -S station-check -B bstation -DPython3_EXECUTABLE=/usr/bin/python3
+          mkdir bin
+          cp bmodem/appc_rx bmodem/appc_tx blink/ale-rx bin/
+          cp bm110/bin/m110a_rx bm110/bin/modem_tx_wav bm110/bin/m110d_rx bm110/bin/m110d_tx bin/
+          cp mARScom-modem/third_party/m110-modem/test/rx/reencode_check.py bin/
+          cp mARScom-modem/third_party/m110-modem/test/rx/reencode_serial.py bin/
+      - name: Real D3S and C3200S through the queue
+        run: |
+          BIGBRAIN_SERIAL_CHECK=1 BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
+            /usr/bin/python3 -IB mARScom-station/verification/test_bigbrain_queue.py -v -k test_real_serial_check
+
   faults:
     name: ${{ matrix.group }} (${{ matrix.runner }})
     strategy:
