@@ -74,7 +74,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
-      WORKER_REF: 8b0c355ce65dcba848eb6bac9925ba0fb8e6a624  # feat/bigbrain-profile-13
+      WORKER_REF: 333e6d1098124c24076c8e580355ff0f1c226b27  # feat/bigbrain-profile-13
     steps:
       - uses: actions/checkout@v4
         with:

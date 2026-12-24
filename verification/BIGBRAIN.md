@@ -95,6 +95,21 @@ rename on the archive. Validate these on the intended store before approval.
 The fault test uses ext4 on loop devices. A store marker verifies identity only. Transport trust and a reviewed worker
 image are still required. A manifest cannot prove that a decoder actually ran.
 
+**Known limit.** An altered byte in an Appendix C or 110D payload can stay
+listed as `UNVERIFIED`. The check does not call it `real`, but it cannot always
+prove it wrong, so the queue does not withhold the file. A consumer must not
+treat an `UNVERIFIED` payload as checked. Measured on clean synthetic audio:
+
+- One bit altered at 10 spread positions of a 46-byte payload: D3S gave 6
+  `content wrong` and 4 `content not verifiable`; C3200S gave 8 and 2. Both
+  architectures gave the same split (`e2e_bigbrain_queue.py` prints it).
+- One bit, the first, middle or last byte altered
+  ([docs/bigbrain.md](../docs/bigbrain.md)): 46-byte C3200S gave 2 of 4
+  `content not verifiable`; 200 and 600 byte C3200S and D3S of 46, 200 and
+  1500 bytes gave none.
+
+No altered payload was `real` in either measurement.
+
 ## Limits and operations
 
 [BIGBRAIN-WORKER.md](BIGBRAIN-WORKER.md) holds the worker setup, measured resource
