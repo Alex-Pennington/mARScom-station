@@ -21,7 +21,7 @@ import sys
 from unittest.mock import patch
 
 STATION = Path(__file__).resolve().parents[1]
-MODEM_PIN = "60b761e02412290ef3103170ef14234890f1d859"
+MODEM_PIN = "521ac0669153fc0c280043bd0fe132ebabaa54d8"
 LINK_PIN = "1d8ad137de130b47bdbf216404d180f5545ff232"
 REPEATS = 2
 # (checkout, source directory inside it, targets)

@@ -20,9 +20,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-env:
-  MODEM_PIN: 60b761e02412290ef3103170ef14234890f1d859
-  LINK_PIN: 1d8ad137de130b47bdbf216404d180f5545ff232
 jobs:
   qualify:
     strategy:
@@ -37,16 +34,21 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: mARScom-station
           persist-credentials: false
+      - name: Read the pinned revisions from the qualification script
+        id: pins
+        run: |
+          sed -n 's/^\(MODEM_PIN\|LINK_PIN\) = "\([0-9a-f]\{40\}\)"$/\1=\2/p' \
+            mARScom-station/verification/qualify_bigbrain.py | tee -a "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: Alex-Pennington/mARScom-modem
-          ref: ${{ env.MODEM_PIN }}
+          ref: ${{ steps.pins.outputs.MODEM_PIN }}
           path: mARScom-modem
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Alex-Pennington/mARScom-link
-          ref: ${{ env.LINK_PIN }}
+          ref: ${{ steps.pins.outputs.LINK_PIN }}
           path: mARScom-link
           persist-credentials: false
       - uses: actions/setup-python@v5

@@ -42,6 +42,14 @@ class Bench(unittest.TestCase):
         path.write_text("#!/bin/sh\n" + script + "\n")
         path.chmod(0o700)
 
+    def serial(self, verdict):
+        """A stand-in reencode_serial.py that reports verdict on the bytes it was given."""
+        (self.bin / "reencode_serial.py").write_text(f"""import hashlib, json, sys
+data = open(sys.argv[sys.argv.index("--bytes") + 1], "rb").read()
+print(json.dumps(dict(verdict={verdict!r}, why="stand-in", blocks=[], exit=0, report_bytes=len(data),
+                      report_sha256_prefix=hashlib.sha256(data).hexdigest()[:12])))
+""")
+
     def side(self, path=None, **extra):
         return {**dict(closed=True, radio="r1", start_utc="2026-12-01T01:02:03Z",
                        decode_pending=bb.rx.sha256_file(path or self.audio)[0]), **extra}
@@ -297,6 +305,7 @@ echo 'm110a_rx: 1 preamble(s) found, 1 decoded with success' >&2""")
                 self.run_one()
         self.assertFalse(list(self.out.iterdir()))
         report()
+        self.serial("real")
         result = self.run_one(lost=[[.6, .001]])
         self.assertIn("overrun", result["verdicts"][0]["why"])
         self.assertEqual(result["profile"]["flags"]["m110d-max-message-s"], 610)
@@ -351,6 +360,80 @@ esac""")
             self.assertEqual(bb.join_live(rows, obs), obs[-1:])
             self.assertEqual([r.get("live") for r in rows], [obs[0], obs[1], None])
             self.assertEqual(len(obs), 3)
+
+    def test_content_check_programs_are_required_and_digested(self):
+        first = bb.plan(self.audio, self.side(), "bench", self.bin)[0]["profile_sha256"]
+        for name in ("reencode_serial.py", "m110d_tx", "appc_tx"):
+            program = self.bin / name
+            original = program.read_text() if program.exists() else None
+            self.stub(name, "# another build")
+            with self.subTest(name=name):
+                self.assertNotEqual(bb.plan(self.audio, self.side(), "bench", self.bin)[0]["profile_sha256"], first)
+                program.unlink()
+                with self.assertRaisesRegex(ValueError, name):
+                    self.run_one()
+            if original is None:
+                self.stub(name, "exit 0")
+            else:
+                program.write_text(original)
+                program.chmod(0o700)
+
+    def test_d_and_c_payloads_need_a_finished_content_check(self):
+        good = dict(verdict="content ok", exit=0, report_bytes=3, report_sha256_prefix="ba7816bf8f01")
+        row = dict(payload_file="x.bin", payload_bytes=3, payload_sha256="ba7816bf8f01cfea", received=True,
+                   clean=True, eom=True)
+
+        def results(waveform, content):
+            burst = dict(row) if content is None else dict(row, content=content)
+            res = {"m110a": dict(checks_failed=0, messages=[]),
+                   "m110d": dict(exit=0, max_message_s=bb.rx.M110D_OFFLINE_MAX_S, cuts=0, messages=[]),
+                   "appc": dict(ok=True, bursts=[]), "ale": {t: dict(exit=0, types={}) for t in ("hard", "soft")}}
+            res[waveform]["messages" if waveform == "m110d" else "bursts"].append(burst)
+            return res
+
+        for waveform in ("m110d", "appc"):
+            for verdict in ("content ok", "content wrong", "content not verifiable"):
+                with self.subTest(waveform=waveform, verdict=verdict):
+                    bb.check_passes(results(waveform, dict(good, verdict=verdict)))
+            for why, bad in (("missing", None),
+                             ("not checked", dict(verdict="not checked", why="re-encode check not installed")),
+                             ("failed", dict(good, why="check failed: the check exited 2")),
+                             ("verdict", dict(good, verdict="content ok on a prefix")),
+                             ("exit", dict(good, exit=1)), ("no exit", {k: v for k, v in good.items() if k != "exit"}),
+                             ("short", dict(good, report_bytes=2)),
+                             ("digest", dict(good, report_sha256_prefix="0" * 12)),
+                             ("prefix", dict(good, report_sha256_prefix="ba78"))):
+                with self.subTest(waveform=waveform, why=why), self.assertRaisesRegex(ValueError, "content check"):
+                    bb.check_passes(results(waveform, bad))
+
+    def test_d_and_c_verdicts_reach_the_bundle(self):
+        fields = dict(message=1, acquired=1, wid=3, wid_checksum="ok", dcd=1, interleaver="short",
+                      payload="decoded", eom=1, bytes=3, text="abc", stream_start_s=.4, stream_end_s=.8)
+        d = "printf '%s\\n' " + shlex.quote("".join(f"{k}={v}\n" for k, v in fields.items()))
+        c = """printf abc > "$2/1.bin"
+echo '{"type":"burst","mode":"3200S","clean":true,"eom":true,"bytes":3,"start_s":0.4,"end_s":0.8,"payload_file":"'"$2"'/1.bin"}'
+echo '{"type":"summary","bursts":1,"clean":1}'"""
+        quiet_c = """echo '{"type":"summary","bursts":0,"clean":0}'"""
+        for waveform, scripts in (("110D", (d, quiet_c)), ("110B-AppC", ("exit 0", c))):
+            self.stub("m110d_rx", scripts[0])
+            self.stub("appc_rx", scripts[1])
+            for said, result in (("real", "real"), ("NOT VERIFIABLE", "UNVERIFIED"), ("NOT REAL", "content wrong")):
+                with self.subTest(waveform=waveform, said=said):
+                    self.serial(said)
+                    name = waveform + said
+                    bundle = self.run_one(name)
+                    verdict, = bundle["verdicts"]
+                    self.assertEqual((verdict["waveform"], verdict["result"]), (waveform, result))
+                    kept = [a for a in bundle["artifacts"] if a["file"].endswith(".bin")]
+                    if result == "content wrong":
+                        self.assertIn("withheld", verdict)
+                        self.assertEqual((kept, bundle["outcome"]), ([], "no-decodes"))
+                    else:
+                        self.assertEqual((len(kept), bundle["outcome"]), (1, "decoded"))
+            (self.bin / "reencode_serial.py").write_text("raise SystemExit(2)\n")
+            with self.subTest(waveform=waveform, said="failed"), self.assertRaisesRegex(ValueError, "content check"):
+                self.run_one(waveform + "failed")
+            self.assertFalse((self.out / (waveform + "failed")).exists())
 
     def qualification(self):
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
