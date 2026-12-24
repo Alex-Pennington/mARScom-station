@@ -288,15 +288,15 @@ def verdicts_appc(res, off, wav=None, x=None, rx=None, sr=8000):
         q = (round(sum(snr) / len(snr), 1) if isinstance(snr, list) and snr
              and all(isinstance(s, (int, float)) for s in snr) else None)
         fo = b.get("freq_offset_hz")
+        # appc_rx runs on the capture as it is: its offset is already the carrier's, ALE's is not added.
         v = {"waveform": APPC_WAVEFORM, "mode": b.get("mode"), "start_s": b.get("start_s"), "end_s": b.get("end_s"),
-             "offset_hz": off + (fo if isinstance(fo, (int, float)) else 0.0), "quality_db": q,
+             "offset_hz": fo if isinstance(fo, (int, float)) else off, "quality_db": q,
              "eom": b.get("eom"), "bytes": b.get("payload_bytes") or 0, "success": int(b.get("received") is True)}
         for k in ("payload_file", "payload_bytes", "sha256", "payload_kind"):
             if k in b:
                 v[k] = b[k]
         content = None
         if v["success"] and x is not None and rx and b.get("payload_file"):
-            # appc_rx ran on the capture as it is: its offset alone is the carrier's.
             rec = {"mode": b.get("mode"), "start_s": b.get("start_s"), "end_s": b.get("end_s"),
                    "offset_hz": fo if isinstance(fo, (int, float)) else 0.0, "eom": b.get("eom"),
                    "variant": b.get("variant")}

@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 env:
-  MODEM_REF: 69f40ba44feb81ebb15c4ce07a495968d6eb982e
+  MODEM_REF: 521ac0669153fc0c280043bd0fe132ebabaa54d8
 jobs:
   check:
     strategy:
@@ -36,6 +36,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: ${{ github.repository_owner }}/mARScom-link
+          ref: 1d8ad137de130b47bdbf216404d180f5545ff232
           path: mARScom-link
           persist-credentials: false
       - uses: actions/setup-python@v5

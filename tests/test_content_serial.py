@@ -39,7 +39,9 @@ class Verdicts(unittest.TestCase):
 
     def install(self, verdict):
         (self.d / "reencode_serial.py").write_text(
-            "import json\nprint(json.dumps({'verdict': %r, 'why': 'stand-in', 'blocks': []}))\n" % verdict)
+            "import hashlib, json, sys\nd = open(sys.argv[sys.argv.index('--bytes') + 1], 'rb').read()\n"
+        "print(json.dumps({'exit': 0, 'verdict': %r, 'why': 'stand-in', 'blocks': [], 'report_bytes': len(d), "
+        "'report_sha256_prefix': hashlib.sha256(d).hexdigest()[:12]}))\n" % verdict)
         for name in ("m110d_tx", "appc_tx"):
             (self.d / name).write_text("#!/bin/sh\nexit 1\n")
             (self.d / name).chmod(0o700)
@@ -56,12 +58,19 @@ class Verdicts(unittest.TestCase):
         mv.write_payloads(wav, [d])
         return d, a
 
+    def test_appc_offset_is_appc_rx_s_alone(self):
+        burst = {"mode": "3200S", "received": False, "freq_offset_hz": 4.0}
+        v, = mv.verdicts_appc({"bursts": [burst]}, 15.0)
+        self.assertEqual(v["offset_hz"], 4.0)
+
     def test_real(self):
         self.install("real")
         for v in self.both():
             self.assertEqual((v["result"], v["real"]), ("real", True), v)
             self.assertIn("payload_file", v)
-            self.assertEqual(v["content"]["check"]["verified_bytes"], 5)
+            c = v["content"]["check"]
+            self.assertEqual((c["verified_bytes"], c["exit"], c["report_bytes"], len(c["report_sha256_prefix"])),
+                             (5, 0, 5, 12))
 
     def test_content_wrong_is_withheld_and_kept(self):
         self.install("NOT REAL")

@@ -4042,7 +4042,9 @@ class Store(Base):
         """A stand-in reencode_serial.py with this verdict, and the transmitters it looks for."""
         d = os.path.dirname(self.fakes["m110a_rx"])
         write(os.path.join(d, "reencode_serial.py"),
-              "import json\nprint(json.dumps({'verdict': %r, 'why': 'stand-in', 'blocks': []}))\n" % verdict, 0o755)
+              "import hashlib, json, sys\nd = open(sys.argv[sys.argv.index('--bytes') + 1], 'rb').read()\n"
+              "print(json.dumps({'exit': 0, 'verdict': %r, 'why': 'stand-in', 'blocks': [], 'report_bytes': len(d), "
+              "'report_sha256_prefix': hashlib.sha256(d).hexdigest()[:12]}))\n" % verdict, 0o755)
         for name in ("m110d_tx", "appc_tx"):
             write(os.path.join(d, name), "#!/bin/sh\nexit 1\n", 0o755)
 
