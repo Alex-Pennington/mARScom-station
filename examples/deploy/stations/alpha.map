@@ -336,24 +336,12 @@ run   greybeard-ale:tools/emcon_leg.py
 run   greybeard-ale:tools/power_primitive.py
 run   greybeard-ale:tools/gale_sheet.py
 run   greybeard-ale:apps/gale-web/src/sheet.ts
-run   greybeard-ale:apps/gale-web/sheets/classic/bbs.json
-run   greybeard-ale:apps/gale-web/sheets/classic/compose.json
-run   greybeard-ale:apps/gale-web/sheets/classic/frame.json
-run   greybeard-ale:apps/gale-web/sheets/classic/msg.json
-run   greybeard-ale:apps/gale-web/sheets/classic/radio.json
-run   greybeard-ale:apps/gale-web/sheets/classic/settings.json
 run   greybeard-ale:apps/gale-web/sheets/new/bbs.json
 run   greybeard-ale:apps/gale-web/sheets/new/compose.json
 run   greybeard-ale:apps/gale-web/sheets/new/frame.json
 run   greybeard-ale:apps/gale-web/sheets/new/msg.json
 run   greybeard-ale:apps/gale-web/sheets/new/radio.json
 run   greybeard-ale:apps/gale-web/sheets/new/settings.json
-run   greybeard-ale:apps/gale-web/lang/en/classic/bbs.json
-run   greybeard-ale:apps/gale-web/lang/en/classic/compose.json
-run   greybeard-ale:apps/gale-web/lang/en/classic/frame.json
-run   greybeard-ale:apps/gale-web/lang/en/classic/msg.json
-run   greybeard-ale:apps/gale-web/lang/en/classic/radio.json
-run   greybeard-ale:apps/gale-web/lang/en/classic/settings.json
 run   greybeard-ale:apps/gale-web/lang/en/new/bbs.json
 run   greybeard-ale:apps/gale-web/lang/en/new/compose.json
 run   greybeard-ale:apps/gale-web/lang/en/new/frame.json
@@ -400,13 +388,10 @@ job system gale-roundtrip.service  greybeard-ale:tools/harness_preflight.py grey
 job system gale-roundtrip.service  greybeard-ale:tools/agent_walk.py greybeard-ale:tools/load_guard.py greybeard-ale:tools/frontend_leg.py greybeard-ale:scripts/deploy_station.sh greybeard-ale:tools/deploy_station.py /etc/systemd/system/gale-roundtrip.service /etc/greybeard-ale/gale-roundtrip.env
 job system gale-roundtrip.service  greybeard-ale:tools/ale_leg.py greybeard-ale:tools/fresh_station.py greybeard-ale:tools/link_quality.py greybeard-ale:tools/mode_table.py greybeard-ale:tools/test_slot.py
 job system gale-roundtrip.service  greybeard-ale:tools/standing_leg.py greybeard-ale:tools/rlsu_leg.py greybeard-ale:tools/ale_off.py greybeard-ale:tools/emcon_leg.py greybeard-ale:tools/power_primitive.py greybeard-ale:tools/frames_tap.py
-job system gale-roundtrip.service  greybeard-ale:tools/gale_sheet.py greybeard-ale:apps/gale-web/src/sheet.ts greybeard-ale:apps/gale-web/sheets/classic/bbs.json
-job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/classic/compose.json greybeard-ale:apps/gale-web/sheets/classic/frame.json greybeard-ale:apps/gale-web/sheets/classic/msg.json
-job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/classic/radio.json greybeard-ale:apps/gale-web/sheets/classic/settings.json greybeard-ale:apps/gale-web/sheets/new/bbs.json
+job system gale-roundtrip.service  greybeard-ale:tools/gale_sheet.py greybeard-ale:apps/gale-web/src/sheet.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/new/bbs.json
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/new/compose.json greybeard-ale:apps/gale-web/sheets/new/frame.json greybeard-ale:apps/gale-web/sheets/new/msg.json
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/new/radio.json greybeard-ale:apps/gale-web/sheets/new/settings.json greybeard-ale:apps/gale-web/e2e-roundtrip/sheet.ts
-job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/en/classic/bbs.json greybeard-ale:apps/gale-web/lang/en/classic/compose.json greybeard-ale:apps/gale-web/lang/en/classic/frame.json
-job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/en/classic/msg.json greybeard-ale:apps/gale-web/lang/en/classic/radio.json greybeard-ale:apps/gale-web/lang/en/classic/settings.json
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/en/new/bbs.json greybeard-ale:apps/gale-web/lang/en/new/compose.json greybeard-ale:apps/gale-web/lang/en/new/frame.json
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/ste/new/bbs.json greybeard-ale:apps/gale-web/lang/ste/new/compose.json greybeard-ale:apps/gale-web/lang/ste/new/frame.json
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/en/new/msg.json greybeard-ale:apps/gale-web/lang/en/new/radio.json greybeard-ale:apps/gale-web/lang/en/new/settings.json
@@ -427,13 +412,10 @@ job system gale-roundtrip-preflight.service  greybeard-ale:tools/harness_preflig
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/agent_walk.py greybeard-ale:tools/load_guard.py greybeard-ale:tools/frontend_leg.py greybeard-ale:scripts/deploy_station.sh greybeard-ale:tools/deploy_station.py /etc/systemd/system/gale-roundtrip-preflight.service /etc/greybeard-ale/gale-roundtrip.env
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/ale_leg.py greybeard-ale:tools/fresh_station.py greybeard-ale:tools/link_quality.py greybeard-ale:tools/mode_table.py greybeard-ale:tools/test_slot.py
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/standing_leg.py greybeard-ale:tools/rlsu_leg.py greybeard-ale:tools/ale_off.py greybeard-ale:tools/emcon_leg.py greybeard-ale:tools/power_primitive.py greybeard-ale:tools/frames_tap.py
-job system gale-roundtrip-preflight.service  greybeard-ale:tools/gale_sheet.py greybeard-ale:apps/gale-web/src/sheet.ts greybeard-ale:apps/gale-web/sheets/classic/bbs.json
-job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/classic/compose.json greybeard-ale:apps/gale-web/sheets/classic/frame.json greybeard-ale:apps/gale-web/sheets/classic/msg.json
-job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/classic/radio.json greybeard-ale:apps/gale-web/sheets/classic/settings.json greybeard-ale:apps/gale-web/sheets/new/bbs.json
+job system gale-roundtrip-preflight.service  greybeard-ale:tools/gale_sheet.py greybeard-ale:apps/gale-web/src/sheet.ts
+job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/new/bbs.json
 job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/new/compose.json greybeard-ale:apps/gale-web/sheets/new/frame.json greybeard-ale:apps/gale-web/sheets/new/msg.json
 job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/new/radio.json greybeard-ale:apps/gale-web/sheets/new/settings.json
-job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/en/classic/bbs.json greybeard-ale:apps/gale-web/lang/en/classic/compose.json greybeard-ale:apps/gale-web/lang/en/classic/frame.json
-job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/en/classic/msg.json greybeard-ale:apps/gale-web/lang/en/classic/radio.json greybeard-ale:apps/gale-web/lang/en/classic/settings.json
 job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/en/new/bbs.json greybeard-ale:apps/gale-web/lang/en/new/compose.json greybeard-ale:apps/gale-web/lang/en/new/frame.json
 job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/ste/new/bbs.json greybeard-ale:apps/gale-web/lang/ste/new/compose.json greybeard-ale:apps/gale-web/lang/ste/new/frame.json
 job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/lang/en/new/msg.json greybeard-ale:apps/gale-web/lang/en/new/radio.json greybeard-ale:apps/gale-web/lang/en/new/settings.json

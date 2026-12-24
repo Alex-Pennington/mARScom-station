@@ -121,11 +121,10 @@ class Verdicts(unittest.TestCase):
 
     def test_the_acknowledge_off_choice_is_read_by_its_entry(self):
         """The Acknowledge row's off choice is read by the entry its value cell names (bbs-field.ack.off,
-        screens/bbs/fields.ts valueTag), whatever words a profile draws for it: OFF in new, off in classic."""
+        screens/bbs/fields.ts valueTag), whatever words the sheet draws for it."""
         import gale_sheet
         self.assertEqual((sl.ACK_AUTO, sl.ACK_OFF), ("bbs-field.ack.auto", "bbs-field.ack.off"))
         self.assertEqual(gale_sheet.words("bbs-field.ack.off", profile="new"), "OFF")
-        self.assertEqual(gale_sheet.words("bbs-field.ack.off", profile="classic"), "off")
 
     def test_the_step_lines(self):
         self.assertEqual([sl.step_line(x) for x in (0, 1, 2, 3)],
