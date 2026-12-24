@@ -287,7 +287,7 @@ class Station:
                 + aw.tags_text([{"tid": "screen-id", "text": self.screen}, {"tid": "layer", "id": layer, "text": W(layer)}] + els))
 
     def main_link(self):
-        """MAIN's ALE link lines (screens/main/link.ts linkRows): each link up, else the newest end, else none:
+        """MAIN's ALE link lines (screens/main/link.ts linkRows): each link up, else the last call, else none:
         [(testid, words, data-text-id)]."""
         where = W("main-ale-where", {"channel": "N1", "service": "svc"})
         since = W("main-ale-up.since", {"time": "15:00:10Z"})
@@ -300,11 +300,10 @@ class Station:
             return up
         if self.ended:
             role = "main-ale-role.caller" if self.ended[1] == "this station called" else "main-ale-role.called"
-            return [("main-ale-end", W("main-ale-end", {"lead": W("main-ale-end.lead-ended"), "peer": self.ended[0],
-                                                        "role": W(role), "where": where,
-                                                        "at": W("main-ale-end.at", {"time": "15:01:00Z"}),
-                                                        "why": W("main-ale-why", {"why": self.ended[2]})}), "main-ale-end")]
-        return [("main-ale-none", W("main-ale-none.lead"), "main-ale-none.lead")]
+            return [("main-last-call", W("main-last-call", {"peer": self.ended[0], "role": W(role), "where": where,
+                                                            "at": W("main-ale-end.at", {"time": "15:01:00Z"}),
+                                                            "why": W("main-ale-why", {"why": self.ended[2]})}), "main-last-call")]
+        return [("main-last-call", W("main-last-call.none"), "main-last-call.none")]
 
     def do(self, req):
         self.ops.append(req["op"])
@@ -753,8 +752,8 @@ READ_KEYS = ["F8", "F10", "x", "F10", "F8"]
 # MAIN's ALE link line on both kiosks (screens/main/link.ts; docs/ale-link.md, "MAIN's link line"), up and then ended.
 MAIN_UP = ["PASS gangleri: MAIN: ALE link up: TESTHA1 (this station called) on N1 (svc) since 15:00:10Z; ale_calls confirms it (pressed nothing)",
            "PASS har: MAIN: ALE link up: TESTGA1 (it called this station) on N1 (svc) since 15:00:10Z; ale_calls confirms it (pressed nothing)"]
-MAIN_ENDED = ["PASS gangleri: MAIN: ALE link ended: TESTHA1 (this station called) on N1 (svc) at 15:01:00Z: released; ale_calls confirms it (pressed nothing)",
-              "PASS har: MAIN: ALE link ended: TESTGA1 (it called this station) on N1 (svc) at 15:01:00Z: terminated by peer (TWAS); ale_calls confirms it (pressed nothing)"]
+MAIN_ENDED = ["PASS gangleri: MAIN: Last call: TESTHA1 (this station called) on N1 (svc) at 15:01:00Z: released; ale_calls confirms it (pressed nothing)",
+              "PASS har: MAIN: Last call: TESTGA1 (it called this station) on N1 (svc) at 15:01:00Z: terminated by peer (TWAS); ale_calls confirms it (pressed nothing)"]
 
 
 def traffic_lines(sender, receiver):
