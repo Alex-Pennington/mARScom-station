@@ -110,11 +110,11 @@ Run `recover()` before issuing a lease.
 
 - **Store absent or wrong.** `claim` and `recover` fail. Mount the correct store
   and run `recover()` again.
-- **Job stays `publishing`.** Its staged directory is not on the mounted store,
-  for example after a lazy unmount and a replacement store. Mount the original
-  store and run `recover()`. There is no command to requeue such a job, and
-  `recover()` stops at the first job it cannot finish. Investigate by hand. Never
-  edit the ledger or the store to force it.
+- **Job stays `publishing`.** `recover()` finishes every intent it can, then raises
+  with the ID and reason of each one it cannot. A missing or conflicting stage keeps
+  its job in `publishing`, for example after a lazy unmount and a replacement store.
+  Mount the original store and run `recover()`. There is no command to requeue such
+  a job. Investigate by hand. Never edit the ledger or the store to force it.
 - **Hidden `.incoming-*` directory.** A controller killed before the publish intent
   leaves one. Pause, stop every publisher, and move aside each one that no
   `temp` column in the ledger names. Keep it until reviewed.

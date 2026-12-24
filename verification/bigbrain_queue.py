@@ -670,9 +670,16 @@ class Queue:
             return row["receipt"]
 
     def recover(self):
-        keys = self.db.execute("SELECT id FROM jobs WHERE state='publishing'").fetchall()
+        keys = self.db.execute("SELECT id FROM jobs WHERE state='publishing' ORDER BY submitted, id").fetchall()
+        failed = []
         for row in keys:
-            self.finish(row["id"])
+            with self.store():  # an absent or wrong store stops the whole pass
+                pass
+            try:
+                self.finish(row["id"])
+            except Exception as error:  # that job stays publishing, for investigation
+                failed.append(f"{row['id']}: {type(error).__name__}: {error}")
+        require(not failed, "unfinished publications: " + "; ".join(failed))
 
     def metrics(self):
         counts = dict.fromkeys(("queued", "leased", "publishing", "done", "failed"), 0)
