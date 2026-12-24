@@ -274,6 +274,9 @@ class TunerSends(rx.Controller):
         for step, phrase in (("bench", "y"), ("first_on_air", "ON AIR")):
             r = self.ask({"cmd": "step_prepare", "step": step, "service": rx.SVC_A, "channel": "P1"})
             self.assertTrue(r["ok"], r)
+            # a person answers later than the tuner: an act while tuner_channel runs is refused
+            self.wait(lambda: s.timeline[-1:] == [("tuner_channel", "ok")], "the step's channel told")
+            time.sleep(1)  # the tuner-channel child reaped
             r = rx.ask_unix(self.sock, {"cmd": "step", "step": step, "token": r["token"], "phrase": phrase},
                             timeout=30)
             self.assertTrue(r["ok"], r)

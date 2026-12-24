@@ -5868,7 +5868,7 @@ class Runner:
         def run():
             # an ALE frame, the answer or a call's: the Pi's PTT on skips its second DUMMY LOAD attestation check
             # (Alex, 2026-12-01). A call's acknowledgment has the answer's window (Twr), so it takes the same path.
-            tuner, why = unit_tuner(self, svc, order.get("channel"), c["claim"], dry)
+            tuner, why = unit_tuner(self, svc, order.get("channel"), c.get("claim"), dry)
             try:
                 if why:
                     out = radio_head.Outcome(False, EXIT_REFUSED, why)
