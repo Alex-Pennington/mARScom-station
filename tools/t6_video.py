@@ -5,20 +5,21 @@
     t6_video.py stamp                 stdin to stdout, each line stamped with this host's clock (the record script's)
     t6_video.py audio RUN OUTDIR      OUTDIR/audio-<station>.wav from the taps' RTP records, on the run's clock
     t6_video.py align RUN OUTDIR      the stations' clock error from the run's own data (reported, not applied)
-    t6_video.py subs RUN OUTDIR       OUTDIR/t6-transcript.vtt and video.ass
+    t6_video.py subs RUN OUTDIR       OUTDIR/t6-transcript.vtt, video.ass and t6-capture-notices.jsonl
     t6_video.py build RUN OUTDIR [LEG.log]   audio, pictures, transcript, then the MP4
 
 The picture. Gangleri is always on the left and Har on the right, both at one panel height. Each station's pictures are
 the frames the recorder took (frames-tap.mjs) with these changes: a picture is shown only when its screen is new or its
 content really changed (CHANGE_PX, the title bar's clock left out), and held until the next such change; and where the
 walk bounces a kiosk between two screens while it polls for a change (the title bar's screen name alternates X Y X Y, at least four runs),
-only the watched screen's frames count: the screen whose content changes, else the one the walk settles on.
+only the watched screen's frames count: the screen whose content changes, else the one the walk settles on. A picture held
+for GAP_S or longer is marked on its panel's header band, with its age (held_marks).
 
 The transcript. Under both panels, the stage as a heading in plain words (STAGE_PLAIN, from the menu's own section header in
-leg.log) and the last lines either station reported: ALE call states with MIL-STD-188-141B's stage names, message states,
-and a line when no picture was captured from a kiosk, with the reason, and when pictures came again. The gaps are read from the
-recorder's own record, frames/capture-events.jsonl (tools/capture_events.py). Only a run recorded before there was one has
-its gaps inferred from the missing frames. Every time is on the host that ran the recorder: a station's own
+leg.log) and the last lines either station reported: ALE call states with MIL-STD-188-141B's stage names and message states.
+When no picture was captured from a kiosk, with the reason, and when pictures came again, is not in the transcript: it goes to
+t6-capture-notices.jsonl (capture_notices). The gaps are read from the recorder's own record, frames/capture-events.jsonl
+(tools/capture_events.py). Only a run recorded before there was one has its gaps inferred from the missing frames. Every time is on the host that ran the recorder: a station's own
 clock minus the offset t6_record.sh measured over ssh (the mean of the offsets before and after the run). A state a station
 never reported is not shown.
 """
@@ -50,6 +51,7 @@ GAP_S = 10.0       # a kiosk with no new picture for this long is marked on its 
 HOLD_S = 8.0       # how long a reported state stays on screen
 FONT = 'DejaVu Sans'
 MONO = 'DejaVu Sans Mono'   # the transcript strip: station tags line up
+NOTICES = 't6-capture-notices.jsonl'
 
 
 def stamp():
@@ -183,20 +185,20 @@ def parse_leg(run, meta, log=None):
 
     A stamp is the time the menu PRINTED a line, and most legs print their whole report, header included, only when
     they end (the payload-modes leg, Stage 5, EMCON, Stage 6 and Stage 7 are each one instant). Legs run one after
-    another with nothing between them, so a leg began when the output before its header stopped: a header's time here
-    is the stamp of the last line printed before the header's burst (lines within BURST_S of each other are one
-    burst). A header the menu echoed at the leg's start (T3, --fresh) lands within a second of its own stamp."""
+    another with nothing between them, so a leg began when the output before its header stopped: such a header's time
+    here is the stamp of the last line printed before the header's burst (lines within BURST_S of each other are one
+    burst). A header the menu echoed at the leg's start (T2, T3, --fresh) takes its own stamp: it is one whose next
+    line is not in its burst, where a report printed at the end has its header and body in one burst."""
     ev = []
     last = before = None
-    for line in open(log or os.path.join(run, 'leg.log'), errors='replace'):
-        m = re.match(r'(\d+\.\d+) (.*)', line.rstrip('\n'))
-        if not m:
-            continue
-        stamp, text = float(m.group(1)), m.group(2)
+    with open(log or os.path.join(run, 'leg.log'), errors='replace') as f:
+        rows = [(float(m.group(1)), m.group(2)) for m in (re.match(r'(\d+\.\d+) (.*)', x.rstrip('\n')) for x in f) if m]
+    for i, (stamp, text) in enumerate(rows):
         if last is None or stamp - last > BURST_S:
             before = last      # the last line printed before this burst: where the previous leg stopped
         last = stamp
-        t = (before if before is not None else stamp) - meta['start']
+        echoed = i + 1 < len(rows) and rows[i + 1][0] - stamp > BURST_S
+        t = (stamp if echoed or before is None else before) - meta['start']
         s = re.match(r'== step (\S+)', text)
         if s:
             name = s.group(1)
@@ -292,6 +294,9 @@ STAGE_PLAIN = [
     (r'^T2 on both stations', 'Setup: both stations check themselves together (T2)'),
     (r'^the radio front end', 'Setup: radio front ends read and set'),
     (r'^T3: gale-roundtrip', 'Round trip: Har calls Gangleri, then messages and receipts both ways, from both kiosks'),
+    # The call on the channel link quality ranks best (ale_leg.py --lqa) does not say ", which scans", as the menu's
+    # other ALE legs do unless GALE_ALE_SCANNING is not "yes".
+    (r'^the ALE leg: har calls gangleri, walked', 'ALE call: Har calls Gangleri on the channel link quality ranks best'),
     (r'^the ALE leg: har calls gangleri', 'ALE call: Har calls Gangleri, which is scanning'),
     (r'^Stage 5', 'Stage 5: each station answers and receipts by itself (Gangleri sends to Har, then Har to Gangleri)'),
     (r'^EMCON revokes', 'EMCON: radio silence, every grant revoked, Gangleri then Har'),
@@ -322,19 +327,21 @@ def plain_stage(text):
 
 
 def stage_timeline(run, meta, log=None):
-    """[(rel_s, plain heading)] from the run-wide headers (a station's own "gangleri: ..." line is a detail, not a stage).
-    Headers the menu printed at one instant are one stage, named by the first of them that has plain words."""
-    raw = sorted(((t, txt) for t, _, who, txt in parse_leg(run, meta, log) if who is None), key=lambda e: e[0])
+    """[(rel_s, plain heading)] from the run-wide headers, and from a station's own "gangleri: ..." header when its text has
+    plain words (any other is a detail, not a stage). Headers the menu printed at one instant, both stations' included, are
+    one stage, named by the first of them that has plain words, a run-wide one before a station's."""
+    known = lambda x: any(re.search(pat, x) for pat, _ in STAGE_PLAIN)
+    raw = sorted(((t, who is not None, txt) for t, _, who, txt in parse_leg(run, meta, log) if who is None or known(txt)),
+                 key=lambda e: e[:2])
     groups = []
-    for t, txt in raw:
+    for t, _, txt in raw:
         if groups and abs(t - groups[-1][0]) < 0.05:
             groups[-1][1].append(txt)
         else:
             groups.append((t, [txt]))
     out = []
     for t, texts in groups:
-        known = next((x for x in texts if any(re.search(pat, x) for pat, _ in STAGE_PLAIN)), texts[0])
-        out.append((t, plain_stage(known)))
+        out.append((t, plain_stage(next((x for x in texts if known(x)), texts[0]))))
     return out
 
 
@@ -368,18 +375,29 @@ def inferred_gaps(times, total):
     return [((a + GAP_S) if a > 0 else 0.0, b, 'inferred: the run has no capture record') for a, b in zip(ts, ts[1:]) if b - a > GAP_S + 2]
 
 
-def transcript_lines(run, meta, total, gaps=None):
-    """[(rel_s, station, text)]: every state either station reported, then the capture notices, in time order."""
+def transcript_lines(run, meta):
+    """[(rel_s, station, text)]: every state either station reported, in time order. Capture notices are not in it."""
     lines = []
     for st in STATIONS:
         for t, text, _ in parse_states(run, st, meta):
             lines.append((t, st, text))
-        for a, b, why in (gaps or {}).get(st, []):
-            lines.append((a, st, ('kiosk: no new picture, the last one stays' if a > 0 else 'kiosk: no picture yet') + f' ({why})'))
-            if b < total - 5:
-                lines.append((b, st, 'kiosk: pictures again'))
     lines.sort(key=lambda e: e[0])
     return lines
+
+
+def capture_notices(meta, total, gaps):
+    """One record for each capture notice of gaps ({station: [(start_s, end_s, reason)]}), in time order: the video time t,
+    the UTC, the station, the kind ('no picture yet', 'no new picture', 'pictures again') and the gap's reason."""
+    out = []
+    for st in STATIONS:
+        for a, b, why in (gaps or {}).get(st, []):
+            out.append((a, st, 'no new picture' if a > 0 else 'no picture yet', why))
+            if b < total - 5:
+                out.append((b, st, 'pictures again', why))
+    out.sort(key=lambda e: e[0])
+    utc = lambda t: time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(t)) + 'Z'
+    return [{'t': round(t, 3), 'utc': utc(meta['start'] + t), 'station': st, 'kind': kind, 'reason': why}
+            for t, st, kind, why in out]
 
 
 def vtt_time(t):
@@ -410,9 +428,33 @@ def write_vtt(path, stages, lines, total):
 
 STRIP_LINES = 8
 G_COL, H_COL = '&HFFD27F&', '&H7FDFFF&'   # ASS is BGR: light blue for Gangleri, light orange for Har
+NONE_COL, HELD_COL = '&H5050FF&', '&H00BFFF&'   # red: no capture; amber: the picture is held
+CLOCK_W = 210      # the clock's room at the right end of the header, which Har's mark stays clear of
 
 
-def write_ass(path, stages, lines, total):
+def age_text(s):
+    s = int(s)
+    return f'{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}' if s >= 3600 else f'{s // 60:02d}:{s % 60:02d}'
+
+
+def held_marks(shown, gaps, total):
+    """[(start_s, end_s, text, colour)] for one panel, one a second, from GAP_S after the capture of the picture on screen
+    until another picture replaces it. shown: [(capture time, path)]. NO CAPTURE inside one of gaps, else HELD."""
+    out = []
+    times = [t for t, _ in shown if t < total]
+    for t, nxt in zip(times, times[1:] + [total]):
+        age = int(GAP_S)
+        while t + age < nxt - 0.001:
+            at = t + age
+            if at >= 0:     # a picture taken before the run's start ages from its capture
+                none = any(a <= at < b for a, b, _ in gaps)
+                what, colour = ('NO CAPTURE  last picture', NONE_COL) if none else ('HELD  picture', HELD_COL)
+                out.append((at, min(at + 1, nxt), f'{what} {age_text(age)} old  picture from {clock(max(t, 0))}', colour))
+            age += 1
+    return out
+
+
+def write_ass(path, stages, lines, total, marks=None):
     """The burned-in view: station labels over the panels, the clock, and under both panels one strip, the stage as a
     heading and the last STRIP_LINES transcript lines, each tagged with its station."""
     gw = PANEL_G_W
@@ -421,17 +463,21 @@ def write_ass(path, stages, lines, total):
             'Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n'
             f'Style: T,{MONO},26,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,24,24,{HEAD_H + PANEL_H + 10},1\n'
             f'Style: C,{FONT},36,&H0000FFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,9,0,24,10,1\n'
-            f'Style: N,{FONT},36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,7,24,0,10,1\n\n'
+            f'Style: N,{FONT},36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,7,24,0,10,1\n'
+            f'Style: M,{FONT},26,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,9,0,24,16,1\n\n'
             '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n')
     ev = [f'Dialogue: 0,{ass_time(0)},{ass_time(total)},N,,0,0,0,,Gangleri',
           f'Dialogue: 0,{ass_time(0)},{ass_time(total)},N,,{gw + PANEL_GAP + 24},0,0,,Har']
     for k in range(int(total) + 1):
         ev.append(f'Dialogue: 2,{ass_time(k)},{ass_time(min(k + 1, total))},C,,0,0,0,,{clock(k)}')
-    marks = sorted({0.0, total} | {t for t, _ in stages} | {t for t, _, _ in lines})
+    for st, right in (('gangleri', CANVAS_W - PANEL_G_W + 24), ('har', CLOCK_W + 24)):
+        ev += [f'Dialogue: 3,{ass_time(a)},{ass_time(b)},M,,0,{right},0,,{{\\c{col}}}{text}'
+               for a, b, text, col in (marks or {}).get(st, [])]
+    cuts = sorted({0.0, total} | {t for t, _ in stages} | {t for t, _, _ in lines})
     st_t = [t for t, _ in stages]
     ln_t = [t for t, _, _ in lines]
     esc = lambda s: s.replace('{', '(').replace('}', ')')
-    for a, b in zip(marks, marks[1:]):
+    for a, b in zip(cuts, cuts[1:]):
         if b - a < 0.05:
             continue
         i = bisect.bisect_right(st_t, a + 1e-6) - 1
@@ -446,16 +492,20 @@ def write_ass(path, stages, lines, total):
     open(path, 'w').write(head + '\n'.join(ev) + '\n')
 
 
-def subs(run, outdir, meta=None, total=None, log=None, gaps=None):
-    """Writes outdir/t6-transcript.vtt and outdir/video.ass."""
+def subs(run, outdir, meta=None, total=None, log=None, gaps=None, pictures=None):
+    """Writes outdir/t6-transcript.vtt, outdir/video.ass and outdir/t6-capture-notices.jsonl. pictures
+    ({station: [(capture time, path)]}, the pictures shown) adds the held-picture marks; build has them."""
     meta = meta or load_meta(run)
     total = total or (meta['end'] - meta['start'] + 3.0)
     stages = stage_timeline(run, meta, log)
     if gaps is None:
         gaps = recorded_gaps(run, meta, total)
-    lines = transcript_lines(run, meta, total, gaps)
+    lines = transcript_lines(run, meta)
+    with open(os.path.join(outdir, NOTICES), 'w') as f:
+        f.writelines(json.dumps(n) + '\n' for n in capture_notices(meta, total, gaps))
     write_vtt(os.path.join(outdir, 't6-transcript.vtt'), stages, lines, total)
-    write_ass(os.path.join(outdir, 'video.ass'), stages, lines, total)
+    marks = {st: held_marks(shown, (gaps or {}).get(st, []), total) for st, shown in (pictures or {}).items()}
+    write_ass(os.path.join(outdir, 'video.ass'), stages, lines, total, marks)
     return stages, lines
 
 
@@ -698,7 +748,8 @@ def build(run, outdir, log=None):
         print('frames', st, 'captured', plan[st]['captured'], 'shown', plan[st]['shown'], 'flip stretches', len(plan[st]['stretches']),
               'gaps', len(plan[st]['gaps']), f"({plan[st]['gaps_from']})", 'frames not at the display size', plan[st]['size_mismatch'], flush=True)
     print('evidence', evidence(plan, outdir), flush=True)
-    subs(run, outdir, meta, total, log, {st: plan[st]['gaps'] for st in STATIONS})
+    subs(run, outdir, meta, total, log, {st: plan[st]['gaps'] for st in STATIONS},
+         {st: plan[st]['shown_list'] for st in STATIONS})
     # Each panel is made on its own first: a picture can hold for many minutes, and the fps filter would hand
     # hstack thousands of copies of one picture while it waits for the other panel's next one.
     panels = {}
