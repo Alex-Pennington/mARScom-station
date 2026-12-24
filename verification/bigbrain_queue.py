@@ -627,6 +627,9 @@ class Queue:
                 os.rename(stage, final)
             require(bundle(final, job) == row["receipt"], "published digest mismatch")
             sync_dir(base)
+            # A lazy unmount leaves the pinned descriptor on the detached filesystem. Commit only
+            # while the configured path still names the directory that holds the publication.
+            require(os.path.samefile(base, self.archive), "result store moved during publication")
             c.execute("UPDATE jobs SET state='done', temp=NULL WHERE id=?", (key,))
             return row["receipt"]
 
