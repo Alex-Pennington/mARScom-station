@@ -1,6 +1,6 @@
 # BIGBRAIN v3 closed-file replay
 
-This is the qualification path for mARScom #13 and #14. It runs once on a
+This is the decode profile of mARScom #13. A replay runs once on a
 closed **copy** and writes one private archive bundle. It has no transport
 to SIS, ARQ, CAT or PTT. Keep the ordinary scanner hook, station services
 and recording timers in their current configuration during review.
@@ -10,11 +10,40 @@ and recording timers in their current configuration during review.
 Use the [replay build](../README.md#replay-build) and a directory of reviewed
 executables. The profile requires `m110a_rx`, `m110d_rx`, `appc_rx`, `ale-rx`,
 `modem_tx_wav` and a readable `reencode_check.py`. The last two compare 110A
-bytes with the input signal using a file in private scratch. Pair the revised
-[Modem #52](https://github.com/Alex-Pennington/mARScom-modem/pull/52)
-`tools/content_check.py` and `reencode_check.py`. The strict caller passes
+bytes with the input signal using a file in private scratch. Take
+`tools/content_check.py` and `third_party/m110-modem/test/rx/reencode_check.py`
+from the modem revision the qualification pins. The strict caller passes
 `--require-rx-success` to the checker and requires its matching digest
 evidence. An older checker cannot qualify a successful 110A result.
+
+## Qualify the profile
+
+On each target architecture, with clean checkouts of the pinned modem and link
+revisions (`MODEM_PIN` and `LINK_PIN` in the script), run one command:
+
+```sh
+python3 -IB verification/qualify_bigbrain.py --modem "$modem" --link "$link" \
+  --work "$new_private_dir" --report report.json
+```
+
+It needs CMake, a C++17 compiler, libsndfile and Python with NumPy, SciPy
+and pyserial. It builds every tool twice from clean trees and requires identical
+binaries. It then makes synthetic FLAC/WAV pairs: 110A 600S, Appendix C C3200S,
+Appendix D D3S, a WID0 long burst past 160 s followed by a WID7 burst, 2G ALE
+words, silence, noise and empty audio. It replays each format twice. Negative
+controls (truncated recording, uncommitted bytes, missing executable, failed
+check and timeout) must each end in their own error and publish nothing. The
+report holds names, digests, versions and results. It holds no path or host name.
+
+`.github/workflows/bigbrain-profile.yml` runs this on x86-64 and ARM64 runners,
+runs the real-receiver tests, and compares the two reports
+(`qualify_bigbrain.py --compare X.json Y.json --report out.json`). The profile
+digest covers the binaries, so **each architecture has its own digest**. Payload
+bytes and ALE words must be equal on both: a difference fails the comparison.
+
+The fixtures are clean generated signals. They qualify the pipeline, not decoder
+sensitivity. Private recordings and the impaired WID10 vector set
+(`RECORDED_WID10_VECTORS`) are not part of this qualification.
 
 Use a **closed manifest from the source owner**. The recording sidecar already
 uses `closed`, `decode_pending` (SHA-256 over the exact file), `radio` and
@@ -51,6 +80,14 @@ when there is no conflicting frame count.
 
 ## One sample stream, five passes
 
+The passes read the MIL-STD-188-110 serial-tone (110A) modes the pinned
+`m110a_rx` AUTO detects, the MIL-STD-188-110D Appendix D 3 kHz waveforms, the
+MIL-STD-188-110B Appendix C (STANAG 4539) waveforms and MIL-STD-188-141 2G ALE
+words. Those standards define the waveforms. The re-encode check skips 75 bit/s
+and Harris modes, so those stay `UNVERIFIED`. No standard governs the replay
+settings in this table (search offsets, piece and cut lengths, overlap, retry
+order, quality limits): they are engineering choices.
+
 | Stage | Decision |
 | --- | --- |
 | Radio | Require 48 kHz 16-bit FLAC. Check decoder errors, STREAMINFO count, optional PCM checksum and sidecar count. A stream with unknown length requires an independent positive frame count. Average channels in float, resample 1:6 with the station polyphase filter, round and saturate to signed 16-bit. |
@@ -59,7 +96,7 @@ when there is no conflicting frame count.
 | 110A | Use the recording worker's preamble and energy searches, 300 s chunks with 20 s overlap, 300 s maximum cut, residual offsets 0 then ±25 through ±200 Hz, negative first. Recut as needed. Match the success count exactly. AUTO may count a final preamble without a 0.5 s decode window. Require a successful nested receiver and matching mode, position, byte count and 12-digit SHA-256 prefix for the bytes reported by the checker. |
 | Appendix D | Use the #11 numbered `m110d_rx --stream` parser with `--phase-retry --max-message 610`. Require acquisition, decoded payload, valid WID, DCD, EOM and consistent byte count. A cut fails the job. Overlapping audio loss is flagged on the individual burst. |
 | Appendix C | Use `appc_rx --out-dir`. Above 1800 s, use 600 s overlap, a 0.5 s edge and the existing 1 s inter-piece duplicate rule. Validate raw burst and clean counts and typed lengths before overlap filtering. Reject a cap or parse failure. Each clean burst requires EOM and a readable payload of the declared size. |
-| 2G ALE | Run `ale-rx` hard and `--soft`, each searching 0, ±125, ±250, ±375 and ±500 Hz. Keep both word streams. Validate each 24-bit word and its timestamp. Count gaps against the 3,136 samples ending at the reported sample, excluding a gap that only touches an endpoint. No 3G or link controller is implied. |
+| 2G ALE | Run `ale-rx` hard and `--soft`, each searching 0, ±125, ±250, ±375 and ±500 Hz. Keep both word streams, at `ale-rx`'s default gate of 3 Golay corrections per word. Validate each 24-bit word and its timestamp. Count gaps against the 3,136 samples ending at the reported sample, excluding a gap that only touches an endpoint. No 3G or link controller is implied. |
 
 Both formats call `gale_rx.decode_audio`, `_start_passes`, `_decode_all` and
 `capture_listing`. A 110A check that verifies every byte can mark it `real`.
@@ -99,16 +136,32 @@ second with nonzero frames cannot satisfy the 110A search and is deferred.
 A zero-exit empty D stream or ALE word stream is legal silence. Qualify those
 executables against positive fixtures before approval.
 
-## Upgrade and rollback
+The CLI exits 1 for every incomplete job and names the error class on stderr:
+`ValueError` for a missing tool, an uncommitted input or a failed check,
+`TimeoutError` for the deadline, `RuntimeError` for a recording or pass that
+fails inside the decoder process.
 
-The existing `recorded_decode.py` queue keeps its v1/v2 compatibility and
-single-store locks. A v1/v2 listing, a normal scanner listing and an incomplete
-pass cannot satisfy v3. Reprocess from the closed bytes in a fresh directory,
-retain the prior evidence, and compare only like profiles. A changed binary,
-driver, flag, source, time or observation set produces a new ID. A retry of
-the same job must be fenced by the controller before any shared publication.
-To roll back, stop qualifying new jobs and keep the bundles for inspection.
-Do not remove source files or change old listings.
+## Upgrade, reprocessing and rollback
+
+A recording is done under this profile only when a complete bundle names its
+input digest, its context digest and a `profile_sha256` that a passing
+qualification report lists for that architecture. The name `bigbrain-v3` alone
+is not enough. A v1/v2 listing, a normal scanner listing, an incomplete pass and
+a bundle with another profile digest do not satisfy it. The `recorded_decode.py`
+queue keeps its own v1/v2 compatibility and single-store locks, and its listings
+do not count here.
+
+A changed binary, driver, flag, or Python, NumPy or SciPy version gives a new
+profile digest: qualify it before use. The digest does **not** cover libsndfile
+or the C and C++ runtime libraries. The report records them: qualify again after
+changing one. To reprocess, replay the closed bytes into a new directory under a
+new job ID. Keep the earlier listings and bundles, and compare only results of
+like profiles. A changed source, time or observation set also gives a new ID.
+Live observations that match no archived burst stay in `live_only`.
+
+A retry of the same job must be fenced by the controller before any shared
+publication. To roll back, stop qualifying new jobs and keep the bundles for
+inspection. Do not remove source files or change old listings.
 
 Run `BIGBRAIN_BIN=/path/to/bench/bin M110D_BIN=/path/to/bench/bin ctest --test-dir build -R 'bigbrain|m110d_stream' --output-on-failure`.
 The directory also needs `m110d_tx` and `appc_tx` for the real synthetic
