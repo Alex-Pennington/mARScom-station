@@ -1,0 +1,62 @@
+name: ale replay (temporary)
+on: {push: {branches: [verify/ale-replay-16]}}
+permissions: {contents: read}
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: mARScom-station, fetch-depth: 0, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with: {repository: Alex-Pennington/mARScom-link, path: mARScom-link, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with: {repository: Alex-Pennington/mARScom-modem, path: mARScom-modem, persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: python -m pip install numpy==2.3.5 scipy==1.17.0 pyserial==3.5
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libsndfile1 flac
+      - name: Build
+        working-directory: mARScom-station
+        run: |
+          set -eu
+          L=../mARScom-link; M=../mARScom-modem; B=build-comparison
+          for r in . $L $M; do git -C $r rev-parse HEAD; done
+          mkdir -m 700 $B; mkdir $B/bin
+          cmake -S . -B $B/station -DGALE_REPLAY_ONLY=ON -DCMAKE_BUILD_TYPE=Release -DPython3_EXECUTABLE="$(command -v python3)"
+          cmake --build $B/station -j4 --target ale-scan ale-engine
+          cmake -S $L -B $B/link -DCMAKE_BUILD_TYPE=Release
+          cmake --build $B/link -j4 --target ale-link ale-rx ale3g-gen ale3g-decode make_ale_wav
+          cmake -S $M -B $B/appc -DCMAKE_BUILD_TYPE=Release
+          cmake --build $B/appc -j4 --target appc_rx appc_tx
+          cmake -S $M/third_party/m110-modem -B $B/modem -DCMAKE_BUILD_TYPE=Release
+          cmake --build $B/modem -j4 --target m110a_rx m110d_rx m110d_tx modem_tx_wav
+          cp $B/station/ale-scan $B/station/ale-engine $B/link/{ale-link,ale-rx,ale3g-gen,ale3g-decode,make_ale_wav} $B/appc/appc_rx $B/appc/appc_tx $B/modem/bin/{m110a_rx,m110d_rx,m110d_tx,modem_tx_wav} $M/third_party/m110-modem/test/rx/reencode_check.py $M/third_party/m110-modem/test/rx/reencode_serial.py $B/bin/
+          git show eba03e7939d728743445ab71b3e2110d23060ec0:tools/eng_direct.py > $B/eng_pinned.py
+          c++ -std=c++17 -O2 -Isrc -I$L/src -I$M/src -I$L/third_party/openALE/include verification/receiver_probe.cpp $B/link/libopenale_rx.a -pthread -o $B/probe
+      - name: Replay
+        working-directory: mARScom-station
+        run: |
+          B=build-comparison
+          python3 -IB verification/receiver_replay.py --bin $B/bin --probe $B/probe --runtime $B/station/runtime --pinned-eng $B/eng_pinned.py > $B/results.json
+      - name: Compare with the published record
+        if: always()
+        working-directory: mARScom-station
+        run: |
+          python3 -IB - <<'P'
+          import json
+          a=json.load(open("verification/receiver-replay.json")); b=json.load(open("build-comparison/results.json"))
+          def walk(x,y,p=""):
+              if isinstance(x,dict) and isinstance(y,dict):
+                  for k in sorted(set(x)|set(y)):
+                      yield from walk(x.get(k,"<absent>"),y.get(k,"<absent>"),p+"/"+k)
+              elif x!=y: yield p,x,y
+          top=lambda p:p.split("/")[1]
+          d=[t for t in walk(a,b)]
+          import collections
+          print("RES keys",sorted(b)); print("RES differences by part",dict(collections.Counter(top(p) for p,_,_ in d)))
+          for p,x,y in d:
+              if top(p) not in ("programs","integration_repeat"): print("RES",p,str(x)[:110],"->",str(y)[:110])
+          def words(r): return {(c,h,k):[w for w in v.get("slots",v.get("words",[]))] if isinstance(v,dict) else v for c,q in r["ale2g"].items() for h,m in q["channels"].items() for k,v in m.items()}
+          print("RES word slots equal:",words(a)==words(b),len(words(a)))
+          P
