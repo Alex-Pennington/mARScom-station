@@ -36,7 +36,9 @@ It needs CMake, a C++17 compiler, libsndfile and Python with NumPy, SciPy
 and pyserial. It builds every tool twice from clean trees and requires identical
 binaries. It then makes synthetic FLAC/WAV pairs: 110A 600S, Appendix C C3200S,
 Appendix D D3S, a WID0 long burst past 160 s followed by a WID7 burst, 2G ALE
-words, silence, noise and empty audio. It replays each format twice. Negative
+words, silence, noise and empty audio. It replays each format twice. One case
+alters a payload byte after a real Appendix C decode: the real check must call it
+`content wrong` and the bundle must list no payload. Negative
 controls (truncated recording, uncommitted bytes, missing executable, failed
 110A check, missing and failed D/C check, and timeout) must each end in an
 error and publish nothing. The report holds names, digests, versions, results

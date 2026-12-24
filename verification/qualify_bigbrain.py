@@ -22,7 +22,7 @@ import time
 from unittest.mock import patch
 
 STATION = Path(__file__).resolve().parents[1]
-MODEM_PIN = "521ac0669153fc0c280043bd0fe132ebabaa54d8"
+MODEM_PIN = "cb681d9344030f9b2ef2cc95a340688c1df60beb"
 LINK_PIN = "1d8ad137de130b47bdbf216404d180f5545ff232"
 REPEATS = 2
 # (checkout, source directory inside it, targets)
@@ -31,7 +31,7 @@ BUILDS = (("modem", "third_party/m110-modem", ("m110a_rx", "modem_tx_wav", "m110
           ("link", ".", ("ale-rx", "make_ale_wav")))
 CHECKERS = ("third_party/m110-modem/test/rx/reencode_check.py",
             "third_party/m110-modem/test/rx/reencode_serial.py")
-DECODED = ("outcome", "passes", "payloads", "ale_words", "results", "error")
+DECODED = ("outcome", "passes", "payloads", "ale_words", "results", "withheld", "payload_files", "error")
 
 
 def sha(data):
@@ -258,8 +258,10 @@ def replayed(bb, path, side, bins, dest):
             "pcm_wav_sha256": manifest.get("pcm_wav_sha256"), "verdicts": manifest["verdicts"],
             "live_only": manifest["live_only"], "ale_words": words,
             "results": [v["result"] for v in manifest["verdicts"]],
+            "withheld": sum("withheld" in v for v in manifest["verdicts"]),
+            "payload_files": sorted(name for name in artifacts if name.endswith(".bin")),
             "payloads": sorted(sha((dest / v["payload_file"]).read_bytes())
-                               for v in manifest["verdicts"] if v.get("success")),
+                               for v in manifest["verdicts"] if "payload_file" in v),
             "artifacts": artifacts, "report_sha256": report,
             "result_sha256": sha(raw)}
 
@@ -294,6 +296,24 @@ def refusals(bb, bins, cases, home):
              "ValueError"),
             ("failed-serial-check-C", c, home / "bad-serial", {}, None, "ValueError"),
             ("timeout", both, bins, {}, 0.05, "TimeoutError")), live
+
+
+def altered_receiver(bins, directory):
+    """The same tools with an appc_rx that decodes for real, then changes one byte of each payload."""
+    shutil.copytree(bins, directory)
+    wrapper = directory / "appc_rx"
+    wrapper.unlink()
+    wrapper.write_text(f"""#!{sys.executable} -I
+import pathlib, subprocess, sys
+done = subprocess.run([{str(bins / "appc_rx")!r}, *sys.argv[1:]])
+for path in pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1]).iterdir():
+    data = bytearray(path.read_bytes())
+    data[len(data) // 2] ^= 0xFF
+    path.write_bytes(data)
+sys.exit(done.returncode)
+""")
+    wrapper.chmod(0o700)
+    return directory
 
 
 def qualify(modem, link, work, report_path):
@@ -358,6 +378,19 @@ def qualify(modem, link, work, report_path):
                     times["content_checks"] += [json.loads(line) for line in checked.read_text().splitlines()]
         print(f"{name} seconds: {json.dumps(times)}", flush=True)
         record(name, {p.suffix[1:]: sha(p.read_bytes()) for p in (flac, wav)}, want, runs)
+
+    # The real checker on bytes the signal does not carry. The altered receiver has its own
+    # tool directory, so it is no part of the profile digest above.
+    flac, wav, _, live = made["AppC-C3200S"]
+    altered = altered_receiver(bins, home / "altered-appc")
+    runs = {}
+    for path in (flac, wav):
+        tag = path.suffix[1:]
+        runs[tag] = [replayed(bb, path, sidecar(bb, path, live), altered, out / f"content-wrong-{tag}-{n}")
+                     for n in range(REPEATS)]
+    record("content-wrong-C", {p.suffix[1:]: sha(p.read_bytes()) for p in (flac, wav)},
+           dict(outcome="no-decodes", results=["content wrong"], withheld=1, payloads=[], payload_files=[],
+                live_only=live), runs)
 
     negative, live = refusals(bb, bins, made, home)
     for name, paths, directory, change, limit, error in negative:

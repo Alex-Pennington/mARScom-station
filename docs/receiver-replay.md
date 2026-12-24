@@ -123,6 +123,10 @@ do
     cp "$B/modem/bin/$name" "$B/bin/"
 done
 cp "$M/third_party/m110-modem/test/rx/reencode_check.py" "$B/bin/"
+# A runtime with the Appendix D and C content check also needs its script (m110d_tx and appc_tx
+# are copied above). Take it from a modem revision that has it; older recipes run without it.
+serial="$M/third_party/m110-modem/test/rx/reencode_serial.py"
+[ ! -f "$serial" ] || cp "$serial" "$B/bin/"
 git show eba03e7939d728743445ab71b3e2110d23060ec0:tools/eng_direct.py > "$B/eng_pinned.py"
 c++ -std=c++17 -O2 -Isrc -I"$L/src" -I"$M/src" -I"$L/third_party/openALE/include" \
   verification/receiver_probe.cpp "$B/link/libopenale_rx.a" -pthread -o "$B/probe"
