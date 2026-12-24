@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [before, after]
+        side: [before, prior, after]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -48,6 +48,13 @@ jobs:
           cp tests/test_tuner_key.py /tmp/new_test.py
           git checkout -q 036764b
           cp /tmp/new_test.py tests/test_tuner_key.py
+      - name: Take the reviewed head for "prior", with the new test file
+        if: matrix.side == 'prior'
+        working-directory: station
+        run: |
+          cp tests/test_tuner_key.py /tmp/new_test.py
+          git checkout -q 7b31401
+          cp /tmp/new_test.py tests/test_tuner_key.py
       - name: Assemble the station's tools
         working-directory: station
         run: |
@@ -65,7 +72,11 @@ jobs:
         working-directory: station
         run: |
           status=0
-          for t in test_harness; do
+          suites="test_tuner_key test_gale_rx_controller test_gale_rx_ale_link test_gale_rx
+            test_tuner_primitive test_ldg_tuner test_ldg_tuner_protocol test_ldg_tuner_walk
+            test_ldg_tune_walk test_radio_head test_harness test_controller_layers"
+          if [ "${{ matrix.side }}" = prior ]; then suites=test_tuner_key; fi
+          for t in $suites; do
             echo "::group::$t"
             rc=0; timeout 2400 python -I tests/$t.py -v > $t.log 2>&1 || rc=$?
             cat $t.log
