@@ -886,7 +886,7 @@ class Scanning(unittest.TestCase):
         self.assertEqual(self.arq.events, ["prepare", "start", "go", "result", "close"])
         self.assertEqual((g.drops_set, h.drops_set), (["data3", ""], []), "the drop: the called station's, set and cleared")
         self.assertEqual(self.keep.events, ["prepare", "start", "go", "done", "end", "result", "close"])
-        ended = [i for i, x in enumerate(lines) if re.match(r"^PASS (har|gangleri): MAIN: ALE link ended: ", x)]
+        ended = [i for i, x in enumerate(lines) if re.match(r"^PASS (har|gangleri): MAIN: Last call: ", x)]
         self.assertEqual(len(ended), 8, lines)
         self.assertTrue(end1 < ended[0] < ended[1] < keep < ended[2] < ended[3] < arq < ended[4] < ended[5] < call2
                         and inc < ended[6] < ended[7] < cue, lines)
@@ -2244,7 +2244,7 @@ class Walk(unittest.TestCase):
         self.assertIn("PASS gangleri: the link ended on Twa before r, a valid 141B end (MIL-STD-188-141B A.5.5.3.5.2): "
                       "BOOK r: BOOK: no ALE call placed here is up: nothing to end; its ale_calls reads the call ended: "
                       "no activity for Twa", lines)
-        self.assertIn("PASS gangleri: MAIN: ALE link ended: TESTHA1 (this station called) on N1 (svc) at 15:01:00Z: no "
+        self.assertIn("PASS gangleri: MAIN: Last call: TESTHA1 (this station called) on N1 (svc) at 15:01:00Z: no "
                       "activity for Twa; ale_calls confirms it (pressed nothing)", lines)
         self.assertRegex(lines[-3], r"^PASS gangleri: the end key: BOOK: ALE link to TESTHA1: ended ", "r still tested")
 
@@ -2413,7 +2413,7 @@ class Walk(unittest.TestCase):
                                     "[{'to': 'TESTHA1', 'role': 'caller', 'service': 'svc', 'channel': 'N2', 'since': '2099-12-31T15:00:10Z'}] "
                                     "(pressed nothing)")
         self.assertEqual(lines[up + 1], MAIN_UP[1])
-        self.assertTrue(lines[-2].startswith("FAIL gangleri: MAIN: ALE link ended: TESTHA1 (this station called) on N1 (svc) "
+        self.assertTrue(lines[-2].startswith("FAIL gangleri: MAIN: Last call: TESTHA1 (this station called) on N1 (svc) "
                                              "at 15:01:00Z: released; MAIN shows the link ended on N1 (svc), and ale_calls reads "
                                              "('ended', 'N2', 'svc')"), lines[-2])
         self.assertEqual(lines[-1], MAIN_ENDED[1])
