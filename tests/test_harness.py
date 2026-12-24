@@ -1920,7 +1920,7 @@ class ParallelUnits(unittest.TestCase):
         for env, build in (({}, Path(harness.REPO, 'build')), ({'GALE_TEST_BUILD': '/other'}, Path('/other'))):
             programs = {'M110D_RX': modem / 'm110d_rx', 'M110D_TX': modem / 'm110d_tx',
                         'APPC_RX': build / 'appc_rx', 'APPC_TX': build / 'appc_tx'}
-            with mock.patch.dict(harness.os.environ, env):
+            with mock.patch.dict(harness.os.environ, env), mock.patch.object(harness.preflight, 'binary'):
                 if not env:
                     harness.os.environ.pop('GALE_TEST_BUILD', None)
                 wanted = {p for _, p, _ in harness.preflight.unit('unit:modem', [path])}
