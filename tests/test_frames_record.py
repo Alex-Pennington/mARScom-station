@@ -393,8 +393,12 @@ class Builder(Case):
         self.assertEqual(plan['har']['gaps'], [])
         self.assertEqual(plan['har']['gaps_from'], 'record')
         _, lines = t6_video.subs(self.d, out)
-        self.assertEqual(lines, [(0.0, 'gangleri', 'kiosk: no picture yet (the kiosk is not running (no walk relay))'),
-                                 (30.0, 'gangleri', 'kiosk: pictures again')])
+        self.assertEqual(lines, [])
+        with open(os.path.join(out, 't6-capture-notices.jsonl')) as f:
+            notices = [json.loads(x) for x in f]
+        self.assertEqual([(n['t'], n['station'], n['kind'], n['reason']) for n in notices],
+                         [(0.0, 'gangleri', 'no picture yet', 'the kiosk is not running (no walk relay)'),
+                          (30.0, 'gangleri', 'pictures again', 'the kiosk is not running (no walk relay)')])
 
     def test_a_run_with_no_record_is_inferred_and_says_so(self):
         self.run_dir()

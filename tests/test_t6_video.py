@@ -130,5 +130,37 @@ class Panels(unittest.TestCase):
                 self.assertEqual(Image.open(real).size, plan[st]["panel_size"])
 
 
+class Notices(unittest.TestCase):
+    """Capture notices are in their own event file, never in the editorial transcript or on the strip."""
+
+    def test_notices_go_to_the_event_file_only(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+            write_run(d, {"start": 1000.0, "end": 1097.0}, ["1001.000 == T2 on both stations"])
+            with open(os.path.join(d, "state-har.jsonl"), "w") as f:
+                f.write(json.dumps({"t": 1005.0, "src": "ale_call", "state": "calling"}) + "\n")
+            t6_video.subs(d, d, gaps={"gangleri": [(20.0, 50.0, "synthetic reason")], "har": [(0.0, 10.0, "another")]})
+            for name in ("t6-transcript.vtt", "video.ass"):
+                with open(os.path.join(d, name)) as f:
+                    text = f.read()
+                self.assertIn("ALE: calling", text)
+                for word in ("kiosk", "synthetic reason", "another", "pictures again"):
+                    self.assertNotIn(word, text, name)
+            with open(os.path.join(d, "t6-capture-notices.jsonl")) as f:
+                got = [json.loads(x) for x in f]
+            self.assertEqual([(n["t"], n["utc"], n["station"], n["kind"]) for n in got],
+                             [(0.0, "1970-01-01T00:16:40Z", "har", "no picture yet"),
+                              (10.0, "1970-01-01T00:16:50Z", "har", "pictures again"),
+                              (20.0, "1970-01-01T00:17:00Z", "gangleri", "no new picture"),
+                              (50.0, "1970-01-01T00:17:30Z", "gangleri", "pictures again")])
+
+
+def write_run(d, meta, leg):
+    """A synthetic run folder: meta.json and leg.log."""
+    with open(os.path.join(d, "meta.json"), "w") as f:
+        json.dump(meta, f)
+    with open(os.path.join(d, "leg.log"), "w") as f:
+        f.write("".join(line + "\n" for line in leg))
+
+
 if __name__ == "__main__":
     unittest.main()

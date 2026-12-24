@@ -5,7 +5,7 @@
     t6_video.py stamp                 stdin to stdout, each line stamped with this host's clock (the record script's)
     t6_video.py audio RUN OUTDIR      OUTDIR/audio-<station>.wav from the taps' RTP records, on the run's clock
     t6_video.py align RUN OUTDIR      the stations' clock error from the run's own data (reported, not applied)
-    t6_video.py subs RUN OUTDIR       OUTDIR/t6-transcript.vtt and video.ass
+    t6_video.py subs RUN OUTDIR       OUTDIR/t6-transcript.vtt, video.ass and t6-capture-notices.jsonl
     t6_video.py build RUN OUTDIR [LEG.log]   audio, pictures, transcript, then the MP4
 
 The picture. Gangleri is always on the left and Har on the right, both at one panel height. Each station's pictures are
@@ -15,10 +15,10 @@ walk bounces a kiosk between two screens while it polls for a change (the title 
 only the watched screen's frames count: the screen whose content changes, else the one the walk settles on.
 
 The transcript. Under both panels, the stage as a heading in plain words (STAGE_PLAIN, from the menu's own section header in
-leg.log) and the last lines either station reported: ALE call states with MIL-STD-188-141B's stage names, message states,
-and a line when no picture was captured from a kiosk, with the reason, and when pictures came again. The gaps are read from the
-recorder's own record, frames/capture-events.jsonl (tools/capture_events.py). Only a run recorded before there was one has
-its gaps inferred from the missing frames. Every time is on the host that ran the recorder: a station's own
+leg.log) and the last lines either station reported: ALE call states with MIL-STD-188-141B's stage names and message states.
+When no picture was captured from a kiosk, with the reason, and when pictures came again, is not in the transcript: it goes to
+t6-capture-notices.jsonl (capture_notices). The gaps are read from the recorder's own record, frames/capture-events.jsonl
+(tools/capture_events.py). Only a run recorded before there was one has its gaps inferred from the missing frames. Every time is on the host that ran the recorder: a station's own
 clock minus the offset t6_record.sh measured over ssh (the mean of the offsets before and after the run). A state a station
 never reported is not shown.
 """
@@ -50,6 +50,7 @@ GAP_S = 10.0       # a kiosk with no new picture for this long is marked on its 
 HOLD_S = 8.0       # how long a reported state stays on screen
 FONT = 'DejaVu Sans'
 MONO = 'DejaVu Sans Mono'   # the transcript strip: station tags line up
+NOTICES = 't6-capture-notices.jsonl'
 
 
 def stamp():
@@ -368,18 +369,29 @@ def inferred_gaps(times, total):
     return [((a + GAP_S) if a > 0 else 0.0, b, 'inferred: the run has no capture record') for a, b in zip(ts, ts[1:]) if b - a > GAP_S + 2]
 
 
-def transcript_lines(run, meta, total, gaps=None):
-    """[(rel_s, station, text)]: every state either station reported, then the capture notices, in time order."""
+def transcript_lines(run, meta):
+    """[(rel_s, station, text)]: every state either station reported, in time order. Capture notices are not in it."""
     lines = []
     for st in STATIONS:
         for t, text, _ in parse_states(run, st, meta):
             lines.append((t, st, text))
-        for a, b, why in (gaps or {}).get(st, []):
-            lines.append((a, st, ('kiosk: no new picture, the last one stays' if a > 0 else 'kiosk: no picture yet') + f' ({why})'))
-            if b < total - 5:
-                lines.append((b, st, 'kiosk: pictures again'))
     lines.sort(key=lambda e: e[0])
     return lines
+
+
+def capture_notices(meta, total, gaps):
+    """One record for each capture notice of gaps ({station: [(start_s, end_s, reason)]}), in time order: the video time t,
+    the UTC, the station, the kind ('no picture yet', 'no new picture', 'pictures again') and the gap's reason."""
+    out = []
+    for st in STATIONS:
+        for a, b, why in (gaps or {}).get(st, []):
+            out.append((a, st, 'no new picture' if a > 0 else 'no picture yet', why))
+            if b < total - 5:
+                out.append((b, st, 'pictures again', why))
+    out.sort(key=lambda e: e[0])
+    utc = lambda t: time.strftime('%Y-%m-%dT%H:%M:%S', time.gmtime(t)) + 'Z'
+    return [{'t': round(t, 3), 'utc': utc(meta['start'] + t), 'station': st, 'kind': kind, 'reason': why}
+            for t, st, kind, why in out]
 
 
 def vtt_time(t):
@@ -447,13 +459,15 @@ def write_ass(path, stages, lines, total):
 
 
 def subs(run, outdir, meta=None, total=None, log=None, gaps=None):
-    """Writes outdir/t6-transcript.vtt and outdir/video.ass."""
+    """Writes outdir/t6-transcript.vtt, outdir/video.ass and outdir/t6-capture-notices.jsonl."""
     meta = meta or load_meta(run)
     total = total or (meta['end'] - meta['start'] + 3.0)
     stages = stage_timeline(run, meta, log)
     if gaps is None:
         gaps = recorded_gaps(run, meta, total)
-    lines = transcript_lines(run, meta, total, gaps)
+    lines = transcript_lines(run, meta)
+    with open(os.path.join(outdir, NOTICES), 'w') as f:
+        f.writelines(json.dumps(n) + '\n' for n in capture_notices(meta, total, gaps))
     write_vtt(os.path.join(outdir, 't6-transcript.vtt'), stages, lines, total)
     write_ass(os.path.join(outdir, 'video.ass'), stages, lines, total)
     return stages, lines
