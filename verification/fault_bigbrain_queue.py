@@ -38,10 +38,20 @@ IDENTITY = "9" * 64
 UTC = "2026-01-01T00:00:00Z"
 ROUNDS = int(os.environ.get("BBQ_ROUNDS", "100"))
 CRASHES = int(os.environ.get("BBQ_CRASHES", "25"))
+FORMATS = os.environ.get("BBQ_FORMATS", "wav flac").split()
 STUB_PROFILE = {"name": "bigbrain-v3", "test": True, "flags": {"m110d-max-message-s": 610}}
 POINTS = ("copy", "intent", "renamed")
 counts = collections.Counter()
 measured = []
+last = [time.monotonic()]
+
+
+def done(name, n=1):
+    """Count one finished case and say so at once, with the time it took."""
+    counts[name] += n
+    now = time.monotonic()
+    print(f"CASE {time.strftime('%H:%M:%SZ', time.gmtime())} +{now - last[0]:.1f}s #{counts[name]} {name}", flush=True)
+    last[0] = now
 
 
 def sudo(*args, check=True, **kw):
@@ -288,7 +298,7 @@ class Races(Case):
             for target in (rig.ledger / "jobs.sqlite", rig.archive / ".store-id", scratch(other)):
                 self.assertNotEqual(subprocess.run(as_user(user, "/usr/bin/ls", target),
                                                    capture_output=True).returncode, 0, f"{user} can read {target}")
-                counts["isolation: refused reads"] += 1
+                done("isolation: refused reads")
 
     def test_simultaneous_claim(self):
         rig = Rig(self)
@@ -318,8 +328,8 @@ class Races(Case):
             receipt = rig.q.publish(lease, drop)
             self.assertEqual(rig.q.publish(lease, drop), receipt)
             shutil.rmtree(drop)
-            counts["claim race: rounds with one owner"] += 1
-            counts[f"claim race: won by {lease.worker}"] += 1
+            done("claim race: rounds with one owner")
+            done(f"claim race: won by {lease.worker}")
         for pipe in claimers.values():
             pipe.send(False)
         self.assertEqual(rig.invariants(), 0)
@@ -356,15 +366,19 @@ class Races(Case):
             receipt = rig.q.publish(new, drop)
             inode = (rig.archive / key / "result.json").stat().st_ino
             if frozen:  # the old worker wakes, finishes and hands in a complete late result
-                sudo("kill", "-CONT", pid)
-                self.assertEqual(proc.wait(30), 0)
+                deadline = time.monotonic() + 30
+                while proc.poll() is None:  # sudo stops itself with its child, so wake both
+                    self.assertLess(time.monotonic(), deadline)
+                    sudo("kill", "-CONT", pid, proc.pid, check=False)
+                    time.sleep(.05)
+                self.assertEqual(proc.returncode, 0)
                 late = rig.take(attempt)
                 with self.assertRaises(bq.Stale):
                     rig.q.publish(old, late)
                 shutil.rmtree(late)
-                counts["stale: late complete result refused"] += 1
+                done("stale: late complete result refused")
             else:
-                counts["kill: partial bundle refused, job reassigned"] += 1
+                done("kill: partial bundle refused, job reassigned")
             self.assertEqual(rig.q.publish(new, drop), receipt)
             self.assertEqual((rig.archive / key / "result.json").stat().st_ino, inode)
             shutil.rmtree(drop)
@@ -395,10 +409,10 @@ class Controller(Case):
                 self.assertEqual((rig.archive / key / "result.json").stat().st_ino, inode)
                 self.assertIsNone(rig.q.claim("bbw2"))
                 shutil.rmtree(drop)
-                counts[f"controller SIGKILL at {point}: recovered, same receipt"] += 1
+                done(f"controller SIGKILL at {point}: recovered, same receipt")
             stages = rig.invariants()
             self.assertEqual(stages, CRASHES if point == "copy" else 0)
-            counts["unreferenced hidden stages left for quarantine"] += stages
+            done("unreferenced hidden stages left for quarantine", stages)
 
 
 class Full(Case):
@@ -428,12 +442,12 @@ class Full(Case):
                     self.assertEqual(rig.row(key)["state"], "leased")
                     self.assertFalse((rig.archive / key).exists())
                     self.assertFalse(list(rig.archive.glob(".incoming-*")), "stage left on a full disk")
-                    counts["full archive: ENOSPC, nothing published"] += 1
+                    done("full archive: ENOSPC, nothing published")
             else:
                 self.fail("never fitted")
             filler.unlink()
             self.assertEqual((receipt, rig.q.publish(lease, drop)), (expected, expected))
-            counts["full archive: same receipt after space returned"] += 1
+            done("full archive: same receipt after space returned")
             shutil.rmtree(drop)
         self.assertEqual(rig.invariants(), 0)
 
@@ -452,7 +466,7 @@ class Mounts(Case):
         proc, pipe = self.hold(rig, lease, drop, point)
         busy = sudo("umount", rig.archive, check=False)
         self.assertNotEqual(busy.returncode, 0, "a plain umount must be refused during publication")
-        counts["mount: plain umount refused while publishing"] += 1
+        done("mount: plain umount refused while publishing")
         sudo("umount", "-l", rig.archive)
         if mode == "back":
             rig.store.mount(rig.archive)
@@ -485,7 +499,7 @@ class Mounts(Case):
         self.assertIsNone(rig.q.claim("bbw2"))
         self.assertEqual(rig.row(key)["state"], "done")
         self.assertEqual(rig.invariants(), 0)
-        counts[f"mount {mode} at {point}: passed"] += 1
+        done(f"mount {mode} at {point}: passed")
 
     def test_mount_leaves_and_returns_during_publication(self):
         for point in POINTS:
@@ -571,6 +585,8 @@ class Real(Case):
             high = max(high, (base.f_bfree - now.f_bfree) * now.f_frsize)
             time.sleep(.02)
         output = proc.communicate()[0].decode(errors="replace")
+        if proc.returncode:  # the reason systemd recorded, such as an OOM kill
+            output += sudo("journalctl", "-u", unit, "--no-pager", "-o", "cat", check=False).stdout[-500:]
         if check:
             self.assertEqual(proc.returncode, 0, output)
         peaks = sudo("cat", attempt / "out/peaks", check=False).stdout.split()
@@ -589,7 +605,7 @@ class Real(Case):
         return result
 
     def test_each_format_and_measure(self):
-        for self.form in ("wav", "flac"):
+        for self.form in FORMATS:
             for seconds, noise in ((60, 0), (60, 100), (300, 100)):
                 with self.subTest(form=self.form, seconds=seconds, noise=noise):
                     rig = Rig(self, self.spec)
@@ -597,7 +613,15 @@ class Real(Case):
                     lease = rig.claim("bbw1")
                     attempt = rig.give(lease)
                     size = int(sudo("stat", "-c", "%s", attempt / ("audio." + self.form)).stdout)
-                    _rc, _out, numbers = self.work(lease, attempt)
+                    if seconds > 60:  # does the first proposed cap hold?
+                        trial = rig.give(lease)
+                        rc, out, capped = self.work(lease, trial, check=False)
+                        print(f"\nCAP {self.form} {seconds}s MemoryMax=1G rc={rc} {out.strip()[-600:]}", flush=True)
+                        done(f"real {self.form}: {seconds} s under a 1 GiB cap " + ("failed" if rc else "fitted"))
+                        self.assertEqual(rc != 0, sudo("test", "-e", trial / "out/result",
+                                                       check=False).returncode != 0)
+                        sudo("rm", "-rf", trial)
+                    _rc, _out, numbers = self.work(lease, attempt, memory="8G")
                     drop = rig.take(attempt)
                     if noise:
                         rig.q.publish(lease, drop)
@@ -609,11 +633,11 @@ class Real(Case):
                     print("\nMEASURE " + json.dumps(measured[-1], sort_keys=True), flush=True)
                     self.assertEqual(rig.invariants(), 0)
                     sudo("rm", "-rf", attempt)
-                    counts[f"real {self.form}: published, same receipt"] += 1
+                    done(f"real {self.form}: published, same receipt")
                 self.doCleanups()
 
     def test_memory_limit_kills_without_a_bundle(self):
-        for self.form in ("wav", "flac"):
+        for self.form in FORMATS:
             rig = Rig(self, self.spec)
             self.fixture(rig, self.form, 60)
             lease = rig.claim("bbw1")
@@ -625,13 +649,13 @@ class Real(Case):
             rig.q.fail(lease)
             self.assertEqual(rig.invariants(), 0)
             sudo("rm", "-rf", attempt)
-            counts[f"real {self.form}: 24M memory cap left no bundle"] += 1
+            done(f"real {self.form}: 24M memory cap left no bundle")
 
     def test_worker_killed_mid_decode(self):
         kills = int(os.environ.get("BBQ_REAL_KILLS", "10"))
-        for self.form in ("wav", "flac"):
-            done = tries = 0
-            while done < kills:
+        for self.form in FORMATS:
+            landed = tries = 0
+            while landed < kills:
                 tries += 1
                 self.assertLess(tries, 3 * kills, "the decode finishes before the kill lands")
                 rig = Rig(self, self.spec)
@@ -657,7 +681,7 @@ class Real(Case):
                 proc.wait(10)
                 time.sleep(.1)
                 # SIGKILL of the worker alone does not reach its decoder process group.
-                counts["real kill: decoder processes outliving the killed worker"] += len(processes("bbw1"))
+                done("real kill: decoder processes outliving the killed worker", len(processes("bbw1")))
                 reap("bbw1")
                 self.assertNotEqual(sudo("test", "-e", attempt / "out/result", check=False).returncode, 0)
                 rig.now = old.expires
@@ -670,17 +694,48 @@ class Real(Case):
                 self.published(rig, new, drop, text, assurance)
                 self.assertEqual(rig.invariants(), 0)
                 sudo("rm", "-rf", attempt, again)
-                done += 1
-                counts[f"real {self.form}: SIGKILL mid-decode, reassigned and published"] += 1
+                landed += 1
+                done(f"real {self.form}: SIGKILL mid-decode, reassigned and published")
                 self.doCleanups()
 
+    def test_unit_stop_takes_the_decoders(self):
+        for self.form in FORMATS:
+            rig = Rig(self, self.spec)
+            self.fixture(rig, self.form, 60, 100)
+            lease = rig.claim("bbw1")
+            attempt = rig.give(lease)
+            unit = f"bbq-kill-{os.getpid()}-{self.form}"
+            proc = subprocess.Popen(["sudo", "-n", "systemd-run", "--quiet", "--wait", "--collect",
+                                     f"--unit={unit}", "--uid=bbw1", "--gid=bbw1",
+                                     *map(str, self.command(lease, attempt))],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 60
+            while sudo("sh", "-c", f"ls {attempt}/out/.replay-*/decode.wav", check=False).returncode:
+                self.assertIsNone(proc.poll())
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.02)
+            time.sleep(.5)
+            self.assertGreater(len(processes("bbw1")), 1, "no decoder process was running")
+            sudo("kill", "-KILL", sudo("systemctl", "show", "-p", "MainPID", "--value", unit).stdout.strip())
+            self.assertNotEqual(proc.wait(30), 0)
+            deadline = time.monotonic() + 10
+            while processes("bbw1"):
+                self.assertLess(time.monotonic(), deadline, "the unit left decoder processes")
+                time.sleep(.05)
+            self.assertNotEqual(sudo("test", "-e", attempt / "out/result", check=False).returncode, 0)
+            rig.q.fail(lease)
+            self.assertEqual(rig.invariants(), 0)
+            sudo("rm", "-rf", attempt)
+            done(f"real {self.form}: killed in its own unit, no decoder left")
+            self.doCleanups()
+
     def test_full_worker_scratch(self):
-        for self.form in ("wav", "flac"):
+        for self.form in FORMATS:
             rig = Rig(self, self.spec)
             text, assurance = self.fixture(rig, self.form, 60, 100)
             lease = rig.claim("bbw1")
             reference = None
-            for free_kib in (8192, 0, 4, 64, 256, 512, 1024, 1536, 2048, 3072):
+            for free_kib in (8192, 0, 4, 64, 256, 512, 1024, 1536, 2048, 3072, 16384, 32768, 49152, 65536):
                 attempt = rig.give(lease)
                 if reference is None:  # an unconstrained run to compare against
                     self.work(lease, attempt)
@@ -697,15 +752,16 @@ class Real(Case):
                 made = sudo("test", "-e", attempt / "out/result", check=False).returncode == 0
                 if proc.returncode:
                     self.assertFalse(made, "a failed attempt left a bundle")
-                    reason = "ENOSPC reported" if "No space left" in proc.stderr else "other failure"
-                    counts[f"real {self.form}: full scratch, no bundle ({reason})"] += 1
+                    reason = ("ENOSPC reported" if "No space left" in proc.stderr else
+                              "OSError in the decoder process" if "(OSError)" in proc.stderr else "other failure")
+                    done(f"real {self.form}: full scratch, no bundle ({reason})")
                     print(f"\nFULL {self.form} free={free_kib}KiB: {proc.stderr.strip()[-300:]}", flush=True)
                 else:  # it fitted: then it must be the complete result, never a truncated one
                     got = json.loads(sudo("cat", attempt / "out/result/result.json").stdout)
                     self.assertEqual((got["passes"], got["verdicts"], got["artifacts"]),
                                      (reference["passes"], reference["verdicts"], reference["artifacts"]),
                                      f"silently different result with {free_kib} KiB free")
-                    counts[f"real {self.form}: tight scratch, complete identical result"] += 1
+                    done(f"real {self.form}: tight scratch, complete identical result")
                 sudo("rm", "-rf", attempt)
             rig.q.fail(lease)
             new = rig.claim("bbw2")
@@ -714,7 +770,7 @@ class Real(Case):
             self.published(rig, new, rig.take(attempt), text, assurance)
             self.assertEqual(rig.invariants(), 0)
             sudo("rm", "-rf", attempt)
-            counts[f"real {self.form}: other worker published after full scratch"] += 1
+            done(f"real {self.form}: other worker published after full scratch")
             self.doCleanups()
 
 

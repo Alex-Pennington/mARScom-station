@@ -12,12 +12,30 @@ permissions:
   contents: read
 jobs:
   faults:
+    name: ${{ matrix.group }} (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        group: [races, controller, full-disk, mount-loss, real-decoders, real-kill-wav, real-kill-flac]
+        include:
+          - {group: races, limit: 15, tests: Races}
+          - {group: controller, limit: 15, tests: Controller}
+          - {group: full-disk, limit: 20, tests: Full Real.test_full_worker_scratch}
+          - {group: mount-loss, limit: 15, tests: Mounts}
+          - group: real-decoders
+            limit: 40
+            tests: Real.test_each_format_and_measure Real.test_memory_limit_kills_without_a_bundle
+          - group: real-kill-wav
+            limit: 30
+            formats: wav
+            tests: Real.test_worker_killed_mid_decode Real.test_unit_stop_takes_the_decoders
+          - group: real-kill-flac
+            limit: 30
+            formats: flac
+            tests: Real.test_worker_killed_mid_decode Real.test_unit_stop_takes_the_decoders
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ matrix.limit }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,18 +70,20 @@ jobs:
           cp bm110/bin/m110a_rx bm110/bin/modem_tx_wav bm110/bin/m110d_rx bm110/bin/m110d_tx bin/
           cp mARScom-modem/third_party/m110-modem/test/rx/reencode_check.py bin/
       - name: Queue tests
+        if: matrix.group == 'races'
         run: |
           set -o pipefail
-          mkdir logs
+          mkdir -p logs
           BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
             /usr/bin/python3 -IB mARScom-station/verification/test_bigbrain_queue.py -v 2>&1 | tee logs/queue.log
       - name: Real faults with two worker accounts
         run: |
           set -o pipefail
-          BBQ_DISPOSABLE=1 BBQ_OUT=$PWD/logs/summary.json BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
-            /usr/bin/python3 -IB mARScom-station/verification/fault_bigbrain_queue.py -v 2>&1 | tee logs/faults.log
+          mkdir -p logs
+          BBQ_FORMATS="${{ matrix.formats || 'wav flac' }}" BBQ_DISPOSABLE=1 BBQ_OUT=$PWD/logs/summary.json BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
+            /usr/bin/python3 -IB mARScom-station/verification/fault_bigbrain_queue.py -v ${{ matrix.tests }} 2>&1 | tee logs/faults.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: bigbrain-queue-${{ matrix.runner }}
+          name: bigbrain-queue-${{ matrix.group }}-${{ matrix.runner }}
           path: logs/
