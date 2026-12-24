@@ -66,10 +66,12 @@ peak and includes scratch pages. Scratch is sampled, so a short spike can be mis
 
 | Input | Wall time | Peak memory | Scratch high water | Tasks | Bundle |
 | --- | --- | --- | --- | --- | --- |
-| 60 s scanner WAV | 34-56 s | 380 MB | 48 MB | 8 | 5 KB |
-| 60 s radio FLAC | 24-28 s | 423-442 MB | 47-50 MB | 9 | 5 KB |
-| 300 s scanner WAV | 89-98 s | 1.56 GB | 240 MB | 8 | 5 KB |
-| 300 s radio FLAC | 87-98 s | 1.64 GB | 251 MB | 9 | 5 KB |
+| 60 s scanner WAV | 34-65 s | 378-379 MB | 48 MB | 8 | 5 KB |
+| 60 s radio FLAC | 22-33 s | 423-445 MB | 47-50 MB | 9 | 5 KB |
+| 300 s scanner WAV | 85-118 s | 1.56-1.65 GB | 240 MB | 8 | 5 KB |
+| 300 s radio FLAC | 86-118 s | 1.64-1.73 GB | 251 MB | 9 | 5 KB |
+
+The 110D and Appendix C re-encode check is not part of these measurements.
 
 - A 1 GiB cap kills both 300 s inputs. A 24 MiB cap kills a 60 s input. Each
   leaves no bundle.
