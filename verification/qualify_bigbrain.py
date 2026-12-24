@@ -167,7 +167,7 @@ def fixtures(bb, bins, home):
 
     def heard(waveform, mode, data, **change):
         return dict(waveform=waveform, mode=mode, sha256=sha(data), bytes=len(data),
-                    sample_utc="2026-12-01T01:02:03.300Z", **change)
+                    sample_utc="2026-12-01T01:02:03.300000Z", **change)
 
     def decoded(*payloads, live_only=(), **extra):
         return dict(outcome="decoded", payloads=sorted(map(sha, payloads)), live_only=list(live_only), **extra)
@@ -241,12 +241,19 @@ def replayed(bb, path, side, bins, dest):
         log = dest / f"audio.ale-{tag}.jsonl"
         if log.is_file():
             words[tag] = [json.loads(line)["word"].lower() for line in log.read_text().splitlines()]
+    artifacts = {a["file"]: a["sha256"] for a in manifest["artifacts"]}
+    # The detailed report names its input (audio.flac or audio.wav): compare it without the name.
+    report = None
+    if artifacts.pop("audio.results.json", None):
+        results = json.loads((dest / "audio.results.json").read_text())
+        results.pop("file")
+        report = sha(bb.canonical(results))
     return {"outcome": manifest["outcome"], "passes": manifest["passes"], "samples_8k": manifest["samples_8k"],
             "pcm_wav_sha256": manifest.get("pcm_wav_sha256"), "verdicts": manifest["verdicts"],
             "live_only": manifest["live_only"], "ale_words": words,
             "payloads": sorted(sha((dest / v["payload_file"]).read_bytes())
                                for v in manifest["verdicts"] if v.get("success")),
-            "artifacts": {a["file"]: a["sha256"] for a in manifest["artifacts"]},
+            "artifacts": artifacts, "report_sha256": report,
             "result_sha256": sha(raw)}
 
 
