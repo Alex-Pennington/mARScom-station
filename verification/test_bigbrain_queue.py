@@ -457,7 +457,8 @@ class Ownership(unittest.TestCase):
                 (self.incoming / name).write_bytes(payload)
             details["m110d" if tag == "m110d" else "appc"]["messages" if tag == "m110d" else "bursts"] = [entry]
             report.write_bytes(bq.canonical(details))
-            self.manifest["verdicts"] = [verdict]
+            # As bigbrain.py writes it: no listed payload and no ALE word is "no-decodes".
+            self.manifest.update(verdicts=[verdict], outcome="no-decodes" if withheld else "decoded")
             self.manifest["artifacts"] = [a for a in self.manifest["artifacts"]
                                           if a["file"] in bq.REPORTS or not withheld]
             self.refresh_artifacts()
