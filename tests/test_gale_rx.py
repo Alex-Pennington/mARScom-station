@@ -4038,6 +4038,39 @@ class Store(Base):
         self.assertEqual([e["result"] for e in checked], ["content wrong"])
         self.assertNotIn("sha256", checked[0])
 
+    def serial_fakes(self, verdict):
+        """A stand-in reencode_serial.py with this verdict, and the transmitters it looks for."""
+        d = os.path.dirname(self.fakes["m110a_rx"])
+        write(os.path.join(d, "reencode_serial.py"),
+              "import hashlib, json, sys\nd = open(sys.argv[sys.argv.index('--bytes') + 1], 'rb').read()\n"
+              "print(json.dumps({'exit': 0, 'verdict': %r, 'why': 'stand-in', 'blocks': [], 'report_bytes': len(d), "
+              "'report_sha256_prefix': hashlib.sha256(d).hexdigest()[:12]}))\n" % verdict, 0o755)
+        for name in ("m110d_tx", "appc_tx"):
+            write(os.path.join(d, name), "#!/bin/sh\nexit 1\n", 0o755)
+
+    def test_110d_and_appc_content_real_is_sent_as_real(self):
+        self.serial_fakes("real")
+        res, listing, cap = self.decoded_and_moved(FAKE_110A_MSG="300L,360")
+        self.assertEqual([x["result"] for x in listing["verdicts"]], ["real", "real", "real", "no decode"])
+        self.assertEqual(len(core_takes(listing, cap)[0]), 3)
+        self.assertEqual([(e["event"], e["waveform"], e["result"]) for e in self.events() if e["src"] == "recording"],
+                         [("decoded", "110A", "UNVERIFIED"), ("checked", "110A", "real"),
+                          ("decoded", "110D", "UNVERIFIED"), ("checked", "110D", "real"),
+                          ("decoded", "110B-AppC", "UNVERIFIED"), ("checked", "110B-AppC", "real"),
+                          ("failed", "110B-AppC", "no decode")])
+
+    def test_110d_and_appc_content_wrong_is_never_sent_on(self):
+        self.serial_fakes("NOT REAL")
+        res, listing, cap = self.decoded_and_moved(FAKE_110A_MSG="300L,360")
+        v = listing["verdicts"]
+        self.assertEqual([x["result"] for x in v], ["real", "content wrong", "content wrong", "no decode"])
+        for x in v[1:3]:
+            self.assertNotIn("payload_file", x)
+            self.assertIn("never sent on", x["withheld"]["why"])
+        self.assertEqual([w for w, _ in core_takes(listing, cap)[0]], ["110A"])
+        for m in (res["m110d"]["messages"][0], res["appc"]["bursts"][0]):
+            self.assertTrue(os.path.exists(os.path.join(self.rx897, "rec", "2026-11-23", m["payload_file"])))
+
     def test_recording_events_per_burst(self):
         self.decoded_and_moved(FAKE_110A_MSG="300L,360")
         ev = [e for e in self.events() if e["src"] == "recording"]
