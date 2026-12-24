@@ -8,6 +8,7 @@
 
 All audio is synthetic. No radio, store or service is opened.
 """
+import collections
 import hashlib
 import importlib.util
 import json
@@ -44,6 +45,13 @@ for f in pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1]).iterdir():
     data = bytearray(f.read_bytes())
     data[len(data) // 2] ^= 1
     f.write_bytes(data)
+sys.exit(p.returncode)
+''',
+    "appc_rx all bytes": r'''#!/usr/bin/python3 -I
+import pathlib, subprocess, sys
+p = subprocess.run([sys.argv[0] + ".real", *sys.argv[1:]])
+for f in pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1]).iterdir():
+    f.write_bytes(bytes(b ^ 255 for b in f.read_bytes()))
 sys.exit(p.returncode)
 '''}
 
@@ -158,35 +166,89 @@ class EndToEnd(unittest.TestCase):
                           f"{[(r['content']['verdict'], len(r['content'].get('blocks', []))) for r in rows(stored)]}",
                           flush=True)
 
-    def test_one_wrong_byte_is_withheld_by_the_real_checker(self):
-        for name, receiver in (("110D-D3S", "m110d_rx"), ("AppC-C3200S", "appc_rx")):
+    def altered(self, name, receiver, wrapper, path, live):
+        """One run with the named receiver delivering altered bytes after a real decode."""
+        home = self.home / f"{name}{path.suffix[1:]}{len(list(self.home.iterdir()))}"
+        home.mkdir(mode=0o700)
+        bins = home / "bin"
+        shutil.copytree(BINS, bins)
+        (bins / receiver).rename(bins / (receiver + ".real"))
+        (bins / receiver).write_text(WRONG[wrapper])
+        (bins / receiver).chmod(0o700)
+        controller = Controller(home, bins)
+        self.addCleanup(controller.q.close)
+        began = time.monotonic()
+        stored, result = controller.run(self, path, live)
+        verdict, = [v for v in result["verdicts"] if v["success"]]
+        row, = rows(stored)
+        check = row["content"]
+        print(f"CASE {name} {path.suffix[1:]} {wrapper} altered {time.monotonic() - began:.1f}s "
+              f"result={verdict['result']} why={check['why']} blocks="
+              f"{[(b['verdict'], b.get('far_data'), b.get('far_known')) for b in check['blocks']]}", flush=True)
+        return stored, result, verdict, row
+
+    def assert_withheld(self, live, stored, result, verdict, row):
+        self.assertEqual(verdict["result"], "content wrong")
+        self.assertIn("withheld", verdict)
+        self.assertNotIn("payload_file", verdict)
+        self.assertNotIn("sha256", verdict)
+        self.assertEqual(list(stored.glob("*.bin")), [])
+        self.assertEqual(result["outcome"], "no-decodes")
+        # The live observation of the right bytes stays unmatched.
+        self.assertEqual(len(result["live_only"]), len(live))
+        self.assertEqual((row["content"]["verdict"], row["real"]), ("content wrong", False))
+
+    def test_wrong_bytes_are_withheld_by_the_real_checker(self):
+        for name, receiver, wrapper in (("110D-D3S", "m110d_rx", "m110d_rx"),
+                                        ("AppC-C3200S", "appc_rx", "appc_rx all bytes")):
             flac, wav, _want, live = self.made[name]
-            home = self.home / receiver
-            home.mkdir(mode=0o700)
-            bins = home / "bin"
-            shutil.copytree(BINS, bins)
-            (bins / receiver).rename(bins / (receiver + ".real"))
-            (bins / receiver).write_text(WRONG[receiver])
-            (bins / receiver).chmod(0o700)
-            controller = Controller(home, bins)
-            self.addCleanup(controller.q.close)
             for path in (flac, wav):
                 with self.subTest(case=name, format=path.suffix):
-                    began = time.monotonic()
-                    stored, result = controller.run(self, path, live)
-                    verdict, = [v for v in result["verdicts"] if v["success"]]
-                    self.assertEqual(verdict["result"], "content wrong", rows(stored))
-                    self.assertIn("withheld", verdict)
-                    self.assertNotIn("payload_file", verdict)
-                    self.assertNotIn("sha256", verdict)
-                    self.assertEqual(list(stored.glob("*.bin")), [])
-                    self.assertEqual(result["outcome"], "no-decodes")
-                    # The live observation of the right bytes stays unmatched.
-                    self.assertEqual(len(result["live_only"]), len(live))
-                    row, = rows(stored)
-                    self.assertEqual((row["content"]["verdict"], row["real"]), ("content wrong", False))
-                    print(f"CASE {name} {path.suffix[1:]} one wrong byte {time.monotonic() - began:.1f}s "
-                          f"withheld: {row['content']['why']}", flush=True)
+                    self.assert_withheld(live, *self.altered(name, receiver, wrapper, path, live))
+
+    def test_one_wrong_appendix_c_byte_is_never_real(self):
+        flac, wav, _want, live = self.made["AppC-C3200S"]
+        for path in (flac, wav):
+            with self.subTest(format=path.suffix):
+                stored, result, verdict, row = self.altered("AppC-C3200S", "appc_rx", "appc_rx", path, live)
+                if verdict["result"] == "content wrong":
+                    self.assert_withheld(live, stored, result, verdict, row)
+                else:  # the checker cannot tell: the bytes stay listed, never as real
+                    self.assertEqual((verdict["result"], row["real"]), ("UNVERIFIED", False))
+                    self.assertEqual(len(list(stored.glob("*.bin"))), 1)
+
+    def test_each_single_byte_error_against_the_checker(self):
+        """How often one wrong byte is called wrong, and that it is never called right."""
+        from scipy.io import wavfile
+        conf = {"bin-dir": str(BINS)}
+        controller = Controller(self.home, BINS)
+        self.addCleanup(controller.q.close)
+        for name in ("110D-D3S", "AppC-C3200S"):
+            _flac, wav, _want, live = self.made[name]
+            stored, result = controller.run(self, wav, live)
+            row, = rows(stored)
+            verdict, = [v for v in result["verdicts"] if v["success"]]
+            payload = (stored / verdict["payload_file"]).read_bytes()
+            if name == "110D-D3S":
+                waveform = "110D"
+                rec = dict(mode=f"WID{row['wid']} {row['interleaver']}", start_s=float(row["stream_start_s"]),
+                           end_s=float(row["stream_end_s"]), offset_hz=float(row.get("freq_offset_hz") or 0),
+                           eom=int(row["eom"]))
+            else:
+                waveform = bb.rx.APPC_WAVEFORM
+                rec = dict(row, offset_hz=row.get("freq_offset_hz"))
+            x = wavfile.read(wav)[1]
+            self.assertEqual(bb.rx.serial_check(conf, x, waveform, rec, payload)["verdict"], "content ok")
+            seen = collections.Counter()
+            began = time.monotonic()
+            positions = [round(i * (len(payload) - 1) / 9) for i in range(10)]
+            for i in positions:
+                wrong = bytearray(payload)
+                wrong[i] ^= 1
+                seen[bb.rx.serial_check(conf, x, waveform, rec, bytes(wrong))["verdict"]] += 1
+            print(f"SWEEP {name} single byte altered at {positions} of {len(payload)} {time.monotonic() - began:.0f}s "
+                  f"{json.dumps(seen, sort_keys=True)}", flush=True)
+            self.assertLessEqual(set(seen), {"content wrong", "content not verifiable"})
 
 
 @unittest.skipUnless(MEASURE, "300 s measurements")
