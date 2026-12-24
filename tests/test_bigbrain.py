@@ -352,6 +352,55 @@ esac""")
             self.assertEqual([r.get("live") for r in rows], [obs[0], obs[1], None])
             self.assertEqual(len(obs), 3)
 
+    def qualification(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "verification"))
+        import qualify_bigbrain
+        return qualify_bigbrain
+
+    def test_qualification_rejects_unrepeatable_or_unequal_runs(self):
+        judge = self.qualification().judge
+        run = dict(outcome="decoded", payloads=["a" * 64], ale_words=dict(hard=["5266d4"], soft=["5266d4"]),
+                   live_only=[], pcm_wav_sha256="b" * 64, result_sha256="c" * 64)
+        want = dict(outcome="decoded", payloads=["a" * 64], ale_words=["5266d4"], live_only=[])
+        wav = dict(run, result_sha256="d" * 64)
+        good = dict(flac=[run, run], wav=[wav, wav])
+        self.assertEqual(judge(want, good), [])
+        for why, bad in (
+                ("repeat", dict(good, flac=[run, dict(run, result_sha256="e" * 64)])),
+                ("once", dict(good, flac=[run])),
+                ("missing format", dict(flac=[run, run])),
+                ("formats", dict(good, wav=[dict(wav, pcm_wav_sha256="f" * 64)] * 2))):
+            with self.subTest(why=why):
+                self.assertTrue(judge(want, bad))
+        for field, value in (("outcome", "no-decodes"), ("payloads", []), ("live_only", [{}]),
+                             ("ale_words", dict(hard=["5266d4"], soft=[]))):
+            changed = {tag: [dict(r, **{field: value}) for r in runs] for tag, runs in good.items()}
+            with self.subTest(field=field):
+                self.assertTrue(judge(want, changed))
+        refused = dict(flac=[dict(error="TimeoutError")] * 2, wav=[dict(error="TimeoutError")] * 2)
+        self.assertEqual(judge(dict(error="TimeoutError"), refused), [])
+        self.assertTrue(judge(dict(error="ValueError"), refused))
+        self.assertTrue(judge(dict(error="TimeoutError"), good))
+
+    def test_qualification_names_differences_between_architectures(self):
+        compare = self.qualification().compare_reports
+        run = dict(outcome="decoded", payloads=["a" * 64], ale_words=dict(hard=[], soft=[]), pcm_wav_sha256="b" * 64)
+
+        def report(arch, **change):
+            return dict(architecture=arch, profile=dict(sha256=arch), station_commit="1", modem_commit="2",
+                        link_commit="3", cases=dict(one=dict(inputs=dict(wav="c"), runs=dict(wav=[dict(run, **change)]))))
+
+        same = compare(report("x86_64"), report("aarch64"))
+        self.assertEqual((same["decoded_differences"], same["other_differences"]), ([], []))
+        self.assertEqual(same["profile_sha256"], dict(x86_64="x86_64", aarch64="aarch64"))
+        self.assertTrue(compare(report("x86_64"), report("aarch64", payloads=[]))["decoded_differences"])
+        other = compare(report("x86_64"), report("aarch64", pcm_wav_sha256="d" * 64))
+        self.assertEqual(other["decoded_differences"], [])
+        self.assertTrue(other["other_differences"])
+        missing = report("aarch64")
+        missing["cases"] = {}
+        self.assertTrue(compare(report("x86_64"), missing)["decoded_differences"])
+
     @unittest.skipUnless(os.environ.get("BIGBRAIN_BIN"), "requires real offline receivers and fixture renderers")
     def test_equivalent_formats(self):
         self.bin = Path(os.environ["BIGBRAIN_BIN"]).resolve()
