@@ -299,7 +299,7 @@ def refusals(bb, bins, cases, home):
 
 
 def altered_receiver(bins, directory):
-    """The same tools with an appc_rx that decodes for real, then changes one byte of each payload."""
+    """The same tools with an appc_rx that decodes for real, then changes the first byte of each payload."""
     shutil.copytree(bins, directory)
     wrapper = directory / "appc_rx"
     wrapper.unlink()
@@ -308,7 +308,7 @@ import pathlib, subprocess, sys
 done = subprocess.run([{str(bins / "appc_rx")!r}, *sys.argv[1:]])
 for path in pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1]).iterdir():
     data = bytearray(path.read_bytes())
-    data[len(data) // 2] ^= 0xFF
+    data[0] ^= 0xFF
     path.write_bytes(data)
 sys.exit(done.returncode)
 """)
