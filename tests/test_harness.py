@@ -1915,6 +1915,24 @@ class ParallelUnits(unittest.TestCase):
                     [('unit:rx-offline', 'tests/test_m110d_stream.py')])
             self.assertEqual(launch.call_args.kwargs['env']['M110D_BIN'], expected)
 
+    def test_reencode_serial_gets_the_unit_builds_programs(self):
+        path, modem = 'tests/test_reencode_serial.py', Path(harness.REPO, 'local/modem-build/bin')
+        for env, build in (({}, Path(harness.REPO, 'build')), ({'GALE_TEST_BUILD': '/other'}, Path('/other'))):
+            programs = {'M110D_RX': modem / 'm110d_rx', 'M110D_TX': modem / 'm110d_tx',
+                        'APPC_RX': build / 'appc_rx', 'APPC_TX': build / 'appc_tx'}
+            with mock.patch.dict(harness.os.environ, env):
+                if not env:
+                    harness.os.environ.pop('GALE_TEST_BUILD', None)
+                wanted = {p for _, p, _ in harness.preflight.unit('unit:modem', [path])}
+            self.assertLessEqual(set(programs.values()), wanted)
+            launch = mock.Mock(return_value=mock.Mock(**{'poll.return_value': 0}))
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(harness, 'local_scratch', return_value=tmp), \
+                    mock.patch.object(harness.test_slot, 'start_command', launch), \
+                    mock.patch.object(harness.test_slot, 'stop_command'):
+                harness.Runner({'by_id': {'unit:modem': {}}}, env=env).unit_files([('unit:modem', path)])
+            got = launch.call_args.kwargs['env']
+            self.assertEqual({k: got[k] for k in programs}, {k: str(v) for k, v in programs.items()})
+
     def test_unit_pool_caps_concurrent_processes(self):
         active = peak = 0
 

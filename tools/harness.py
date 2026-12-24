@@ -483,6 +483,13 @@ class Runner:
                         elif key[1] == 'tests/test_m110d_stream.py':
                             # Its loopback cases skip unless this names the unit build's programs.
                             env.setdefault('M110D_BIN', os.path.join(REPO, 'local', 'modem-build', 'bin'))
+                        elif key[1] == 'tests/test_reencode_serial.py':
+                            # Its defaults are the modem repo's own build directories.
+                            for name in ('m110d_rx', 'm110d_tx'):
+                                env.setdefault(name.upper(), os.path.join(REPO, 'local', 'modem-build', 'bin', name))
+                            for name in ('appc_rx', 'appc_tx'):
+                                env.setdefault(name.upper(), os.path.join(
+                                    env.get('GALE_TEST_BUILD') or os.path.join(REPO, 'build'), name))
                         p = test_slot.start_command([sys.executable, '-I', key[1], *classes], cwd=REPO,
                                                     env=dict(env, GALE_UNIT_WORKERS=str(capacity), GALE_LOAD_LIMIT=str(guard.limit)),
                                                     pass_fds=self.fds,
