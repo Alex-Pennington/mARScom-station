@@ -62,16 +62,19 @@ jobs:
           BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
             /usr/bin/python3 -IB mARScom-station/verification/test_bigbrain_queue.py -v
 
-  serial-check:
+  combined:
+    # The #13 worker with the D and C content check, end to end through this queue.
     needs: queue-tests
-    # The queue against the 110D and Appendix C content check: real D3S and C3200S, end to end.
-    name: serial-check (${{ matrix.runner }})
+    name: combined-${{ matrix.part }} (${{ matrix.runner }})
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        part: [cases, measure]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 90
+    env:
+      WORKER_REF: 8b0c355ce65dcba848eb6bac9925ba0fb8e6a624  # feat/bigbrain-profile-13
     steps:
       - uses: actions/checkout@v4
         with:
@@ -79,13 +82,13 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
-          ref: 67b0def9f85110f0c272b592fe4faa4b4728a6b0  # Station PR 63
-          path: station-check
+          ref: ${{ env.WORKER_REF }}
+          path: station-worker
           persist-credentials: false
       - uses: actions/checkout@v4
         with:
           repository: Alex-Pennington/mARScom-modem
-          ref: 521ac0669153fc0c280043bd0fe132ebabaa54d8  # Modem PR 78
+          ref: cb681d9344030f9b2ef2cc95a340688c1df60beb
           path: mARScom-modem
           persist-credentials: false
       - uses: actions/checkout@v4
@@ -94,8 +97,13 @@ jobs:
           ref: 1d8ad137de130b47bdbf216404d180f5545ff232
           path: mARScom-link
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install -y python3-numpy python3-scipy python3-serial libsndfile1
-      - name: Build the decoders and assemble the runtime
+      # The versions the worker's qualification uses.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - run: python -m pip install numpy==2.3.5 scipy==1.17.0 pyserial==3.5
+      - run: sudo apt-get update && sudo apt-get install -y libsndfile1
+      - name: Build the decoders and assemble the worker's runtime
         run: |
           set -eu
           cmake -S mARScom-modem -B bmodem -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
@@ -103,17 +111,25 @@ jobs:
           cmake -S mARScom-modem/third_party/m110-modem -B bm110 -DCMAKE_BUILD_TYPE=Release
           cmake --build bm110 -j4 --target m110a_rx modem_tx_wav m110d_rx m110d_tx
           cmake -S mARScom-link -B blink -DCMAKE_BUILD_TYPE=Release
-          cmake --build blink -j4 --target ale-rx
-          cmake -S station-check -B bstation -DPython3_EXECUTABLE=/usr/bin/python3
+          cmake --build blink -j4 --target ale-rx make_ale_wav
+          cmake -S station-worker -B bstation -DPython3_EXECUTABLE="$(command -v python3)"
           mkdir bin
-          cp bmodem/appc_rx bmodem/appc_tx blink/ale-rx bin/
+          cp bmodem/appc_rx bmodem/appc_tx blink/ale-rx blink/make_ale_wav bin/
           cp bm110/bin/m110a_rx bm110/bin/modem_tx_wav bm110/bin/m110d_rx bm110/bin/m110d_tx bin/
           cp mARScom-modem/third_party/m110-modem/test/rx/reencode_check.py bin/
           cp mARScom-modem/third_party/m110-modem/test/rx/reencode_serial.py bin/
-      - name: Real D3S and C3200S through the queue
+      - name: Cases and measurements through the queue
         run: |
-          BIGBRAIN_SERIAL_CHECK=1 BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
-            /usr/bin/python3 -IB mARScom-station/verification/test_bigbrain_queue.py -v -k test_real_serial_check
+          set -o pipefail
+          mkdir logs
+          BIGBRAIN_CHECKOUT=$PWD/station-worker BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
+            BIGBRAIN_MEASURE=${{ matrix.part == 'measure' && '1' || '0' }} BBQ_OUT=$PWD/logs/measured.json \
+            python3 -IB mARScom-station/verification/e2e_bigbrain_queue.py -v 2>&1 | tee logs/e2e.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bigbrain-combined-${{ matrix.part }}-${{ matrix.runner }}
+          path: logs/
 
   faults:
     needs: queue-tests

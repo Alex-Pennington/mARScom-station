@@ -805,37 +805,6 @@ class Ownership(unittest.TestCase):
                         decode_pending=hashlib.sha256(src.read_bytes()).hexdigest())
         self.roundtrip(bb, tools, binaries, src, recorded, data.read_bytes(), "real")
 
-    @unittest.skipUnless(os.environ.get("BIGBRAIN_SERIAL_CHECK"),
-                         "requires the 110D and Appendix C check (Station #63, Modem #78)")
-    def test_real_serial_check(self):
-        tools = Path(os.environ["BIGBRAIN_RUNTIME"]).resolve() / "tools"
-        sys.path.insert(0, str(tools))
-        import bigbrain as bb
-        binaries = Path(os.environ["BIGBRAIN_BIN"]).resolve()
-        data = self.home / "input.bin"
-        for waveform, payload in (("110D", b"LOCAL D3S FIXTURE"), ("110B-AppC", b"LOCAL C3200S FIXTURE")):
-            if waveform == "110B-AppC":
-                self.doCleanups()
-                self.setUp()
-                data = self.home / "input.bin"
-            data.write_bytes(payload)
-            src = self.home / "test.wav"
-            command = (["m110d_tx", "--wid", "3", "--interleaver", "s", "--rate", "8000", "--lead", ".4",
-                        "--tail", ".6", "--text", payload.decode(), "-o"] if waveform == "110D" else
-                       ["appc_tx", "--mode", "3200S", "--out-rate", "8000", "--in", data, "--out"])
-            subprocess.run([binaries / command[0], *command[1:], src], check=True, capture_output=True, timeout=60)
-            recorded = dict(closed=True, radio="r2", start_utc=self.job["start_utc"],
-                            decode_pending=hashlib.sha256(src.read_bytes()).hexdigest())
-            with wave.open(str(src)) as f:
-                recorded["seconds"] = f.getnframes() / 8000
-            with self.subTest(waveform=waveform):
-                self.roundtrip(bb, tools, binaries, src, recorded, payload, "real")
-                stored, = [p for p in self.archive.iterdir() if p.is_dir()]
-                report = json.loads((stored / "audio.results.json").read_bytes())
-                row, = (report["m110d"]["messages"] if waveform == "110D" else report["appc"]["bursts"])
-                print("\nSERIAL", waveform, json.dumps(row["content"], sort_keys=True), flush=True)
-                self.assertEqual((row["content"]["verdict"], row["real"]), ("content ok", True))
-
     def roundtrip(self, bb, tools, binaries, src, recorded, expected, assurance):
         job, spec, context = bb.plan(src, recorded, "test", binaries)
         self.assertGreater(context["source_frames"], 0)

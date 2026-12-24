@@ -118,9 +118,10 @@ BIGBRAIN_RUNTIME=/path/to/station/build/runtime BIGBRAIN_BIN=/path/to/bin \
 ```
 
 The second command also plans, exports, decodes and publishes a D3S WAV and a
-600S FLAC. `BIGBRAIN_SERIAL_CHECK=1` with a runtime that runs the 110D and
-Appendix C check adds `test_real_serial_check`. These tests simulate full disks
-and missing mounts.
+600S FLAC. These tests simulate full disks and missing mounts.
+`verification/e2e_bigbrain_queue.py` runs the worker that carries the 110D and
+Appendix C check through this queue on each synthetic fixture, including results
+the real checker finds wrong, and measures 300 s inputs.
 
 `verification/fault_bigbrain_queue.py` uses real faults: two worker accounts, one
 controller, `SIGKILL`, full filesystems, lazy unmounts and replaced stores, and
