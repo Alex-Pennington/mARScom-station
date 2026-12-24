@@ -8,10 +8,16 @@ and recording timers in their current configuration during review.
 ## Run a qualification job
 
 Use the [replay build](../README.md#replay-build) and a directory of reviewed
-executables. The profile requires `m110a_rx`, `m110d_rx`, `appc_rx`, `ale-rx`,
-`modem_tx_wav` and a readable `reencode_check.py`. The last two compare 110A
-bytes with the input signal using a file in private scratch. Take
-`tools/content_check.py` and `third_party/m110-modem/test/rx/reencode_check.py`
+executables. The profile requires these programs, and `profile.programs` records the
+SHA-256 of each:
+
+- receivers: `m110a_rx`, `m110d_rx`, `appc_rx`, `ale-rx`;
+- 110A content check: `reencode_check.py`, `modem_tx_wav`;
+- Appendix D and C content check: `reencode_serial.py`, `m110d_tx`, `appc_tx`.
+
+The checks compare decoded bytes with the input signal using files in private
+scratch. Take `tools/content_check.py`, `reencode_check.py` and
+`reencode_serial.py` (the last two from `third_party/m110-modem/test/rx/`)
 from the modem revision the qualification pins. The strict caller passes
 `--require-rx-success` to the checker and requires its matching digest
 evidence. An older checker cannot qualify a successful 110A result.
@@ -32,8 +38,9 @@ binaries. It then makes synthetic FLAC/WAV pairs: 110A 600S, Appendix C C3200S,
 Appendix D D3S, a WID0 long burst past 160 s followed by a WID7 burst, 2G ALE
 words, silence, noise and empty audio. It replays each format twice. Negative
 controls (truncated recording, uncommitted bytes, missing executable, failed
-check and timeout) must each end in their own error and publish nothing. The
-report holds names, digests, versions and results. It holds no path or host name.
+110A check, missing and failed D/C check, and timeout) must each end in an
+error and publish nothing. The report holds names, digests, versions, results
+and wall times. It holds no path or host name.
 
 `.github/workflows/bigbrain-profile.yml` runs this on x86-64 and ARM64 runners,
 runs the real-receiver tests, and compares the two reports
@@ -83,8 +90,9 @@ when there is no conflicting frame count.
 The passes read the MIL-STD-188-110 serial-tone (110A) modes the pinned
 `m110a_rx` AUTO detects, the MIL-STD-188-110D Appendix D 3 kHz waveforms, the
 MIL-STD-188-110B Appendix C (STANAG 4539) waveforms and MIL-STD-188-141 2G ALE
-words. Those standards define the waveforms. The re-encode check skips 75 bit/s
-and Harris modes, so those stay `UNVERIFIED`. No standard governs the replay
+words. Those standards define the waveforms, not a content check: the verdict
+rules are the project's. The 110A check skips 75 bit/s and Harris modes, so
+those stay `UNVERIFIED`. No standard governs the replay
 settings in this table (search offsets, piece and cut lengths, overlap, retry
 order, quality limits): they are engineering choices.
 
@@ -94,14 +102,18 @@ order, quality limits): they are engineering choices.
 | Scanner | Require complete 8 kHz mono signed 16-bit PCM WAV. Check RIFF size, PCM format, alignment and the full data chunk. Preserve the samples. Convert each `lost` start and duration separately to integer samples before adding. |
 | Both | Correct the measured `ale_offset_hz` once by shifting by its negative, zero if absent. The WAV and array sent to all passes carry the same PCM. The bundle records its WAV digest and sample count. |
 | 110A | Use the recording worker's preamble and energy searches, 300 s chunks with 20 s overlap, 300 s maximum cut, residual offsets 0 then ±25 through ±200 Hz, negative first. Recut as needed. Match the success count exactly. AUTO may count a final preamble without a 0.5 s decode window. Require a successful nested receiver and matching mode, position, byte count and 12-digit SHA-256 prefix for the bytes reported by the checker. |
-| Appendix D | Use the #11 numbered `m110d_rx --stream` parser with `--phase-retry --max-message 610`. Require acquisition, decoded payload, valid WID, DCD, EOM and consistent byte count. A cut fails the job. Overlapping audio loss is flagged on the individual burst. |
-| Appendix C | Use `appc_rx --out-dir`. Above 1800 s, use 600 s overlap, a 0.5 s edge and the existing 1 s inter-piece duplicate rule. Validate raw burst and clean counts and typed lengths before overlap filtering. Reject a cap or parse failure. Each clean burst requires EOM and a readable payload of the declared size. |
+| Appendix D | Use the #11 numbered `m110d_rx --stream` parser with `--phase-retry --max-message 610`. Require acquisition, decoded payload, valid WID, DCD, EOM and consistent byte count. A cut fails the job. Overlapping audio loss is flagged on the individual burst. Each decoded payload gets the content check below. |
+| Appendix C | Use `appc_rx --out-dir`. Above 1800 s, use 600 s overlap, a 0.5 s edge and the existing 1 s inter-piece duplicate rule. Validate raw burst and clean counts and typed lengths before overlap filtering. Reject a cap or parse failure. Each clean burst requires EOM and a readable payload of the declared size, then the content check below. |
 | 2G ALE | Run `ale-rx` hard and `--soft`, each searching 0, ±125, ±250, ±375 and ±500 Hz. Keep both word streams, at `ale-rx`'s default gate of 3 Golay corrections per word. Validate each 24-bit word and its timestamp. Count gaps against the 3,136 samples ending at the reported sample, excluding a gap that only touches an endpoint. No 3G or link controller is implied. |
 
 Both formats call `gale_rx.decode_audio`, `_start_passes`, `_decode_all` and
-`capture_listing`. A 110A check that verifies every byte can mark it `real`.
-A partial check remains `UNVERIFIED`. Wrong content is withheld. C and D
-remain `UNVERIFIED` even for clean bytes. The archive contains evidence only.
+`capture_listing`. A content check that verifies every byte marks a 110A, D or
+C burst `real`. A partial or not verifiable check remains `UNVERIFIED`. Wrong
+content is withheld. A D or C payload completes the job only when its check
+exits zero, reports the payload's length and SHA-256 prefix and says `content
+ok`, `content wrong` or `content not verifiable`. A missing record, `not
+checked` or `check failed` fails the job. The check runs inside the job's
+one-hour deadline. The archive contains evidence only.
 Never feed its payloads to the live message handler, even for D_PDUs.
 
 ## Bundle and failures
@@ -165,6 +177,5 @@ publication. To roll back, stop qualifying new jobs and keep the bundles for
 inspection. Do not remove source files or change old listings.
 
 Run `BIGBRAIN_BIN=/path/to/bench/bin M110D_BIN=/path/to/bench/bin ctest --test-dir build -R 'bigbrain|m110d_stream' --output-on-failure`.
-The directory also needs `m110d_tx` and `appc_tx` for the real synthetic
-fixtures. Without those environment variables, only the isolated tests run.
+The directory holds every program the profile requires. Without those environment variables, only the isolated tests run.
 A successful bench check does not authorize deployment.

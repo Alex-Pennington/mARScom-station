@@ -18,6 +18,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import time
 from unittest.mock import patch
 
 STATION = Path(__file__).resolve().parents[1]
@@ -28,8 +29,9 @@ REPEATS = 2
 BUILDS = (("modem", "third_party/m110-modem", ("m110a_rx", "modem_tx_wav", "m110d_rx", "m110d_tx")),
           ("modem", ".", ("appc_rx", "appc_tx")),
           ("link", ".", ("ale-rx", "make_ale_wav")))
-CHECKER = "third_party/m110-modem/test/rx/reencode_check.py"
-DECODED = ("outcome", "passes", "payloads", "ale_words", "error")
+CHECKERS = ("third_party/m110-modem/test/rx/reencode_check.py",
+            "third_party/m110-modem/test/rx/reencode_serial.py")
+DECODED = ("outcome", "passes", "payloads", "ale_words", "results", "error")
 
 
 def sha(data):
@@ -108,7 +110,8 @@ def build(roots, tree, out):
         for name in targets:
             found = [p for p in (directory / "bin" / name, directory / name) if p.is_file()]
             shutil.copy2(found[0], out / name)
-    shutil.copy2(roots["modem"] / CHECKER, out / "reencode_check.py")
+    for checker in CHECKERS:
+        shutil.copy2(roots["modem"] / checker, out / Path(checker).name)
     return {p.name: sha(p.read_bytes()) for p in sorted(out.iterdir())}
 
 
@@ -179,16 +182,19 @@ def fixtures(bb, bins, home):
     matched = heard("110A", "600S", text)
     unmatched = heard("110A", "600S", b"not in this recording")
     rate, x, _ = render("modem_tx_wav", "--mode", "600S", "--lead", ".4", "--tail", ".6", data, None)
-    cases["110A-600S"] = (*pair("110A-600S", rate, x), decoded(text, live_only=[unmatched]), [matched, unmatched])
+    cases["110A-600S"] = (*pair("110A-600S", rate, x), decoded(text, live_only=[unmatched], results=["real"]),
+                          [matched, unmatched])
     rate, x, _ = render("appc_tx", "--mode", "3200S", "--out-rate", "8000", "--in", data, "--out", None)
-    cases["AppC-C3200S"] = (*pair("AppC-C3200S", rate, x), decoded(text), [heard("110B-AppC", "C3200S", text)])
+    cases["AppC-C3200S"] = (*pair("AppC-C3200S", rate, x), decoded(text, results=["real"]),
+                            [heard("110B-AppC", "C3200S", text)])
 
     def appendix_d(wid, interleaver, path):
         return render("m110d_tx", "--wid", str(wid), "--interleaver", interleaver, "--rate", "8000",
                       "--lead", ".4", "--tail", ".6", "--in", path, "-o", None)[:2]
 
     rate, x = appendix_d(3, "s", data)
-    cases["110D-D3S"] = (*pair("110D-D3S", rate, x), decoded(text), [heard("110D", "D3S", text)])
+    cases["110D-D3S"] = (*pair("110D-D3S", rate, x), decoded(text, results=["real"]),
+                         [heard("110D", "D3S", text)])
     # 1500 bytes at WID0 (75 bit/s) runs past 160 s, with a second burst after it (RX-01).
     long_text = (b"BIGBRAIN LONG BURST 0123456789 " * 49)[:1500]
     rate, first = appendix_d(0, "l", message("long", long_text))
@@ -251,6 +257,7 @@ def replayed(bb, path, side, bins, dest):
     return {"outcome": manifest["outcome"], "passes": manifest["passes"], "samples_8k": manifest["samples_8k"],
             "pcm_wav_sha256": manifest.get("pcm_wav_sha256"), "verdicts": manifest["verdicts"],
             "live_only": manifest["live_only"], "ale_words": words,
+            "results": [v["result"] for v in manifest["verdicts"]],
             "payloads": sorted(sha((dest / v["payload_file"]).read_bytes())
                                for v in manifest["verdicts"] if v.get("success")),
             "artifacts": artifacts, "report_sha256": report,
@@ -260,6 +267,8 @@ def replayed(bb, path, side, bins, dest):
 def refusals(bb, bins, cases, home):
     """Negative controls: each must end in its own error and publish nothing."""
     flac, wav, _, live = cases["110A-600S"]
+    d, c = (cases[name][:2] for name in ("110D-D3S", "AppC-C3200S"))
+    failing = "raise SystemExit(2)\n"
 
     def variant(name, program=None, script=None):
         directory = home / name
@@ -279,8 +288,11 @@ def refusals(bb, bins, cases, home):
     return (("truncated-recording", truncated, bins, {}, None, "RuntimeError"),
             ("uncommitted-bytes", both, bins, dict(decode_pending="0" * 64), None, "ValueError"),
             ("missing-executable", both, variant("no-m110d", "m110d_rx"), {}, None, "ValueError"),
-            ("failed-check", both, variant("bad-check", "reencode_check.py", "raise SystemExit(2)\n"), {}, None,
+            ("failed-check", both, variant("bad-check", "reencode_check.py", failing), {}, None, "ValueError"),
+            ("missing-serial-check", d, variant("no-serial", "reencode_serial.py"), {}, None, "ValueError"),
+            ("failed-serial-check-D", d, variant("bad-serial", "reencode_serial.py", failing), {}, None,
              "ValueError"),
+            ("failed-serial-check-C", c, home / "bad-serial", {}, None, "ValueError"),
             ("timeout", both, bins, {}, 0.05, "TimeoutError")), live
 
 
@@ -311,7 +323,18 @@ def qualify(modem, link, work, report_path):
     home.mkdir(mode=0o700)
     out.mkdir(mode=0o700)
     made = fixtures(bb, bins, home)
-    report["cases"] = {}
+    report["cases"], report["seconds"] = {}, {}
+    # Wall times stay out of the compared results. The check runs in the replay's forked child: it
+    # inherits this wrapper and appends one line per check.
+    checked, serial_check = work / "check-times.jsonl", bb.rx.serial_check
+
+    def timed_check(conf, x, waveform, rec, data, sr=8000):
+        began = time.monotonic()
+        content = serial_check(conf, x, waveform, rec, data, sr)
+        with checked.open("a") as log:
+            log.write(json.dumps(dict(waveform=waveform, mode=rec.get("mode"), bytes=len(data),
+                                      seconds=round(time.monotonic() - began, 2))) + "\n")
+        return content
 
     def record(name, inputs, want, runs):
         fails = judge(want, runs)
@@ -321,10 +344,19 @@ def qualify(modem, link, work, report_path):
 
     for name, (flac, wav, want, live) in made.items():
         runs = {}
+        times = report["seconds"][name] = {"replay": {}, "content_checks": []}
         for path in (flac, wav):
             tag = path.suffix[1:]
-            runs[tag] = [replayed(bb, path, sidecar(bb, path, live), bins, out / f"{name}-{tag}-{n}")
-                         for n in range(REPEATS)]
+            rows = runs[tag] = []
+            for n in range(REPEATS):
+                checked.unlink(missing_ok=True)
+                began = time.monotonic()
+                with patch.object(bb.rx, "serial_check", timed_check):
+                    rows.append(replayed(bb, path, sidecar(bb, path, live), bins, out / f"{name}-{tag}-{n}"))
+                times["replay"].setdefault(tag, []).append(round(time.monotonic() - began, 1))
+                if checked.exists():
+                    times["content_checks"] += [json.loads(line) for line in checked.read_text().splitlines()]
+        print(f"{name} seconds: {json.dumps(times)}", flush=True)
         record(name, {p.suffix[1:]: sha(p.read_bytes()) for p in (flac, wav)}, want, runs)
 
     negative, live = refusals(bb, bins, made, home)
