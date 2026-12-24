@@ -34,7 +34,8 @@ In order, the recorder:
 1. Measures each station's clock against this host's over ssh, and keeps the reading with the smallest round trip of
    five.
 2. Starts four taps, each piped to a station over ssh: `tools/rtp_tap.py` (receive audio) and `tools/state_tap.py` (the
-   station's own records), on each station. It waits 4 s, so that what the taps read first is before the start.
+   station's own records), on each station. Starts `tools/frames_record.py`, which takes the kiosk pictures when no walk
+   does. It waits 4 s, so that what the taps read first is before the start.
 3. Runs `scripts/test-menu.sh 6` in the menu checkout, and stamps each line of its output with this host's clock.
 4. Stops the taps, measures the clocks again, and writes `meta.json`.
 
@@ -47,17 +48,24 @@ The taps write no file on a station. `rtp_tap.py` joins the audio stream as one 
 
 | File | What it is |
 |---|---|
-| `frames/frames.jsonl` | One line per kiosk picture: the station, the time in epoch ms, the file. A picture that failed is a line with `error` |
+| `frames/frames.jsonl` | One line per kiosk picture: the station, the time in epoch ms, the file. A picture a walk's tap failed to take is a line with `error` |
+| `frames/capture-events.jsonl` | Per station, when capture started, stopped and was missing, each with its reason (`tools/capture_events.py`) |
 | `frames/<station>/<ms>.jpg` | The pictures, named by the time they were taken |
 | `audio-<station>.rtp` | Each receive audio packet with its arrival time |
 | `state-<station>.jsonl` | ALE call states, message states, keyed and unkeyed, failed reads, and a heartbeat every 10 s |
-| `audio-*.err`, `state-*.err` | Each tap's error output |
+| `audio-*.err`, `state-*.err`, `frames-record.err` | Each tap's and the recorder's error output |
 | `leg.log` | The menu's output, each line stamped, then `exit N` |
 | `meta.json` | `start`, `end`, `exit`, `clock_before`, `clock_after`, `menu_head`, `taps_ended_before_the_run_did`, `tap_exit` |
 
 A recording holds real station audio and screens. Do not commit it.
 
-Pictures are taken only while a test walk is attached to a kiosk (`tools/frames_tap.py`). With no walk there are none.
+### Kiosk pictures
+
+A walk that holds a kiosk's relay takes its own pictures (`tools/frames_tap.py`). At other times
+`tools/frames_record.py` takes one a second from each station, through `tools/kiosk_shot.py`. A walk always comes first:
+the recorder leaves the relay alone while a node walk runs, and on both stations while T3 runs, and
+`tools/frames_gate.mjs` holds a node walk until the recorder has let go. Each gap of more than 5 s is in
+`capture-events.jsonl` with its reason. T3 is not captured; only its gap is recorded.
 
 ## Make the video
 
@@ -72,7 +80,7 @@ needs ffmpeg with libx264, NumPy and Pillow. `RUN` is only read. `LEG.log` repla
 |---|---|
 | `audio RUN OUTDIR` | `audio-<station>.wav`, on the run's clock, with silence where the stream had none |
 | `align RUN OUTDIR` | Nothing. It prints how far the two stations' clocks differ, from the run's own data. It needs the WAV files |
-| `subs RUN OUTDIR` | `t6-transcript.vtt` and `video.ass`. `OUTDIR` must exist |
+| `subs RUN OUTDIR` | `t6-transcript.vtt`, `video.ass` without the held-picture marks, and `t6-capture-notices.jsonl`. `OUTDIR` must exist |
 | `evidence RUN OUTDIR` | `flip-evidence.png`, Har's pictures before and after the screen filter, when there is a stretch to show. `OUTDIR` must exist |
 | `build RUN OUTDIR [LEG.log]` | All of the above but `align`, then `flip-report.json` and `t6-gangleri-har.mp4` |
 
@@ -91,14 +99,22 @@ command writes one.
   clock, and is held until the next one. Where a walk bounces between two screens, at least four runs in turn, only the
   watched screen is shown: the one whose content changes more, else the one the walk settles on.
 - **The sound.** Gangleri's receive audio is the left channel and Har's the right.
-- **The stage.** A heading in plain words, from the menu's `==` headers in `leg.log`. Most legs print their whole report
-  when they end, so a heading is placed at the last line printed before the leg's own output, which is where the leg
-  began.
+- **The stage.** A heading in plain words, from the menu's `==` headers in `leg.log`. A station's own
+  `== gangleri: ...` header is a heading when its words have plain ones; both stations' at one instant are one. Most legs
+  print their whole report when they end, so such a heading is placed at the last line printed before the report, which
+  is where the leg began. A header echoed at the leg's start, with output only later, takes its own time. The WWV hold
+  step before T2 is part of Setup.
 - **The transcript.** The last eight lines the stations reported: ALE call states with their MIL-STD-188-141B paragraph,
   message states, and each key down with its length. A state a station never reported is not shown.
-- **A gap in the pictures.** When a station has no picture for more than 12 s, a line says from the tenth second that
-  the test walk is not attached and the picture stays as it was, and another says when it is attached again. The gap is
-  inferred from the missing pictures.
+- **A held picture.** From 10 s after the capture of the picture on screen until another picture replaces it, the
+  panel's header shows its age (`MM:SS`, `H:MM:SS` past an hour) and its time, redrawn each second: `NO CAPTURE` in red
+  inside a gap, else `HELD` in amber.
+- **Capture notices.** `t6-capture-notices.jsonl` has one line for each start and end of a gap longer than 10 s: video
+  time `t`, `utc`, `station`, `kind` (`no picture yet`, `no new picture`, `pictures again`) and `reason`. They are not in
+  the transcript.
+
+Gaps come from `capture-events.jsonl`. A run with no record has them inferred: more than 12 s between two pictures,
+counted from the tenth second.
 
 Every time is on the recorder's clock: a station's own time less the mean of the offsets measured before and after the
 run.
@@ -106,8 +122,10 @@ run.
 ## Tests
 
 ```
-python3 -I tests/test_t6_video.py      # headings at each leg's true start; the panel is the tagged station
+python3 -I tests/test_t6_video.py      # headings, capture notices, held-picture marks; the panel is the tagged station
+python3 -I tests/test_frames_record.py # the recorder, and its gap record as the video reads it
 python3 -I tests/test_state_tap.py     # the state tap, and its key lines in the transcript
 ```
 
 The fixtures in `tests/fixtures/t6_video` hold one run's times and the menu's headers, and no other text.
+No standard governs video tooling.
