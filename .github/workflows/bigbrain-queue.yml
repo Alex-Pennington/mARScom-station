@@ -24,7 +24,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: mARScom-station
+          fetch-depth: 0
           persist-credentials: false
+      - name: TEMPORARY - the new tests against the queue on main must fail
+        run: |
+          cp -r mARScom-station/verification before
+          git -C mARScom-station show 5434361d2ef8f8d2d324ec2c430b3aa372afc914:verification/bigbrain_queue.py > before/bigbrain_queue.py
+          ! /usr/bin/python3 -IB before/test_bigbrain_queue.py -v -k test_serial_
       - uses: actions/checkout@v4
         with:
           ref: 67b0def9f85110f0c272b592fe4faa4b4728a6b0  # Station PR 63

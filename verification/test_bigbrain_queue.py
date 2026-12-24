@@ -495,41 +495,46 @@ class Ownership(unittest.TestCase):
     def test_serial_refusals(self):
         good = dict(block=1, verdict="real")
         wrong = dict(verdict="content wrong", verified_bytes=0, blocks=[dict(block=1, verdict="NOT REAL")])
+        full = "incomplete re-encode verification"
+        evidence = "missing or mismatched re-encode evidence"
+        unknown = "failed or unknown re-encode check"
+        withholding = "inconsistent re-encode withholding"
+        # name: changes to a passing record (None: no record), claimed result, hand-in options, reason
+        cases = [
+            ("no record", None, "UNVERIFIED", {}, "lacks the required check"),
+            ("not checked", "bare", "UNVERIFIED", {}, evidence),
+            ("exit", dict(exit=1), "real", {}, evidence),
+            ("length", dict(report_bytes=12), "real", {}, evidence),
+            ("wrong prefix", dict(report_sha256_prefix="0" * 12), "UNVERIFIED", {}, evidence),
+            ("short prefix", "short", "real", {}, evidence),
+            ("unknown verdict", dict(verdict="content ok on a prefix"), "UNVERIFIED", {}, unknown),
+            ("failed", dict(verdict="content not verifiable", why="check failed: x"), "UNVERIFIED", {}, unknown),
+            ("bad block", dict(blocks=[good, dict(block=2, verdict="NOT REAL")]), "real", {}, full),
+            ("no blocks", dict(blocks=[]), "real", {}, full),
+            ("block gap", dict(blocks=[good, dict(block=3, verdict="real")]), "real", {}, full),
+            ("too few verified", dict(verified_bytes=12), "real", {}, full),
+            ("short payload count", dict(payload_bytes=12), "real", {}, full),
+            ("row flag", {}, "real", dict(real=False), "inconsistent re-encode assurance flag"),
+            ("real from unverifiable", dict(verdict="content not verifiable"), "real", {},
+             "invalid re-encode assurance"),
+            ("unwithheld wrong", wrong, "UNVERIFIED", {}, withholding),
+            ("withheld good", {}, "content wrong", dict(withheld=True), withholding),
+        ]
         for waveform in ("110D", "110B-AppC"):
-            if waveform == "110B-AppC":
+            for name, change, result, extra, reason in cases:
                 self.doCleanups()
                 self.setUp()
-            key, check, hand_in = self.serial(waveform, required=True)
-            full = "incomplete re-encode verification"
-            evidence = "missing or mismatched re-encode evidence"
-            cases = [
-                ("no record", None, "UNVERIFIED", {}, "lacks the required check"),
-                ("not checked", dict(verdict="not checked", why="re-encode check not installed"), "UNVERIFIED",
-                 {}, evidence),
-                ("exit", dict(check, exit=1), "real", {}, evidence),
-                ("length", dict(check, report_bytes=12), "real", {}, evidence),
-                ("wrong prefix", dict(check, report_sha256_prefix="0" * 12), "UNVERIFIED", {}, evidence),
-                ("short prefix", dict(check, report_sha256_prefix=check["report_sha256_prefix"][:4]), "real", {},
-                 evidence),
-                ("unknown verdict", dict(check, verdict="content ok on a prefix"), "UNVERIFIED", {},
-                 "failed or unknown re-encode check"),
-                ("failed", dict(check, verdict="content not verifiable", why="check failed: x"), "UNVERIFIED", {},
-                 "failed or unknown re-encode check"),
-                ("bad block", dict(check, blocks=[good, dict(block=2, verdict="NOT REAL")]), "real", {}, full),
-                ("no blocks", dict(check, blocks=[]), "real", {}, full),
-                ("block gap", dict(check, blocks=[good, dict(block=3, verdict="real")]), "real", {}, full),
-                ("too few verified", dict(check, verified_bytes=12), "real", {}, full),
-                ("short payload count", dict(check, payload_bytes=12), "real", {}, full),
-                ("row flag", check, "real", dict(real=False), "inconsistent re-encode assurance flag"),
-                ("real from unverifiable", dict(check, verdict="content not verifiable"), "real", {},
-                 "invalid re-encode assurance"),
-                ("unwithheld wrong", dict(check, **wrong), "UNVERIFIED", {}, "inconsistent re-encode withholding"),
-                ("withheld good", check, "content wrong", dict(withheld=True), "inconsistent re-encode withholding"),
-            ]
-            for name, content, result, extra, reason in cases:
-                with self.subTest(waveform=waveform, case=name), self.assertRaisesRegex(ValueError, reason):
-                    hand_in(content, result, **extra)
-                self.assertFalse((self.archive / key).exists())
+                key, check, hand_in = self.serial(waveform, required=True)
+                if change == "bare":
+                    content = dict(verdict="not checked", why="re-encode check not installed")
+                elif change == "short":
+                    content = dict(check, report_sha256_prefix=check["report_sha256_prefix"][:4])
+                else:
+                    content = None if change is None else dict(check, **change)
+                with self.subTest(waveform=waveform, case=name):
+                    with self.assertRaisesRegex(ValueError, reason):
+                        hand_in(content, result, **extra)
+                    self.assertFalse((self.archive / key).exists())
 
     def test_no_success_from_missing_receiver_or_failed_verdict(self):
         lease = self.q.claim("local")
