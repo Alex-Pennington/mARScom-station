@@ -280,6 +280,10 @@ DEFAULTS = {
     # The decoder runs in its own systemd user unit (systemd-run --user), so a gale-rx restart does
     # not kill it; "none" runs it as gale-rx's child, which a stop or restart kills.
     "decode-unit": "gale-rx-decode",
+    # The recordings mover (flush-buffer) runs in its own transient user unit, gale-rx-mover (issue #14),
+    # outside the live receiver's cgroup: nice 19, I/O idle, CPUQuota=50% (MOVER_UNIT_PROPS). "no" runs
+    # it as gale-rx's child at nice 19 and I/O idle, inside the live unit's cgroup and any CPUQuota on it.
+    "mover-unit": "yes",
     # appc_rx (110B Appendix C) holds the whole file in memory: longer recordings go in pieces of
     # appc-piece-s seconds overlapping by appc-overlap-s (see APPC_* below).
     "appc-piece-s": "1800", "appc-overlap-s": "600",
@@ -369,7 +373,8 @@ HOST_ENV = {"cat-port": "GALE_RX_CAT_PORT", "audio-card": "GALE_RX_AUDIO_CARD", 
             "decode-cpu-quota": "GALE_RX_DECODE_CPU_QUOTA", "defer-load": "GALE_RX_DEFER_LOAD",
             "defer-lag-s": "GALE_RX_DEFER_LAG_S", "scanner-lag-file": "GALE_RX_SCANNER_LAG_FILE",
             "preflight": "GALE_RX_PREFLIGHT", "core-port": "GALE_RX_CORE_PORT",
-            "control-socket": "GALE_RX_CONTROL_SOCKET", "scanner-socket": "GALE_RX_SCANNER_SOCKET"}
+            "control-socket": "GALE_RX_CONTROL_SOCKET", "scanner-socket": "GALE_RX_SCANNER_SOCKET",
+            "mover-unit": "GALE_RX_MOVER_UNIT"}
 UNIT_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
 UNIT_POLL_S = 10  # how often gale-rx asks systemd whether the decode unit still runs
 # The scanner's WWV clock block (its status state "wwv"): no decode starts, and a running decode
@@ -784,6 +789,8 @@ def load_conf(pdir):
             conf[key] = os.environ[env].strip()
     if background_units() and conf["decode-unit"] == "none":
         conf["decode-unit"] = DEFAULTS["decode-unit"]
+    if background_units():
+        conf["mover-unit"] = "yes"  # the station units never run the mover in the live cgroup
     return conf
 
 
@@ -2858,6 +2865,21 @@ def background_units():
     return os.environ.get("GALE_RX_BACKGROUND_UNITS") == "yes"
 
 
+# The mover's transient user unit (mover-unit = yes, issue #14). gale_power.py stops it by this name.
+MOVER_UNIT = "gale-rx-mover"
+MOVER_UNIT_PROPS = ("Nice=19", "IOSchedulingClass=idle", "CPUQuota=50%")
+
+
+def mover_unit_argv(sr, argv, env):
+    """systemd-run argv for flush-buffer in its own user unit, outside gale-rx's cgroup. --pipe and
+    --wait keep systemd-run as gale-rx's child: the worker reports its PID and CPU time on the pipe
+    (GALE_RX_MOVER_PIPE), so the key hold stops the worker itself (FlushProcess)."""
+    props = [a for p in MOVER_UNIT_PROPS for a in ("-p", p)]
+    return [sr, "--user", "--quiet", "--collect", "--pipe", "--wait", f"--unit={MOVER_UNIT}",
+            "--description=gale-rx mover", *props, "--setenv=GALE_RX_MOVER_PIPE=yes",
+            *[f"--setenv={k}={v}" for k, v in env.items()], "--", *argv]
+
+
 class FlushProcess(subprocess.Popen):
     """Collect the mover's CPU before reaping, including runs shorter than a sample."""
 
@@ -3237,6 +3259,8 @@ class Runner:
         self.probe = None  # (Popen, output path, start) while a probe runs
         self.stuck = []  # children sent TERM, reaped once they end (a stuck probe blocks a new one)
         self.mover = None  # the flush-buffer child while it runs
+        self.mover_in_unit = False  # that child is systemd-run for the mover unit (mover-unit = yes)
+        self.mover_unit_wait = 0.0  # the mover runs as a child until this, after its unit failed to start
         self.mover_reset()
         self.event_writers = []  # (Popen, start) of emit-event children
         self.recorded_evidence = deque(maxlen=HEARD_MAX)
@@ -4025,7 +4049,8 @@ class Runner:
     def poll_store(self, mono):
         """Every store-check-s: a store probe (a child, PROBE_TIMEOUT_S at most), also while the
         mover runs. When the store is usable and the buffer holds recordings, the mover
-        (flush-buffer) runs in a child at nice 19 and I/O class idle. It takes only sets that are
+        (flush-buffer) runs at nice 19 and I/O class idle, in its own user unit (mover-unit) or else
+        as gale-rx's child (the fallbacks are below). It takes only sets that are
         closed, decoded and settled; the open recording, the queued ones and the one in decode
         stay, and it publishes each moved set's listing from the store copy."""
         self.reap()
@@ -4033,6 +4058,11 @@ class Runner:
         if self.mover is not None and self.mover.poll() is not None:
             self.log("buffer-flush-ended", exit=self.mover.returncode,
                      **({"held_s": round(self.mover_held_s, 1)} if self.mover_held_s else {}))
+            if self.mover_in_unit and self.mover.returncode and getattr(self.mover, "worker_pid", 0) is None \
+                    and not background_units():
+                # systemd-run failed before the worker reported (no user manager, say): back off.
+                self.mover_unit_wait = mono + UNIT_RETRY_S
+                self.log("mover-unit-failed", exit=self.mover.returncode, retry_s=UNIT_RETRY_S)
             self.mover = None
             self.mover_reset()
         held = self.mover_hold(mono)
@@ -4057,26 +4087,38 @@ class Runner:
         if self.seg is not None:
             keep.append(self.seg.path)
         argv = self.child_argv("flush-buffer", *[a for p in keep for a in ("--keep", p)])
+        # The mover unit is the default (mover-unit = yes, issue #14): the station units (GALE_RX_BACKGROUND_UNITS)
+        # never run it otherwise and defer without systemd-run; elsewhere it falls back to gale-rx's child.
+        want_unit = background_units() or self.conf.get("mover-unit", DEFAULTS["mover-unit"]) == "yes"
+        sr = systemd_bin("systemd-run") if want_unit else None
         if background_units():
-            sr = systemd_bin("systemd-run")
             if not sr:
                 self.log("buffer-flush-deferred", why="no systemd-run")
                 return
-            argv = [sr, "--user", "--quiet", "--collect", "--pipe", "--wait", "--unit=gale-rx-mover",
-                    "--description=gale-rx mover", "-p", "Nice=19", "-p", "IOSchedulingClass=idle",
-                    "-p", "CPUQuota=50%", "--setenv=GALE_RX_MOVER_PIPE=yes",
-                    *[f"--setenv={k}={v}" for k, v in self.unit_env().items()], "--", *argv]
+        elif want_unit:
+            if not sr:
+                self.log("mover-unit-unavailable", why="no systemd-run: the mover runs as gale-rx's child")
+            elif mono < self.mover_unit_wait:
+                sr = None
+                self.log("mover-unit-unavailable", why="the mover unit failed: the mover runs as gale-rx's child",
+                         retry_in_s=round(self.mover_unit_wait - mono))
+        self.mover_in_unit = bool(sr)
+        if sr:
             try:
-                self.mover = FlushProcess(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                          stderr=subprocess.DEVNULL, account=self.account_mover_cpu)
+                self.mover = FlushProcess(mover_unit_argv(sr, argv, self.unit_env()), stdin=subprocess.PIPE,
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                          account=self.account_mover_cpu)
             except OSError as e:
+                self.mover = None
+                if not background_units():
+                    self.mover_unit_wait = mono + UNIT_RETRY_S  # the next run goes as a child
                 self.log("buffer-flush-deferred", why=type(e).__name__)
                 return
         else:
             self.mover = FlushProcess(background_argv(argv), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                       stderr=subprocess.DEVNULL, preexec_fn=background_preexec,
                                       account=self.account_mover_cpu)
-        self.log("buffer-flush-start", count=len(keep))
+        self.log("buffer-flush-start", count=len(keep), unit=self.mover_in_unit)
 
     # -- live events: follow and lost (src live), written by a child (emit-event), so the loop
     # never waits on the store the event log is on
@@ -10556,6 +10598,8 @@ def main(argv=None):
             raise Refused("channels must be 1 or 2")
         if conf["decode-unit"] != "none" and not UNIT_RE.match(conf["decode-unit"]):
             raise Refused("decode-unit must be a unit name (letters, digits, _ . @ -) or none")
+        if conf["mover-unit"] not in ("yes", "no"):
+            raise Refused("mover-unit must be yes or no")
         check_backend(conf)
         check_decode_memory(conf)
         check_decode_limits(conf)

@@ -776,6 +776,8 @@ class ShippedMaps(unittest.TestCase):
                     if run == path or run.startswith(path + ".d/"):
                         rendered = ds.render(read(os.path.join(EXAMPLE, e["src"])), CONFIG)
                         self.assertNotIn("CPUQuota=", rendered)
+                        # The mover runs in gale-rx-mover, outside this cgroup (issue #14): no file opts out.
+                        self.assertNotIn("GALE_RX_MOVER_UNIT", rendered)
                         if run == path:
                             self.assertIn("SupplementaryGroups=" + group, rendered)
                             self.assertIn(f"ExecStart=/usr/bin/python3 -I {home}/greybeard-ale/tools/gale_rx.py run", rendered)

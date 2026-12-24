@@ -280,7 +280,7 @@ class Harness(unittest.TestCase):
         cls.spool = SpoolWatch(p("spool"))
         write(p("priv/gale-rx.conf"), "".join(f"{k} = {v}\n" for k, v in {
             "cat-port": cls.radio.path, "cat-baud": "4800", "scu17-serial": "TEST0000", "audio-card": "CODEC",
-            "decode": "no", "decode-unit": "none", "schedule-host": "local", "schedule-path": p("sched"),
+            "decode": "no", "decode-unit": "none", "mover-unit": "no", "schedule-host": "local", "schedule-path": p("sched"),
             "store": p("srv"), "terminal": "harness", "min-free-gb": "0", "host-conf": p("gk/gale-key.conf"),
             "gale-key-socket": cls.key_sock, "services-dir": p("etc/services"), "channels-dir": p("etc/channels"),
             "radio-table": p("etc/radios.json"), "scanner-socket": cls.scan_sock,

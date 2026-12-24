@@ -730,10 +730,11 @@ scanner's peaks. It cannot take the scanner's CPU:
 - **Live receive and recording** run in gale-rx.service at Nice=0. The station profile leaves
   this unit uncapped so a mover running at nice 19 cannot exhaust the live receiver's cgroup
   budget. On Gangleri and Har, the station maps copy the unit from `deploy/units/` and T2
-  checks its rendered bytes. With `GALE_RX_BACKGROUND_UNITS=yes`, the mover runs in
-  `gale-rx-mover.service` at nice 19, I/O idle and a 50% CPU quota. The recorded decoder
-  keeps its separate user unit and limits. On these stations a local `decode-unit = none`
-  selects the default decode unit, and unavailable user units defer work without falling
+  checks its rendered bytes. The mover runs in its own user unit, `gale-rx-mover.service`,
+  at nice 19, I/O idle and a 50% CPU quota, outside the live unit's cgroup (`mover-unit`,
+  default `yes`; issue #14). The recorded decoder keeps its separate user unit and limits.
+  With `GALE_RX_BACKGROUND_UNITS=yes` (the station units), a local `decode-unit = none` or
+  `mover-unit = no` is overridden, and unavailable user units defer work without falling
   back to a controller child.
   To verify this on a station, compare the health timeline over matching windows with the
   mover and decoder active. Record the changes in `nr_periods` and `nr_throttled` from the
@@ -1033,6 +1034,7 @@ Nothing here enters a repo, a log excerpt or a message.
 | `recorded-decode-worker`, `recorded-decode-services` | `no`, empty | `yes` hands the settled recordings of the services whose table says `overflow_engine: true`, and of the services named in `recorded-decode-services` (names, space or comma separated), to [the recording worker](recorded-decode-worker.md). Requires the RX event writer. Both stations' maps set `yes` and name the amateur service, whose table keeps its scan windows local. |
 | `ale-offsets-net`, `ale-offsets-park`, `backlog-h` | empty (ale-rx's own), `0`, 12 | |
 | `decode-unit` | `gale-rx-decode` | the decoder's own user unit (section 4); `none` runs it as gale-rx's child |
+| `mover-unit` | `yes` | the mover in its own user unit, `gale-rx-mover` (section 7a); `no` runs it as gale-rx's child, in the live unit's cgroup. A host setting: `GALE_RX_MOVER_UNIT` in the unit wins. Ignored under `GALE_RX_BACKGROUND_UNITS=yes` |
 | `decode-memory-high`, `decode-memory-max` | `4G`, `6G` | the decode unit's `MemoryHigh` and `MemoryMax` (section 4): a whole number with an optional `K`, `M`, `G` or `T` (1024-based, as systemd reads them), each at least 1G, high no more than max; anything else makes `run` refuse to start (exit 2) |
 | `modem-commit` | none | read by the install script only with `--modem-source`, as that tree's commit; `--modem-commit` wins |
 | `host-conf` | `/etc/greybeard-ale/gale-key.conf` | gale-key's host file: `outbox` and `station-dir` (the station controller), and from an older install `channel-plan`, the core's plan file the one-release fallback reads when there is no channel table of record (docs/station-controller.md, "Stage 1 compatibility") |
@@ -1198,8 +1200,23 @@ system, with a different st_dev. A write there is refused (`StoreGone`), never v
 folder the mover makes on the store is at or below `RADIODIR`.
 
 **The mover.** When the store is usable and the buffer holds recordings, gale-rx runs
-`gale_rx.py flush-buffer` as its own child, at nice 19 and I/O class idle. One mover runs at a
-time (`flush.lock`). When the probe then finds the store unusable, gale-rx sends the mover TERM
+`gale_rx.py flush-buffer` at nice 19 and I/O class idle. One mover runs at a time (`flush.lock`).
+
+- **The mover runs in its own user unit** (issue #14), `gale-rx-mover.service`, started with
+  `systemd-run --user --pipe --wait` and `Nice=19`, `IOSchedulingClass=idle` and `CPUQuota=50%`.
+  It sits outside gale-rx's cgroup, so a mover run never spends a CPUQuota set on the live unit
+  (`--unit-cpu-quota`), and its I/O and CPU do not count against the live receiver's. systemd-run
+  stays gale-rx's child: the worker reports its PID and CPU time on the pipe, so the key hold below
+  stops and continues the worker itself. This is the default (`mover-unit = yes`).
+- **Fallbacks.** Without systemd-run, the mover runs as gale-rx's child (`mover-unit-unavailable`).
+  When systemd-run exits before the worker reports (no user manager, say), gale-rx logs
+  `mover-unit-failed` and runs the mover as its child for `UNIT_RETRY_S` (300 s), then tries the
+  unit again. Under `GALE_RX_BACKGROUND_UNITS=yes` there is no fallback: the run is deferred
+  (`buffer-flush-deferred`).
+- **The opt-out**, `mover-unit = no` in `gale-rx.conf` or `Environment=GALE_RX_MOVER_UNIT=no` in the
+  unit, runs the mover as gale-rx's child, inside the live unit's cgroup, as before issue #14. Use it
+  only on a host where gale-rx cannot reach a systemd user manager and the fallback's log lines are
+  unwanted. The station units ignore it. When the probe then finds the store unusable, gale-rx sends the mover TERM
 and reaps it. That is safe at any point: nothing in the buffer is unlinked before its whole set is
 verified on the store.
 
