@@ -24,7 +24,8 @@ import t6_video  # noqa: E402
 
 FIX = os.path.join(HERE, "fixtures", "t6_video")
 
-# (the leftover-service header and "--fresh gangleri" are one burst of output, so one heading.)
+# (the leftover-service header and "--fresh gangleri" are one burst of output: the first is that step's report, the second
+# is echoed at its leg's start, so two headings 0.8 s apart.)
 # (heading pattern, which of the headings that match, the leg folder's UTC stamp)
 LEG_DIRS = [
     (r"^Setup: leftover test service", 0, "20261218T124542Z"),
@@ -176,6 +177,28 @@ class PrefixedStages(unittest.TestCase):
                           "Check: bench key, PTT line and first on-air step, into the dummy load",
                           "ALE call: Har calls Gangleri on the channel link quality ranks best"])
         self.assertEqual([t for t, _ in got], [1.0, 9.0, 20.0])
+
+
+class EchoedHeaders(unittest.TestCase):
+    """A header echoed at its leg's start takes its own stamp; one printed with its report takes the previous burst's."""
+
+    def test_echoed_and_end_printed_headers(self):
+        leg = ["1000.000 == --fresh har",
+               "1000.150 synthetic",
+               "1008.000 the fresh step: exit 0",
+               "1016.500 WWV hold har: done",
+               "1016.500 == T2 on both stations",
+               "1016.577 synthetic",
+               "1032.000 T2 on both stations: exit 0",
+               "1060.000 == Stage 5, the station runs itself",
+               "1060.000 == gangleri sends, har receipts by itself",
+               "1060.000 PASS synthetic"]
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+            write_run(d, {"start": 1000.0, "end": 1070.0}, leg)
+            spans = t6_video.stage_spans(d, {"start": 1000.0}, 70.0)
+        # the WWV hold step (8 s to 16.5 s) is part of Setup: it stays under the --fresh heading
+        self.assertEqual([(round(a, 3), round(b, 3), h.split(":")[0]) for a, b, h in spans],
+                         [(0.0, 16.5, "Setup"), (16.5, 32.0, "Setup"), (32.0, 70.0, "Stage 5")])
 
 
 def write_run(d, meta, leg):

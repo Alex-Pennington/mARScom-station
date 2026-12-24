@@ -184,20 +184,20 @@ def parse_leg(run, meta, log=None):
 
     A stamp is the time the menu PRINTED a line, and most legs print their whole report, header included, only when
     they end (the payload-modes leg, Stage 5, EMCON, Stage 6 and Stage 7 are each one instant). Legs run one after
-    another with nothing between them, so a leg began when the output before its header stopped: a header's time here
-    is the stamp of the last line printed before the header's burst (lines within BURST_S of each other are one
-    burst). A header the menu echoed at the leg's start (T3, --fresh) lands within a second of its own stamp."""
+    another with nothing between them, so a leg began when the output before its header stopped: such a header's time
+    here is the stamp of the last line printed before the header's burst (lines within BURST_S of each other are one
+    burst). A header the menu echoed at the leg's start (T2, T3, --fresh) takes its own stamp: it is one whose next
+    line is not in its burst, where a report printed at the end has its header and body in one burst."""
     ev = []
     last = before = None
-    for line in open(log or os.path.join(run, 'leg.log'), errors='replace'):
-        m = re.match(r'(\d+\.\d+) (.*)', line.rstrip('\n'))
-        if not m:
-            continue
-        stamp, text = float(m.group(1)), m.group(2)
+    with open(log or os.path.join(run, 'leg.log'), errors='replace') as f:
+        rows = [(float(m.group(1)), m.group(2)) for m in (re.match(r'(\d+\.\d+) (.*)', x.rstrip('\n')) for x in f) if m]
+    for i, (stamp, text) in enumerate(rows):
         if last is None or stamp - last > BURST_S:
             before = last      # the last line printed before this burst: where the previous leg stopped
         last = stamp
-        t = (before if before is not None else stamp) - meta['start']
+        echoed = i + 1 < len(rows) and rows[i + 1][0] - stamp > BURST_S
+        t = (stamp if echoed or before is None else before) - meta['start']
         s = re.match(r'== step (\S+)', text)
         if s:
             name = s.group(1)
