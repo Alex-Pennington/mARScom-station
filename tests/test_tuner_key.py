@@ -361,11 +361,10 @@ class OtherKeyPaths(unittest.TestCase):
 
             def hold_check(_):
                 pass
-        self.r.sends[1] = {"c": {"service": rx.SVC_A}, "claim": "C9"}
-        self.r.unit_thread(1, Draws(), os.path.join(self.d, "a.wav"), False, "600S", "C1")
+        self.r.unit_thread(1, Draws(), os.path.join(self.d, "a.wav"), False, "600S", "C1", rx.SVC_A, "C9")
         self.assertEqual((keyed, self.stand.antenna()), ([2], 1))
         self.stand.block["tuner_pre_tx"] = 1
-        self.r.unit_thread(1, Draws(), os.path.join(self.d, "a.wav"), False, "600S", "C1")
+        self.r.unit_thread(1, Draws(), os.path.join(self.d, "a.wav"), False, "600S", "C1", rx.SVC_A, "C9")
         self.assertEqual(keyed, [2], "a refusal sends nothing to the unit")
         self.assertIn("refused-keyed", self.r.done[-1][3].why)
 
