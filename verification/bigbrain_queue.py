@@ -273,6 +273,41 @@ def check_verified_blocks(check, mode, size):
             "incomplete 110A verification windows")
 
 
+def check_serial_content(row, verdict, size, required):
+    """110D and Appendix C: judge the re-encode record as strictly as 110A's.
+
+    A profile that carries the check requires a record on every decoded burst. A bundle from an
+    older profile has none and can only be UNVERIFIED.
+    """
+    if "content" not in row:
+        require(not required, "decoded burst lacks the required check")
+        require(verdict.get("result") == "UNVERIFIED" and "withheld" not in verdict, "unsupported modem assurance")
+        return
+    check = row["content"]
+    require(isinstance(check, dict), "missing or mismatched re-encode evidence")
+    prefix = check.get("report_sha256_prefix")
+    # The row digest is the payload's. For a listed payload it was matched to the file above.
+    require(type(check.get("exit")) is int and check["exit"] == 0
+            and type(check.get("report_bytes")) is int and check["report_bytes"] == size
+            and isinstance(prefix, str) and re.fullmatch("[0-9a-f]{12}", prefix)
+            and str(row.get("payload_sha256")).startswith(prefix), "missing or mismatched re-encode evidence")
+    require(check.get("verdict") in ("content ok", "content wrong", "content not verifiable")
+            and not str(check.get("why", "")).startswith("check failed"), "failed or unknown re-encode check")
+    verified, wrong = check["verdict"] == "content ok", check["verdict"] == "content wrong"
+    require(row.get("real") is verified, "inconsistent re-encode assurance flag")
+    if verified:
+        blocks = check.get("blocks")
+        require(type(check.get("verified_bytes")) is int and check["verified_bytes"] == check.get("payload_bytes") == size
+                and isinstance(blocks, list) and blocks
+                and all(isinstance(b, dict) and type(b.get("block")) is int and b.get("verdict") == "real"
+                        for b in blocks)
+                and [b["block"] for b in blocks] == list(range(1, len(blocks) + 1)),
+                "incomplete re-encode verification")
+    require(("withheld" in verdict) is wrong, "inconsistent re-encode withholding")
+    require(verdict.get("result") == ("content wrong" if wrong else "real" if verified else "UNVERIFIED"),
+            "invalid re-encode assurance")
+
+
 def check_modem_reports(report, manifest, directory):
     """Do not promote a cut, missing check or unaccounted success to a complete result."""
     a, d, c = (report[k] for k in ("m110a", "m110d", "appc"))
@@ -307,11 +342,12 @@ def check_modem_reports(report, manifest, directory):
                 require(row.get("payload_file") == verdict["payload_file"] and size == verdict["payload_bytes"]
                         and row.get("payload_sha256") == verdict["sha256"][:16], "mismatched modem payload")
             if name != "m110a":
-                require(verdict.get("result") == "UNVERIFIED", "unsupported modem assurance")
                 if name == "m110d":
                     check_d_payload(row, verdict, size)
                 else:
                     require(verdict.get("eom") is True, "inconsistent Appendix C completion")
+                check_serial_content(row, verdict, size,
+                                     "reencode_serial.py" in manifest["profile"].get("programs", {}))
                 continue
             check = row.get("content", {})
             n, prefix = check.get("report_bytes"), check.get("report_sha256_prefix")
@@ -388,7 +424,7 @@ def bundle(directory, job, target=None):
         successes[receiver] += v["success"]
         if v["success"] and "payload_file" not in v:
             withheld = v.get("withheld")
-            require(v.get("waveform") == "110A" and v.get("result") == "content wrong"
+            require(v.get("result") == "content wrong"
                     and isinstance(withheld, dict) and type(withheld.get("payload_bytes")) is int
                     and withheld["payload_bytes"] > 0 and isinstance(withheld.get("why"), str)
                     and withheld["why"].strip(), "missing payload evidence")
@@ -627,13 +663,23 @@ class Queue:
                 os.rename(stage, final)
             require(bundle(final, job) == row["receipt"], "published digest mismatch")
             sync_dir(base)
+            # A lazy unmount leaves the pinned descriptor on the detached filesystem. Commit only
+            # while the configured path still names the directory that holds the publication.
+            require(os.path.samefile(base, self.archive), "result store moved during publication")
             c.execute("UPDATE jobs SET state='done', temp=NULL WHERE id=?", (key,))
             return row["receipt"]
 
     def recover(self):
-        keys = self.db.execute("SELECT id FROM jobs WHERE state='publishing'").fetchall()
+        keys = self.db.execute("SELECT id FROM jobs WHERE state='publishing' ORDER BY submitted, id").fetchall()
+        failed = []
         for row in keys:
-            self.finish(row["id"])
+            with self.store():  # an absent or wrong store stops the whole pass
+                pass
+            try:
+                self.finish(row["id"])
+            except Exception as error:  # that job stays publishing, for investigation
+                failed.append(f"{row['id']}: {type(error).__name__}: {error}")
+        require(not failed, "unfinished publications: " + "; ".join(failed))
 
     def metrics(self):
         counts = dict.fromkeys(("queued", "leased", "publishing", "done", "failed"), 0)

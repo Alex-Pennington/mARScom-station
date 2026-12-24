@@ -139,6 +139,8 @@ def unit(tier, files):
         'test_harness_services.py': service_bins,
         'test_gale_term.py': [program('ale-scan', gale), program('ale-engine', gale)],
         'test_m110d_stream.py': [program(n, modem, builder='modem') for n in ('m110d_rx', 'm110d_tx')],
+        'test_reencode_serial.py': [*(program(n, test_build) for n in ('appc_rx', 'appc_tx')),
+                                    *(program(n, modem, builder='modem') for n in ('m110d_rx', 'm110d_tx'))],
         'test_s5066_modem.py': [program('m110_lan', modem, 'M110_LAN', 'modem')],
         'test_ale_scan_source.py': [scan],
         'test_openale.py': [program('ale_stage1_test', test_build)],

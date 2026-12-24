@@ -1,0 +1,198 @@
+name: BIGBRAIN queue faults
+on:
+  push:
+    branches: [feat/queue-faults-14]
+  pull_request:
+    paths:
+      - verification/**
+      - tools/**
+      - .github/workflows/bigbrain-queue.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  queue-tests:
+    # Cheap and first. A unit failure stops the fault matrix within minutes.
+    name: queue-tests (${{ matrix.runner }})
+    # A pull request from this branch is already covered by its push run.
+    if: github.event_name != 'pull_request' || github.head_ref != 'feat/queue-faults-14'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mARScom-station
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-modem
+          ref: de37fd2a6f0f8879a8629ada2a4e509b7218d2f3
+          path: mARScom-modem
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-link
+          ref: 1d8ad137de130b47bdbf216404d180f5545ff232
+          path: mARScom-link
+          persist-credentials: false
+      - name: Queue tests without decoders
+        run: python3 -IB mARScom-station/verification/test_bigbrain_queue.py -v
+      # System Python, so the worker accounts and the controller load the same libraries.
+      - run: sudo apt-get update && sudo apt-get install -y python3-numpy python3-scipy python3-serial libsndfile1
+      - name: Build the decoders and assemble the runtime
+        run: |
+          set -eu
+          cmake -S mARScom-modem -B bmodem -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build bmodem -j4 --target appc_rx appc_tx
+          cmake -S mARScom-modem/third_party/m110-modem -B bm110 -DCMAKE_BUILD_TYPE=Release
+          cmake --build bm110 -j4 --target m110a_rx modem_tx_wav m110d_rx m110d_tx
+          cmake -S mARScom-link -B blink -DCMAKE_BUILD_TYPE=Release
+          cmake --build blink -j4 --target ale-rx
+          cmake -S mARScom-station -B bstation -DPython3_EXECUTABLE=/usr/bin/python3
+          mkdir bin
+          cp bmodem/appc_rx bmodem/appc_tx blink/ale-rx bin/
+          cp bm110/bin/m110a_rx bm110/bin/modem_tx_wav bm110/bin/m110d_rx bm110/bin/m110d_tx bin/
+          cp mARScom-modem/third_party/m110-modem/test/rx/reencode_check.py bin/
+          cp mARScom-modem/third_party/m110-modem/test/rx/reencode_serial.py bin/
+      - name: Queue tests with the real decoders
+        run: |
+          BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
+            /usr/bin/python3 -IB mARScom-station/verification/test_bigbrain_queue.py -v
+
+  combined:
+    # The worker with its D and C content check, end to end through this queue.
+    needs: queue-tests
+    name: combined-${{ matrix.part }} (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        part: [cases, measure]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mARScom-station
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-modem
+          ref: de37fd2a6f0f8879a8629ada2a4e509b7218d2f3
+          path: mARScom-modem
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-link
+          ref: 1d8ad137de130b47bdbf216404d180f5545ff232
+          path: mARScom-link
+          persist-credentials: false
+      # The versions the worker's qualification uses.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - run: python -m pip install numpy==2.3.5 scipy==1.17.0 pyserial==3.5
+      - run: sudo apt-get update && sudo apt-get install -y libsndfile1
+      - name: Build the decoders and assemble the worker's runtime
+        run: |
+          set -eu
+          cmake -S mARScom-modem -B bmodem -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build bmodem -j4 --target appc_rx appc_tx
+          cmake -S mARScom-modem/third_party/m110-modem -B bm110 -DCMAKE_BUILD_TYPE=Release
+          cmake --build bm110 -j4 --target m110a_rx modem_tx_wav m110d_rx m110d_tx
+          cmake -S mARScom-link -B blink -DCMAKE_BUILD_TYPE=Release
+          cmake --build blink -j4 --target ale-rx make_ale_wav
+          cmake -S mARScom-station -B bstation -DPython3_EXECUTABLE="$(command -v python3)"
+          mkdir bin
+          cp bmodem/appc_rx bmodem/appc_tx blink/ale-rx blink/make_ale_wav bin/
+          cp bm110/bin/m110a_rx bm110/bin/modem_tx_wav bm110/bin/m110d_rx bm110/bin/m110d_tx bin/
+          cp mARScom-modem/third_party/m110-modem/test/rx/reencode_check.py bin/
+          cp mARScom-modem/third_party/m110-modem/test/rx/reencode_serial.py bin/
+      - name: Cases and measurements through the queue
+        run: |
+          set -o pipefail
+          mkdir logs
+          BIGBRAIN_CHECKOUT=$PWD/mARScom-station BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
+            BIGBRAIN_MEASURE=${{ matrix.part == 'measure' && '1' || '0' }} BBQ_OUT=$PWD/logs/measured.json \
+            python3 -IB mARScom-station/verification/e2e_bigbrain_queue.py -v 2>&1 | tee logs/e2e.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bigbrain-combined-${{ matrix.part }}-${{ matrix.runner }}
+          path: logs/
+
+  faults:
+    needs: queue-tests
+    name: ${{ matrix.group }} (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        group: [races, controller, full-disk, mount-loss, real-decoders, real-kill-wav, real-kill-flac]
+        include:
+          - {group: races, limit: 15, tests: Races}
+          - {group: controller, limit: 15, tests: Controller}
+          - {group: full-disk, limit: 20, tests: Full Real.test_full_worker_scratch}
+          - {group: mount-loss, limit: 15, tests: Mounts}
+          - group: real-decoders
+            limit: 40
+            tests: Real.test_each_format_and_measure Real.test_memory_limit_kills_without_a_bundle
+          - group: real-kill-wav
+            limit: 30
+            formats: wav
+            tests: Real.test_worker_killed_mid_decode Real.test_unit_stop_takes_the_decoders
+          - group: real-kill-flac
+            limit: 30
+            formats: flac
+            tests: Real.test_worker_killed_mid_decode Real.test_unit_stop_takes_the_decoders
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.limit }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: mARScom-station
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-modem
+          ref: de37fd2a6f0f8879a8629ada2a4e509b7218d2f3
+          path: mARScom-modem
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-link
+          ref: 1d8ad137de130b47bdbf216404d180f5545ff232
+          path: mARScom-link
+          persist-credentials: false
+      # System Python, so the worker accounts and the controller load the same libraries.
+      - run: sudo apt-get update && sudo apt-get install -y python3-numpy python3-scipy python3-serial libsndfile1
+      - name: Build the decoders and assemble the runtime
+        run: |
+          set -eu
+          cmake -S mARScom-modem -B bmodem -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+          cmake --build bmodem -j4 --target appc_rx appc_tx
+          cmake -S mARScom-modem/third_party/m110-modem -B bm110 -DCMAKE_BUILD_TYPE=Release
+          cmake --build bm110 -j4 --target m110a_rx modem_tx_wav m110d_rx m110d_tx
+          cmake -S mARScom-link -B blink -DCMAKE_BUILD_TYPE=Release
+          cmake --build blink -j4 --target ale-rx
+          cmake -S mARScom-station -B bstation -DPython3_EXECUTABLE=/usr/bin/python3
+          mkdir bin
+          cp bmodem/appc_rx bmodem/appc_tx blink/ale-rx bin/
+          cp bm110/bin/m110a_rx bm110/bin/modem_tx_wav bm110/bin/m110d_rx bm110/bin/m110d_tx bin/
+          cp mARScom-modem/third_party/m110-modem/test/rx/reencode_check.py bin/
+          cp mARScom-modem/third_party/m110-modem/test/rx/reencode_serial.py bin/
+      - name: Real faults with two worker accounts
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          BBQ_FORMATS="${{ matrix.formats || 'wav flac' }}" BBQ_DISPOSABLE=1 BBQ_OUT=$PWD/logs/summary.json BIGBRAIN_RUNTIME=$PWD/bstation/runtime BIGBRAIN_BIN=$PWD/bin \
+            /usr/bin/python3 -IB mARScom-station/verification/fault_bigbrain_queue.py -v ${{ matrix.tests }} 2>&1 | tee logs/faults.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bigbrain-queue-${{ matrix.group }}-${{ matrix.runner }}
+          path: logs/

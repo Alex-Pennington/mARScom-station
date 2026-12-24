@@ -50,7 +50,12 @@ the database or the publication tree.
    open descriptor, checks its independent 64-hex `.store-id` and creates a
    hidden staging directory there. It checks ownership, archive-only schema,
    job identity, profile, context, pass counts, file allowlist, lengths and
-   digests. It checks each ALE word, its end sample and time, and the line
+   digests. A decoded 110D or Appendix C burst under a profile that carries
+   `reencode_serial.py` needs that check's record: exit 0, the payload's length
+   and digest prefix, and a known verdict. It is `real` only when every byte is
+   verified and every numbered block is `real`. A `content wrong` burst is
+   withheld. Without the program in the profile, a burst with no record is
+   `UNVERIFIED`. It checks each ALE word, its end sample and time, and the line
    count (maximum 4 KiB per word). Recount word types and loss against
    each 3,136-sample window ending at the reported sample. Reconstruct the
    first matching live observation for each archived payload from the
@@ -75,7 +80,10 @@ the database or the publication tree.
 6. A durable `publishing` intent records the staging name and result
    manifest SHA-256. Only the controller can rename that directory to the
    job ID. It verifies the final bytes and syncs the directory before
-   committing `done`. Return that hash as the receipt only after commit.
+   committing `done`. Commit only while the configured store path still names
+   the directory that received the publication, so a lazy unmount leaves the job
+   in `publishing`. An unmount between that check and the commit is not covered.
+   Return that hash as the receipt only after commit.
    Replaying the same acknowledgment returns the same hash. A conflicting
    result never replaces an existing directory.
 
@@ -84,63 +92,52 @@ with full sync, and one trusted controller. Use separate owner-only (0700)
 roots for the ledger and pre-provisioned archive, 0600 for files, umask 077.
 Require directory fsync, stable mount identity and same-filesystem atomic
 rename on the archive. Validate these on the intended store before approval.
-The test uses a local path and a simulated missing mount. A store marker verifies identity only. Transport trust and a reviewed worker
+The fault test uses ext4 on loop devices. A store marker verifies identity only. Transport trust and a reviewed worker
 image are still required. A manifest cannot prove that a decoder actually ran.
+
+**Known limit.** An altered byte in an Appendix C or 110D payload can stay
+listed as `UNVERIFIED`. The check does not call it `real`, but it cannot always
+prove it wrong, so the queue does not withhold the file. A consumer must not
+treat an `UNVERIFIED` payload as checked. On clean synthetic audio, with one
+bit altered at 10 spread positions of a 46-byte payload, D3S gave 6
+`content wrong` and 4 `content not verifiable`, and C3200S gave 8 and 2
+(`e2e_bigbrain_queue.py` prints it). None was `real`.
+[docs/bigbrain.md](../docs/bigbrain.md) records the limit for the worker.
 
 ## Limits and operations
 
-Proposed pilot limits for review include one attempt per eligible worker,
-one 110A offset job, a two-core CPU quota, single-threaded BLAS and OpenMP,
-and nice 19. Apply the existing fleet health, memory, cooling and power gates.
-Use a cgroup memory cap at most 60% of measured available RAM, zero swap,
-a one-hour decoder deadline and a hard wrapper deadline below lease expiry.
-The harness limits a manifest or detailed report to 16 MiB and a returned
-bundle to 1 GiB. Preflight input duration and scratch headroom for source,
-48 kHz unpacking, resampling, multiple passes and output. Defer oversize
-inputs for separate qualification. Measure peak RSS and throughput on the
-approved pilot before scaling. No worker writes to the live network.
+[BIGBRAIN-WORKER.md](BIGBRAIN-WORKER.md) holds the worker setup, measured resource
+limits, metrics, recovery, stop, drain and rollback. The controller limits a
+manifest or detailed report to 16 MiB and a returned bundle to 1 GiB. No worker
+writes to the live network.
 
-- On startup check ledger identity, mount, health and capacity. Run
-  `recover()` before issuing leases. A crash before the intent leaves an
-  unreferenced hidden stage. Quarantine after reconciliation. A crash after
-  the intent is recoverable before or after rename. A conflicting or missing
-  committed result is a stop for investigation, never a blind overwrite.
-- Sample `metrics()` for queue depth, leased and expired counts, pending
-  publications, completed and failed totals, attempts, oldest outstanding
-  seconds and pause state. Alert on expired leases, failed jobs, slow growth
-  of completions, old intents, bad checksums, missing mounts, repeated low
-  space or a change in profile coverage. Count delivery from committed IDs.
-- Stop new submissions and call `pause()` to drain, or `pause(fence=True)`
-  to revoke active leases. Preserve publish intents, input copies, prior
-  listings, receipts and worker diagnostics. Recover durable intents when
-  the correct store is available. A retry after storage failure may reuse a
-  valid lease. Otherwise fail or expire it. Restore station-only processing
-  by leaving the current worker and routing policy in place. Do not feed
-  cluster archives to scanner capture folders.
-- Activation requires #10 admission review (#11 and #12), paired #13
-  qualification on target builds, #15 deployed route evidence and #16 ALE
-  scope, plus review and registration by the cluster maintainer. No soak
-  or enrollment is implied.
+- The #13 profile is qualified on hosted x86_64 and arm64 runners only
+  ([docs/bigbrain.md](../docs/bigbrain.md)). The target boards and real
+  recordings still wait.
+- Activation requires #10 admission review (#11 and #12), that target-board
+  qualification, #15 deployed route evidence and #16 ALE scope, plus review and
+  registration by the cluster maintainer. No soak or enrollment is implied.
 
-## Reproduce locally
+## Tests
+
+The `bigbrain-queue` workflow runs all of them on x86_64 and arm64.
 
 ```sh
 python3 -IB verification/test_bigbrain_queue.py -v
-BIGBRAIN_RUNTIME=/path/to/station46/build/runtime BIGBRAIN_BIN=/path/to/bin \
+BIGBRAIN_RUNTIME=/path/to/station/build/runtime BIGBRAIN_BIN=/path/to/bin \
   python3 -IB verification/test_bigbrain_queue.py -v
 ```
 
-The second command also renders D3S WAV and 600S FLAC fixtures, plans them,
-exports each attempt, executes the v3 worker in a subprocess and verifies
-the published bytes, assurance and retry receipt. Use the strict
-[Modem #52](https://github.com/Alex-Pennington/mARScom-modem/pull/52) driver
-and checker with the revised Station #46 runtime. The first command skips
-both real-worker tests. Separate processes synchronize
-on a barrier and race for one input. The test terminates the winner, advances
-a simulated controller clock, retries and drops an acknowledgment. Other
-cases inject ENOSPC, an absent or wrong store, a crash before rename and
-after rename, stale attempts during copying, an impostor result, traversal,
-symlinks, false live matches, missing tail evidence, inconsistent loss
-counts, damaged audio containers and an empty-result claim. The tests
-recompute digests after changing the reports to exercise the evidence checks.
-No worker or station address is needed.
+The second command also plans, exports, decodes and publishes a D3S WAV and a
+600S FLAC. These tests simulate full disks and missing mounts.
+`verification/e2e_bigbrain_queue.py` runs the worker, with its 110D and
+Appendix C check, through this queue on each synthetic fixture, including results
+the real checker finds wrong, and measures 300 s inputs.
+
+`verification/fault_bigbrain_queue.py` uses real faults: two worker accounts, one
+controller, `SIGKILL`, full filesystems, lazy unmounts and replaced stores, and
+the real worker and decoders. It needs passwordless sudo and creates accounts,
+loop devices and mounts, so it runs only on a disposable virtual machine with
+`BBQ_DISPOSABLE=1`. Its only simulation is the controller clock for lease expiry.
+It does not cover power loss, a network filesystem, a network transport between
+controller and worker, or a full ledger disk.
