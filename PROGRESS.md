@@ -1,5 +1,13 @@
 # Progress
 
+## 2026-12-24: suite targets for the unmapped child files (Refs #52)
+
+- `tools/harness_targets.json` names a target for every child file the suite needs. New cases: `unit:ale-rx`
+  and `unit:rx-offline`. `unit:modem` and `unit:harness` gain tests.
+- `integration/tests/test_ale_native.py` and `test_modem_native.py` run the child tests that need arguments.
+- `tools/harness.py` passes the unit build to `tests/test_m110d_stream.py` as `M110D_BIN`.
+- The index must add its `station-files.txt` lines (listed in the PR) in the change that pins this commit.
+
 ## 2026-12-22 — station-14-mover-unit (Track A, item A3; Refs #14)
 
 ### What changed
