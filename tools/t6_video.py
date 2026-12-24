@@ -16,7 +16,9 @@ only the watched screen's frames count: the screen whose content changes, else t
 
 The transcript. Under both panels, the stage as a heading in plain words (STAGE_PLAIN, from the menu's own section header in
 leg.log) and the last lines either station reported: ALE call states with MIL-STD-188-141B's stage names, message states,
-and a line when the test walk is not attached to a kiosk. Every time is on the host that ran the recorder: a station's own
+and a line when no picture was captured from a kiosk, with the reason, and when pictures came again. The gaps are read from the
+recorder's own record, frames/capture-events.jsonl (tools/capture_events.py). Only a run recorded before there was one has
+its gaps inferred from the missing frames. Every time is on the host that ran the recorder: a station's own
 clock minus the offset t6_record.sh measured over ssh (the mean of the offsets before and after the run). A state a station
 never reported is not shown.
 """
@@ -28,6 +30,9 @@ import struct
 import subprocess
 import sys
 import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import capture_events  # noqa: E402
 
 STATIONS = ('gangleri', 'har')
 RATE = 48000
@@ -339,17 +344,40 @@ def stage_spans(run, meta, total, log=None):
     return [(t, st[i + 1][0] if i + 1 < len(st) else total, h) for i, (t, h) in enumerate(st)]
 
 
+def recorded_gaps(run, meta, total):
+    """{station: [(start_s, end_s, reason)]} longer than GAP_S, from the recorder's record, or None when the run has none.
+    The record is on this host's clock, as the frames are."""
+    rows = capture_events.read(os.path.join(run, 'frames', 'capture-events.jsonl'))
+    if rows is None:
+        return None
+    out = {}
+    for st in STATIONS:
+        src = f'frames:{st}'
+        if not capture_events.ended(rows, src):
+            print(f'warning: the capture record of {st} has no end: the recorder died or never ran, and later gaps are not in it',
+                  file=sys.stderr, flush=True)
+        clipped = ((max(a - meta['start'], 0.0), min(b - meta['start'], total), why)
+                   for a, b, why in capture_events.gaps(rows, src, meta['start'] + total))
+        out[st] = [(a, b, why) for a, b, why in clipped if b - a > GAP_S]
+    return out
+
+
+def inferred_gaps(times, total):
+    """The gaps of a run with no record: where one station's frames are more than GAP_S + 2 apart, marked from GAP_S in."""
+    ts = [0.0] + times + [total]
+    return [((a + GAP_S) if a > 0 else 0.0, b, 'inferred: the run has no capture record') for a, b in zip(ts, ts[1:]) if b - a > GAP_S + 2]
+
+
 def transcript_lines(run, meta, total, gaps=None):
     """[(rel_s, station, text)]: every state either station reported, then the capture notices, in time order."""
     lines = []
     for st in STATIONS:
         for t, text, _ in parse_states(run, st, meta):
             lines.append((t, st, text))
-        for a, b in (gaps or {}).get(st, []):
-            lines.append((a, st, 'kiosk: the test walk is not attached, the picture stays as it was' if a > 0
-                          else 'kiosk: the test walk is not attached yet'))
+        for a, b, why in (gaps or {}).get(st, []):
+            lines.append((a, st, ('kiosk: no new picture, the last one stays' if a > 0 else 'kiosk: no picture yet') + f' ({why})'))
             if b < total - 5:
-                lines.append((b, st, 'kiosk: the test walk is attached again'))
+                lines.append((b, st, 'kiosk: pictures again'))
     lines.sort(key=lambda e: e[0])
     return lines
 
@@ -423,6 +451,8 @@ def subs(run, outdir, meta=None, total=None, log=None, gaps=None):
     meta = meta or load_meta(run)
     total = total or (meta['end'] - meta['start'] + 3.0)
     stages = stage_timeline(run, meta, log)
+    if gaps is None:
+        gaps = recorded_gaps(run, meta, total)
     lines = transcript_lines(run, meta, total, gaps)
     write_vtt(os.path.join(outdir, 't6-transcript.vtt'), stages, lines, total)
     write_ass(os.path.join(outdir, 'video.ass'), stages, lines, total)
@@ -575,6 +605,7 @@ def frame_plan(run, outdir, total):
     """Per station: shown pictures, capture gaps, and flip stretches; the ffconcat file for each picture's own duration."""
     from PIL import Image
     sigs = signatures(run, outdir)
+    recorded = recorded_gaps(run, load_meta(run), total)
     plan = {}
     for st in STATIONS:
         fr = sorted((s for s in sigs if s[0] == st), key=lambda s: s[1])
@@ -593,10 +624,9 @@ def frame_plan(run, outdir, total):
         text = '\n'.join(out) + '\n'
         if not os.path.exists(path) or open(path).read() != text:    # unchanged: the panel made from it stays
             open(path, 'w').write(text)
-        # where the walk held no kiosk for GAP_S or more (no capture at all)
-        ts = [0.0] + [s[1] for s in fr] + [total]
-        gaps = [((a + GAP_S) if a > 0 else 0.0, b) for a, b in zip(ts, ts[1:]) if b - a > GAP_S + 2]
+        gaps = inferred_gaps([s[1] for s in fr], total) if recorded is None else recorded[st]
         plan[st] = {'concat': path, 'captured': len(fr), 'size_mismatch': size_check(fr), 'panel_size': size, 'shown': len(shown), 'stretches': stretches, 'gaps': gaps,
+                    'gaps_from': 'inferred' if recorded is None else 'record',
                     'frames': fr, 'keys': keys, 'shown_list': shown}
     return plan
 
@@ -662,11 +692,11 @@ def build(run, outdir, log=None):
                 os.path.getmtime(ofile) > os.path.getmtime(os.path.join(outdir, f'audio-{st}.wav')):
             print('audio', st, build_wav(run, st, meta, total, outdir), flush=True)
     plan = frame_plan(run, outdir, total)
-    report = {st: {k: plan[st][k] for k in ('captured', 'shown', 'stretches', 'size_mismatch', 'panel_size')} for st in STATIONS}
+    report = {st: {k: plan[st][k] for k in ('captured', 'shown', 'stretches', 'gaps', 'gaps_from', 'size_mismatch', 'panel_size')} for st in STATIONS}
     json.dump(report, open(os.path.join(outdir, 'flip-report.json'), 'w'), indent=1)
     for st in STATIONS:
         print('frames', st, 'captured', plan[st]['captured'], 'shown', plan[st]['shown'], 'flip stretches', len(plan[st]['stretches']),
-              'gaps', len(plan[st]['gaps']), 'frames not at the display size', plan[st]['size_mismatch'], flush=True)
+              'gaps', len(plan[st]['gaps']), f"({plan[st]['gaps_from']})", 'frames not at the display size', plan[st]['size_mismatch'], flush=True)
     print('evidence', evidence(plan, outdir), flush=True)
     subs(run, outdir, meta, total, log, {st: plan[st]['gaps'] for st in STATIONS})
     # Each panel is made on its own first: a picture can hold for many minutes, and the fps filter would hand
