@@ -8817,7 +8817,7 @@ def recording_bursts(res):
              "bytes": _num(m.get("bytes"), int) or m.get("payload_bytes") or 0, "success": int(ok)}
         content = m.get("content") if isinstance(m.get("content"), dict) else None
         b["result"], b["why"] = _cc.burst_result(b["success"], content)
-        if content is not None:
+        if content is not None and "blocks" in content:  # it ran to a verdict: a "checked" line
             b["checked"] = True
         if not ok:
             b["why"] = m.get("payload_note") or "acquired, payload not decoded"
@@ -8834,7 +8834,7 @@ def recording_bursts(res):
              "success": int(m.get("received") is True)}
         content = m.get("content") if isinstance(m.get("content"), dict) else None
         b["result"], b["why"] = _cc.burst_result(b["success"], content)
-        if content is not None:
+        if content is not None and "blocks" in content:  # it ran to a verdict: a "checked" line
             b["checked"] = True
         if not b["success"]:
             b["why"] = ("not clean: " + str(m.get("end_reason") or "outside appc_rx's SNR and BER limits")

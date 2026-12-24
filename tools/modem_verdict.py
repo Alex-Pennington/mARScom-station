@@ -439,7 +439,7 @@ def log_events(log, wav, out, m110a, appc):
             if not v.get("success"):
                 log.emit(event="failed", result=content_check.NO_DECODE, why=rx_events.plain(v.get("why")), **base)
                 continue
-            if wf == "110A" or "check" in v.get("content", {}):
+            if wf == "110A" or "blocks" in v.get("content", {}).get("check", {}):
                 log.emit(event="decoded", result=content_check.UNVERIFIED,
                          why="modem quality only, before the content check", **base)
                 log.emit(event="checked", result=v["result"], why=rx_events.plain(v["why"]), **base)
