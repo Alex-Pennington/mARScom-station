@@ -8703,7 +8703,7 @@ def drop_unnamed(payloads, res):
 #     verdict and is never sent on: its payload is not listed (the core takes every listed payload
 #     file) and stays beside the recording in rec/; the verdict says so in "withheld".
 #   - the RX event log (tools/rx_events.py): src "recording", one "failed" or "decoded" line per
-#     burst, and for a decoded 110A burst a "checked" line with the content check's result, as
+#     burst, and for a decoded 110A burst (110D and Appendix C: one the check ran on) a "checked" line with the content check's result, as
 #     modem_verdict writes for capture bursts. ref is the recording's UTC start and the burst,
 #     never a file name.
 HARRIS_MODES = ("600H", "1200H", "2400V")  # m110a_check.HARRIS_MODES: voice, not data frames
@@ -8815,7 +8815,10 @@ def recording_bursts(res):
              "start_s": _num(m.get("stream_start_s", m.get("acq_time_s"))), "end_s": _num(m.get("stream_end_s")),
              "quality_db": _num(m.get("eq_snr_db")), "eom": _num(m.get("eom"), int),
              "bytes": _num(m.get("bytes"), int) or m.get("payload_bytes") or 0, "success": int(ok)}
-        b["result"], b["why"] = _cc.burst_result(b["success"])
+        content = m.get("content") if isinstance(m.get("content"), dict) else None
+        b["result"], b["why"] = _cc.burst_result(b["success"], content)
+        if content is not None:
+            b["checked"] = True
         if not ok:
             b["why"] = m.get("payload_note") or "acquired, payload not decoded"
         else:
@@ -8829,7 +8832,10 @@ def recording_bursts(res):
         b = {"waveform": APPC_WAVEFORM, "mode": m.get("mode"), "start_s": m.get("start_s"), "end_s": m.get("end_s"),
              "quality_db": q, "eom": m.get("eom"), "bytes": m.get("payload_bytes") or 0,
              "success": int(m.get("received") is True)}
-        b["result"], b["why"] = _cc.burst_result(b["success"])
+        content = m.get("content") if isinstance(m.get("content"), dict) else None
+        b["result"], b["why"] = _cc.burst_result(b["success"], content)
+        if content is not None:
+            b["checked"] = True
         if not b["success"]:
             b["why"] = ("not clean: " + str(m.get("end_reason") or "outside appc_rx's SNR and BER limits")
                         if not m.get("clean") else m.get("payload_note") or "payload not written")
@@ -8997,7 +9003,7 @@ def recording_events(writer, res, base, conf, log=None):
                    "ref": f"{ref}#{wf}.{i}", "decoder": dec.get(wf, "unknown@unknown")}
         if not b["success"]:
             n += emit_event(writer, log, event="failed", result=_cc.NO_DECODE, why=b["why"], **base_ev)
-        elif wf == "110A":
+        elif wf == "110A" or b.get("checked"):
             n += emit_event(writer, log, event="decoded", result=_cc.UNVERIFIED,
                             why="modem quality only, before the content check", **base_ev)
             n += emit_event(writer, log, event="checked", result=b["result"], why=b["why"], **base_ev)
@@ -9437,6 +9443,14 @@ def _pass_output(passes, tag, t0):
     return p.returncode, text
 
 
+def serial_check(conf, x, waveform, rec, data, sr=8000):
+    """The modem's 110D or Appendix C content check (content_check.serial_content_check) over the audio the
+    burst was decoded from, or None where the modem checkout has none. A verdict on a closed recording:
+    it never holds back live delivery."""
+    check = getattr(_cc, "serial_content_check", None)
+    return check(conf, x, waveform, rec, data, sr) if check else None
+
+
 def _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, passes, base, kind, x):
     import m110a_check as mc  # noqa: E402  (the repo's 110A wrapper: run_rx, parse)
     t0 = time.monotonic()
@@ -9601,6 +9615,11 @@ def _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, pass
             msg.pop("text", None)
             if data:
                 msg.update(keep("m110d", data))
+                rec = {"mode": f"WID{msg.get('wid')} {msg.get('interleaver')}", "start_s": lo, "end_s": hi,
+                       "offset_hz": _num(msg.get("freq_offset_hz")) or 0.0, "eom": _num(msg.get("eom"), int)}
+                content = serial_check(conf, x, "110D", rec, data)
+                if content:
+                    msg.update(content=content, real=is_real(content))
             elif why:
                 msg["payload_note"] = why
             msgs.append(msg)
@@ -9627,6 +9646,14 @@ def _decode_all(source, wav8, conf, run_ale, res, side, overruns, payloads, pass
         res["appc"] = {**appc_result(runs, keep), "pieces": len(runs), "piece_s": piece_s, "overlap_s": overlap_s}
     else:
         res["appc"] = {"missing": True}
+    for b in res["appc"].get("bursts", []):
+        if b.get("received") is not True or not b.get("payload_file"):
+            continue
+        with open(os.path.join(os.path.dirname(base), b["payload_file"]), "rb") as f:
+            data = f.read()
+        content = serial_check(conf, x, APPC_WAVEFORM, {**b, "offset_hz": b.get("freq_offset_hz")}, data)
+        if content:
+            b.update(content=content, real=is_real(content))
     res["unreliable"] = sum(1 for m in res["m110a"].get("messages", []) + res["m110a"].get("candidates", [])
                             + res["m110d"].get("messages", []) + res["appc"].get("bursts", [])
                             if m.get("unreliable"))

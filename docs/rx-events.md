@@ -101,8 +101,9 @@ For each burst in a capture, `src` is `capture` and `stream` is
 `WINDOW` is the sidecar's channel index. It writes:
 
 - a burst found and not decoded: one `failed` line, with `result` `no decode`;
-- a decoded 110D or Appendix C burst: one `decoded` line, with `result` `UNVERIFIED`;
-- a decoded 110A burst: a `decoded` line (`UNVERIFIED`, before the check), then a `checked`
+- a decoded 110D or Appendix C burst without a content check: one `decoded` line, with `result`
+  `UNVERIFIED`;
+- a decoded 110A, 110D or Appendix C burst the content check ran on: a `decoded` line (`UNVERIFIED`, before the check), then a `checked`
   line with the content check's result.
 
 The lines are written only with `--events` or `GALE_RX_EVENTS=1`. `scripts/install_scan_unit.sh`
