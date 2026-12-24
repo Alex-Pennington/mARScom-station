@@ -30,6 +30,12 @@ jobs:
           ref: 1d8ad137de130b47bdbf216404d180f5545ff232
           path: mARScom-link
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mARScom-web
+          ref: 3ed9acce7cdf837b2c92a0fddb2340252800cb83
+          path: mARScom-web
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -51,6 +57,8 @@ jobs:
           cp -rn integration/tests/. tests/
           cp -rn integration/tools/. tools/
           cp -rn integration/scripts/. scripts/
+          cp -n ../mARScom-modem/tests/*.py tests/
+          cp -n ../mARScom-web/operator/tools/*.py tools/
       - name: Suites
         working-directory: station
         run: |
