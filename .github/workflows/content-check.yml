@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 env:
-  MODEM_REF: 9469fffe3f0c63ed60126e2c468e3ff1cbd3da28
+  MODEM_REF: 69f40ba44feb81ebb15c4ce07a495968d6eb982e
 jobs:
   check:
     strategy:
@@ -57,6 +57,8 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGALE_REPLAY_ONLY=ON -DMARSCOM_MODEM=$PWD/../mARScom-modem -DMARSCOM_LINK=$PWD/../mARScom-link
           cp -n build/runtime/tools/*.py tools/
+          cp -rn integration/tests/. tests/
+          cp -rn integration/tools/. tools/
       - name: 110A check tests
         working-directory: mARScom-modem
         run: |
