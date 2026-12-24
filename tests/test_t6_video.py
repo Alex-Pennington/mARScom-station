@@ -154,6 +154,30 @@ class Notices(unittest.TestCase):
                               (50.0, "1970-01-01T00:17:30Z", "gangleri", "pictures again")])
 
 
+class PrefixedStages(unittest.TestCase):
+    """A station's own header is a stage when its text has plain words; both stations' at one instant are one stage."""
+
+    def test_prefixed_headers_and_the_ranked_call(self):
+        leg = ["1001.000 == the ALE leg: har calls gangleri, which scans, walked on both kiosks",
+               "1001.000 PASS synthetic",
+               "1009.000 the ALE leg: exit 0",
+               "1010.000 == gangleri: the bench key, the PTT line and the first on-air step",
+               "1010.000 == har: the bench key, the PTT line and the first on-air step",
+               "1010.000 PASS synthetic",
+               "1020.000 == gangleri: a setup detail with no plain words",
+               "1020.000 PASS synthetic",
+               "1030.000 == the ALE leg: har calls gangleri, walked on both kiosks",
+               "1030.000 PASS synthetic"]
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+            write_run(d, {"start": 1000.0, "end": 1040.0}, leg)
+            got = t6_video.stage_timeline(d, {"start": 1000.0})
+        self.assertEqual([h for _, h in got],
+                         ["ALE call: Har calls Gangleri, which is scanning",
+                          "Check: bench key, PTT line and first on-air step, into the dummy load",
+                          "ALE call: Har calls Gangleri on the channel link quality ranks best"])
+        self.assertEqual([t for t, _ in got], [1.0, 9.0, 20.0])
+
+
 def write_run(d, meta, leg):
     """A synthetic run folder: meta.json and leg.log."""
     with open(os.path.join(d, "meta.json"), "w") as f:

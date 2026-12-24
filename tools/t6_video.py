@@ -293,6 +293,9 @@ STAGE_PLAIN = [
     (r'^T2 on both stations', 'Setup: both stations check themselves together (T2)'),
     (r'^the radio front end', 'Setup: radio front ends read and set'),
     (r'^T3: gale-roundtrip', 'Round trip: Har calls Gangleri, then messages and receipts both ways, from both kiosks'),
+    # The call on the channel link quality ranks best (ale_leg.py --lqa) does not say ", which scans", as the menu's
+    # other ALE legs do unless GALE_ALE_SCANNING is not "yes".
+    (r'^the ALE leg: har calls gangleri, walked', 'ALE call: Har calls Gangleri on the channel link quality ranks best'),
     (r'^the ALE leg: har calls gangleri', 'ALE call: Har calls Gangleri, which is scanning'),
     (r'^Stage 5', 'Stage 5: each station answers and receipts by itself (Gangleri sends to Har, then Har to Gangleri)'),
     (r'^EMCON revokes', 'EMCON: radio silence, every grant revoked, Gangleri then Har'),
@@ -323,19 +326,21 @@ def plain_stage(text):
 
 
 def stage_timeline(run, meta, log=None):
-    """[(rel_s, plain heading)] from the run-wide headers (a station's own "gangleri: ..." line is a detail, not a stage).
-    Headers the menu printed at one instant are one stage, named by the first of them that has plain words."""
-    raw = sorted(((t, txt) for t, _, who, txt in parse_leg(run, meta, log) if who is None), key=lambda e: e[0])
+    """[(rel_s, plain heading)] from the run-wide headers, and from a station's own "gangleri: ..." header when its text has
+    plain words (any other is a detail, not a stage). Headers the menu printed at one instant, both stations' included, are
+    one stage, named by the first of them that has plain words, a run-wide one before a station's."""
+    known = lambda x: any(re.search(pat, x) for pat, _ in STAGE_PLAIN)
+    raw = sorted(((t, who is not None, txt) for t, _, who, txt in parse_leg(run, meta, log) if who is None or known(txt)),
+                 key=lambda e: e[:2])
     groups = []
-    for t, txt in raw:
+    for t, _, txt in raw:
         if groups and abs(t - groups[-1][0]) < 0.05:
             groups[-1][1].append(txt)
         else:
             groups.append((t, [txt]))
     out = []
     for t, texts in groups:
-        known = next((x for x in texts if any(re.search(pat, x) for pat, _ in STAGE_PLAIN)), texts[0])
-        out.append((t, plain_stage(known)))
+        out.append((t, plain_stage(next((x for x in texts if known(x)), texts[0]))))
     return out
 
 
