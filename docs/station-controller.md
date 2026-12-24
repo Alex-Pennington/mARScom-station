@@ -566,7 +566,10 @@ already running is frozen with `systemctl --user freeze` (the cgroup freezer: no
 It is thawed when the status leaves `wwv`, when the scanner stops answering, or after 30 min
 (`WWV_HOLD_MAX_S`; a block runs at most 25 min), whichever comes first. gale-rx thaws a decode unit
 it froze when it stops, whether it stops cleanly or crashes, and thaws a decode unit left frozen when
-it starts itself, so no unit stays frozen across a restart. Each freeze and thaw is logged as
+it starts itself, so no unit stays frozen across a restart. A freeze that `systemctl` fails or does
+not answer in time may still have taken effect, so its unit is thawed at the block's end too. A
+failed freeze is tried again every 30 s (`WWV_RETRY_S`) while the block lasts, and a failed thaw
+every 30 s until it succeeds or the unit is gone. Each freeze and thaw is logged as
 `decode-frozen` or `decode-thawed`, with `decode_unit` and `why_code` (`scanner-wwv`, `block-ended`,
 `hold-max`, `decode-ended`, `gale-rx-start`, `gale-rx-stop`, `gale-rx-crash`). Only the decode
 waits: recording, a net slot's included, is never held, so no slot is lost. A decode running as gale-rx's child (no

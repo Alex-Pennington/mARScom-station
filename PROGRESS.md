@@ -45,3 +45,112 @@
 - Run `unit:rx`, `unit:core-services` and `unit:controller-layers` on both the fix and base candidate trees, and compare.
 - Decide how whole T0 gets `~/phoenix_nest_mars` on munin, and which T1 cases to run without station access.
 - Issue #14 stays open: closing it needs the bench reading of `nr_throttled` (out of scope). PR #51 stays a draft.
+
+## 2026-12-22
+
+Session: pool job `station-37-capture-gaps`. Branch `fix/37-capture-gaps`. Refs #37.
+
+### What changed
+
+- `tools/frames_record.py` (new, started by `tools/t6_record.sh`) takes one kiosk frame a second per station whenever no
+  walk's own tap does. It asks `tools/kiosk_shot.py` (new), which runs on the station over ssh, writes no file there and
+  presses no key.
+- `frames/capture-events.jsonl` in the run directory records each start, stop and gap: event, source, start, end, reason.
+  `tools/capture_events.py` (new) holds the format, kept general for #30, #36 and #40.
+- `tools/t6_video.py` reads the gaps from that record. A run with no record still has them inferred, and its report says so.
+- The kiosk relay serves one client. A node walk does not retry when turned away, so `tools/frames_gate.mjs` (new) holds
+  it until the recorder lets go. A Python walk retries by itself.
+- `tests/test_frames_record.py` (new) is in `unit:harness` in `tools/harness_targets.json`.
+
+### Merge condition
+
+The mARScom index needs these five lines in `station-files.txt` with this branch's pin. Without them the assembly leaves
+the files out silently and `t6_video.py` fails with `No module named 'capture_events'`. Index branch `cand/1222-a2` has them.
+
+    station tests/test_frames_record.py tests/test_frames_record.py
+    station tools/capture_events.py tools/capture_events.py
+    station tools/frames_gate.mjs tools/frames_gate.mjs
+    station tools/frames_record.py tools/frames_record.py
+    station tools/kiosk_shot.py tools/kiosk_shot.py
+
+### What was verified
+
+Run by hand in the clone, `python3 -I tests/<file>`, TMPDIR inside the clone:
+
+- `test_frames_record.py`: 14 of 14 pass, in each of 3 simultaneous runs. Fake relay, fake ssh, no station.
+- `test_t6_video.py`: 6 of 6 pass. `test_state_tap.py`: 12 of 12 pass.
+- `test_frames_tap.py` 2 of 2 and `test_frames_tap_py.py` 4 of 4 pass, only beside `tools/` and
+  `apps/gale-web/e2e-roundtrip` taken from this repository's history. In this repository alone both fail, before and after.
+- `test_deploy_station.py`: 128 failures and 4 errors, the same counts before and after. `test_harness.py` cannot import
+  `agent_walk`, before the change too.
+- `bash -n tools/t6_record.sh` and `node --check tools/frames_gate.mjs`: exit 0.
+
+Suite harness (mARScom index): NO fix against base result.
+
+- `prepare-suite.sh` built both trees, base from `cand/1222-base` and fix from `cand/1222-a2`. `check-candidate.py` and
+  `test-candidate.py` pass on both.
+- `unit:harness`: preflight passes on both trees. The base run was stopped on order after about 20 minutes, mostly waiting
+  for the load guard (load above 5 on Gangleri), and reported no result. The fix run never started.
+- `t0`: not run. Preflight refuses both trees: `phoenix_nest_mars` is not checked out in the home directory of this host.
+- `t1`: not run. Whole `t1` reads both stations' service tables over ssh, and its stands do not belong on a live station.
+- No live recorded run. That is the bench lead's.
+
+### What is next
+
+No issue was filed: this job may not change GitHub issues.
+
+- Run `unit:harness`, `t0` and the offline `t1` cases on fix and base, on a host that is not a live station.
+- T3 (`gale-roundtrip.service`) is still not captured. Both stations are left alone while it runs, and the gap is recorded.
+  Closing it needs a kiosk relay that admits a screenshot-only client (the apps repository). #37 stays open for this.
+- A picture can turn a Python walk away for a moment. T2's kiosk check has four tries, so a small chance of a false failure
+  remains. Watch for it on the next recorded run.
+- The relay and walk behaviour was read from this repository's history. Check it against the current apps repository.
+- `suite-harness.sh plan t1` prints only `t1` and does not show its ssh step (`run_station_tables_phase`).
+
+## 2026-12-22
+
+Session: pool job station-41-wwv-thaw, branch fix/41-wwv-thaw. Refs #41.
+
+### What changed
+
+- `tools/gale_rx.py`: `wwv_hold` remembers a decode unit whose `systemctl freeze` failed or timed out, and thaws it
+  when the WWV block ends. A failed thaw, at the block's end or at gale-rx's start, is retried every 30 s
+  (`WWV_RETRY_S`) until it succeeds or the unit is gone. A failed freeze is retried every 30 s in the block, not on
+  every pass of the main loop.
+- `tests/test_gale_rx.py`: nine tests in `WwvHold` for both bugs, a gale-rx restart mid-block and a scanner restart
+  mid-block.
+- `docs/station-controller.md`: the retry rules.
+
+The root cause of the 18 min freeze on Har on 2026-12-19 is unconfirmed. Har's journal was not read. The WWV block may
+not have ended: an unconfirmed block runs up to 25 min and gale-rx holds a decode up to 30 min.
+
+### What was verified
+
+- `WwvHold`: 20 of 20 pass. Command: `python3 run.py WwvHold`, where `run.py` is a scratch script, not committed, that
+  stubs `content_check`, `sis`, `ale_ctl` and `arq_ctl` and calls `unittest.main(module="test_gale_rx")`. Six of the
+  nine new tests fail on the old code. The other three pass on both.
+- The rest of `tests/test_gale_rx.py` under the same stubs fails the same tests with and without the change: default
+  classes 304 run, 15 failures, 199 errors; the `TEST_PARTS` classes 62 failures, 247 errors, 4 skipped, of 369 run with
+  the change and 360 without. This clone lacks the modem and link checkouts, so those results prove little.
+- `prepare-suite.sh` on the mARScom index branches `cand/1222-a1` (the change) and `cand/1222-base`: exit 0 for both,
+  including `check-candidate.py` and `test-candidate.py`. The two station trees differ only in the three files above.
+
+### What did not run
+
+- `unit:rx`, `unit:radio`, `unit:controller-layers`: started through `suite-harness.sh` on Gangleri for `cand/1222-a1`
+  and stopped on order after load waits, during the harness's program build. No test file ran. Nothing started on
+  `cand/1222-base`. There is no harness result, fix or base.
+- T0: preflight needs `~/phoenix_nest_mars`, which Gangleri lacks. No check ran.
+- T1: kept off Gangleri, a live station. Whole T1 also reads both stations over ssh (`tools/station_tables.py`).
+
+### What is next
+
+No issue is filed for these: Gangleri has no `gh`, and the job's brief bars issue changes.
+
+- Run `unit:rx`, `unit:radio`, `unit:controller-layers`, T0 and T1 on `cand/1222-a1` and `cand/1222-base`, on a host
+  that is not a live station, before merging.
+- Confirm the root cause from Har's journal for 2026-12-19, 19:02 to 19:40 UTC: the `ok=` field of gale-rx's
+  `decode-frozen` line at 19:07:53, and ale-scan's "WWV block done" line. Keep #41 open until then.
+- `adopt_decoder` in `tools/gale_rx.py` skips the thaw at gale-rx's start when systemctl cannot report the freezer
+  state.
+- `tools/eng_takeover.py`, "The decode transient", still says gale-rx's stop does not thaw the unit. It does.

@@ -693,14 +693,17 @@ class E11(T):
             p = os.path.join(scratch, f"burst-{mode}.wav")
             gale_key.write_wav(p, np.round(burst(1.0) * 32767).astype(np.int16), AUDIO)
             return p
-        self.decodes = {}
+        self.decodes, self.decoders = {}, []
+        self.bin_dirs = tuple(os.path.join(self.d, *p) for p in (("rx-sched", "bin"), ("build", "rx-bin")))
+        self.install(self.bin_dirs[0])
 
         def check(rx, wav):
+            self.decoders.append(rx)
             mode = os.path.basename(wav)[3:-4]
             return {"messages": self.decodes.get(mode, [])}
         for target, name, v in ((ed, "gale_tx_wav", build), (s0, "station_facts",
                                                             lambda **kw: {"service": "amateur", "payload_modes": ["75S", "600S", "1200S"]}),
-                                (ed, "M110A_RX", sys.executable)):
+                                (ed, "MODEM_BIN_DIRS", self.bin_dirs)):
             p = unittest.mock.patch.object(target, name, v)
             p.start()
             self.addCleanup(p.stop)
@@ -708,6 +711,35 @@ class E11(T):
         p = unittest.mock.patch.object(m110a_check, "check", check)
         p.start()
         self.addCleanup(p.stop)
+
+    def install(self, *dirs):
+        """A stand-in m110a_rx in each of dirs and in no other modem binary dir. Nothing runs it."""
+        for d in self.bin_dirs:
+            shutil.rmtree(d, True)
+        for d in dirs:
+            os.makedirs(d)
+            f = os.path.join(d, "m110a_rx")
+            open(f, "w").close()
+            os.chmod(f, 0o755)
+
+    def test_e11_decodes_with_the_m110a_rx_of_the_station_s_layout(self):
+        """rx-sched/bin (Gangleri), build/rx-bin alone (Har), and rx-sched/bin first where both have it."""
+        self.decodes = {"600S": [{"success": 1, "eom": 1, "hex": ed.payload_of("600S").hex()}]}
+        sched, repo = self.bin_dirs
+        for dirs, used in (((sched,), sched), ((repo,), repo), ((sched, repo), sched)):
+            with self.subTest(dirs=[os.path.relpath(d, self.d) for d in dirs]):
+                self.install(*dirs)
+                self.decoders.clear()
+                self.assertEqual(self.choice(ed.c_e11, mode=["600S"]), ed.EXIT_OK, self.text())
+                self.assertEqual(self.decoders, [os.path.join(used, "m110a_rx")])
+
+    def test_e11_refuses_before_any_key_when_neither_layout_has_m110a_rx(self):
+        self.install()
+        self.assertEqual(self.choice(ed.c_e11, mode=["600S"]), ed.EXIT_REFUSED)
+        reason = self.records()[-1]["reason"]
+        for words in ("m110a_rx is not installed", "neither rx-sched/bin nor build/rx-bin has it"):
+            self.assertIn(words, reason)
+        self.assertEqual((self.keys, self.recorders, self.decoders), ([], [], []))
 
     def test_a_mode_passes_only_on_the_payload_sent(self):
         good = ed.payload_of("600S").hex().upper()

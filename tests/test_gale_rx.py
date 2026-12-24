@@ -11141,6 +11141,7 @@ class WwvHold(unittest.TestCase):
         r.scan = self.Scan()
         r.decoder, r.decoder_unit = None, "gale-rx-decode"
         r.wwv_since, r.frozen, r.not_frozen_logged = None, None, False
+        r.freeze_ok, r.freeze_next, r.thaw_next = False, 0.0, 0.0
         r.deferred, r.defer_next, r.lag_logged = None, 0.0, None
         r.unit_next = 0.0
         r.decode_q = []
@@ -11216,6 +11217,144 @@ class WwvHold(unittest.TestCase):
         r.decoder_unit = None
         r.adopt_decoder()
         self.assertEqual(self.ev("decode-thawed"), [])
+
+    # -- #41: a freeze or thaw that systemctl fails or does not answer in time
+    def systemctl_case(self, *cases):
+        """The fake systemctl with these shell case lines tried before its own."""
+        ctl = os.path.join(self.d, "systemctl")
+        text = pathlib.Path(ctl).read_text()
+        write(ctl, text.replace('case "$*" in\n', 'case "$*" in\n' + "".join(f"  {c};;\n" for c in cases), 1), 0o755)
+
+    def test_a_freeze_that_fails_but_takes_effect_is_thawed_at_the_block_end(self):
+        r, mono = self.r, 1000.0
+        self.systemctl_case(f"*' freeze '*) echo frozen > {self.state}; exit 1")
+        r.scan.last["state"] = "wwv"
+        r.wwv_hold(mono)
+        self.assertEqual([e["ok"] for e in self.ev("decode-frozen")], [False])
+        self.assertEqual(self.freezer(), "frozen")
+        r.wwv_hold(mono + 1)  # not tried again on every pass of the loop
+        self.assertEqual(len(self.ev("decode-frozen")), 1)
+        r.scan.last["state"] = "scan"
+        r.wwv_hold(mono + 2)
+        self.assertEqual(self.freezer(), "running")
+        self.assertEqual([(e["why_code"], e["ok"]) for e in self.ev("decode-thawed")], [("block-ended", True)])
+        self.assertIsNone(r.frozen)
+
+    def test_a_freeze_that_times_out_but_takes_effect_is_thawed_at_the_block_end(self):
+        r, mono = self.r, 1000.0
+        self.systemctl_case(f"*' freeze '*) echo frozen > {self.state}; exec sleep 30")
+        keep = gale_rx.unit_freeze
+        gale_rx.unit_freeze = lambda unit, freeze: keep(unit, freeze, timeout=1)
+        self.addCleanup(setattr, gale_rx, "unit_freeze", keep)
+        r.scan.last["state"] = "wwv"
+        r.wwv_hold(mono)
+        self.assertEqual([e["ok"] for e in self.ev("decode-frozen")], [False])
+        self.assertEqual(self.freezer(), "frozen")
+        r.scan.last["state"] = "scan"
+        r.wwv_hold(mono + 2)
+        self.assertEqual(self.freezer(), "running")
+        self.assertIsNone(r.frozen)
+
+    def test_a_failed_freeze_is_tried_again_in_the_block(self):
+        r, mono = self.r, 1000.0
+        once = os.path.join(self.d, "once")
+        self.systemctl_case(f"*' freeze '*) if [ -e {once} ]; then echo frozen > {self.state}; "
+                            f"else : > {once}; exit 1; fi")
+        r.scan.last["state"] = "wwv"
+        r.wwv_hold(mono)
+        self.assertEqual(self.freezer(), "running")
+        r.wwv_hold(mono + gale_rx.WWV_RETRY_S)
+        self.assertEqual(self.freezer(), "frozen")
+        r.wwv_hold(mono + 2 * gale_rx.WWV_RETRY_S)
+        self.assertEqual([e["ok"] for e in self.ev("decode-frozen")], [False, True])
+
+    def test_a_failed_thaw_is_retried_until_it_succeeds(self):
+        r, mono, retry = self.r, 2000.0, gale_rx.WWV_RETRY_S
+        self.freeze_for_a_block()
+        bad = os.path.join(self.d, "bad")
+        write(bad, "")
+        self.systemctl_case(f"*' thaw '*) [ -e {bad} ] && exit 1; echo running > {self.state}")
+        r.scan.last["state"] = "scan"
+        for t in (0, 1, retry, 2 * retry):  # the second is too soon: no try
+            r.wwv_hold(mono + t)
+        self.assertEqual([e["ok"] for e in self.ev("decode-thawed")], [False] * 3)
+        self.assertEqual((self.freezer(), r.frozen), ("frozen", "gale-rx-decode"))
+        os.unlink(bad)
+        r.wwv_hold(mono + 3 * retry)
+        self.assertEqual((self.freezer(), r.frozen), ("running", None))
+        r.wwv_hold(mono + 4 * retry)
+        self.assertEqual([(e["why_code"], e["ok"]) for e in self.ev("decode-thawed")],
+                         [("block-ended", False)] * 3 + [("block-ended", True)])
+
+    def test_a_failed_thaw_is_dropped_only_when_the_unit_is_gone(self):
+        r, mono, retry = self.r, 2000.0, gale_rx.WWV_RETRY_S
+        self.freeze_for_a_block()
+        active = os.path.join(self.d, "active")
+        self.systemctl_case("*' thaw '*) exit 1", f"*ActiveState*) cat {active}")
+        r.scan.last["state"] = "scan"
+        r.wwv_hold(mono)  # systemctl cannot say whether the unit runs: kept
+        self.assertEqual(r.frozen, "gale-rx-decode")
+        write(active, "inactive\n")
+        r.wwv_hold(mono + retry)
+        self.assertIsNone(r.frozen)
+        r.wwv_hold(mono + 2 * retry)
+        self.assertEqual(len(self.ev("decode-thawed")), 2)
+
+    def test_a_new_block_after_a_failed_thaw_freezes_again_and_its_end_thaws(self):
+        """The failed thaw may have taken effect, so the new block does not trust the old freeze."""
+        r, mono = self.r, 2000.0
+        self.freeze_for_a_block()
+        once = os.path.join(self.d, "once")
+        self.systemctl_case(f"*' thaw '*) echo running > {self.state}; [ -e {once} ] || {{ : > {once}; exit 1; }}")
+        r.scan.last["state"] = "scan"
+        r.wwv_hold(mono)
+        self.assertEqual((self.freezer(), r.frozen), ("running", "gale-rx-decode"))
+        r.scan.last["state"] = "wwv"
+        r.wwv_hold(mono + 1)
+        self.assertEqual(self.freezer(), "frozen")
+        r.scan.last["state"] = "scan"
+        r.wwv_hold(mono + 2)  # at once: the old thaw's retry time does not hold it
+        self.assertEqual((self.freezer(), r.frozen), ("running", None))
+
+    def test_a_gale_rx_restart_mid_block_thaws_freezes_again_and_thaws_at_the_end(self):
+        """gale-rx died in the block and left the unit frozen. The new one adopts it, freezes it for
+        what is left of the block, and thaws it when the block ends."""
+        r = self.r
+        r.decoder_unit = None
+        write(self.state, "frozen\n")
+        r.scan.last["state"] = "wwv"
+        r.adopt_decoder()
+        self.assertEqual((self.freezer(), r.decoder_unit), ("running", "gale-rx-decode"))
+        mono = time.monotonic()
+        r.wwv_hold(mono)
+        self.assertEqual(self.freezer(), "frozen")
+        r.scan.last["state"] = "scan"
+        r.wwv_hold(mono + 2)
+        self.assertEqual((self.freezer(), r.frozen), ("running", None))
+        self.assertEqual([(e["event"], e.get("why_code")) for e in self.events],
+                         [("decode-thawed", "gale-rx-start"), ("decode-adopted", None),
+                          ("decode-frozen", "scanner-wwv"), ("decode-thawed", "block-ended")])
+
+    def test_a_failed_thaw_at_gale_rx_start_is_retried(self):
+        r = self.r
+        r.decoder_unit = None
+        write(self.state, "frozen\n")
+        once = os.path.join(self.d, "once")
+        self.systemctl_case(f"*' thaw '*) [ -e {once} ] || {{ : > {once}; exit 1; }}; echo running > {self.state}")
+        r.adopt_decoder()
+        self.assertEqual((self.freezer(), r.decoder_unit), ("frozen", "gale-rx-decode"))
+        r.wwv_hold(time.monotonic() + gale_rx.WWV_RETRY_S)
+        self.assertEqual((self.freezer(), r.frozen), ("running", None))
+
+    def test_a_scanner_restart_mid_block_thaws(self):
+        r = self.r
+        self.freeze_for_a_block()
+        r.scan.reachable = False  # its socket is gone; its last status still says "wwv"
+        r.wwv_hold(1002.0)
+        self.assertEqual(self.freezer(), "running")
+        r.scan.last["state"], r.scan.reachable = "scan", True
+        r.wwv_hold(1004.0)
+        self.assertEqual((self.freezer(), r.frozen), ("running", None))
 
     def freeze_for_a_block(self):
         self.r.scan.last["state"] = "wwv"

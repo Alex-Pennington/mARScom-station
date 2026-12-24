@@ -383,6 +383,9 @@ UNIT_POLL_S = 10  # how often gale-rx asks systemd whether the decode unit still
 # "The scanner's WWV clock block").
 WWV_STATE = "wwv"
 WWV_HOLD_MAX_S = 30 * 60
+# A freeze or thaw that systemctl did not answer 0 is tried again after this long. It is over the
+# 20 s a failed try itself can take (two systemctl calls), so the main loop runs in between.
+WWV_RETRY_S = 30
 # gale-rx's stop thaws a decode it froze for that block. The thaw waits at most this long for
 # systemctl, so it cannot hold the stop past the unit's TimeoutStopSec (20 s).
 STOP_THAW_S = 5
@@ -3368,7 +3371,9 @@ class Runner:
         self.refused_logged = None  # the slot key a CHANNEL-REFUSED line was last written for
         self.deferred = None  # why the next decode waits (defer_reason), while it does
         self.wwv_since = None  # monotonic time the scanner's WWV block was first seen, while it lasts
-        self.frozen = None  # the decode unit frozen for that block, while it is
+        self.frozen = None  # the decode unit frozen for that block, or that a failed freeze may have frozen
+        self.freeze_ok = False  # systemctl answered 0 for that freeze
+        self.freeze_next = self.thaw_next = 0.0  # monotonic: when a failed freeze or thaw is tried again
         self.not_frozen_logged = False
         self.lag_logged = None  # the last reason the scanner's lag could not be read, logged once
         self.refresher = None
@@ -7978,7 +7983,11 @@ class Runner:
         # A decode frozen for a WWV block by the gale-rx before this one is thawed first: no unit
         # is ever left frozen.
         if unit_freezer(unit) in ("frozen", "freezing"):
-            self.log("decode-thawed", decode_unit=unit, why_code="gale-rx-start", ok=unit_freeze(unit, False))
+            ok = unit_freeze(unit, False)
+            self.log("decode-thawed", decode_unit=unit, why_code="gale-rx-start", ok=ok)
+            if not ok:  # wwv_hold tries again
+                self.frozen, self.freeze_ok = unit, False
+                self.thaw_next = time.monotonic() + WWV_RETRY_S
         if self.conf.get("decode", "yes") != "yes":
             return
         st = unit_state(unit)
@@ -8030,21 +8039,31 @@ class Runner:
     def wwv_hold(self, mono):
         """Freeze the running decode unit while the scanner is in a WWV block; thaw it when the
         block ends (or WWV_HOLD_MAX_S passes, or the scanner stops answering). Recording is never
-        touched: only the decoder waits. Each freeze and thaw is logged with the unit and why."""
+        touched: only the decoder waits. Each freeze and thaw is logged with the unit and why.
+        A freeze that failed or timed out may still have taken effect, so its unit is thawed too.
+        A failed freeze (in the block) or thaw (after it) is tried again every WWV_RETRY_S; a thaw,
+        until it succeeds or the unit is gone."""
         wwv = self.scanner_wwv(mono)
-        if self.frozen is not None and (not wwv or self.decoder_unit != self.frozen):
+        if self.frozen is not None and (not wwv or self.decoder_unit != self.frozen) and mono >= self.thaw_next:
             why = ("block-ended" if self.wwv_since is None else "hold-max") if self.decoder_unit == self.frozen \
                 else "decode-ended"
-            self.log("decode-thawed", decode_unit=self.frozen, why_code=why, ok=unit_freeze(self.frozen, False))
-            self.frozen = None
+            ok = unit_freeze(self.frozen, False)
+            self.log("decode-thawed", decode_unit=self.frozen, why_code=why, ok=ok)
+            self.freeze_ok = False  # a failed thaw may have taken effect: a new block freezes it again
+            if ok or unit_state(self.frozen) == "gone":
+                self.frozen = None
+            else:
+                self.thaw_next = mono + WWV_RETRY_S
         if not wwv:
             self.not_frozen_logged = False
+            self.freeze_next = 0.0
             return
-        if self.frozen is None and self.decoder_unit is not None:
-            ok = unit_freeze(self.decoder_unit, True)
-            self.log("decode-frozen", decode_unit=self.decoder_unit, why_code="scanner-wwv", ok=ok)
-            if ok:
+        if self.decoder_unit is not None and self.frozen in (None, self.decoder_unit):
+            if not self.freeze_ok and mono >= self.freeze_next:
                 self.frozen = self.decoder_unit
+                self.freeze_ok = unit_freeze(self.frozen, True)
+                self.log("decode-frozen", decode_unit=self.frozen, why_code="scanner-wwv", ok=self.freeze_ok)
+                self.freeze_next, self.thaw_next = mono + WWV_RETRY_S, 0.0
         elif self.decoder is not None and not self.not_frozen_logged:
             self.not_frozen_logged = True
             self.log("decode-not-frozen", why_code="scanner-wwv", why="the decoder runs as gale-rx's child, not a unit")
