@@ -118,11 +118,12 @@ ok`, `content wrong` or `content not verifiable`. A missing record, `not
 checked` or `check failed` fails the job. The check runs inside the job's
 one-hour deadline. The archive contains evidence only.
 
-Limit of the check, measured on clean synthetic audio with one bit, the middle
-byte, the first byte or the last byte altered: D WID3 short (46, 200 and 1500
-bytes) and C3200S (200 and 600 bytes) were `content wrong` every time, but a
-46-byte C3200S payload was so only for the first and last byte, and `content not
-verifiable`, never `real`, for the two middle alterations.
+Limit of the check, measured on clean synthetic audio: one altered bit or byte in a
+short payload can read `content not verifiable` instead of `content wrong`, so it
+stays listed as `UNVERIFIED`. With one bit altered at 10 positions of a 46-byte
+payload, D WID3 short gave 6 `content wrong` and 4 `content not verifiable`, and
+C3200S gave 8 and 2. The few alterations tried in longer payloads (200 bytes and
+more) all read `content wrong`. None was ever `real`.
 Never feed its payloads to the live message handler, even for D_PDUs.
 
 ## Bundle and failures

@@ -22,7 +22,7 @@ import time
 from unittest.mock import patch
 
 STATION = Path(__file__).resolve().parents[1]
-MODEM_PIN = "cb681d9344030f9b2ef2cc95a340688c1df60beb"
+MODEM_PIN = "de37fd2a6f0f8879a8629ada2a4e509b7218d2f3"
 LINK_PIN = "1d8ad137de130b47bdbf216404d180f5545ff232"
 REPEATS = 2
 # (checkout, source directory inside it, targets)
