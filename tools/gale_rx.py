@@ -7862,6 +7862,7 @@ class Runner:
     def tuner_owe(self, code):
         since = (self.tuner_owed or {}).get("since") or utc_text(self.clock.now())
         self.tuner_owed = {"since": since, "why_code": code}
+        self.tuner_retry_at = time.monotonic() + TUNER_POST_AGAIN_S
 
     def tuner_return(self, path, tries=TUNER_POST_TRIES):
         """tuner_post_tx, with a bounded backoff on refused-keyed and busy. True once the daemon
@@ -7878,10 +7879,10 @@ class Runner:
                 break
             time.sleep(delay)
             delay = min(delay * 2, TUNER_POST_MAX_S)
-        self.tuner_owe(code)
         if not already:  # logged once, not at each later try
             self.log("tuner-post-tx", ok=False, tries=n, why_code=code,
                      why=f"{reason + ': ' if reason else ''}{TUNER_RX_ON_TX}")
+        self.tuner_owe(code)
         return False
 
     def tuner_retry(self, mono):

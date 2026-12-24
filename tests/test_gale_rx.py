@@ -8824,6 +8824,9 @@ class UnitAleGrant(unittest.TestCase):
         m.endings(time.monotonic())
         self.assertIs(self.r.claims.get("draws857"), c, "kept for its TWAS")
         n = self.twas_tx(m)
+        end = time.time() + 5
+        while not sent and time.time() < end:  # the key is ordered from a thread
+            time.sleep(0.01)
         self.assertEqual(len(sent), 1, "the TWAS keyed under the kept claim")
         go.set()
         self.twas_done(n)
