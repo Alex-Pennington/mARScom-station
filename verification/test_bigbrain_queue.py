@@ -215,6 +215,42 @@ class Ownership(unittest.TestCase):
         self.q.recover()
         self.durable()
 
+    def test_recover_tries_every_intent(self):
+        intents = []  # (key, lease, receipt), oldest first
+        for i in range(3):
+            if i:
+                self.now = 100 + i
+                self.job = dict(self.job, radio=f"r{i + 1}")
+                self.manifest.update(job=self.job, job_id=self.submit())
+                self.save(self.manifest)
+            lease = self.q.claim("one")
+            expected = hashlib.sha256((self.incoming / "result.json").read_bytes()).hexdigest()
+            with patch.object(self.q, "finish", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+                self.q.publish(lease, self.incoming)
+            intents.append((lease.job_id, lease, expected))
+
+        def rows():
+            return [tuple(r) for r in self.q.db.execute("SELECT * FROM jobs ORDER BY submitted")]
+
+        broken = intents[0][0]
+        stage = self.q.db.execute("SELECT temp FROM jobs WHERE id=?", (broken,)).fetchone()[0]
+        (self.archive / stage).rename(self.home / "lost-stage")
+        before = rows()
+        away = self.home / "detached"
+        self.archive.rename(away)  # an absent store fails at once and changes nothing
+        with self.assertRaises(FileNotFoundError):
+            self.q.recover()
+        self.assertEqual(rows(), before)
+        away.rename(self.archive)
+        with self.assertRaisesRegex(ValueError, broken):
+            self.q.recover()
+        self.assertEqual(rows()[0], before[0], "the damaged intent must not change")
+        for key, _lease, receipt in intents[1:]:
+            path = self.archive / key / "result.json"
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), receipt)
+        self.assertEqual((self.q.metrics()["done"], self.q.metrics()["publishing"]), (2, 1))
+        self.assertFalse((self.archive / broken).exists())
+
     def test_wrong_identity_traversal_corruption_and_conflicting_result(self):
         lease = self.q.claim("worker")
         for changes in (dict(archive_only=False), dict(job_id="0" * 64), dict(profile={}), dict(passes={}),
