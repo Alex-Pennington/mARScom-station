@@ -86,7 +86,7 @@ On the identical WAV, v3 completed all five passes with **zero decodes**. Any se
 | C3200S | 7,405,000 | 27 | 0 bit errors, EOM | `UNVERIFIED` |
 | D3S | 8,440,000 | 24 | 0 bit errors, EOM | `UNVERIFIED` |
 
-The two engineering versions produced identical normalized WAV digests. Both rejected injected loss, unsized gaps and overloads. Each archive recovered one exact payload. Only 110A ran a separate content check. Appendix C and D retain modem-quality evidence. Engineering uses a known expected payload and a single-transmission D reader. It cannot replace full multi-burst archive qualification. These fixtures exercise neither hardware gain nor station clock accuracy.
+The two engineering versions produced identical normalized WAV digests. Both rejected injected loss, unsized gaps and overloads. Each archive recovered one exact payload. Only 110A ran a separate content check. Appendix C and D retain modem-quality evidence. Engineering uses a known expected payload and a single-transmission D reader. It cannot replace full multi-burst archive qualification. The table records runtimes without a D or C content check. A runtime that lists `reencode_serial.py` checks both and labels C3200S and D3S `real`. These fixtures exercise neither hardware gain nor station clock accuracy.
 
 ## Reproduce
 
@@ -123,6 +123,10 @@ do
     cp "$B/modem/bin/$name" "$B/bin/"
 done
 cp "$M/third_party/m110-modem/test/rx/reencode_check.py" "$B/bin/"
+# A runtime with the Appendix D and C content check also needs its script (m110d_tx and appc_tx
+# are copied above). Take it from a modem revision that has it; older recipes run without it.
+serial="$M/third_party/m110-modem/test/rx/reencode_serial.py"
+[ ! -f "$serial" ] || cp "$serial" "$B/bin/"
 git show eba03e7939d728743445ab71b3e2110d23060ec0:tools/eng_direct.py > "$B/eng_pinned.py"
 c++ -std=c++17 -O2 -Isrc -I"$L/src" -I"$M/src" -I"$L/third_party/openALE/include" \
   verification/receiver_probe.cpp "$B/link/libopenale_rx.a" -pthread -o "$B/probe"

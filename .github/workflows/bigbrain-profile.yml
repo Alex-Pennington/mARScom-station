@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Qualifies the BIGBRAIN decode profile on synthetic audio (docs/bigbrain.md). No radio, store or secret.
+name: BIGBRAIN profile
+on:
+  push:
+    branches: [feat/bigbrain-profile-13]
+  pull_request:
+    paths:
+      - .github/workflows/bigbrain-profile.yml
+      - CMakeLists.txt
+      - tools/bigbrain.py
+      - tools/recorded_decode.py
+      - tools/gale_rx.py
+      - tools/gale_flac.py
+      - tools/modem_verdict.py
+      - tools/rx_events.py
+      - tests/test_bigbrain.py
+      - tests/test_m110d_stream.py
+      - verification/qualify_bigbrain.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: mARScom-station
+          persist-credentials: false
+      - name: Read the pinned revisions from the qualification script
+        id: pins
+        run: |
+          sed -n 's/^\(MODEM_PIN\|LINK_PIN\) = "\([0-9a-f]\{40\}\)"$/\1=\2/p' \
+            mARScom-station/verification/qualify_bigbrain.py | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-modem
+          ref: ${{ steps.pins.outputs.MODEM_PIN }}
+          path: mARScom-modem
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom-link
+          ref: ${{ steps.pins.outputs.LINK_PIN }}
+          path: mARScom-link
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.12'
+      - run: python -m pip install numpy==2.3.5 scipy==1.17.0 pyserial==3.5
+      - run: sudo apt-get update && sudo apt-get install -y libsndfile1
+      - name: Isolated tests
+        run: |
+          cmake -S mARScom-station -B isolated -DPython3_EXECUTABLE="$(command -v python3)"
+          ctest --test-dir isolated -R 'bigbrain|m110d_stream' --output-on-failure
+      - name: Qualify the profile
+        run: |
+          python3 -IB mARScom-station/verification/qualify_bigbrain.py \
+            --modem mARScom-modem --link mARScom-link --work "$PWD/work" --report "$PWD/report.json"
+      - name: Tests with the real receivers
+        run: |
+          BIGBRAIN_BIN="$PWD/work/bin" M110D_BIN="$PWD/work/bin" \
+            ctest --test-dir work/station -R 'bigbrain|m110d_stream' -V
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bigbrain-profile-${{ runner.arch }}
+          path: report.json
+  compare:
+    needs: qualify
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bigbrain-profile-*
+          path: reports
+      - run: |
+          python3 -IB verification/qualify_bigbrain.py --compare \
+            reports/bigbrain-profile-X64/report.json reports/bigbrain-profile-ARM64/report.json \
+            --report comparison.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bigbrain-profile-comparison
+          path: comparison.json

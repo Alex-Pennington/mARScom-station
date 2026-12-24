@@ -1,0 +1,78 @@
+name: Content check
+on:
+  push:
+    branches: [feat/content-check-32]
+  pull_request:
+    paths:
+      - .github/workflows/content-check.yml
+      - tools/modem_verdict.py
+      - tools/gale_rx.py
+      - tests/test_content_serial.py
+      - tests/test_gale_rx.py
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  MODEM_REF: de37fd2a6f0f8879a8629ada2a4e509b7218d2f3
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: station
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mARScom-modem
+          ref: ${{ env.MODEM_REF }}
+          path: mARScom-modem
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mARScom-link
+          ref: 1d8ad137de130b47bdbf216404d180f5545ff232
+          path: mARScom-link
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.3.5 scipy==1.17.0 pyserial==3.5
+      - run: sudo apt-get update && sudo apt-get install -y flac libsndfile1
+      - name: Modem programs
+        run: |
+          m=$PWD/mARScom-modem
+          cmake -S $m -B $m/build/dsp -DCMAKE_BUILD_TYPE=Release
+          cmake --build $m/build/dsp -j 4 --target appc_tx appc_rx
+          cmake -S $m/third_party/m110-modem -B $m/build/bM -DCMAKE_BUILD_TYPE=Release
+          cmake --build $m/build/bM -j 4 --target m110d_tx m110d_rx
+          cp $m/third_party/m110-modem/test/rx/reencode_serial.py $m/build/dsp/
+          cp $m/third_party/m110-modem/test/rx/reencode_serial.py $m/build/bM/bin/
+      - name: Assemble the station's tools beside the modem's and link's
+        working-directory: station
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGALE_REPLAY_ONLY=ON -DMARSCOM_MODEM=$PWD/../mARScom-modem -DMARSCOM_LINK=$PWD/../mARScom-link
+          cp -n build/runtime/tools/*.py tools/
+          cp -rn integration/tests/. tests/
+          cp -rn integration/tools/. tools/
+      - name: 110A check tests
+        working-directory: mARScom-modem
+        run: |
+          python -I tests/test_archive_check.py -v
+          python -I tests/test_m110a_check.py -v
+      - name: Station verdict tests
+        working-directory: station
+        run: |
+          M110D_BIN=$PWD/../mARScom-modem/build/bM/bin APPC_BIN=$PWD/../mARScom-modem/build/dsp \
+            python -I tests/test_content_serial.py -v
+          python -I tests/test_m110d_stream.py -v
+      - name: gale-rx recorded path
+        working-directory: station
+        run: |
+          python -I tests/test_gale_rx.py -v -k content
+          python -I tests/test_gale_rx_store.py -v -k 110d_and_appc -k content_wrong_is_marked -k modems_json -k recording_events
