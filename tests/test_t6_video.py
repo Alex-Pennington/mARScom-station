@@ -201,6 +201,37 @@ class EchoedHeaders(unittest.TestCase):
                          [(0.0, 16.5, "Setup"), (16.5, 32.0, "Setup"), (32.0, 70.0, "Stage 5")])
 
 
+class HeldPicture(unittest.TestCase):
+    """A picture held GAP_S or longer is marked on its panel, with its age, redrawn each second."""
+
+    def test_states_age_and_threshold(self):
+        # one picture from 2 s held to 80 s, with no capture from 40 s to 60 s; the next is replaced after 9 s
+        got = t6_video.held_marks([(2.0, "a"), (80.0, "b"), (89.0, "c")], [(40.0, 60.0, "synthetic")], 95.0)
+        self.assertEqual(got[0][:3], (12.0, 13.0, "HELD  picture 00:10 old  picture from t + 00:02"))
+        self.assertEqual([m[0] for m in got], [float(x) for x in range(12, 80)])   # none under 10 s, none after it is replaced
+        text = {m[0]: m[2] for m in got}
+        self.assertTrue(text[39.0].startswith("HELD  picture 00:37 old"))
+        self.assertTrue(text[40.0].startswith("NO CAPTURE  last picture 00:38 old"))
+        self.assertTrue(text[59.0].startswith("NO CAPTURE"))
+        self.assertTrue(text[60.0].startswith("HELD  picture 00:58 old"))
+        self.assertEqual({m[3] for m in got}, {t6_video.HELD_COL, t6_video.NONE_COL})
+        self.assertEqual(t6_video.age_text(3725), "1:02:05")
+
+    def test_the_marks_are_on_each_panels_header(self):
+        with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as d:
+            write_run(d, {"start": 1000.0, "end": 1017.0}, ["1001.000 == T2 on both stations"])
+            t6_video.subs(d, d, gaps={"gangleri": [], "har": [(10.0, 20.0, "synthetic")]},
+                          pictures={"gangleri": [(0.0, "a")], "har": [(0.0, "b")]})
+            with open(os.path.join(d, "video.ass")) as f:
+                marks = [x.split(",", 9) for x in f.read().splitlines() if x.startswith("Dialogue: 3,")]
+            with open(os.path.join(d, "t6-transcript.vtt")) as f:
+                self.assertNotIn("NO CAPTURE", f.read())
+        right = {int(m[6]) for m in marks}
+        self.assertEqual(right, {t6_video.CANVAS_W - t6_video.PANEL_G_W + 24, t6_video.CLOCK_W + 24})
+        self.assertEqual(len(marks), 20)    # 10 s to 20 s, both panels
+        self.assertEqual(sum("NO CAPTURE" in m[9] for m in marks), 10)
+
+
 def write_run(d, meta, leg):
     """A synthetic run folder: meta.json and leg.log."""
     with open(os.path.join(d, "meta.json"), "w") as f:

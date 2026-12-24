@@ -12,7 +12,8 @@ The picture. Gangleri is always on the left and Har on the right, both at one pa
 the frames the recorder took (frames-tap.mjs) with these changes: a picture is shown only when its screen is new or its
 content really changed (CHANGE_PX, the title bar's clock left out), and held until the next such change; and where the
 walk bounces a kiosk between two screens while it polls for a change (the title bar's screen name alternates X Y X Y, at least four runs),
-only the watched screen's frames count: the screen whose content changes, else the one the walk settles on.
+only the watched screen's frames count: the screen whose content changes, else the one the walk settles on. A picture held
+for GAP_S or longer is marked on its panel's header band, with its age (held_marks).
 
 The transcript. Under both panels, the stage as a heading in plain words (STAGE_PLAIN, from the menu's own section header in
 leg.log) and the last lines either station reported: ALE call states with MIL-STD-188-141B's stage names and message states.
@@ -427,9 +428,33 @@ def write_vtt(path, stages, lines, total):
 
 STRIP_LINES = 8
 G_COL, H_COL = '&HFFD27F&', '&H7FDFFF&'   # ASS is BGR: light blue for Gangleri, light orange for Har
+NONE_COL, HELD_COL = '&H5050FF&', '&H00BFFF&'   # red: no capture; amber: the picture is held
+CLOCK_W = 210      # the clock's room at the right end of the header, which Har's mark stays clear of
 
 
-def write_ass(path, stages, lines, total):
+def age_text(s):
+    s = int(s)
+    return f'{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}' if s >= 3600 else f'{s // 60:02d}:{s % 60:02d}'
+
+
+def held_marks(shown, gaps, total):
+    """[(start_s, end_s, text, colour)] for one panel, one a second, from GAP_S after the capture of the picture on screen
+    until another picture replaces it. shown: [(capture time, path)]. NO CAPTURE inside one of gaps, else HELD."""
+    out = []
+    times = [t for t, _ in shown if t < total]
+    for t, nxt in zip(times, times[1:] + [total]):
+        age = int(GAP_S)
+        while t + age < nxt - 0.001:
+            at = t + age
+            if at >= 0:     # a picture taken before the run's start ages from its capture
+                none = any(a <= at < b for a, b, _ in gaps)
+                what, colour = ('NO CAPTURE  last picture', NONE_COL) if none else ('HELD  picture', HELD_COL)
+                out.append((at, min(at + 1, nxt), f'{what} {age_text(age)} old  picture from {clock(max(t, 0))}', colour))
+            age += 1
+    return out
+
+
+def write_ass(path, stages, lines, total, marks=None):
     """The burned-in view: station labels over the panels, the clock, and under both panels one strip, the stage as a
     heading and the last STRIP_LINES transcript lines, each tagged with its station."""
     gw = PANEL_G_W
@@ -438,17 +463,21 @@ def write_ass(path, stages, lines, total):
             'Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n'
             f'Style: T,{MONO},26,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,24,24,{HEAD_H + PANEL_H + 10},1\n'
             f'Style: C,{FONT},36,&H0000FFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,9,0,24,10,1\n'
-            f'Style: N,{FONT},36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,7,24,0,10,1\n\n'
+            f'Style: N,{FONT},36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,7,24,0,10,1\n'
+            f'Style: M,{FONT},26,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,0,0,9,0,24,16,1\n\n'
             '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n')
     ev = [f'Dialogue: 0,{ass_time(0)},{ass_time(total)},N,,0,0,0,,Gangleri',
           f'Dialogue: 0,{ass_time(0)},{ass_time(total)},N,,{gw + PANEL_GAP + 24},0,0,,Har']
     for k in range(int(total) + 1):
         ev.append(f'Dialogue: 2,{ass_time(k)},{ass_time(min(k + 1, total))},C,,0,0,0,,{clock(k)}')
-    marks = sorted({0.0, total} | {t for t, _ in stages} | {t for t, _, _ in lines})
+    for st, right in (('gangleri', CANVAS_W - PANEL_G_W + 24), ('har', CLOCK_W + 24)):
+        ev += [f'Dialogue: 3,{ass_time(a)},{ass_time(b)},M,,0,{right},0,,{{\\c{col}}}{text}'
+               for a, b, text, col in (marks or {}).get(st, [])]
+    cuts = sorted({0.0, total} | {t for t, _ in stages} | {t for t, _, _ in lines})
     st_t = [t for t, _ in stages]
     ln_t = [t for t, _, _ in lines]
     esc = lambda s: s.replace('{', '(').replace('}', ')')
-    for a, b in zip(marks, marks[1:]):
+    for a, b in zip(cuts, cuts[1:]):
         if b - a < 0.05:
             continue
         i = bisect.bisect_right(st_t, a + 1e-6) - 1
@@ -463,8 +492,9 @@ def write_ass(path, stages, lines, total):
     open(path, 'w').write(head + '\n'.join(ev) + '\n')
 
 
-def subs(run, outdir, meta=None, total=None, log=None, gaps=None):
-    """Writes outdir/t6-transcript.vtt, outdir/video.ass and outdir/t6-capture-notices.jsonl."""
+def subs(run, outdir, meta=None, total=None, log=None, gaps=None, pictures=None):
+    """Writes outdir/t6-transcript.vtt, outdir/video.ass and outdir/t6-capture-notices.jsonl. pictures
+    ({station: [(capture time, path)]}, the pictures shown) adds the held-picture marks; build has them."""
     meta = meta or load_meta(run)
     total = total or (meta['end'] - meta['start'] + 3.0)
     stages = stage_timeline(run, meta, log)
@@ -474,7 +504,8 @@ def subs(run, outdir, meta=None, total=None, log=None, gaps=None):
     with open(os.path.join(outdir, NOTICES), 'w') as f:
         f.writelines(json.dumps(n) + '\n' for n in capture_notices(meta, total, gaps))
     write_vtt(os.path.join(outdir, 't6-transcript.vtt'), stages, lines, total)
-    write_ass(os.path.join(outdir, 'video.ass'), stages, lines, total)
+    marks = {st: held_marks(shown, (gaps or {}).get(st, []), total) for st, shown in (pictures or {}).items()}
+    write_ass(os.path.join(outdir, 'video.ass'), stages, lines, total, marks)
     return stages, lines
 
 
@@ -717,7 +748,8 @@ def build(run, outdir, log=None):
         print('frames', st, 'captured', plan[st]['captured'], 'shown', plan[st]['shown'], 'flip stretches', len(plan[st]['stretches']),
               'gaps', len(plan[st]['gaps']), f"({plan[st]['gaps_from']})", 'frames not at the display size', plan[st]['size_mismatch'], flush=True)
     print('evidence', evidence(plan, outdir), flush=True)
-    subs(run, outdir, meta, total, log, {st: plan[st]['gaps'] for st in STATIONS})
+    subs(run, outdir, meta, total, log, {st: plan[st]['gaps'] for st in STATIONS},
+         {st: plan[st]['shown_list'] for st in STATIONS})
     # Each panel is made on its own first: a picture can hold for many minutes, and the fps filter would hand
     # hstack thousands of copies of one picture while it waits for the other panel's next one.
     panels = {}
