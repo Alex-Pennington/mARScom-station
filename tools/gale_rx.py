@@ -5860,7 +5860,7 @@ class Runner:
         def run():
             # an ALE frame, the answer or a call's: the Pi's PTT on skips its second DUMMY LOAD attestation check
             # (Alex, 2026-12-01). A call's acknowledgment has the answer's window (Twr), so it takes the same path.
-            tuner, why = self.unit_tuner(svc, order.get("channel"), c["claim"], dry)
+            tuner, why = unit_tuner(self, svc, order.get("channel"), c["claim"], dry)
             try:
                 if why:
                     out = radio_head.Outcome(False, EXIT_REFUSED, why)
@@ -6007,7 +6007,7 @@ class Runner:
             t_order = time.time()
 
             def run():
-                tuner, why = self.unit_tuner(order["service"], order["channel"], order["claim"], dry)
+                tuner, why = unit_tuner(self, order["service"], order["channel"], order["claim"], dry)
                 try:
                     if why:
                         out = radio_head.Outcome(False, EXIT_REFUSED, why)
@@ -7647,21 +7647,11 @@ class Runner:
         self.log("send-ordered", kind=s["c"]["kind"], radio=c["radio"], to=UNIT_PTT, dry=dry)
         drv = self.cat
         threading.Thread(target=self.unit_thread, args=(s["send"], drv, s["wav"], dry, s["payload_mode"],
-                                                        s["c"]["channel"]), daemon=True).start()
+                                                        s["c"]["channel"], s["c"]["service"], s["claim"]),
+                         daemon=True).start()
 
-    def unit_tuner(self, service, channel, claim, dry):
-        """(the tuner's part of a radio head's key, its refusal). A dry run keys nothing and asks nothing."""
-        if dry:
-            return None, None
-        tuner = TunerKey(self, service, channel)
-        why = tuner.before()
-        if why is None:
-            tuner.ordering(claim)
-        return tuner, why
-
-    def unit_thread(self, sid, drv, wav, dry, mode, channel):
-        s = self.sends.get(sid) or {}
-        tuner, why = self.unit_tuner((s.get("c") or {}).get("service"), channel, s.get("claim"), dry)
+    def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None):
+        tuner, why = unit_tuner(self, service, channel, claim, dry)
         try:
             if why:
                 out = radio_head.Outcome(False, EXIT_REFUSED, why)
@@ -10211,6 +10201,17 @@ class TunerKey:
         finally:
             self.locked = False
             self.r.tuner_lock.release()
+
+
+def unit_tuner(runner, service, channel, claim, dry):
+    """(the tuner's part of a radio head's key, its refusal). A dry run keys nothing and asks nothing."""
+    if dry:
+        return None, None
+    tuner = TunerKey(runner, service, channel)
+    why = tuner.before()
+    if why is None:
+        tuner.ordering(claim)
+    return tuner, why
 
 
 def key_refused(why):
