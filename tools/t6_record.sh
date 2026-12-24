@@ -8,10 +8,13 @@
 # Run it on saga. The menu refuses any checkout but saga's main (scripts/test-menu.sh, self_update), so the run is the
 # menu's own, from a detached checkout of saga/main (--menu-checkout, default RUN_DIR/../main-run, made when absent), and
 # only the capture side comes from this branch: frames-tap.mjs is loaded into the node walks by NODE_OPTIONS, and the Python walks (agent_walk.py KioskCDP) run tools/frames_tap.py of the menu checkout (so main must carry it) when GALE_FRAMES_DIR is set.
+# Between walks, and in the legs with none, tools/frames_record.py of this branch takes the frames, one a second for each station, and
+# writes frames/capture-events.jsonl: when capture stopped and started, and why (tools/capture_events.py). A walk always has
+# the kiosk first; tools/frames_gate.mjs, loaded into the node walks, waits for the recorder to let go.
 # The stations get main's station code from the menu's own --fresh steps, never this branch's.
 # T6_NO_T0_T1=1 is set: the video is the station part, and T0 and T1 show nothing on a station (Alex, 2026-12-11).
 # The taps are read-only (tools/rtp_tap.py, tools/state_tap.py): they are piped to the station over ssh and write nothing there.
-# Output in RUN_DIR: frames/ (frames.jsonl, gangleri/*.jpg, har/*.jpg), audio-*.rtp, state-*.jsonl, leg.log (the menu's
+# Output in RUN_DIR: frames/ (frames.jsonl, capture-events.jsonl, gangleri/*.jpg, har/*.jpg), audio-*.rtp, state-*.jsonl, leg.log (the menu's
 # lines, stamped), meta.json (start, end, the stations' clock offsets, the exit code). Exit: the menu's.
 set -uo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -50,11 +53,12 @@ tap gangleri "239.192.85.9 5008 lo" rtp_tap.py "$run/audio-gangleri.rtp"
 tap har "239.192.85.7 5004 eno1" rtp_tap.py "$run/audio-har.rtp"
 tap gangleri "" state_tap.py "$run/state-gangleri.jsonl"
 tap har "" state_tap.py "$run/state-har.jsonl"
+python3 -I "$here/tools/frames_record.py" "$run/frames" gangleri har 2> "$run/frames-record.err" & pids+=($!); tapnames+=(frames-record)
 sleep 4   # the taps read what is there first; that baseline is before the start
 start=$(date +%s.%N)
 
 cd "$menu" || exit 2
-env T6_NO_T0_T1=1 NODE_OPTIONS="--import $here/apps/gale-web/e2e-roundtrip/frames-tap.mjs" GALE_FRAMES_DIR="$run/frames" \
+env T6_NO_T0_T1=1 NODE_OPTIONS="--import $here/tools/frames_gate.mjs --import $here/apps/gale-web/e2e-roundtrip/frames-tap.mjs" GALE_FRAMES_DIR="$run/frames" \
     GALE_FRAMES_NAMES=gangleri,har GALE_FRAMES_MS="${GALE_FRAMES_MS:-1000}" \
     nice -n 5 bash scripts/test-menu.sh 6 2>&1 | python3 -I "$here/tools/t6_video.py" stamp > "$run/leg.log"
 rc=${PIPESTATUS[0]}
