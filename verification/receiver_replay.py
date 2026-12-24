@@ -454,8 +454,9 @@ def engineering(args, work, mode, bb, modules):
     check(len(good) == 1 and (dest / good[0]["payload_file"]).read_bytes() == payload,
           f"archive payload mismatch {mode}")
     check(good[0]["sources"] == ["archive"], "unexpected live observation")
-    expected = {"600S": ("110A", "600S", "real"), "C3200S": ("110B-AppC", "3200S", "UNVERIFIED"),
-                "D3S": ("110D", "WID3 short", "UNVERIFIED")}
+    checked = "real" if "reencode_serial.py" in bb.PROGRAMS else "UNVERIFIED"  # runtimes without the D/C check
+    expected = {"600S": ("110A", "600S", "real"), "C3200S": ("110B-AppC", "3200S", checked),
+                "D3S": ("110D", "WID3 short", checked)}
     check(tuple(good[0][k] for k in ("waveform", "mode", "result")) == expected[mode],
           f"unexpected archive labels {mode}")
     check(sum(manifest["passes"].values()) == 1, "extra or missing archive detection")

@@ -86,7 +86,7 @@ On the identical WAV, v3 completed all five passes with **zero decodes**. Any se
 | C3200S | 7,405,000 | 27 | 0 bit errors, EOM | `UNVERIFIED` |
 | D3S | 8,440,000 | 24 | 0 bit errors, EOM | `UNVERIFIED` |
 
-The two engineering versions produced identical normalized WAV digests. Both rejected injected loss, unsized gaps and overloads. Each archive recovered one exact payload. Only 110A ran a separate content check. Appendix C and D retain modem-quality evidence. Engineering uses a known expected payload and a single-transmission D reader. It cannot replace full multi-burst archive qualification. These fixtures exercise neither hardware gain nor station clock accuracy.
+The two engineering versions produced identical normalized WAV digests. Both rejected injected loss, unsized gaps and overloads. Each archive recovered one exact payload. Only 110A ran a separate content check. Appendix C and D retain modem-quality evidence. Engineering uses a known expected payload and a single-transmission D reader. It cannot replace full multi-burst archive qualification. The table records runtimes without a D or C content check. A runtime that lists `reencode_serial.py` checks both and labels C3200S and D3S `real`. These fixtures exercise neither hardware gain nor station clock accuracy.
 
 ## Reproduce
 
