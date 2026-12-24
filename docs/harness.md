@@ -237,6 +237,9 @@ can skip for that missing program.
 |---|---|
 | `unit:5066` | `s5066-node` and `s5066-channel` under `S5066_BUILD` or `build/` for ARQ, plus the node and channel used by the SIS tests (`S5066_NODE`, `S5066_CHANNEL` or `build/`). Also `ale-link`, `ale-rx`, `m110_lan`, `m110a_rx` and the rehearsal pair below. The first two default to `build/`, the modem programs to `local/modem-build/bin/`. Each accepts its uppercase environment override with hyphens replaced by underscores. |
 | `unit:ale` | `ALE_LINK` or `build/ale-link`, and `ale-scan` under `GALE_TEST_BUILD` or `build/`. |
+| `unit:ale-rx` | `ale-rx`, `ale_goertzel_test` and `make_ale_wav` in the test build. |
+| `unit:modem` | `appc_rx`, `appc_tx` and `appc_test` in the test build, and `m110_lan`, `m110a_rx`, `m110d_rx`, `m110d_tx` and `modem_tx_wav` under `local/modem-build/bin/`. |
+| `unit:rx-offline` | `m110d_rx` and `m110d_tx` under `local/modem-build/bin/`, passed to `test_m110d_stream.py` as `M110D_BIN` unless it is set. `BIGBRAIN_BIN` has no default, because its programs come from both builds. Without it two `test_bigbrain.py` cases skip. |
 | `unit:radio`, `unit:scan-clock` | `ale-scan` in the test build. Scan-clock also needs `cat_audio_test` and `ale-rx`. |
 | `unit:core-services` | `ale-scan` and `ale-engine` under `build/` and the terminal's `GALE_BUILD` if set, `appc_rx` and `appc_tx` in the test build, and the rehearsal pair. |
 | `unit:m110-modem-*` | CMake, g++, Make, CTest, NumPy and SciPy before the shared build. |

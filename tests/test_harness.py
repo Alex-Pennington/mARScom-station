@@ -1902,6 +1902,19 @@ class ParallelUnits(unittest.TestCase):
             log, = Path(tmp).glob('*.stderr.log')
             self.assertEqual(log.read_text(), 'backend failed')
 
+    def test_m110d_stream_gets_the_unit_builds_programs(self):
+        built = Path(harness.REPO, 'local/modem-build/bin')
+        self.assertLessEqual({('unit:rx-offline', built / name, 'modem') for name in ('m110d_rx', 'm110d_tx')},
+                             set(harness.preflight.unit('unit:rx-offline', ['tests/test_m110d_stream.py'])))
+        for env, expected in (({}, str(built)), ({'M110D_BIN': '/other'}, '/other')):
+            launch = mock.Mock(return_value=mock.Mock(**{'poll.return_value': 0}))
+            with tempfile.TemporaryDirectory() as tmp, mock.patch.object(harness, 'local_scratch', return_value=tmp), \
+                    mock.patch.object(harness.test_slot, 'start_command', launch), \
+                    mock.patch.object(harness.test_slot, 'stop_command'):
+                harness.Runner({'by_id': {'unit:rx-offline': {}}}, env=env).unit_files(
+                    [('unit:rx-offline', 'tests/test_m110d_stream.py')])
+            self.assertEqual(launch.call_args.kwargs['env']['M110D_BIN'], expected)
+
     def test_unit_pool_caps_concurrent_processes(self):
         active = peak = 0
 

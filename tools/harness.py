@@ -480,6 +480,9 @@ class Runner:
                             # gale_tx defaults to an installed backend. Use the unit build on a fresh host.
                             build = env.get('GALE_REHEARSE_BUILD') or Path.home() / '.cache/greybeard-ale/rehearse'
                             env.setdefault('GALE_M110A_TX_FILE', str(Path(build) / 'm110a_tx_file'))
+                        elif key[1] == 'tests/test_m110d_stream.py':
+                            # Its loopback cases skip unless this names the unit build's programs.
+                            env.setdefault('M110D_BIN', os.path.join(REPO, 'local', 'modem-build', 'bin'))
                         p = test_slot.start_command([sys.executable, '-I', key[1], *classes], cwd=REPO,
                                                     env=dict(env, GALE_UNIT_WORKERS=str(capacity), GALE_LOAD_LIMIT=str(guard.limit)),
                                                     pass_fds=self.fds,
