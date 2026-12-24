@@ -48,6 +48,9 @@ jobs:
           git log --oneline -1
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGALE_REPLAY_ONLY=ON -DMARSCOM_MODEM=$PWD/../mARScom-modem -DMARSCOM_LINK=$PWD/../mARScom-link
           cp -n build/runtime/tools/*.py tools/
+          cp -rn integration/tests/. tests/
+          cp -rn integration/tools/. tools/
+          cp -rn integration/scripts/. scripts/
       - name: Suites
         working-directory: station
         run: |
