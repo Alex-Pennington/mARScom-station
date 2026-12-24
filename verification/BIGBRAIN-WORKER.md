@@ -71,12 +71,23 @@ peak and includes scratch pages. Scratch is sampled, so a short spike can be mis
 | 300 s scanner WAV | 85-118 s | 1.56-1.65 GB | 240 MB | 8 | 5 KB |
 | 300 s radio FLAC | 86-118 s | 1.64-1.73 GB | 251 MB | 9 | 5 KB |
 
-The 110D and Appendix C re-encode check is not part of these measurements.
+These rows are from the worker without the 110D and Appendix C re-encode check.
+
+With the check, one 300 s input each as WAV and as FLAC, same unit limits and
+`MemoryMax=2G`. Every run fitted and published. Values are the range over both
+formats and architectures.
+
+| Bursts in the 300 s input | Wall time | Peak memory | Scratch high water | Tasks |
+| --- | --- | --- | --- | --- |
+| D3S, 2.6 s | 88-138 s | 1.57-1.66 GB | 240-241 MB | 8 |
+| C3200S, 1.7 s | 88-138 s | 1.57-1.63 GB | 240-241 MB | 8 |
+| D3S and C3200S | 89-137 s | 1.57-1.63 GB | 240-241 MB | 8 |
+| WID0 long, 1500 bytes, 163 s | 284-325 s | 1.62-1.71 GB | 240-243 MB | 8 |
 
 - A 1 GiB cap kills both 300 s inputs. A 24 MiB cap kills a 60 s input. Each
   leaves no bundle.
-- Proposed for inputs up to 300 s: `MemoryMax=2G`, and never more than 60% of the
-  host's measured available memory.
+- Use `MemoryMax=2G` for inputs up to 300 s, and never more than 60% of the
+  host's measured available memory. The highest peak, 1.71 GB, leaves about 20%.
 - Require free scratch of 1 MiB per second of audio plus the input size before a
   claim. A full scratch leaves no bundle.
 - Defer longer inputs. They are not measured here.
