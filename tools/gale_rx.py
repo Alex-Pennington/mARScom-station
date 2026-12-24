@@ -1909,6 +1909,8 @@ TUNER_POST_RETRY = ("refused-keyed", "busy")
 TUNER_POST_AGAIN_S = 10.0  # an owed tuner_post_tx is asked again this often
 TUNER_STOP_WAIT_S = 10.0  # at a stop: how long a key under way is waited for
 TUNER_RX_ON_TX = "the receiver may still be on the transmit antenna"
+TUNER_STOPPED = "the station controller stopped before the key: not keyed"
+TUNER_CLAIM_GONE = "the claim was released before the key: not keyed"
 # A claim is never released while a key under it is under way: the release waits for the key to end, so the radio is
 # never retuned to the schedule under a burst (choice 6, 2026-12-01: Har's courtesy TWAS after Twa was keying through
 # draws-send when the claim was released at UNLINKED, the 857Draws unit was tuned to its park under it, draws-send
@@ -3237,14 +3239,14 @@ POWER_DIR = "/run/gale-power"
 
 
 class Runner:
+    """The scheduler. The capture (arecord, and this loop writing the FLAC) comes first; CAT,
+    the schedule copy and decoding fit round it."""
+
     tuner_lock = threading.Lock()  # one key's tuner sequence at a time (TunerKey)
     tuner_told = None  # the channel the tuner daemon last accepted (tuner_channel's args), or None
     tuner_child_order = None  # the order the tuner-channel child carries
     tuner_owed = None  # {"since", "why_code"}: a return to the receive antenna that has not happened
     tuner_retry_at = 0.0
-
-    """The scheduler. The capture (arecord, and this loop writing the FLAC) comes first; CAT,
-    the schedule copy and decoding fit round it."""
 
     def __init__(self, pdir, conf, log, clock):
         self.pdir, self.conf, self.clock = pdir, conf, clock
@@ -4285,6 +4287,8 @@ class Runner:
                 ttd = (self.sends.get(ident) or {}).get("ttd")
                 if ttd is not None and time.monotonic() >= ttd:
                     expired = "the time to live ran out before the key: not keyed"
+            if refusal is None and expired is None:
+                refusal = tuner.stopped()
             if refusal or expired:
                 sent, rep, why = True, key_refused(refusal or expired), None
                 if expired:
@@ -5509,8 +5513,9 @@ class Runner:
         return g, err
 
     def gate_sync(self, op, text=None):
-        """One gate order from the loop, never beside another: a removal still running in its thread
-        is waited for first (at most its own timeout), so it cannot remove a file written after it."""
+        """One gate order from the loop or a key's thread, never beside another: a removal still
+        running in its thread is waited for first (at most its own timeout), so it cannot remove a
+        file written after it."""
         until = time.monotonic() + radio_head.GATE_TIMEOUT_S + 2
         while True:
             with self.lock:
@@ -5580,6 +5585,8 @@ class Runner:
         if op is None:
             return
         with self.lock:
+            if self.gate_busy:  # a key's thread is reading it (unit_send_gates)
+                return
             self.gate_busy = True
         threading.Thread(target=self.gate_thread, args=(op, why or ""), daemon=True).start()
 
@@ -5792,7 +5799,6 @@ class Runner:
         svc, path = c["service"], order["wav"]
         # this host's wall clock, for the frame's unit_times (T3's measurement); no read-back, so no gate_end
         t_order, t_gate = time.time(), None
-        why = None
         a = order.get("ale_answer") or {}
         state = ((self.ale.frames.get(n) or {}) if self.ale is not None else {}).get("state")
         # the follow-on channel (#154): the caller's offer is a frame of its call when the call asked for the
@@ -5804,51 +5810,58 @@ class Runner:
                      or (state == "channel-offer" and c.get("follow_on_role") is not None)))
         mode = services.ALE_FOLLOW_ON_MODE if order.get("standing") == services.ALE_FOLLOW_ON_MODE else ANSWER_MODE
         reply = order.get("ale_follow_on") or {}
-        if call:
-            try:
-                seconds = radio_head.wav_seconds(path)
-            except (OSError, EOFError, wave.Error):
-                seconds = None
-            why = self.unit_call_gate(svc, seconds)
-        elif mode == services.ALE_FOLLOW_ON_MODE:
-            own = self.ale.proc.address if self.ale is not None and self.ale.proc is not None else None
-            to, peer = reply.get("to"), reply.get("peer")
-            if state != "channel-reply" or c.get("owner") != "ale":
-                why = f"the {mode} grant covers only the called station's reply to a follow-on channel offer"
-            elif (not all(isinstance(x, str) and len(x) <= 6 and ale_ctl.INDIVIDUAL_RE.fullmatch(x) for x in (to, peer))
-                  or to != own or peer == to):
-                why = f"the {mode} grant covers only the reply on an individual AQC link to this station's own address"
-            elif mode not in self.grants.get(svc, ()):
-                why = f"no standing grant for {mode} in service {svc}"
-        elif order.get("standing") != ANSWER_MODE or not a:
-            why = ("on the 857Draws unit ALE keys only the answer to a call to this station, and the frames of an "
-                   "operator's call to an individual address")
-        elif self.ale is None or self.ale.proc is None or a.get("to") != self.ale.proc.address \
-                or not isinstance(a.get("peer"), str) or not ale_ctl.INDIVIDUAL_RE.fullmatch(a["peer"]):
-            why = f"the {ANSWER_MODE} grant covers only the answer to an individual call to this station's own address"
-        elif state == "terminating":
-            why = self.ale.answer_refusal(c, state, a["peer"])
-        elif ANSWER_MODE not in self.grants.get(svc, ()):
-            why = f"no standing grant for {ANSWER_MODE} in service {svc}"
-        if why is None and not call:
-            try:
-                seconds = radio_head.wav_seconds(path)
-            except (OSError, EOFError, wave.Error):
-                seconds = None
-            why = self.unit_ale_gate(svc, seconds, attest=False, mode=mode)
-            if "call" in a and not services.ale_slot_fits(a, time.time(), seconds):
-                why = "invalid or missed ALE response slot"
-            if why and "EMCON" in why:
-                self.unit_revoke(why, mode)
-        if why is None:
-            try:
-                if sha256_file(path)[0] != order.get("wav_sha256"):
-                    why = "the frame is not the one built: not sent"
-            except OSError as e:
-                why = f"the frame could not be read ({type(e).__name__}): not sent"
+
+        def gates():
+            why = None
+            if call:
+                try:
+                    seconds = radio_head.wav_seconds(path)
+                except (OSError, EOFError, wave.Error):
+                    seconds = None
+                why = self.unit_call_gate(svc, seconds)
+            elif mode == services.ALE_FOLLOW_ON_MODE:
+                own = self.ale.proc.address if self.ale is not None and self.ale.proc is not None else None
+                to, peer = reply.get("to"), reply.get("peer")
+                if state != "channel-reply" or c.get("owner") != "ale":
+                    why = f"the {mode} grant covers only the called station's reply to a follow-on channel offer"
+                elif (not all(isinstance(x, str) and len(x) <= 6 and ale_ctl.INDIVIDUAL_RE.fullmatch(x) for x in (to, peer))
+                      or to != own or peer == to):
+                    why = f"the {mode} grant covers only the reply on an individual AQC link to this station's own address"
+                elif mode not in self.grants.get(svc, ()):
+                    why = f"no standing grant for {mode} in service {svc}"
+            elif order.get("standing") != ANSWER_MODE or not a:
+                why = ("on the 857Draws unit ALE keys only the answer to a call to this station, and the frames of an "
+                       "operator's call to an individual address")
+            elif self.ale is None or self.ale.proc is None or a.get("to") != self.ale.proc.address \
+                    or not isinstance(a.get("peer"), str) or not ale_ctl.INDIVIDUAL_RE.fullmatch(a["peer"]):
+                why = f"the {ANSWER_MODE} grant covers only the answer to an individual call to this station's own address"
+            elif state == "terminating":
+                why = self.ale.answer_refusal(c, state, a["peer"])
+            elif ANSWER_MODE not in self.grants.get(svc, ()):
+                why = f"no standing grant for {ANSWER_MODE} in service {svc}"
+            if why is None and not call:
+                try:
+                    seconds = radio_head.wav_seconds(path)
+                except (OSError, EOFError, wave.Error):
+                    seconds = None
+                why = self.unit_ale_gate(svc, seconds, attest=False, mode=mode)
+                if "call" in a and not services.ale_slot_fits(a, time.time(), seconds):
+                    why = "invalid or missed ALE response slot"
+                if why and "EMCON" in why:
+                    self.unit_revoke(why, mode)
+            if why is None:
+                try:
+                    if sha256_file(path)[0] != order.get("wav_sha256"):
+                        why = "the frame is not the one built: not sent"
+                except OSError as e:
+                    why = f"the frame could not be read ({type(e).__name__}): not sent"
+            drv = self.cat if isinstance(self.cat, radio_head.DrawsUnit) else None
+            if why is None and drv is None:
+                why = "the 857Draws unit's driver is not open"
+            return why
+
+        why = gates()
         drv = self.cat if isinstance(self.cat, radio_head.DrawsUnit) else None
-        if why is None and drv is None:
-            why = "the 857Draws unit's driver is not open"
         dry = self.conf.get("draws-dry-run") == "yes"
         sched = order.get("rlsu_reply") if not call else None
         go = None
@@ -5868,7 +5881,8 @@ class Runner:
         def run():
             # an ALE frame, the answer or a call's: the Pi's PTT on skips its second DUMMY LOAD attestation check
             # (Alex, 2026-12-01). A call's acknowledgment has the answer's window (Twr), so it takes the same path.
-            tuner, why = unit_tuner(self, svc, order.get("channel"), c.get("claim"), dry)
+            tuner, why = unit_tuner(self, svc, order.get("channel"), c.get("claim"), dry,
+                                    lambda: gates() or self.unit_ale_again(n, c, order, state))
             try:
                 if why:
                     out = radio_head.Outcome(False, EXIT_REFUSED, why)
@@ -5894,6 +5908,25 @@ class Runner:
                 if tuner is not None:
                     tuner.after()
         threading.Thread(target=run, daemon=True).start()
+
+    def unit_ale_again(self, n, c, order, state):
+        """An ALE frame's own refusals (ale_ctl.Manager.on_tx) once more, after the tuner's waits."""
+        cid = c.get("claim")
+        # A link's TWAS keys under a claim whose release waits for it.
+        if cid and (self.claim_by_id(cid) is None
+                    or (state != "terminating" and c.get("release_after_key") is not None)):
+            return TUNER_CLAIM_GONE
+        if self.ale is None:
+            return "no ale-link runs: not keyed"
+        frame = self.ale.frames.get(n) or {}
+        peer = frame.get("peer") or (order.get("ale_answer") or {}).get("peer")
+        if c.get("owner") == "ale" and state is not None and state != "channel-reply":
+            why = self.ale.answer_refusal(c, state, peer)
+            if why:
+                return why
+        follow_on = {"state": state} if state in ("channel-offer", "channel-reply") else {}
+        # The claim is keyed for this order itself: the frame's own check is asked as before it.
+        return self.ale.frame_refusal(dict(c, keyed=False), order["wav"], **follow_on)
 
     def unit_rlsu_go(self, path):
         """A prepared RLSU reply's go file beside its frame, holding wait: (path, None), or (None, why)."""
@@ -6014,8 +6047,17 @@ class Runner:
             drv = self.cat
             t_order = time.time()
 
+            def again():
+                if not os.path.exists(go):
+                    return "the transmission was withdrawn before the key: not keyed"
+                why = self.key_claim_refusal(c["claim"])
+                if why is None and self.ale is None:
+                    why = "no ale-link runs: the 5066 node rides an ALE link"
+                # The claim is keyed for this order itself: the frame's own check is asked as before it.
+                return why or self.ale.frame_refusal(dict(c, keyed=False), wav) or self.unit_arq_gate(c, order, seconds)
+
             def run():
-                tuner, why = unit_tuner(self, order["service"], order["channel"], order["claim"], dry)
+                tuner, why = unit_tuner(self, order["service"], order["channel"], order["claim"], dry, again)
                 try:
                     if why:
                         out = radio_head.Outcome(False, EXIT_REFUSED, why)
@@ -7607,11 +7649,8 @@ class Runner:
             return "the burst's length could not be read: not sent"
         return None
 
-    def unit_order(self, s, c):
-        """Step 6 for a radio head: draws-send on the burst, from a thread (it answers when the Pi
-        has sent it). The WAV is checked against the sha256 taken when it was built, and draws-send
-        checks the Pi's copy against the file; the Pi keys and plays it. Never retried."""
-        s["t_order"] = time.time()  # this host's wall clock, for status.last's unit_times (T3's measurement)
+    def unit_send_gates(self, s):
+        """Every gate of a message's key on a radio head: None, else why not."""
         table = self.tables[s["c"]["service"]]
         why = self.unit_key_refusal(table, s.get("wav_s"))
         if why is None and self.unit_halt:
@@ -7640,6 +7679,28 @@ class Runner:
                 granted = mode in self.grants.get(svc, ())
             if not granted:
                 why = f"no standing grant for {mode} in service {svc}"
+        return why
+
+    def key_claim_refusal(self, cid):
+        """None while claim cid is held and no release of it waits, else why nothing may key under it."""
+        c = self.claim_by_id(cid)
+        return TUNER_CLAIM_GONE if c is None or c.get("release_after_key") is not None else None
+
+    def unit_send_again(self, s):
+        """A message's gates once more, after the tuner's waits (unit_tuner)."""
+        why = self.key_claim_refusal(s["claim"])
+        if why is None and s.get("ttd") is not None and time.monotonic() >= s["ttd"]:
+            s["ttl_refused"] = True
+            why = "the time to live ran out before the key: not keyed"
+        return why or self.unit_send_gates(s)
+
+    def unit_order(self, s, c):
+        """Step 6 for a radio head: draws-send on the burst, from a thread (it answers when the Pi
+        has sent it). The WAV is checked against the sha256 taken when it was built, and draws-send
+        checks the Pi's copy against the file; the Pi keys and plays it. Never retried."""
+        s["t_order"] = time.time()  # this host's wall clock, for status.last's unit_times (T3's measurement)
+        why = self.unit_send_gates(s)
+        dry = self.conf.get("draws-dry-run") == "yes"
         if why:
             self.finish(s, "refused", why)
             self.after_send(c)
@@ -7655,11 +7716,12 @@ class Runner:
         self.log("send-ordered", kind=s["c"]["kind"], radio=c["radio"], to=UNIT_PTT, dry=dry)
         drv = self.cat
         threading.Thread(target=self.unit_thread, args=(s["send"], drv, s["wav"], dry, s["payload_mode"],
-                                                        s["c"]["channel"], s["c"]["service"], s["claim"]),
+                                                        s["c"]["channel"], s["c"]["service"], s["claim"],
+                                                        lambda: self.unit_send_again(s)),
                          daemon=True).start()
 
-    def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None):
-        tuner, why = unit_tuner(self, service, channel, claim, dry)
+    def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None, again=None):
+        tuner, why = unit_tuner(self, service, channel, claim, dry, again)
         try:
             if why:
                 out = radio_head.Outcome(False, EXIT_REFUSED, why)
@@ -7707,7 +7769,8 @@ class Runner:
             self.log("send-done", kind=s["c"]["kind"], ok=False, why_code="unknown",
                      why="no SIS answer: the core settles it from status.last")
         else:
-            self.finish(s, "keyed" if out.keyed else "refused", out.why)
+            self.finish(s, "keyed" if out.keyed else "refused", out.why,
+                        sis.UD_REJ_TTL_EXPIRED if s.get("ttl_refused") else None)
         if c is not None:
             self.key_off(c, ale_ctl.utc_s(times.get("play_start")))
             # A message that rode a link: ale-link is told of the traffic and its hold ends (ACTIVITY, UNHOLD), as on
@@ -10116,6 +10179,10 @@ class TunerKey:
         return (f"the tuner did not confirm the transmit antenna ({cmd}: {code}"
                 f"{': ' + reason if reason else ''}): not keyed")
 
+    def stopped(self):
+        """Why nothing may key once the controller is stopping (a tuner fitted), else None."""
+        return TUNER_STOPPED if self.fitted and getattr(self.r, "stop", False) else None
+
     def before(self):
         if not self.fitted:
             return None
@@ -10124,7 +10191,10 @@ class TunerKey:
             if not self.r.tuner_lock.acquire(timeout=TUNER_LOCK_S):
                 return self.refused("tuner_pre_tx", "busy", "an earlier key's tuner sequence has not ended")
             self.locked = True
-            why = self.bench_check() if self.bench else self.select()
+            why = self.stopped()
+            if why is None:
+                why = self.bench_check() if self.bench else self.select()
+            why = why or self.stopped()
         except Exception as e:  # noqa: BLE001  anything unexpected: the port is unknown
             return self.refused("tuner_pre_tx", "internal", type(e).__name__)
         if why is None and not self.bench:
@@ -10161,12 +10231,12 @@ class TunerKey:
         # The daemon switches to the port of the channel it was last told: tell it again unless it
         # accepted this one.
         if want is not None and self.r.tuner_told != want:
-            why = self.tell(want)
+            why = self.tell(want) or self.stopped()
             if why:
                 return why
         ok, code, reason, rep = tuner_request(self.path, "tuner_pre_tx", None, TUNER_PRE_TIMEOUT_S)
         if code == "refused-no-channel" and want is not None:  # the daemon was restarted
-            why = self.tell(want)
+            why = self.tell(want) or self.stopped()
             if why:
                 return why
             ok, code, reason, rep = tuner_request(self.path, "tuner_pre_tx", None, TUNER_PRE_TIMEOUT_S)
@@ -10203,12 +10273,22 @@ class TunerKey:
             self.r.tuner_lock.release()
 
 
-def unit_tuner(runner, service, channel, claim, dry):
-    """(the tuner's part of a radio head's key, its refusal). A dry run keys nothing and asks nothing."""
+def unit_tuner(runner, service, channel, claim, dry, again=None):
+    """(the tuner's part of a radio head's key, its refusal). A dry run keys nothing and asks nothing.
+    No gale-key checks a radio head's key, so with a tuner fitted `again` makes the path's own gates
+    once more after the tuner's waits, just before the order."""
     if dry:
         return None, None
     tuner = TunerKey(runner, service, channel)
     why = tuner.before()
+    if why is None and tuner.fitted:
+        try:
+            why = again() if again is not None else None
+        except Exception as e:  # noqa: BLE001
+            why = f"the gates could not be checked again ({type(e).__name__}): not keyed"
+        why = why or tuner.stopped()
+        if why:
+            runner.log("tuner-key-refused", ok=False, why=why[:200])
     if why is None:
         tuner.ordering(claim)
     return tuner, why

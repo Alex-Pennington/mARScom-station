@@ -10,6 +10,7 @@ import threading
 import time
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -28,6 +29,7 @@ class Stand:
 
     def __init__(self, path, keyed=lambda: False):
         self.timeline, self.delay, self.block, self.keyed = [], {}, {}, keyed
+        self.hold, self.held = {}, threading.Event()  # a command held until its Event is set
         self.local = threading.local()
         self.line = ldg_tuner_sim.SimLine()
         self.daemon = ldg_tuner.Daemon({"memories": os.devnull}, lambda: self.line, self,
@@ -37,6 +39,9 @@ class Stand:
 
         def dispatch(cmd, a):
             time.sleep(self.delay.get(cmd, 0))
+            if cmd in self.hold:
+                self.held.set()
+                self.hold[cmd].wait(30)
             self.local.force = self.block.get(cmd, 0) > 0
             if self.local.force:
                 self.block[cmd] -= 1
@@ -286,6 +291,17 @@ class TunerSends(rx.Controller):
         self.assertEqual(s.seen(), [("key", 1)] + ONCE)
 
 
+    def test_a_stop_while_the_key_waits_keys_nothing(self):
+        s = self.run_station()
+        s.hold["tuner_pre_tx"] = hold = threading.Event()
+        self.client(13).send()
+        self.assertTrue(s.held.wait(20), "tuner_pre_tx asked")
+        threading.Timer(1.5, hold.set).start()  # after the SIGTERM, within the stop's wait
+        self.stop()
+        self.assertEqual(self.keyer.orders("key"), [])
+        self.assertEqual(s.antenna(), 1)
+
+
 for _n in [n for n in vars(rx.Controller) if n.startswith("test_")]:
     setattr(TunerSends, _n, None)  # the controller's own tests run once, in Controller
 
@@ -371,6 +387,144 @@ class OtherKeyPaths(unittest.TestCase):
         self.r.unit_thread(1, Draws(), os.path.join(self.d, "a.wav"), False, "600S", "C1", rx.SVC_A, "C9")
         self.assertEqual(keyed, [2], "a refusal sends nothing to the unit")
         self.assertIn("refused-keyed", self.r.done[-1][3].why)
+
+
+class RadioHeadGatesAgain(rx.UnitAleGrant):
+    """A radio head has no gale-key to check its keys: whatever changes while tuner_pre_tx is held
+    must still stop the key, on a message (unit_order), a 5066 frame (arq_order) and an ALE answer
+    (unit_ale_order)."""
+
+    def setUp(self):
+        super().setUp()
+        r, test = self.r, self
+        self.stand = Stand(os.path.join(self.d, "t.sock"))
+        self.addCleanup(self.stand.close)
+        self.keyed, self.ale_why = [], None
+        row = {"label": "C1", "dial_hz": rx.NET_HZ, "service": rx.SVC_A, "mode": "DIG", "ant_rx": 1, "ant_tx": 2}
+        r.chans = r.chans_record = {"C1": [row]}
+        r.conf.update({"tuner-socket": os.path.join(self.d, "t.sock"), "draws-dry-run": "no"})
+        r.stop, r.sends = False, {}
+        r.clock = types.SimpleNamespace(now=lambda: datetime.datetime.now(datetime.timezone.utc))
+        r.alc = types.SimpleNamespace(unit_start=lambda *a: None, active=None)
+        self.held_claim = {"claim": "C9", "radio": "draws857", "service": rx.SVC_A, "ale_channel": "C1",
+                           "kind": "automatic", "granted": True}
+        r.claims, r.line = {"draws857": self.held_claim}, []
+        r.tables[rx.SVC_A]["messages"]["automatic_modes"].append("machine")
+        r.grants = {rx.SVC_A: {"ale", "machine"}}
+
+        class Draws(gale_rx.radio_head.DrawsUnit):
+            def __init__(self):
+                pass
+
+            def send(self, wav, timeout_s, dry=False, **kw):
+                test.keyed.append(wav)
+                return gale_rx.radio_head.Outcome(True, 0, "")
+
+            def hold_refusal(self):
+                return None
+
+            def hold_check(self):
+                return True
+        r.cat = Draws()
+
+        def key(c, on, audio_start=None):
+            c["keyed"] = on
+        r.ale = types.SimpleNamespace(
+            proc=types.SimpleNamespace(address=self.OWN), links={}, key=key,
+            frames={7: {"state": "responding", "peer": "TESTCALL1"}},
+            frame_refusal=lambda c, path, arq_held_ok=False, state=None: test.ale_why,
+            answer_refusal=lambda c, state, peer: None,
+            order_done=lambda n, sent, rep, why, unit_times=None: self.done_calls.append((n, rep)))
+        gale_rx.Runner.tuner_told = None
+
+    def message(self):
+        r, wav = self.r, self.frame()
+        r.finish, r.after_send = unittest.mock.Mock(), unittest.mock.Mock()
+        r.start_payload_copy, r.note_last, r.key_on = (unittest.mock.Mock() for _ in range(3))
+        self.s = r.sends["K1"] = {
+            "send": "K1", "claim": "C9", "wav": wav, "wav_sha256": gale_rx.sha256_file(wav)[0], "wav_s": 1.0,
+            "payload_mode": "600S", "req": {"sha256": "ab" * 32}, "ttd": self.ttd,
+            "c": {"service": rx.SVC_A, "channel": "C1", "control": "automatic", "kind": "automatic",
+                  "standing": "machine"}}
+        r.unit_order(self.s, self.held_claim)
+
+    def arq(self):
+        wav = self.frame()
+        self.assertIsNone(self.r.arq_order(1, self.held_claim, wav, gale_rx.sha256_file(wav)[0], 1.0,
+                                           "automatic", "ale", "TESTCALL1"))
+
+    def ale(self):
+        self.r.unit_ale_order(7, self.held_claim, self.order(self.frame()))
+
+    ttd = None
+
+    def held(self, path, change):
+        """The key of `path`, with `change` made while tuner_pre_tx is held: the Outcome."""
+        self.stand.hold["tuner_pre_tx"] = hold = threading.Event()
+        getattr(self, path)()
+        self.assertTrue(self.stand.held.wait(20), ("tuner_pre_tx asked", self.done_calls))
+        change()
+        hold.set()
+        end = time.monotonic() + 20
+        while not (self.r.done and ("tuner_post_tx", "ok") in self.stand.timeline):
+            self.assertLess(time.monotonic(), end, (self.r.done, self.stand.timeline))
+            time.sleep(0.02)
+        out = self.r.done[0][3]
+        return out[0] if path == "arq" else out
+
+    def refused(self, path, change, why):
+        out = self.held(path, change)
+        self.assertEqual(self.keyed, [], "nothing keyed")
+        self.assertIn(why, out.why)
+        self.assertEqual(self.stand.antenna(), 1)
+
+    def test_nothing_changed_keys_all_three(self):
+        for n, path in enumerate(("message", "arq", "ale"), 1):
+            self.stand.held.clear()
+            self.r.done.clear()
+            self.stand.timeline.clear()
+            self.held(path, lambda: None)
+            self.assertEqual(len(self.keyed), n, (path, self.r.done))
+
+    def emcon_on(self):
+        self.emcon = "EMCON is on: nothing is sent"
+
+    def revoke(self):
+        self.r.unit_revoke("turned off", None, rx.SVC_A)
+
+    def stopping(self):
+        self.r.stop = True
+
+    def release(self):
+        self.held_claim["release_after_key"] = "released"
+
+    def test_ttl_runs_out_on_a_message(self):
+        self.ttd = time.monotonic() + 1.0
+        self.refused("message", lambda: time.sleep(1.2), "the time to live ran out")
+        self.assertTrue(self.s["ttl_refused"])
+
+    def test_the_interlock_cleared_before_a_message(self):
+        self.refused("message", lambda: setattr(self, "attest", "the file is gone"),
+                     "the dummy-load interlock does not hold")
+
+    def test_a_withdrawn_arq_frame(self):
+        self.refused("arq", lambda: self.r.arq_cancel_go(1), "withdrawn before the key")
+
+    def test_the_ale_frame_s_own_refusal(self):
+        self.refused("ale", lambda: setattr(self, "ale_why", "the radio is not on the claim's channel"),
+                     "not on the claim's channel")
+
+
+def _held_case(path, change, why):
+    return lambda self: self.refused(path, getattr(self, change), why)
+
+
+for _n in [n for n in vars(rx.UnitAleGrant) if n.startswith("test_")]:
+    setattr(RadioHeadGatesAgain, _n, None)  # the grant's own tests run once, in UnitAleGrant
+for _path, _grant in (("message", "machine"), ("arq", "ale"), ("ale", "ale")):
+    for _change, _why in (("emcon_on", "EMCON is on"), ("revoke", "no standing grant for " + _grant),
+                          ("stopping", "stopped before the key"), ("release", "claim was released")):
+        setattr(RadioHeadGatesAgain, f"test_{_change}_holds_back_the_{_path}", _held_case(_path, _change, _why))
 
 
 if __name__ == "__main__":

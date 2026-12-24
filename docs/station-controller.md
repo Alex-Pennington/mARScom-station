@@ -2100,6 +2100,14 @@ logged, never on a command line, and the daemon's reply carries none.
     way, so that its return runs; a key longer than that leaves the return to the next tune.
   - The commands run in the thread that orders the key, one key at a time. The controller's loop
     never waits for the tuner.
+  - **After the wait, before the order.** A radio head has no gale-key, so each of its gates is
+    made again: EMCON, the dummy-load interlock, the standing grant, a halted send, the shutdown
+    mark, the burst's sha256, an ALE frame's own refusal and slot, and an ARQ frame's go file.
+    A claim released during the wait, or a message's time to live run out, keys nothing. On
+    either PTT owner, a controller that is stopping orders no key.
+  - **An order that reaches gale-key while the controller stops** is refused there: gale-key asks
+    the controller for the radio just before PTT on, and gets no answer once the loop has left
+    (`not keyed`). A key past that check is not recalled by the stop.
   - **The bench step** keys on the port the channel receives on, as `tuner_channel` left it
     (the dummy load): neither command is sent. It is refused only while an earlier return is
     owed and cannot be made. The tune walk keys through that step, with the daemon stopped.
