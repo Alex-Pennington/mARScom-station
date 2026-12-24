@@ -522,7 +522,7 @@ echo '{"type":"summary","bursts":1,"clean":1}'"""
                 self.assertEqual(len(good), 1, good)
                 self.assertEqual(good[0]["sources"], ["archive", "live"])
                 self.assertEqual((dest / good[0]["payload_file"]).read_bytes(), payload)
-                self.assertEqual(good[0]["result"], "real" if mode == "600S" else "UNVERIFIED")
+                self.assertEqual(good[0]["result"], "real")
                 for a in result["artifacts"]:
                     self.assertEqual(bb.rx.sha256_file(dest / a["file"]), (a["sha256"], a["bytes"]))
                 pair.append((result["pcm_wav_sha256"], result["passes"], result["verdicts"]))
