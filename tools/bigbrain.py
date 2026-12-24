@@ -28,7 +28,8 @@ import recorded_decode as worker
 from rx_events import live_recording_observations
 
 PROFILE = "bigbrain-v3"
-PROGRAMS = ("m110a_rx", "modem_tx_wav", "reencode_check.py", "appc_rx", "m110d_rx", "ale-rx")
+PROGRAMS = ("m110a_rx", "modem_tx_wav", "reencode_check.py", "appc_rx", "m110d_rx", "ale-rx",
+            "reencode_serial.py", "m110d_tx", "appc_tx")  # the last three: the D and C content check
 DRIVERS = ("bigbrain", "recorded_decode", "gale_rx", "gale_flac", "modem_verdict", "m110a_check",
            "content_check", "rx_events")
 ALE_OFFSETS = "0,-125,125,-250,250,-375,375,-500,500"
@@ -214,6 +215,19 @@ def run_passes(source, conf, offset, expected_frames=None):
     rx.decode_audio(str(source), wav, conf, x)
 
 
+def check_content(row):
+    """The D or C re-encode check ran to a verdict on exactly the bytes of this burst."""
+    check = row.get("content", {})
+    n, prefix = check.get("report_bytes"), check.get("report_sha256_prefix")
+    if (check.get("verdict") not in ("content ok", "content wrong", rx.CONTENT_UNVERIFIABLE)
+            or str(check.get("why", "")).startswith(rx.CHECK_FAILED)
+            or type(check.get("exit")) is not int or check["exit"] != 0
+            or type(n) is not int or n != row.get("payload_bytes")
+            or not isinstance(prefix, str) or not re.fullmatch("[0-9a-f]{12}", prefix)
+            or not row.get("payload_sha256", "").startswith(prefix)):
+        raise ValueError("Appendix D or C content check failed or unavailable")
+
+
 def check_passes(res):
     a, d, c = (res[key] for key in ("m110a", "m110d", "appc"))
     if a.get("missing") or a.get("checks_failed") != 0:
@@ -236,9 +250,13 @@ def check_passes(res):
         if m.get("stream_note") == "cut" or (m.get("payload") == "decoded" and m.get("eom") == "1"
                                                and not m.get("payload_file")):
             raise ValueError("inconsistent Appendix D payload")
+        if m.get("payload_file"):
+            check_content(m)
     for b in c["bursts"]:
         if b.get("clean") and (b.get("eom") is not True or not b.get("payload_file")):
             raise ValueError("inconsistent clean Appendix C burst")
+        if b.get("received"):
+            check_content(b)
     for tag in ("hard", "soft"):
         words = res["ale"][tag]
         if words.get("exit") != 0 or "?" in words["types"]:
