@@ -1326,8 +1326,9 @@ the store. The decoder writes its own lines after probing the store itself. `str
   ended, a write failed, the disk ran low, or CAT failed and stopped. A net recording whose
   decode fails gets one too, with its `ref`. A slot that ends as planned is not lost.
 - For each burst of a decoded recording (src `recording`), as `modem_verdict` writes for capture
-  bursts: a `failed` line (`no decode`), or a `decoded` line, and for 110A a `decoded` line
-  (`UNVERIFIED`, before the check) then a `checked` line with the content check's result. A
+  bursts: a `failed` line (`no decode`), or a `decoded` line, and for 110A (110D and Appendix C:
+  where the check ran) a `decoded` line (`UNVERIFIED`, before the check) then a `checked` line with
+  the content check's result. A
   withheld burst's lines carry no sha256.
   `ref` is the recording's UTC start, its `-N` when two recordings started in the same second,
   and the burst: `20261123T010100Z#110A.1`. It never holds a file name. `decoder` is

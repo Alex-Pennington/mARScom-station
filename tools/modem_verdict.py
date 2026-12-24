@@ -15,7 +15,7 @@ CAPTURE.json sidecar it writes CAPTURE.modems.json:
 
 one verdict per burst found (interface 3 of the plan). Every verdict has "result" and "why"
 (plain words, one line) and "content": {"verdict": the result word, "why"}, as gale-rx's
-listing has it; on a 110A burst the content check ran on, "content" also keeps that check's
+listing has it; on a burst the content check ran on, "content" also keeps that check's
 whole record under "check". Each burst decoded with success has
 its payload written beside the capture as CAPTURE.m110a.N.bin or CAPTURE.m110d.N.bin (N the
 burst's 1-based index among that waveform's bursts in the capture; tmp file and rename),
@@ -48,11 +48,15 @@ audio is shifted down by F first.
         waveform "110B-AppC", success only for a burst appc_rx calls clean whose payload
         was written (CAPTURE.appc.N.bin); "appc" at the top is gale-rx's appc record
         without the bursts. appc_rx is $GALE_APPC_RX, else appc_rx beside m110a_rx.
-  110D and Appendix C have no content check: a decoded burst of either is UNVERIFIED.
+  110D and Appendix C: a decoded burst gets the modem's re-encode check
+        (content_check.serial_content_check over test/rx/reencode_serial.py), in the same words.
+        It needs reencode_serial.py and the waveform's transmitter (m110d_tx beside m110d_rx,
+        appc_tx beside appc_rx); without them the burst is UNVERIFIED. A "content wrong" payload
+        is withheld as 110A's is.
 
 Every burst found also goes to the RX event log (tools/rx_events.py, docs/rx-events.md): a
-"decoded" line, or a "failed" line with why, and for each decoded 110A burst a "checked" line
-with the content check's result. src "capture"; stream "rsp2:LABEL:WINDOW" (LABEL from
+"decoded" line, or a "failed" line with why, and for each decoded 110A burst (110D and Appendix
+C: each one the check ran on) a "checked" line with the content check's result. src "capture"; stream "rsp2:LABEL:WINDOW" (LABEL from
 --stream-label or $GALE_RX_STREAM_LABEL, default "scan"; WINDOW the sidecar's channel index);
 ref the capture's UTC start and the burst. The lines are written only with --events or
 GALE_RX_EVENTS=1 (scripts/install_scan_unit.sh sets it in the station's ale-engine unit, whose hook this is), so a test run in a
@@ -206,7 +210,14 @@ def verdicts_110a(res, off, x=None, rx=None, sr=8000):
     return out
 
 
-def verdicts_110d(kv, off, secs):
+def serial_conf(rx):
+    """Where the 110D and Appendix C check's files are: beside the receiver that decoded."""
+    return {"bin-dir": os.path.dirname(os.path.abspath(rx))}
+
+
+def verdicts_110d(kv, off, secs, x=None, rx=None, sr=8000):
+    """One verdict per acquired burst; with the audio x and the m110d_rx that decoded it, a
+    decoded burst's bytes go through the content check."""
     if kv.get("acquired") != "1":
         return []
     data, why = gale_rx.m110d_payload(kv)
@@ -217,9 +228,16 @@ def verdicts_110d(kv, off, secs):
          "quality_db": num(kv.get("eq_snr_db")), "eom": num(kv.get("eom"), int),
          "bytes": num(kv.get("bytes"), int) or 0, "success": int(data is not None),
          "_payload": (data, "user data", None) if data else None}
-    v["result"], v["why"] = content_check.burst_result(v["success"])
+    content = None
+    if data and x is not None and rx:
+        rec = {k: v[k] for k in ("mode", "start_s", "end_s", "offset_hz", "eom")}
+        content = gale_rx.serial_check(serial_conf(rx), x, "110D", rec, data, sr)
+    v["result"], v["why"] = content_check.burst_result(v["success"], content)
     if why:
         v["why"] = why
+    if content is not None:
+        v["real"] = content_check.is_real(content)
+        v["_check"] = content
     return [v]
 
 
@@ -260,20 +278,38 @@ def run_appc(rx, wav, x, secs, sr=8000):
         shutil.rmtree(work, ignore_errors=True)
 
 
-def verdicts_appc(res, off):
+def verdicts_appc(res, off, wav=None, x=None, rx=None, sr=8000):
+    """One verdict per burst; with the capture, its audio x and the appc_rx that decoded it, a
+    received burst's payload goes through the content check. A "content wrong" one stays beside
+    the capture and is not listed, as write_payloads does for 110A."""
     out = []
     for b in res.get("bursts", []):
         snr = b.get("block_snr_db")
         q = (round(sum(snr) / len(snr), 1) if isinstance(snr, list) and snr
              and all(isinstance(s, (int, float)) for s in snr) else None)
         fo = b.get("freq_offset_hz")
+        # appc_rx runs on the capture as it is: its offset is already the carrier's, ALE's is not added.
         v = {"waveform": APPC_WAVEFORM, "mode": b.get("mode"), "start_s": b.get("start_s"), "end_s": b.get("end_s"),
-             "offset_hz": off + (fo if isinstance(fo, (int, float)) else 0.0), "quality_db": q,
+             "offset_hz": fo if isinstance(fo, (int, float)) else off, "quality_db": q,
              "eom": b.get("eom"), "bytes": b.get("payload_bytes") or 0, "success": int(b.get("received") is True)}
         for k in ("payload_file", "payload_bytes", "sha256", "payload_kind"):
             if k in b:
                 v[k] = b[k]
-        v["result"], v["why"] = content_check.burst_result(v["success"])
+        content = None
+        if v["success"] and x is not None and rx and b.get("payload_file"):
+            rec = {"mode": b.get("mode"), "start_s": b.get("start_s"), "end_s": b.get("end_s"),
+                   "offset_hz": fo if isinstance(fo, (int, float)) else 0.0, "eom": b.get("eom"),
+                   "variant": b.get("variant")}
+            content = gale_rx.serial_check(serial_conf(rx), x, APPC_WAVEFORM, rec,
+                                           (wav.parent / b["payload_file"]).read_bytes(), sr)
+        v["result"], v["why"] = content_check.burst_result(v["success"], content)
+        if content is not None:
+            v["real"] = content_check.is_real(content)
+            v["_check"] = content
+        if v["result"] == content_check.CONTENT_WRONG:
+            v["withheld"] = {"payload_bytes": v.pop("payload_bytes", None), "why": WITHHELD_WHY}
+            for k in ("payload_file", "sha256", "payload_kind"):
+                v.pop(k, None)
         if not v["success"]:
             v["why"] = ("not clean: " + str(b.get("end_reason") or "outside appc_rx's SNR and BER limits")
                         if not b.get("clean") else b.get("payload_note") or "payload not written")
@@ -315,7 +351,7 @@ def verdict(wav, m110a=M110A, m110d=M110D, offset_hz=None, appc=APPC, events=Non
         try:
             messages = run_m110d(m110d, wav, off)
             for msg in messages:
-                out["verdicts"] += verdicts_110d(msg, off, secs)
+                out["verdicts"] += verdicts_110d(msg, off, secs, x, m110d, sr)
                 msg.pop("text", None)
             out["m110d"] = {"exit": 0, "messages": messages, "max_message_s": gale_rx.M110D_OFFLINE_MAX_S,
                             "cuts": sum(m.get("stream_note") == "cut" for m in messages),
@@ -328,7 +364,7 @@ def verdict(wav, m110a=M110A, m110d=M110D, offset_hz=None, appc=APPC, events=Non
         try:
             r = run_appc(appc, wav, x, secs, sr)
             out["appc"] = {k: v for k, v in r.items() if k != "bursts"}
-            out["verdicts"] += verdicts_appc(r, off)
+            out["verdicts"] += verdicts_appc(r, off, wav, x, appc, sr)
         except (OSError, ValueError, subprocess.TimeoutExpired) as e:
             out["appc"] = {"error": f"{type(e).__name__}: {e}"[:200]}
     else:
@@ -403,7 +439,7 @@ def log_events(log, wav, out, m110a, appc):
             if not v.get("success"):
                 log.emit(event="failed", result=content_check.NO_DECODE, why=rx_events.plain(v.get("why")), **base)
                 continue
-            if wf == "110A":
+            if wf == "110A" or "blocks" in v.get("content", {}).get("check", {}):
                 log.emit(event="decoded", result=content_check.UNVERIFIED,
                          why="modem quality only, before the content check", **base)
                 log.emit(event="checked", result=v["result"], why=rx_events.plain(v["why"]), **base)
