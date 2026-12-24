@@ -675,6 +675,9 @@ refused, the reply is `refused-keyed`, and `relays` shows what was sent.
   record written before these fields existed reads as 1 and 1.
 - Send `tuner_channel {freq_hz, ant_rx, ant_tx}` on a channel change, in place of
   `tuner_recall`. `tuner_recall` stays for a recall with no channel.
+- The station controller (gale-rx) orders every key, so it runs steps 1 and 3 itself, on the
+  daemon's socket (`docs/station-controller.md`, "The tuner"). A forwarder sends neither around
+  a key of the controller's.
 - Around every transmit on the channel, in this order. A keying process (gale-key) is itself
   "keyed" to the probe (section 4), so steps 1 and 3 run before it starts and after it and
   its watchdog have exited:

@@ -3229,6 +3229,12 @@ POWER_DIR = "/run/gale-power"
 
 
 class Runner:
+    tuner_lock = threading.Lock()  # one key's tuner sequence at a time (TunerKey)
+    tuner_told = None  # the channel the tuner daemon last accepted (tuner_channel's args), or None
+    tuner_child_order = None  # the order the tuner-channel child carries
+    tuner_owed = None  # {"since", "why_code"}: a return to the receive antenna that has not happened
+    tuner_retry_at = 0.0
+
     """The scheduler. The capture (arecord, and this loop writing the FLAC) comes first; CAT,
     the schedule copy and decoding fit round it."""
 
@@ -3270,6 +3276,7 @@ class Runner:
         self.new_heard()
         self.tuner_child = None  # the tuner-channel child while it runs
         self.tuner_pending = None  # the tuner order to send next (the latest tune's), or None
+        self.tuner_lock = threading.Lock()
         self.recover = set()  # leftovers found open at start: their decode closes them (--recover)
         self.following = None  # the net target key gale-rx is following (a "follow" line written)
         self.channels = int(conf["channels"])
@@ -4257,9 +4264,30 @@ class Runner:
         """In a thread: one order to gale-key; the result is picked up by poll_controller."""
         if tag == "grants":
             ident = time.monotonic()  # when this status was requested, including the startup poll
-        sent, rep, why = ask_socket(self.gk_socket(), req, timeout)
-        with self.lock:
-            self.done.append((tag, ident, sent, rep, why))
+        if req.get("cmd") != "key":
+            sent, rep, why = ask_socket(self.gk_socket(), req, timeout)
+            with self.lock:
+                self.done.append((tag, ident, sent, rep, why))
+            return
+        tuner = TunerKey(self, req.get("service"), req.get("channel"))
+        try:
+            refusal = tuner.before()
+            expired = None
+            if refusal is None and tag == "key" and tuner.fitted:  # the TTL again: the tuner took time
+                ttd = (self.sends.get(ident) or {}).get("ttd")
+                if ttd is not None and time.monotonic() >= ttd:
+                    expired = "the time to live ran out before the key: not keyed"
+            if refusal or expired:
+                sent, rep, why = True, key_refused(refusal or expired), None
+                if expired:
+                    rep["ttl"] = True
+            else:
+                tuner.ordering(req.get("claim"), ident if tag in ("key", "arq") else None)
+                sent, rep, why = ask_socket(self.gk_socket(), req, timeout)
+            with self.lock:
+                self.done.append((tag, ident, sent, rep, why))
+        finally:
+            tuner.after()
 
     def control_answer(self, req, conn=None):
         if not isinstance(req, dict):
@@ -5107,6 +5135,8 @@ class Runner:
         except (OSError, ValueError):
             out["power"] = {"state": "unknown", "source": "unknown"}
         out["scan_cue"] = self.cue_view()
+        if self.tuner_owed is not None:
+            out["tuner"] = dict(self.tuner_owed, why=TUNER_RX_ON_TX)
         if self.unit():
             out["unit_ssh"] = self.unit_ssh_view()
         if self.radios_why:
@@ -5830,21 +5860,31 @@ class Runner:
         def run():
             # an ALE frame, the answer or a call's: the Pi's PTT on skips its second DUMMY LOAD attestation check
             # (Alex, 2026-12-01). A call's acknowledgment has the answer's window (Twr), so it takes the same path.
-            if go:
-                # A prepared RLSU reply: draws-send holds draws-txwav's go? until the release says go or stop.
-                threading.Thread(target=self.unit_rlsu_release, args=(sched, c["claim"], go), daemon=True).start()
-                out = drv.send(path, None, dry=dry, ale_answer=True, go=go, go_wait=True)
-                try:
-                    os.unlink(go)
-                except OSError:
-                    pass
-            else:
-                out = drv.send(path, None, dry=dry, ale_answer=True)
-            out.held = drv.hold_refusal() is None
-            if not dry:
-                drv.hold_check()
-            with self.lock:
-                self.done.append(("ale-unit", n, True, out, None))
+            tuner, why = self.unit_tuner(svc, order.get("channel"), c["claim"], dry)
+            try:
+                if why:
+                    out = radio_head.Outcome(False, EXIT_REFUSED, why)
+                elif go:
+                    # A prepared RLSU reply: draws-send holds draws-txwav's go? until the release says go or stop.
+                    threading.Thread(target=self.unit_rlsu_release, args=(sched, c["claim"], go),
+                                     daemon=True).start()
+                    out = drv.send(path, None, dry=dry, ale_answer=True, go=go, go_wait=True)
+                else:
+                    out = drv.send(path, None, dry=dry, ale_answer=True)
+                if go:
+                    try:
+                        os.unlink(go)
+                    except OSError:
+                        pass
+                if not why:
+                    out.held = drv.hold_refusal() is None
+                    if not dry:
+                        drv.hold_check()
+                with self.lock:
+                    self.done.append(("ale-unit", n, True, out, None))
+            finally:
+                if tuner is not None:
+                    tuner.after()
         threading.Thread(target=run, daemon=True).start()
 
     def unit_rlsu_go(self, path):
@@ -5967,15 +6007,23 @@ class Runner:
             t_order = time.time()
 
             def run():
-                meter = None if dry else self.alc.unit_start(n, "110a", drv, order["channel"])
-                out = drv.send(wav, None, dry=dry, ale_answer=True, go=go)
-                if meter:
-                    meter.set_result(out)
-                out.held = drv.hold_refusal() is None
-                if not dry:
-                    drv.hold_check()
-                with self.lock:
-                    self.done.append(("arq-unit", n, True, (out, t_order, order["service"]), None))
+                tuner, why = self.unit_tuner(order["service"], order["channel"], order["claim"], dry)
+                try:
+                    if why:
+                        out = radio_head.Outcome(False, EXIT_REFUSED, why)
+                    else:
+                        meter = None if dry else self.alc.unit_start(n, "110a", drv, order["channel"])
+                        out = drv.send(wav, None, dry=dry, ale_answer=True, go=go)
+                        if meter:
+                            meter.set_result(out)
+                        out.held = drv.hold_refusal() is None
+                        if not dry:
+                            drv.hold_check()
+                    with self.lock:
+                        self.done.append(("arq-unit", n, True, (out, t_order, order["service"]), None))
+                finally:
+                    if tuner is not None:
+                        tuner.after()
             threading.Thread(target=run, daemon=True).start()
         else:
             self.alc.begin(n, "110a", order)  # Appendix A sends 110A
@@ -6399,14 +6447,28 @@ class Runner:
     def step_relay(self, conn, req, timeout, shape):
         """In a thread: a step's prepare or key to gale-key, then the answer to the core. A claim to
         release (a refused prepare, or any key's end) goes to the loop, which owns the claims."""
-        sent, rep, why = ask_socket(self.gk_socket(), req, timeout)
-        if rep is None:
-            rep = {"ok": False, "reason": f"gale-key did not answer ({why})"}
-        rep, release = shape(rep)
-        if release is not None:
-            with self.lock:
-                self.done.append(("step", release, sent, rep, why))
-        self.reply(conn, rep, 2.0)
+        tuner = refusal = None
+        if req.get("cmd") == "key":  # bench and first_on_air
+            tuner = TunerKey(self, req.get("service"), req.get("channel"), bench=req.get("kind") == STEP_KEYS["bench"])
+        try:
+            if tuner is not None:
+                refusal = tuner.before()
+            if refusal:
+                sent, rep, why = True, key_refused(refusal), None
+            else:
+                if tuner is not None:
+                    tuner.ordering(req.get("claim"))
+                sent, rep, why = ask_socket(self.gk_socket(), req, timeout)
+            if rep is None:
+                rep = {"ok": False, "reason": f"gale-key did not answer ({why})"}
+            rep, release = shape(rep)
+            if release is not None:
+                with self.lock:
+                    self.done.append(("step", release, sent, rep, why))
+            self.reply(conn, rep, 2.0)
+        finally:
+            if tuner is not None:
+                tuner.after()
 
     def step_done(self, c):
         """A late prepare can outlive its claim and even the reuse of its short id."""
@@ -7332,6 +7394,7 @@ class Runner:
         claim is granted."""
         self.poll_later(mono)
         self.poll_gate(mono)
+        self.tuner_retry(mono)
         if self.sis_ask_at is not None and mono >= self.sis_ask_at:
             self.sis_ask_at = None  # set again by sis_peer, when the answer is still none
             threading.Thread(target=self.cgroup_thread, daemon=True).start()
@@ -7486,7 +7549,8 @@ class Runner:
             s["why"] = f"gale-key did not answer ({why})"
         else:
             keyed = rep.get("exit") == EXIT_OK and rep.get("keyed") is True
-            self.finish(s, "keyed" if keyed else "refused", "" if keyed else str(rep.get("reason") or "not keyed"))
+            self.finish(s, "keyed" if keyed else "refused", "" if keyed else str(rep.get("reason") or "not keyed"),
+                        sis.UD_REJ_TTL_EXPIRED if rep.get("ttl") else None)
         if c is not None:
             self.key_off(c, played_start(rep))
             self.ride_over(c)
@@ -7585,16 +7649,35 @@ class Runner:
         threading.Thread(target=self.unit_thread, args=(s["send"], drv, s["wav"], dry, s["payload_mode"],
                                                         s["c"]["channel"]), daemon=True).start()
 
+    def unit_tuner(self, service, channel, claim, dry):
+        """(the tuner's part of a radio head's key, its refusal). A dry run keys nothing and asks nothing."""
+        if dry:
+            return None, None
+        tuner = TunerKey(self, service, channel)
+        why = tuner.before()
+        if why is None:
+            tuner.ordering(claim)
+        return tuner, why
+
     def unit_thread(self, sid, drv, wav, dry, mode, channel):
-        meter = None if dry else self.alc.unit_start(sid, payload_waveform(mode), drv, channel)
-        out = drv.send(wav, None, dry=dry)
-        if meter:
-            meter.set_result(out)
-        out.held = drv.hold_refusal() is None
-        if not dry:
-            drv.hold_check()  # for status.unit_ssh: did the send leave a master running?
-        with self.lock:
-            self.done.append(("unit", sid, True, out, None))
+        s = self.sends.get(sid) or {}
+        tuner, why = self.unit_tuner((s.get("c") or {}).get("service"), channel, s.get("claim"), dry)
+        try:
+            if why:
+                out = radio_head.Outcome(False, EXIT_REFUSED, why)
+            else:
+                meter = None if dry else self.alc.unit_start(sid, payload_waveform(mode), drv, channel)
+                out = drv.send(wav, None, dry=dry)
+                if meter:
+                    meter.set_result(out)
+                out.held = drv.hold_refusal() is None
+                if not dry:
+                    drv.hold_check()  # for status.unit_ssh: did the send leave a master running?
+            with self.lock:
+                self.done.append(("unit", sid, True, out, None))
+        finally:
+            if tuner is not None:
+                tuner.after()
 
     def unit_done(self, sid, out):
         """Step 7 for a radio head. Keyed: the confirm. Not keyed (draws-send 2, 3, 10, or a dry
@@ -7716,6 +7799,7 @@ class Runner:
         label is ever logged."""
         if not result.get("set") or not result.get("readback_ok"):
             return
+        self.tuner_told = None  # the radio moved: what the daemon holds is the old channel
         if self.conf.get("tuner-via-core") != "yes":
             if not os.path.exists(tuner_socket_path(self.conf)):
                 return  # no tuner daemon on this station: nothing to tell
@@ -7760,6 +7844,9 @@ class Runner:
         if self.tuner_child is not None:
             if self.tuner_child.poll() is None:
                 return
+            if self.tuner_child.returncode == EXIT_OK and self.tuner_child_order:
+                self.tuner_told = self.tuner_child_order.get("tuner")
+                self.tuner_owed = None  # a channel change selects the receive antenna
             self.tuner_child = None
         if self.tuner_pending is None:
             return
@@ -7770,9 +7857,63 @@ class Runner:
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, preexec_fn=background_preexec)
             p.stdin.write(json.dumps(order).encode())
             p.stdin.close()
-            self.tuner_child = p
+            self.tuner_child, self.tuner_child_order = p, order
         except OSError as e:
             self.log("tuner-channel", ok=False, error=type(e).__name__)
+
+    def tuner_owe(self, code):
+        since = (self.tuner_owed or {}).get("since") or utc_text(self.clock.now())
+        self.tuner_owed = {"since": since, "why_code": code}
+
+    def tuner_return(self, path, tries=TUNER_POST_TRIES):
+        """tuner_post_tx, with a bounded backoff on refused-keyed and busy. True once the daemon
+        answered ok; else the return is owed (status.tuner) and logged. The caller holds tuner_lock."""
+        delay, already = TUNER_POST_FIRST_S, self.tuner_owed is not None
+        for n in range(1, tries + 1):
+            t0 = time.monotonic()
+            ok, code, reason, _ = tuner_request(path, "tuner_post_tx", None, TUNER_PRE_TIMEOUT_S)
+            if ok:
+                self.tuner_owed = None
+                self.log("tuner-post-tx", ok=True, tries=n, ms=round((time.monotonic() - t0) * 1000.0, 1))
+                return True
+            if code not in TUNER_POST_RETRY or n == tries:
+                break
+            time.sleep(delay)
+            delay = min(delay * 2, TUNER_POST_MAX_S)
+        self.tuner_owe(code)
+        if not already:  # logged once, not at each later try
+            self.log("tuner-post-tx", ok=False, tries=n, why_code=code,
+                     why=f"{reason + ': ' if reason else ''}{TUNER_RX_ON_TX}")
+        return False
+
+    def tuner_retry(self, mono):
+        """Each pass: an owed tuner_post_tx is asked again, from a thread, while no key holds the tuner."""
+        if self.tuner_owed is None or mono < self.tuner_retry_at or self.tuner_lock.locked():
+            return
+        self.tuner_retry_at = mono + TUNER_POST_AGAIN_S
+
+        def run():
+            if not self.tuner_lock.acquire(blocking=False):
+                return
+            try:
+                if self.tuner_owed is not None:
+                    self.tuner_return(tuner_socket_path(self.conf), tries=1)
+            finally:
+                self.tuner_lock.release()
+        threading.Thread(target=run, daemon=True).start()
+
+    def tuner_stop(self):
+        """At a stop: a key under way is waited for, so that its own tuner_post_tx runs. Else one
+        try here: the daemon refuses it while the radio is keyed, and the next tune selects ant_rx."""
+        if self.tuner_lock.acquire(timeout=TUNER_STOP_WAIT_S):
+            try:
+                if self.tuner_owed is not None:
+                    self.tuner_return(tuner_socket_path(self.conf), tries=1)
+            finally:
+                self.tuner_lock.release()
+            return
+        ok, code, _, _ = tuner_request(tuner_socket_path(self.conf), "tuner_post_tx", None, 2.0)
+        self.log("tuner-post-tx", ok=ok, at="stop", **({} if ok else {"why_code": code, "why": TUNER_RX_ON_TX}))
 
     def maybe_follow(self):
         """"follow" once gale-rx has tuned onto a net slot's target (read back) and records it."""
@@ -8446,6 +8587,7 @@ class Runner:
         for snd in list(self.sends.values()):  # taken and never ordered: rejected now
             if snd["state"] in ("building", "waiting", "tuner", "link-wait"):
                 self.finish(snd, "refused", "the station controller stopped before the key: not keyed")
+        self.tuner_stop()
         if self.sis is not None:
             self.sis.close_all()
         if self.live is not None:
@@ -9913,9 +10055,18 @@ def tuner_daemon_channel(path, args, timeout=CORE_TIMEOUT_S):
             or not TUNER_HZ[0] <= args["freq_hz"] <= TUNER_HZ[1] or args["ant_rx"] not in (1, 2)
             or args["ant_tx"] not in (1, 2)):
         return False, "bad-channel"
+    ok, code, _, _ = tuner_request(path, "tuner_channel", args, timeout)
+    return ok, code
+
+
+def tuner_request(path, cmd, args=None, timeout=CORE_TIMEOUT_S):
+    """One command to the tuner daemon on its socket (docs/ldg-tuner.md section 5): (ok, code, reason,
+    reply). code is the daemon's refusal code, or why it could not be asked; reason is the daemon's own
+    sentence, or ""; reply is the daemon's reply, or None. Never raises."""
     if not path:
-        return False, "no-tuner-socket"
-    line = json.dumps({"id": 1, "cmd": "tuner_channel", "args": args}, separators=(",", ":")).encode() + b"\n"
+        return False, "no-tuner-socket", "", None
+    req = {"id": 1, "cmd": cmd, **({"args": args} if args is not None else {})}
+    line = json.dumps(req, separators=(",", ":")).encode() + b"\n"
     buf = b""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -9928,22 +10079,143 @@ def tuner_daemon_channel(path, args, timeout=CORE_TIMEOUT_S):
                     break
                 buf += chunk
     except (FileNotFoundError, ConnectionRefusedError):
-        return False, "tuner-down"
+        return False, "tuner-down", "", None
     except socket.timeout:
-        return False, "tuner-timeout"
+        return False, "tuner-timeout", "", None
     except (OSError, ValueError):
-        return False, "tuner-unreachable"
+        return False, "tuner-unreachable", "", None
     try:
         r = json.loads(buf.split(b"\n", 1)[0])
     except ValueError:
-        return False, "tuner-bad-reply"
+        return False, "tuner-bad-reply", "", None
     if not isinstance(r, dict) or r.get("protocol") != TUNER_PROTOCOL:
-        return False, "tuner-bad-reply"
+        return False, "tuner-bad-reply", "", None
     if r.get("ok") is True:
-        return True, None
-    err = r.get("error")
-    code = err.get("code") if isinstance(err, dict) else None
-    return False, (str(code) if isinstance(code, str) and DESIGNATOR_RE.fullmatch(code) else "refused")[:40]
+        return True, None, "", r
+    err = r.get("error") if isinstance(r.get("error"), dict) else {}
+    code, reason = err.get("code"), err.get("reason")
+    code = (str(code) if isinstance(code, str) and DESIGNATOR_RE.fullmatch(code) else "refused")[:40]
+    return False, code, " ".join(reason.split())[:200] if isinstance(reason, str) else "", r
+
+
+TUNER_PRE_TIMEOUT_S = 30.0  # docs/ldg-tuner.md 5.6: a client reads for at least 30 s
+TUNER_LOCK_S = 60.0  # how long a key waits for the one before it to give the tuner back
+TUNER_POST_TRIES, TUNER_POST_FIRST_S, TUNER_POST_MAX_S = 8, 0.25, 4.0  # as the core's TunerKeying
+TUNER_POST_RETRY = ("refused-keyed", "busy")
+TUNER_POST_AGAIN_S = 10.0  # an owed tuner_post_tx is asked again this often
+TUNER_STOP_WAIT_S = 10.0  # at a stop: how long a key under way is waited for
+TUNER_RX_ON_TX = "the receiver may still be on the transmit antenna"
+
+
+class TunerKey:
+    """The tuner's part of one key (docs/ldg-tuner.md 5.7; docs/station-controller.md, "The tuner"):
+    tuner_pre_tx before it, tuner_post_tx after it, one key at a time under the Runner's tuner_lock.
+    It runs in the thread that orders the key, never in the loop. With no tuner fitted (no socket
+    there) it does nothing. before() gives None to key, else why nothing may key; after() is called on
+    every way out. bench: the bench step keys on the port the channel receives on, so neither command
+    is sent for it, and it is refused only while an earlier return to that port is still owed."""
+
+    def __init__(self, runner, service, channel, bench=False):
+        self.r, self.service, self.channel, self.bench = runner, service, channel, bench
+        self.path = tuner_socket_path(runner.conf)
+        self.fitted = bool(self.path) and os.path.exists(self.path)
+        self.locked = self.switched = False
+
+    def refused(self, cmd, code, reason):
+        self.r.log("tuner-pre-tx", ok=False, cmd=cmd, why_code=code, **({"why": reason} if reason else {}))
+        return (f"the tuner did not confirm the transmit antenna ({cmd}: {code}"
+                f"{': ' + reason if reason else ''}): not keyed")
+
+    def before(self):
+        if not self.fitted:
+            return None
+        t0 = time.monotonic()
+        try:
+            if not self.r.tuner_lock.acquire(timeout=TUNER_LOCK_S):
+                return self.refused("tuner_pre_tx", "busy", "an earlier key's tuner sequence has not ended")
+            self.locked = True
+            why = self.bench_check() if self.bench else self.select()
+        except Exception as e:  # noqa: BLE001  anything unexpected: the port is unknown
+            return self.refused("tuner_pre_tx", "internal", type(e).__name__)
+        if why is None and not self.bench:
+            self.r.log("tuner-pre-tx", ok=True, ms=round((time.monotonic() - t0) * 1000.0, 1))
+        return why
+
+    def bench_check(self):
+        if self.r.tuner_owed is None or self.r.tuner_return(self.path, tries=1):
+            return None
+        return self.refused("tuner_post_tx", self.r.tuner_owed["why_code"], TUNER_RX_ON_TX)
+
+    def want(self):
+        """The key's channel as tuner_channel takes it, or None when the core holds the ports
+        (tuner-via-core). Raises Refused for a channel the table does not give."""
+        if self.r.conf.get("tuner-via-core") == "yes":
+            return None
+        row, why = self.r.channel_of(self.service, self.channel)
+        if row is None:
+            raise Refused(why)
+        hz = int(round(row["dial_hz"]))
+        ant_rx, ant_tx = self.r.tuner_ports({"designator": self.channel, "service": self.service, "hz": hz})
+        return {"freq_hz": hz, "ant_rx": ant_rx, "ant_tx": ant_tx}
+
+    def tell(self, want):
+        ok, code, reason, _ = tuner_request(self.path, "tuner_channel", want, TUNER_PRE_TIMEOUT_S)
+        self.r.tuner_told = want if ok else None
+        return None if ok else self.refused("tuner_channel", code, reason)
+
+    def select(self):
+        try:
+            want = self.want()
+        except Refused as e:
+            return self.refused("tuner_channel", "no-channel", str(e))
+        # The daemon switches to the port of the channel it was last told: tell it again unless it
+        # accepted this one.
+        if want is not None and self.r.tuner_told != want:
+            why = self.tell(want)
+            if why:
+                return why
+        ok, code, reason, rep = tuner_request(self.path, "tuner_pre_tx", None, TUNER_PRE_TIMEOUT_S)
+        if code == "refused-no-channel" and want is not None:  # the daemon was restarted
+            why = self.tell(want)
+            if why:
+                return why
+            ok, code, reason, rep = tuner_request(self.path, "tuner_pre_tx", None, TUNER_PRE_TIMEOUT_S)
+        # A refused recall can leave the port switched, and a late answer can follow a switch.
+        self.switched = code not in ("tuner-down", "no-tuner-socket")
+        if not ok:
+            return self.refused("tuner_pre_tx", code, reason)
+        result = rep.get("result") if isinstance(rep.get("result"), dict) else {}
+        if want is not None and result.get("antenna") != want["ant_tx"]:
+            return self.refused("tuner_pre_tx", "wrong-antenna", "the tuner answered another port than the channel's")
+        return None
+
+    def ordering(self, claim, ident=None):
+        """The order goes to the PTT owner now: our own air time and the ALC's PTT proof count from here."""
+        if not self.fitted:
+            return
+        c = next((c for c in list(self.r.claims.values()) if c["claim"] == claim), None)
+        if c is not None and "key_at" in c:
+            c["key_at"] = self.r.key_state()["now"][c["radio"]] = time.time()
+        if ident is not None and self.r.alc.active == ident:
+            self.r.alc.start = time.monotonic()
+
+    def after(self):
+        if not self.locked:
+            return
+        try:
+            if self.switched:
+                self.r.tuner_return(self.path)
+        except Exception as e:  # noqa: BLE001
+            self.r.tuner_owe("internal")
+            self.r.log("tuner-post-tx", ok=False, error=type(e).__name__, why=TUNER_RX_ON_TX)
+        finally:
+            self.locked = False
+            self.r.tuner_lock.release()
+
+
+def key_refused(why):
+    """A key refused before it reached gale-key, in gale-key's reply shape."""
+    return {"ok": False, "exit": EXIT_REFUSED, "keyed": False, "reason": why}
 
 
 def core_tuner_channel(port, name, timeout=CORE_TIMEOUT_S, *, log_fields=None):
