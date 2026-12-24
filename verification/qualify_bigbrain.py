@@ -58,6 +58,9 @@ def judge(want, runs):
                 got = row.get(key, {})
                 if any(not set(value) <= set(got.get(tag, ())) for tag in ("hard", "soft")):
                     fails.append("an expected ALE word is missing")
+            elif key == "never":
+                if not row.get("results") or value in row["results"]:
+                    fails.append("a verdict that must never be " + value)
             elif row.get(key) != value:
                 fails.append("unexpected " + key)
     return sorted(set(fails))
@@ -298,22 +301,38 @@ def refusals(bb, bins, cases, home):
             ("timeout", both, bins, {}, 0.05, "TimeoutError")), live
 
 
-def altered_receiver(bins, directory):
-    """The same tools with an appc_rx that decodes for real, then changes the first byte of each payload."""
+def altered_receiver(bins, directory, program, change):
+    """The same tools with a receiver that decodes for real, then changes the payload it delivers.
+
+    change is the body of alter(data) -> data. appc_rx delivers payload files, m110d_rx a text= line."""
     shutil.copytree(bins, directory)
-    wrapper = directory / "appc_rx"
+    wrapper = directory / program
     wrapper.unlink()
     wrapper.write_text(f"""#!{sys.executable} -I
-import pathlib, subprocess, sys
-done = subprocess.run([{str(bins / "appc_rx")!r}, *sys.argv[1:]])
-for path in pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1]).iterdir():
-    data = bytearray(path.read_bytes())
-    data[0] ^= 0xFF
-    path.write_bytes(data)
+import pathlib, re, subprocess, sys
+
+def alter(data):
+    {change}
+
+done = subprocess.run([{str(bins / program)!r}, *sys.argv[1:]], stdout=subprocess.PIPE)
+out = done.stdout
+if "--out-dir" in sys.argv:
+    for path in pathlib.Path(sys.argv[sys.argv.index("--out-dir") + 1]).iterdir():
+        path.write_bytes(alter(path.read_bytes()))
+else:  # the fixtures' text is plain ASCII: one character is one byte
+    def line(found):
+        return b"text=" + b"".join(bytes([c]) if 32 <= c < 127 and c != 92 else b"\\\\x%02x" % c
+                                   for c in alter(found[1]))
+    out = re.sub(rb"(?m)^text=(.*)$", line, out)
+sys.stdout.buffer.write(out)
 sys.exit(done.returncode)
 """)
     wrapper.chmod(0o700)
     return directory
+
+
+MIDDLE_BYTE = "i = len(data) // 2; return data[:i] + bytes([data[i] ^ 0xFF]) + data[i + 1:]"
+EVERY_BYTE = "return bytes(b ^ 0xFF for b in data)"
 
 
 def qualify(modem, link, work, report_path):
@@ -379,18 +398,25 @@ def qualify(modem, link, work, report_path):
         print(f"{name} seconds: {json.dumps(times)}", flush=True)
         record(name, {p.suffix[1:]: sha(p.read_bytes()) for p in (flac, wav)}, want, runs)
 
-    # The real checker on bytes the signal does not carry. The altered receiver has its own
-    # tool directory, so it is no part of the profile digest above.
-    flac, wav, _, live = made["AppC-C3200S"]
-    altered = altered_receiver(bins, home / "altered-appc")
-    runs = {}
-    for path in (flac, wav):
-        tag = path.suffix[1:]
-        runs[tag] = [replayed(bb, path, sidecar(bb, path, live), altered, out / f"content-wrong-{tag}-{n}")
-                     for n in range(REPEATS)]
-    record("content-wrong-C", {p.suffix[1:]: sha(p.read_bytes()) for p in (flac, wav)},
-           dict(outcome="no-decodes", results=["content wrong"], withheld=1, payloads=[], payload_files=[],
-                live_only=live), runs)
+    # The real checker on bytes the signal does not carry. Each altered receiver has its own tool
+    # directory, so it is no part of the profile digest above.
+    for name, source_case, program, change, want in (
+            ("content-wrong-D", "110D-D3S", "m110d_rx", MIDDLE_BYTE, None),
+            ("content-wrong-C", "AppC-C3200S", "appc_rx", EVERY_BYTE, None),
+            # A recorded limit (docs/bigbrain.md): one altered byte in a short Appendix C burst
+            # may not be provably wrong. It must never be real.
+            ("limit-C-one-byte", "AppC-C3200S", "appc_rx", MIDDLE_BYTE, dict(never="real"))):
+        flac, wav, _, live = made[source_case]
+        altered = altered_receiver(bins, home / name, program, change)
+        runs = {}
+        for path in (flac, wav):
+            tag = path.suffix[1:]
+            runs[tag] = [replayed(bb, path, sidecar(bb, path, live), altered, out / f"{name}-{tag}-{n}")
+                         for n in range(REPEATS)]
+        want = want or dict(outcome="no-decodes", results=["content wrong"], withheld=1, payloads=[],
+                            payload_files=[], live_only=live)
+        record(name, {p.suffix[1:]: sha(p.read_bytes()) for p in (flac, wav)}, want, runs)
+        print(f"{name} verdicts: {runs['wav'][0]['results']}", flush=True)
 
     negative, live = refusals(bb, bins, made, home)
     for name, paths, directory, change, limit, error in negative:

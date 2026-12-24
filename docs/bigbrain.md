@@ -36,9 +36,10 @@ It needs CMake, a C++17 compiler, libsndfile and Python with NumPy, SciPy
 and pyserial. It builds every tool twice from clean trees and requires identical
 binaries. It then makes synthetic FLAC/WAV pairs: 110A 600S, Appendix C C3200S,
 Appendix D D3S, a WID0 long burst past 160 s followed by a WID7 burst, 2G ALE
-words, silence, noise and empty audio. It replays each format twice. One case
-alters the first payload byte after a real Appendix C decode: the real check must call it
-`content wrong` and the bundle must list no payload. Negative
+words, silence, noise and empty audio. It replays each format twice. Two cases
+alter a payload after a real decode (one D3S byte, every C3200S byte): the real
+check must call each `content wrong` and the bundle must list no payload. A third
+alters one C3200S byte and only requires that it is never `real`. Negative
 controls (truncated recording, uncommitted bytes, missing executable, failed
 110A check, missing and failed D/C check, and timeout) must each end in an
 error and publish nothing. The report holds names, digests, versions, results
@@ -116,6 +117,12 @@ exits zero, reports the payload's length and SHA-256 prefix and says `content
 ok`, `content wrong` or `content not verifiable`. A missing record, `not
 checked` or `check failed` fails the job. The check runs inside the job's
 one-hour deadline. The archive contains evidence only.
+
+Limit of the check, measured on clean synthetic audio with one bit, the middle
+byte, the first byte or the last byte altered: D WID3 short (46, 200 and 1500
+bytes) and C3200S (200 and 600 bytes) were `content wrong` every time, but a
+46-byte C3200S payload was so only for the first and last byte, and `content not
+verifiable`, never `real`, for the two middle alterations.
 Never feed its payloads to the live message handler, even for D_PDUs.
 
 ## Bundle and failures

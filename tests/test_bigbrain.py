@@ -460,6 +460,10 @@ echo '{"type":"summary","bursts":1,"clean":1}'"""
             changed = {tag: [dict(r, **{field: value}) for r in runs] for tag, runs in good.items()}
             with self.subTest(field=field):
                 self.assertTrue(judge(want, changed))
+        for results, fails in ((["UNVERIFIED"], False), (["content wrong"], False), (["real"], True), ([], True)):
+            limit = {tag: [dict(r, results=results) for r in runs] for tag, runs in good.items()}
+            with self.subTest(never=results):
+                self.assertEqual(bool(judge(dict(never="real"), limit)), fails)
         refused = dict(flac=[dict(error="TimeoutError")] * 2, wav=[dict(error="TimeoutError")] * 2)
         self.assertEqual(judge(dict(error="TimeoutError"), refused), [])
         self.assertTrue(judge(dict(error="ValueError"), refused))
