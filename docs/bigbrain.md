@@ -138,8 +138,9 @@ executables against positive fixtures before approval.
 
 The CLI exits 1 for every incomplete job and names the error class on stderr:
 `ValueError` for a missing tool, an uncommitted input or a failed check,
-`TimeoutError` for the deadline, `RuntimeError` for a recording or pass that
-fails inside the decoder process.
+`TimeoutError` for the deadline, `DecoderFailed` when a receiver pass exits with
+an error, and `RuntimeError` for a recording or report that fails inside the
+decoder process.
 
 ## Upgrade, reprocessing and rollback
 
