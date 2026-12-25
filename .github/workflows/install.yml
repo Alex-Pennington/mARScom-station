@@ -12,6 +12,7 @@ on:
       - tools/gps_pps.py
       - tools/rx_events.py
       - tests/sim_gps_pps_device.py
+      - integration/scripts/test_install_kiosk.sh
       - tools/gale_rx.py
       - tools/radio_install.py
       - tools/gale_key.py
@@ -31,7 +32,7 @@ jobs:
           persist-credentials: false
       - name: Install and check
         run: |
-          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh
+          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
       # The other computer is a network namespace, so its own port 4101 is free.
       - name: The screen through an SSH tunnel with a key
@@ -88,6 +89,11 @@ jobs:
         run: |
           git fetch -q --depth=1 origin 28d9c4c20ba8e231f96b62f59d45f571f5bc2177
           git show FETCH_HEAD:scripts/install.sh >v1-install.sh
+      # The kiosk in the container takes tty1, and chromium needs its sandbox.
+      - name: Free the first terminal
+        run: |
+          sudo systemctl stop getty@tty1 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # A privileged container with systemd as a small computer: only what every desktop has.
       - name: Start the computer
         run: |
@@ -106,7 +112,8 @@ jobs:
         run: |
           v1=
           [ "${{ matrix.start }}" = clean ] || v1=/home/op-7/station/v1-install.sh
-          docker exec pc runuser -l op-7 -c "MARSCOM_DISPOSABLE=1 MARSCOM_V1=$v1 station/integration/scripts/test_install.sh"
+          kiosk=${{ matrix.name == 'Linux Mint 22.3' && '1' || '0' }}
+          docker exec pc runuser -l op-7 -c "MARSCOM_DISPOSABLE=1 MARSCOM_KIOSK=$kiosk MARSCOM_V1=$v1 station/integration/scripts/test_install.sh"
   # The existing suites of gale_rx, radio_install and gale_key, on the whole station tree that the
   # index assembles from its pins and the two public base repositories: once as pinned, and once with
   # the station files of this change on it.
