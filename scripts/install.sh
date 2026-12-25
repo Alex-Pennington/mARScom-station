@@ -9,11 +9,12 @@
 #   scripts/install.sh --stage N    run stage N only
 #   scripts/install.sh --to N       run the stages up to N
 #   scripts/install.sh --verify     compare the installed files and units with the record; change nothing
-#   --station-files DIR             the operator's values (also GALE_STATION_FILES). Stage 9 reads
-#                                   DIR/chrony/timesync.conf, the local time server.
 #   scripts/install.sh --keep-desktop  stage 1 masks ModemManager only; the desktop and services stay
 #   scripts/install.sh --quiet      turn the desktop and services off again after one of these two
 #   scripts/install.sh --undo-quiet    put back what stage 1 turned off, then stop
+#   scripts/install.sh --station-files DIR
+#                                   also set the operator's own values (stage 8): call, address
+#                                   book, channel plan, tables, identity and 5066 files
 #
 # Stage 7, the station screen on a monitor. With no option the script asks, or keeps what is there
 # when there is no terminal.
@@ -81,20 +82,20 @@ SCREEN=''
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=()
-DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
+DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
+VALUES_PY=$OWN/scripts/station_values.py
 
-STATION_FILES=${GALE_STATION_FILES-}
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
 while (($#)); do
     case $1 in
         --dry-run) DRY=1 ;;
         --verify) VERIFY=1 ;;
-        --station-files) STATION_FILES=${2-}; [[ -d $STATION_FILES ]] || { echo "--station-files needs a folder." >&2; exit 2; }; shift ;;
         --keep-desktop) KEEP=1 AGAIN=0 ;;
         --quiet) AGAIN=1 KEEP=0 ;;
         --undo-quiet) UNDO=1 ;;
         --stage) ONLY=${2-}; shift ;;
         --to) TO=${2-}; shift ;;
+        --station-files) VALUES=${2-}; [[ -n $VALUES ]] || { echo "A directory is missing after --station-files." >&2; exit 2; }; shift ;;
         --screen) SCREEN=${2:-?}; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1. Use --help." >&2; exit 2 ;;
@@ -175,6 +176,46 @@ check_0() {
             die "A message core that this script did not install is here. It is not changed."
     fi
     [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. Nothing in it is changed or removed."
+    # The values are checked here, before the first change.
+    [[ -z $VALUES ]] || values check "$VALUES" || die "The station values are refused. Nothing was changed."
+}
+
+# ---- The operator's own values (--station-files) ----
+
+# Its output is kinds and counts only: no value, call or file content.
+values() {
+    local out rc
+    command -v python3 >/dev/null || { say "  --station-files needs python3: run the script once without it first."; return 2; }
+    [[ -f $VALUES_PY ]] || { say "  --station-files needs the whole mARScom-station checkout."; return 2; }
+    out=$(python3 -IB "$VALUES_PY" "$@" 2>&1)
+    rc=$?
+    [[ -z $out ]] || say "$out"
+    return "$rc"
+}
+restart_both() {
+    quiet "$BIN/appliance-core" --check-services "$TABLES/services"
+    must systemctl --user restart appliance-core
+    if no_radio_conf; then
+        systemctl is-enabled -q gale-rx 2>/dev/null || return 0
+        must sudo systemctl restart gale-rx
+        local i  # the lock check reads the controller's own answer
+        for ((i = 0; i < 60; i++)); do controller_answers && break; sleep 1; done
+    else
+        say "  New tables: the controller with a radio reads them at its next start. It is not restarted."
+    fi
+}
+apply_values() {
+    local rc i
+    say "Station values"
+    if ((DRY)); then would "set the values of the station values directory (tables, identity, book, channel plan, settings)"; return 0; fi
+    [[ -x $BIN/appliance-core ]] || die "The message core is not installed. Run stage 4 first."
+    values tables "$VALUES" "$STATE"
+    rc=$?
+    ((rc == 0 || rc == 10)) || die "The station tables were not installed."
+    if ((rc == 10)); then restart_both; fi
+    for ((i = 0; i < 60; i++)); do answers && break; sleep 1; done
+    values core "$VALUES" "$STATE" || die "The station values were not all set."
+    APPLIED=1
 }
 
 # ---- Stage 1: ModemManager, then no desktop and no unused services ----
@@ -801,12 +842,10 @@ work_health() {
     must systemctl --user restart marscom-health.timer
 }
 
-# The operator's local time server: DIR/chrony/timesync.conf, "server HOST [iburst] [prefer]" lines
-# only. Without it chrony keeps the internet pools of its own settings, which stay as the fallback.
-time_values() { [[ -n $STATION_FILES ]] && echo "$STATION_FILES/chrony/timesync.conf"; }
-time_values_good() {
-    ! grep -vE '^[[:space:]]*(#.*)?$|^server [A-Za-z0-9.:-]+( iburst| prefer)*[[:space:]]*$' "$1" | grep -q .
-}
+# The operator's local time server: DIR/chrony/timesync.conf of the station values, checked by
+# station_values.py before the first change. Without it chrony keeps the internet pools of its own
+# settings, which stay as the fallback.
+time_values() { [[ -n $VALUES ]] && echo "$VALUES/chrony/timesync.conf"; }
 time_ok() {
     local f
     f=$(time_values)
@@ -817,9 +856,6 @@ time_ok() {
 work_time() {
     local f
     f=$(time_values)
-    if [[ -n $f && -f $f ]]; then
-        time_values_good "$f" || die "The time server file may hold only 'server HOST [iburst] [prefer]' lines."
-    fi
     if [[ $(dpkg-query -W -f='${db:Status-Status}' systemd-timesyncd 2>/dev/null) == installed ]]; then
         record "$STATE/undo-time" "Time was kept by systemd-timesyncd. Undo: sudo apt-get install -y systemd-timesyncd (removes chrony); sudo systemctl enable --now systemd-timesyncd; sudo rm -f $TIME_CONF"
     fi
@@ -976,12 +1012,28 @@ no_radio_controller() {
     [[ $(systemctl show gale-rx -p User --value) == "$(id -un)" ]] && no_radio_conf && controller_answers && holds_no_device
 }
 
+# A station with a radio: gale-key, its approver and the controller may run. Nothing may be able to
+# key: gale-key's own status must say locked (no step, no grant), and the markers are checked below.
+locked_radio() {
+    local unit
+    [[ -e $TABLES/radios.json ]] || return 1  # no radio table: only the no-radio controller may run
+    for unit in gale-rx gale-key gale-key-approver; do
+        ! systemctl is-active -q "$unit" || [[ $unit == gale-key-approver ]] ||
+            [[ $(systemctl show "$unit" -p User --value) == "$(id -un)" ]] || return 1
+    done
+    values locked
+}
+
 check_10() {
     local active found m bad=0 units
     units=$(systemctl list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
     if grep -qx gale-rx.service <<<"$units" && no_radio_controller; then
         say "  gale-rx.service: the controller with no radio. It holds no serial port and no sound device."
         units=$(grep -vx gale-rx.service <<<"$units")
+    fi
+    if grep -qxE 'gale-(rx|key|key-approver)\.service' <<<"$units" && locked_radio; then
+        say "  A radio is configured. Transmit is locked: no step, no grant, keying is refused."
+        units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
     fi
     active=$({ echo "$units"
                systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units; } |
@@ -1034,6 +1086,11 @@ stage() {
         RESULT[9]="records folder, health and time${GPS_STATE:+; $GPS_STATE} (${RESULT[9]})"
     fi
     CURRENT=''
+    if ((n == 8)) && [[ -n $VALUES ]]; then
+        CURRENT=8
+        apply_values
+        CURRENT=''
+    fi
 }
 
 finish() {
@@ -1056,8 +1113,11 @@ finish() {
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
     say "$(printf '      %-22s %s' "Radio and receiver" manual)"
-    say "$(printf '      %-22s %s' "Amateur own address" "manual (sends are refused without it)")"
-    say "$(printf '      %-22s %s' "Channels and licence" manual)"
+    local own="manual (sends are refused without it)" chans=manual
+    ((!APPLIED)) || [[ ! -f $VALUES/identity/amateur/own_address.txt ]] || own="from the station values"
+    ((!APPLIED)) || [[ ! -f $VALUES/core-channels.csv ]] || chans="plan from the station values; check your licence"
+    say "$(printf '      %-22s %s' "Amateur own address" "$own")"
+    say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
     if [[ $SCREEN == monitor && ${RESULT[7]-} =~ ^(done|already) ]]; then
         say "The monitor shows the station screen. Ctrl+Alt+F2 gives a login."

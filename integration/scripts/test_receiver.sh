@@ -53,7 +53,7 @@ pass "health"
 echo "== r3. time"
 systemctl is-active chrony || fail "chrony is not active"
 systemctl is-enabled chrony
-cmp "$GALE_STATION_FILES/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the server file"
+cmp "$TIME_VALUES/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the server file"
 sudo grep -rhvE '^[[:space:]]*(#|$)' /etc/chrony/chrony.conf /etc/chrony/sources.d /etc/chrony/conf.d 2>/dev/null || true
 if [[ ${HAD_CHRONY-} == installed ]]; then
     echo "chrony was here before the install: its own sources stay"
@@ -62,10 +62,10 @@ else
 fi
 chronyc -n sources | grep -q '192.0.2.10' || fail "chrony does not use the server"
 [[ $(dpkg-query -W -f='${db:Status-Status}' systemd-timesyncd 2>/dev/null) != installed ]] || fail "timesyncd is there"
-mkdir -p "$work/bad/chrony"
-echo 'allow all' >"$work/bad/chrony/timesync.conf"
-if "$install" --stage 9 --station-files "$work/bad"; then fail "a time file with another directive was accepted"; fi
-cmp "$GALE_STATION_FILES/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the server file changed"
+mkdir -p "$work/bad-time/chrony"
+echo 'allow all' >"$work/bad-time/chrony/timesync.conf"
+if "$install" --stage 9 --station-files "$work/bad-time"; then fail "a time file with another directive was accepted"; fi
+cmp "$TIME_VALUES/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the server file changed"
 pass "time"
 
 echo "== r4. the record of the install"

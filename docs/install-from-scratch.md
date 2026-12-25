@@ -380,6 +380,7 @@ For Mint itself, a virtual machine made from the official Mint 22.3 image is the
 ```sh
 scripts/install.sh --dry-run    # print each command and file; change nothing
 scripts/install.sh
+scripts/install.sh --station-files DIR    # also set your own values (section 8)
 ```
 
 `--station-files DIR` gives the operator's values. `--verify` compares the installed files and
@@ -405,7 +406,9 @@ receiver chain yet.
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
-with the operator. Without the own address every send is refused.
+with the operator. Without the own address every send is refused. With `--station-files`, stage 8
+also does steps 29 to 34 from your values (section 8). The radio side (steps 7, 10, 23, 36 to 41)
+is still manual.
 
 ### Stage 1, quiet the computer
 
@@ -459,7 +462,12 @@ Stage 8, first part:
   core's default controller socket, `/run/gale-rx/control.sock`. It installs no gale-key and no
   approver, and writes no step marker.
 - A computer with a radio table, or a `gale-rx.conf` that names a radio, is not changed.
-- Stage 10 lets `gale-rx.service` run only when it is this user's, is set to `radio = none`, says so
+- On a computer with a radio, stage 10 lets `gale-rx`, `gale-key` and its approver run only while
+  nothing can key: every transmitter in the radio table is keyed by `gale-key`, its `status` reads
+  not ready, no grant and no step, and no step marker is there. Else the run ends with "TRANSMIT IS
+  NOT LOCKED". This reads more than the old "no keying unit is active" test: an active unit passes
+  only on its own answer, and a unit that does not answer fails.
+- On a computer with no radio, stage 10 lets `gale-rx.service` run only when it is this user's, is set to `radio = none`, says so
   on its socket, and holds no serial port and no sound device open.
 
 To add a radio, run `radio_install.py` from `~/.local/share/marscom-install/station/tools/`. It
@@ -583,12 +591,37 @@ GitHub Actions runs the stage on the Mint image with a screen that only exists i
 - A privileged container with systemd runs the full install. The workflow uses one for a clean
   Ubuntu 24.04 and a clean Mint 22.3, and uses the runner for the headless browser.
 
+## 8. Your station values
+
+`--station-files DIR` takes your own values from one directory. Keep it private: never put it in a
+public repository. The script checks every file before it changes anything, refuses a file that it
+does not know, and prints no value. Every file is optional. A value that you change later is kept,
+and the run says so. Paths that point to an old installation are not used.
+
+| File | What it sets | Example line (invented) |
+| --- | --- | --- |
+| `appliance.conf` | The station call (`station` only; the other settings are not used) | `station = TEST-A` |
+| `book.csv` | Address book; columns `name,service` and optionally `kind,call,ri,ale,members,note` | `TEST-B,amateur` |
+| `core-channels.csv` | The core's channel plan; columns `name,service` and optionally `label` | `14BALE,amateur` |
+| `core-settings.conf` | The PTT line | `ptt-line = RTS` |
+| `services/<service>.json` | A service table (`docs/services.md`) | copy `plans/services/amateur.json` |
+| `channels/<service>.json` | A channel table | copy `plans/channels/amateur.json` |
+| `identity/<service>/own_address.txt` | The service's own calls | `TEST-A` |
+| `identity/<service>/own_5066_address.txt` | Your STANAG 5066 node address (Annex A: 28 bits) | `0x0000101` |
+| `peer/<service>/peer_5066_addresses.txt` | Peers: call and node address | `TEST-B 0x0000102` |
+| `chrony/timesync.conf` | Your local time server, `server` lines only (stage 9) | `server 192.0.2.10 iburst prefer` |
+| `radios.json`, `radios/`, `gale-key.conf`, `ram/`, other `chrony/` files, `health/` | Not used by this version | |
+
+Check your channels against your licence. A new service or channel table on a computer with a radio
+is read at the controller's next start.
+
 ## Not verified
 
-- Stage 7, the SDR receiver chain of stage 9, the rest of stage 8, and every step of section 2 that
+- The SDR receiver chain of stage 9, the radio side of stage 8, and every step of section 2 that
   the script does not do.
 - A real records disk, a real GPS board and a restart of the computer. The tests use a tmpfs disk
   and a simulated board.
+- Stage 10 on a real station with a radio: the test uses a stand-in for gale-key.
 - Stage 7 on a real monitor: the graphics driver, the seat, the keyboard, `Ctrl+Alt+F2` and a restart.
 - Stage 1 on a computer with a real desktop. The CI computers use a stand-in unit for the display
   manager.
