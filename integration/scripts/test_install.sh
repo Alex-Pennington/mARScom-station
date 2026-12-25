@@ -264,6 +264,7 @@ prove_head() {
         'PI_TX_SPOOL=/var/spool/invented' 'PI_TXWAV=/usr/local/bin/draws-txwav' >"$values/draws/upstream.env"
     cp "$here/examples/plans/radios-bravo.json" "$values/radios.json"
     rm -f "$state/radio-side.started"
+    stand_in_card Draws857
     "$install" --station-files "$values" | tee "$work/head.txt" ||
         { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the run with the Pi off failed"; }
     grep -q 'it does not answer' "$work/head.txt" || fail "the Pi that is off was not reported"
@@ -322,6 +323,7 @@ assert r["ok"] and not r.get("no_radio") and r["grants"] == [] and "arq_ctl" not
     sudo kill "$(sudo cat "$pi/sshd.pid")"
     sudo systemctl disable --now gale-rx draws-rtprecv
     sudo rm -rf /etc/greybeard-ale/radios.json /etc/draws-station
+    no_stand_in_card
     rm -f "$state/radio-head" "$state/radio-side.done" "$state/radio-side.started"
     pass "radio head"
 }
