@@ -27,7 +27,8 @@
 #
 # Stage 1 turns off the desktop at start and the services that a station does not use. After
 # --keep-desktop or --undo-quiet, later runs keep the desktop until a run with --quiet.
-# Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
+# Stage 0 (preflight) and stage 10 (lock check) always run. This script unlocks nothing: a station
+# that was set up to transmit passes stage 10 only while nothing is new or looser than at the start. It
 # writes no step marker, grants no ALE answer and enables no keying service. With no radio the
 # controller refuses every request that would key, tune or order a transmission. Stage 8 does not
 # change a radio that someone else configured. With --station-files it installs the radio side of a
@@ -182,6 +183,7 @@ receiver_preflight() {
 check_0() {
     local id version
     ((EUID != 0)) || die "Do not run this script as root. Run it as the station user."
+    take_tx_start
     [[ $HOME =~ ^[A-Za-z0-9_./-]+$ ]] || die "The home folder path has a space or a special character. Use an account without one."
     # shellcheck source=/dev/null
     id=$(. /etc/os-release && echo "${ID-}") version=$(. /etc/os-release && echo "${VERSION_ID-}")
@@ -1169,6 +1171,122 @@ verify() {
     return 1
 }
 
+# ---- What could transmit, at the start and at the end ----
+# A station in service can be set up to transmit (docs/gale-tx.md). A run must not fail for that, and must not make it
+# looser: stage 0 reads the state, stage 10 reads it again. One fact a line: a later line that the start had not is
+# looser. A marker's line has its content's hash. Reads only.
+
+# gale-key's and the controller's own answers, and the Pi's tx-enabled file where it answers.
+TX_PY=$(cat <<'PY'
+import json, os, socket, sys, time
+table, key, rx, scripts = sys.argv[1:]
+
+
+def ask(path, service=None):
+    for attempt in range(60):
+        try:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.settimeout(30)
+                s.connect(path)
+                s.sendall(b'{"cmd":"status"}\n')
+                r = json.loads(s.makefile("r", encoding="utf-8").readline())
+            break
+        except OSError:  # after a restart the socket takes a moment
+            if attempt == 59:
+                raise
+            time.sleep(1)
+    assert r["ok"] is True and (service is None or r["service"] == service)
+    return r
+
+
+def grants(r):
+    for g in r.get("grants", []):
+        print("grant", g.get("service"), g.get("mode")) if isinstance(g, dict) else print("grant", g)
+
+
+if key == "1":
+    r = ask("/run/gale-key/key.sock", "gale-key")
+    if r["keyed"] is not False:
+        print("keyed")
+    if r["ready"] is not False:
+        print("ready")
+    grants(r)
+    for step in ("dummy_load", "ptt_line", "on_air"):
+        if r["interlock"][step]["ok"] is not False:
+            print("step", step)
+    if r.get("emcon") is False:
+        print("emcon off")
+if rx == "1":
+    grants(ask("/run/gale-rx/control.sock"))
+rows = []
+if os.path.exists(table):
+    with open(table, encoding="utf-8") as f:
+        rows = [row for row in json.load(f)["radios"] if row.get("transmit")]
+for row in rows:
+    print("transmitter", row.get("radio"), row.get("ptt"))
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            argv = f.read(4096).split(b"\0")
+    except OSError:
+        continue
+    if any(os.path.basename(a) == b"draws-send" for a in argv[:3]):
+        print("keyed")
+if any(row.get("ptt") == "draws-send" for row in rows):
+    sys.path.insert(0, scripts)
+    import station_values
+    code, out, _err = station_values.ssh_unit(station_values.upstream_env(), station_values.gate_script())
+    if code == 0:
+        import radio_head
+        if radio_head.parse_gate(out).kind != "absent":
+            print("pi tx-enabled")
+    elif code not in (None, 255):
+        sys.exit("the Pi answers and its tx-enabled file cannot be read")
+PY
+)
+
+# Not 0: a part cannot be read.
+tx_state() {
+    local found m sum u key=0 rx=0
+    if [[ -e $KEY_STATE ]]; then
+        found=$(sudo ls -A "$KEY_STATE") || return 1
+        for m in "${MARKERS[@]}"; do
+            grep -qxF "$m" <<<"$found" || continue
+            sum=$(sudo sha256sum "$KEY_STATE/$m") || return 1
+            echo "marker $m ${sum%% *}"
+        done
+    fi
+    for u in gale-key gale-key-approver gale-rx; do
+        ! systemctl is-active -q "$u" || echo "active $u"
+        ! systemctl is-enabled -q "$u" 2>/dev/null || echo "enabled $u"
+    done
+    ! systemctl is-active -q gale-key || key=1
+    ! systemctl is-active -q gale-rx || rx=1
+    python3 -IB -c "$TX_PY" "$TABLES/radios.json" "$key" "$rx" "$STATION_SRC/scripts" 2>/dev/null
+}
+
+# Set up to transmit before this run: a marker, a step, a grant, or the Pi's tx-enabled file. A state that cannot be
+# read counts as not set up, and stage 10 is then the strict check.
+TX_START='' TX_PREPARED=0
+take_tx_start() {
+    TX_START=$(tx_state) || { TX_START=''; return 0; }
+    ! grep -qE '^(marker |step |grant |ready$|pi )' <<<"$TX_START" || TX_PREPARED=1
+    # A test's change in the middle of a run.
+    [[ ${MARSCOM_DISPOSABLE-} != 1 || -z ${MARSCOM_TEST_AFTER_START-} ]] || bash -c "$MARSCOM_TEST_AFTER_START"
+}
+# For a station that was set up: nothing is keyed, and nothing is new or looser than at the start.
+tx_unchanged() {
+    local now new steps
+    now=$(tx_state) || { say "  The transmit state cannot be read now." >&2; return 1; }
+    ! grep -qx keyed <<<"$now" || { say "  Something is keyed, or an order to key runs." >&2; return 1; }
+    new=$(comm -13 <(sort <<<"$TX_START") <(sort <<<"$now") | sed -E '/^$/d;s/^(marker [A-Z_]+) .*/\1 (new or changed)/')
+    [[ -z $new ]] || { say "  New or looser than at the start of this run: ${new//$'\n'/; }" >&2; return 1; }
+    steps=$(sed -nE -e 's/^marker ([A-Z_]+) .*/\1/p' -e "s/^pi tx-enabled$/the Pi's tx-enabled file/p" \
+        -e 's/^step (.*)/\1 step/p' -e 's/^grant (.*)/standing grant \1/p' <<<"$TX_START" | paste -sd ';' | sed 's/;/, /g')
+    say "  This station was set up to transmit before this run (steps confirmed: ${steps:-gale-key is ready})."
+    say "  This run did not change that."
+}
+
 # ---- Stage 10: lock check (reads only) ----
 
 running_units() { awk '$3 == "active" || $3 == "activating" || $3 == "reloading" {print $1}'; }
@@ -1243,19 +1361,25 @@ runs_only() {  # runs_only UNIT ARGUMENTS
 }
 
 check_10() {
-    local active found m bad=0 units user_units
+    local active found m r bad=0 units user_units
     units=$(systemctl list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
-    if grep -qx gale-rx.service <<<"$units" && no_radio_controller; then
-        say "  gale-rx.service: the controller with no radio. It holds no serial port and no sound device."
-        units=$(grep -vx gale-rx.service <<<"$units")
+    if ((TX_PREPARED)); then  # the station's own keying units; what they may do is compared below
+        for r in gale-rx gale-key; do
+            [[ $(systemctl show "$r" -p User --value) != "$(id -un)" ]] || units=$(grep -vx "$r.service" <<<"$units")
+        done
+        units=$(grep -vx gale-key-approver.service <<<"$units")
+    else
+        if grep -qx gale-rx.service <<<"$units" && no_radio_controller; then
+            say "  gale-rx.service: the controller with no radio. It holds no serial port and no sound device."
+            units=$(grep -vx gale-rx.service <<<"$units")
+        fi
+        if head_table; then
+            if locked_head; then units=$(grep -vx gale-rx.service <<<"$units"); else bad=1; fi
+        fi
+        if grep -qxE 'gale-(rx|key|key-approver)\.service' <<<"$units" && locked_radio; then
+            units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
+        fi
     fi
-    if head_table; then
-        if locked_head; then units=$(grep -vx gale-rx.service <<<"$units"); else bad=1; fi
-    fi
-    if grep -qxE 'gale-(rx|key|key-approver)\.service' <<<"$units" && locked_radio; then
-        units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
-    fi
-    local r
     for r in $units; do  # the RTP sender and the live decoders of scripts/install_modems.sh
         ! receive_only_unit "$r" || units=$(grep -vxF "$r" <<<"$units")
     done
@@ -1274,7 +1398,9 @@ check_10() {
         say "  A keying unit is active: ${active//$'\n'/ }" >&2
         bad=1
     fi
-    if [[ -e $KEY_STATE ]]; then
+    if ((TX_PREPARED)); then
+        tx_unchanged || bad=1
+    elif [[ -e $KEY_STATE ]]; then
         found=$(sudo ls -A "$KEY_STATE") || { say "  Cannot read $KEY_STATE." >&2; return 1; }
         for m in "${MARKERS[@]}"; do
             grep -qxF "$m" <<<"$found" && { say "  A transmit step marker is there: $KEY_STATE/$m" >&2; bad=1; }
@@ -1336,7 +1462,9 @@ finish() {
     [[ -z $CURRENT ]] || RESULT[CURRENT]=failed
     if [[ -z ${RESULT[10]-} ]]; then  # the lock check runs also when a stage stopped the run
         say "Stage 10: ${NAMES[10]}"
-        if check_10; then RESULT[10]="done"; else RESULT[10]=failed; fi
+        if ! check_10; then RESULT[10]=failed
+        elif ((TX_PREPARED)); then RESULT[10]="done: transmit as before this run"
+        else RESULT[10]="done"; fi
     fi
     if [[ ${RESULT[10]} == failed ]]; then
         say "STOP: TRANSMIT IS NOT LOCKED. Look at this computer before a radio is connected." >&2
@@ -1368,7 +1496,8 @@ finish() {
         say "The transmitter is on a Pi. Transmit needs the Pi's tx-enabled file; this script does not make it."
         station_py "$RADIO_PY" pi - "$STATE" "$TREE"
     fi
-    if [[ -e $STATE/radio-side.done && ! -e $STATE/radio-head ]] && ! systemctl is-enabled -q gale-key 2>/dev/null; then
+    if ((!TX_PREPARED)) && [[ -e $STATE/radio-side.done && ! -e $STATE/radio-head ]] &&
+        ! systemctl is-enabled -q gale-key 2>/dev/null; then
         say "This station cannot transmit: gale-key is installed and not enabled. Until gale-key is started, the radio"
         say "stays on the frequency set by hand: the controller defers every tune."
         say "The first start of gale-key can raise the PTT line for a moment: switch the radio off or connect it to a"

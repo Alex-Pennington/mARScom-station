@@ -366,8 +366,11 @@ assert r["ok"] and not r.get("no_radio") and r["grants"] == [] and "arq_ctl" not
     [[ ! -e /etc/draws-station/tx-enabled ]] || fail "the install made the transmit-enable file"
 
     echo "== radio head: the lock check fails when an order could transmit"
-    echo invented | sudo tee /etc/draws-station/tx-enabled >/dev/null
-    if "$install" --stage 10; then fail "the lock check passed with the Pi's tx-enabled file"; fi
+    if MARSCOM_TEST_AFTER_START='echo invented | sudo tee /etc/draws-station/tx-enabled >/dev/null' \
+        "$install" --stage 10; then fail "the lock check passed a tx-enabled file that appeared on the Pi"; fi
+    "$install" --stage 10 | tee "$work/piset.txt" || fail "the lock check failed a Pi that was set up before the run"
+    grep -q "set up to transmit before this run (steps confirmed: the Pi's tx-enabled file)" "$work/piset.txt" ||
+        fail "the Pi's tx-enabled file was not said"
     sudo rm /etc/draws-station/tx-enabled
     printf 'sleep 300\n' >"$pi/draws-send"
     bash "$pi/draws-send" &
@@ -655,9 +658,22 @@ prove_mover() {
 
 echo "== 7. the lock check fails when a marker is present"
 sudo mkdir -p /var/lib/gale-key
-sudo touch /var/lib/gale-key/DUMMY_LOAD_CONFIRMED
-if "$install" --stage 10; then fail "the lock check passed with a marker"; fi
-sudo rm /var/lib/gale-key/DUMMY_LOAD_CONFIRMED
+# Nothing was set up at the start: a marker that appears during the run fails it.
+during() {  # during COMMAND: stage 10 with COMMAND run after the state at the start was read
+    MARSCOM_TEST_AFTER_START=$1 "$install" --stage 10
+}
+marker=/var/lib/gale-key/DUMMY_LOAD_CONFIRMED
+if during "sudo touch $marker"; then fail "the lock check passed a marker that appeared"; fi
+# A station that was set up before the run passes it, a whole run too, and is not called locked.
+"$install" | tee "$work/prepared.txt" || fail "a run on a prepared station failed"
+grep -q 'set up to transmit before this run (steps confirmed: DUMMY_LOAD_CONFIRMED)' "$work/prepared.txt" ||
+    fail "the prepared station was not said"
+grep -q '10  Lock check .*transmit as before this run' "$work/prepared.txt" || fail "the result of stage 10"
+! grep -qi 'is locked' "$work/prepared.txt" || fail "a prepared station was called locked"
+if during "echo changed | sudo tee $marker >/dev/null"; then fail "the lock check passed a changed marker"; fi
+if during "sudo touch /var/lib/gale-key/ON_AIR_ENABLED"; then fail "the lock check passed a second marker"; fi
+sudo rm /var/lib/gale-key/ON_AIR_ENABLED
+during "sudo rm $marker" || fail "the lock check failed a state that became tighter"
 sudo rmdir /var/lib/gale-key
 "$install" --stage 10 || fail "the lock check failed without a marker"
 # Another keying unit, and a controller whose setting no longer says that it has no radio.
@@ -710,8 +726,19 @@ prove_mover
 for bad in "true [] false" 'false [{"mode":"ale"}] false' "false [] true"; do
     read -r ready grants air <<<"$bad"
     key_reply "$ready" "$grants" "$air"
-    if "$install" --stage 10; then fail "the lock check passed: $bad"; fi
+    cp "$work/key.json" "$work/bad.json"
+    "$install" --stage 10 | tee "$work/set.txt" || fail "the lock check failed a station set up before the run: $bad"
+    grep -q 'set up to transmit before this run' "$work/set.txt" || fail "not said: $bad"
+    ! grep -q 'Transmit is locked' "$work/set.txt" || fail "called locked: $bad"
+    key_reply false '[]' false
+    cp "$work/key.json" "$work/good.json"
+    if during "cp $work/bad.json $work/key.json"; then fail "the lock check passed what appeared during the run: $bad"; fi
+    cp "$work/bad.json" "$work/key.json"
+    during "cp $work/good.json $work/key.json" || fail "the lock check failed a state that became tighter: $bad"
 done
+key_reply false '[{"mode":"ale"}]' false
+sed -i 's/"keyed": false/"keyed": true/' "$work/key.json"
+if "$install" --stage 10; then fail "the lock check passed while gale-key keys"; fi
 key_reply false '[]' false
 sudo sh -c "echo '${row/PTT/draws-send}' >/etc/greybeard-ale/radios.json"
 if "$install" --stage 10; then fail "the lock check passed a transmitter that gale-key does not key"; fi

@@ -316,7 +316,13 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 | 9 Receiver (option) | Operator installs SDRplay, then scanner units | `scan_status` reads scanning | `install_scan_unit.sh`, after step 43 is fixed |
 | 10 Lock | Read only | No keying unit active. No `DUMMY_LOAD_CONFIRMED`, `PTT_CONFIRMED` or `ON_AIR_ENABLED` marker | New |
 
-Stage 10 runs at the end of every run, also when an option is skipped.
+Stage 10 runs at the end of every run, also when an option is skipped. Stage 0 reads what could
+transmit: gale-key's markers and their content, standing grants, ready and on-air, the key units, EMCON,
+and on a Pi the `tx-enabled` file where the Pi answers. A marker, a step, a grant or that file means the
+station was set up to transmit. Stage 10 then passes while nothing is new or looser than at the start,
+nothing is keyed and no unknown keying unit runs, and it says that the run did not change the setup.
+Otherwise, and when the state at the start cannot be read, stage 10 is the strict check. This holds for
+`--stage 10` too. `--verify` compares files and units only and has no lock check.
 
 ### Smallest first version: no radio hardware
 
