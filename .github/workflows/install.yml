@@ -36,9 +36,9 @@ jobs:
       # A controller with a radio needs its sound card by name: two loopback cards stand in.
       - name: Sound cards with no hardware
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
-          sudo modprobe snd-aloop enable=1,1 id=CODEC,Draws857
+          find "/lib/modules/$(uname -r)" -name 'snd-aloop*'
+          card() { sudo modprobe snd-aloop enable=1,1 id=CODEC,Draws857; }
+          card || { sudo apt-get update -q && sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && card; }
           cat /proc/asound/cards
       - name: Install and check
         run: |
@@ -98,9 +98,9 @@ jobs:
       # A controller with a radio needs its sound card by name: two loopback cards stand in.
       - name: Sound cards with no hardware
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
-          sudo modprobe snd-aloop enable=1,1 id=CODEC,Draws857
+          find "/lib/modules/$(uname -r)" -name 'snd-aloop*'
+          card() { sudo modprobe snd-aloop enable=1,1 id=CODEC,Draws857; }
+          card || { sudo apt-get update -q && sudo apt-get install -y -q "linux-modules-extra-$(uname -r)" && card; }
           cat /proc/asound/cards
       - name: Take version 1 of the script
         run: |
