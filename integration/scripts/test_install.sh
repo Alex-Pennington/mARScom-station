@@ -69,6 +69,12 @@ if [[ -n ${MARSCOM_V1-} ]]; then
     pass "version 1 is installed"
 fi
 
+# The operator's values (invented: a documentation address).
+values=$work/values
+mkdir -p "$values/chrony"
+echo 'server 192.0.2.10 iburst prefer' >"$values/chrony/timesync.conf"
+export GALE_STATION_FILES=$values
+
 echo "== 1. a dry run changes nothing"
 snapshot >"$work/before"
 "$install" --dry-run | tee "$work/dry.txt"
@@ -81,6 +87,7 @@ pass "dry run"
 echo "== 2. full run"
 "$install" | tee "$work/full.txt" || { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the full run failed"; }
 grep -q 'Radio .*controller runs, no radio connected' "$work/full.txt" || fail "stage 8 did not say that the controller runs"
+grep -q 'Receiver .*no GPS board: reader installed and off (done)' "$work/full.txt" || fail "stage 9 did not say what it did"
 pass "full run"
 echo "node $(/usr/bin/node --version), npm $(/usr/bin/npm --version)"
 grep -h -A2 EBADENGINE "$state"/run-*.log | grep -E 'package|current' | head -n 12 || true
@@ -188,9 +195,12 @@ diff "$work/before" "$work/after" || fail "the second run changed something"
 [[ $(systemctl --user show appliance-core -p MainPID --value) == "$pid" ]] || fail "the core was restarted"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
 [[ $(stat -c '%s %Y' "$conf") == "$conf_mark" ]] || fail "gale-rx.conf changed"
+grep -q 'Receiver .*(already there)' "$work/second.txt" || fail "stage 9 did work again"
 [[ $(grep -c 'already there$' "$work/second.txt") == 7 ]] || fail "stages 1 to 6 and the call must be already there"
 grep -q 'Radio .*controller runs, no radio connected (already there)' "$work/second.txt" || fail "stage 8 did work again"
 pass "second run"
+
+"$here/integration/scripts/test_receiver.sh" "$install" "$work" || fail "the receiver part"
 
 echo "== 6. a marked file in the data directory survives"
 echo marked >"$data/marked-file"

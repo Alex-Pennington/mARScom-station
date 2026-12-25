@@ -7,6 +7,11 @@ on:
       - .github/workflows/install.yml
       - scripts/install.sh
       - integration/scripts/test_install.sh
+      - integration/scripts/test_receiver.sh
+      - tools/station_health.py
+      - tools/gps_pps.py
+      - tools/rx_events.py
+      - tests/sim_gps_pps_device.py
       - tools/gale_rx.py
       - tools/radio_install.py
       - tools/gale_key.py
@@ -26,7 +31,7 @@ jobs:
           persist-credentials: false
       - name: Install and check
         run: |
-          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh
+          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
       # The other computer is a network namespace, so its own port 4101 is free.
       - name: The screen through an SSH tunnel with a key

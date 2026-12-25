@@ -2,7 +2,8 @@
 
 This page records each step the code needs between a stock Linux Mint 22.3 computer and a working
 station. It is the base for one install script. The script is `S:scripts/install.sh` (section 7).
-It installs the message core, the web screen and the station controller, with no radio.
+It installs the message core, the web screen, the station controller with no radio, the records
+folder, the station health and the time source.
 
 The script is proven on disposable computers in GitHub Actions. Everything outside its
 stages comes from reading the code only.
@@ -122,8 +123,8 @@ Radio column: **none** = works without radio hardware. **R** = radio. **SDR** = 
 
 | # | Step | Status | How, and where the code needs it | Check | Radio |
 | --- | --- | --- | --- | --- | --- |
-| 11 | A store disk mounted at `/srv/greybeard-store`, ext4, `noexec` | X | The only script is fixed to one disk (`B:scripts/store_first_run.sh:59`). gale-rx keeps recordings in a buffer when the store is not mounted. The core can use a normal directory. | `mountpoint /srv/greybeard-store` | R, SDR |
-| 12 | Store folders for this host, owned by the station user | M | `B:scripts/station_setup.sh` stage 4 checks them only. | Write test as the user | R, SDR |
+| 11 | A records store mounted at `/srv/greybeard-store`, `noexec` | A | `S:scripts/install.sh` stage 9: a mounted records disk is used as it is. With none, a folder on the internal disk. | `findmnt /srv/greybeard-store` | R, SDR |
+| 12 | Store folders for this host, owned by the station user | A | `S:scripts/install.sh` stage 9 makes the missing ones. | gale-rx `store-probe` | R, SDR |
 
 ### 2.3 Sources
 
@@ -194,10 +195,10 @@ current source file uses it.
 
 | # | Step | Status | How, and where the code needs it | Check | Radio |
 | --- | --- | --- | --- | --- | --- |
-| 45 | `chrony` | M | `--fresh` installs it only on a station that already works. | `chronyc tracking` | none |
-| 46 | Time source setting | X | A private file names the local time server. Internet pools are the fallback (`B:docs/deploy-station.md`, "The station's time"). | `chronyc sources` | GPS |
+| 45 | `chrony` | A | `S:scripts/install.sh` stage 9. It removes systemd-timesyncd. | `chronyc tracking` | none |
+| 46 | Time source setting | A | `S:scripts/install.sh` stage 9 takes a local time server from the operator's values. Internet pools are the fallback. | `chronyc sources` | GPS |
 | 47 | GPS PPS board firmware | M | `S:firmware/gps_pps_r4/`. An Arduino UNO R4. | Serial output | GPS |
-| 48 | GPS PPS reader unit | A | `B:scripts/install_gps_unit.sh`. | `systemctl --user is-active gps-pps` | GPS |
+| 48 | GPS PPS reader unit | A | `S:scripts/install.sh` stage 9. | `systemctl --user is-active gps-pps` | GPS |
 | 49 | WWV time decoder | M | A separate public repository, `phoenix-wwv`. Optional. The scanner runs without it. | `wwv_live` exists | SDR |
 | 50 | Firewall | M | The core and the web screen listen on this computer only (`A:appliance/src/web_server.cpp:424-430`). A station needs no inbound rule. NFS is only for an extra compute machine. | `ss -ltn` | none |
 | 51 | Health sample timer | M | `S:deploy/units/greybeard-health.*`. | Timer is enabled | none |
@@ -206,15 +207,15 @@ current source file uses it.
 
 | # | Step | Status | How, and where the code needs it | Check | Radio |
 | --- | --- | --- | --- | --- | --- |
-| 52 | A record of what was installed, and a check of it | X | `--verify` needs a private map and its manifest (`S:scripts/deploy_station.sh:29-32`). | None for a new user | none |
+| 52 | A record of what was installed, and a check of it | A | `S:scripts/install.sh` writes it; `--verify` compares. | `scripts/install.sh --verify` | none |
 
 ### Count
 
 | Status | Steps | Numbers |
 | --- | --- | --- |
-| A, automatic | 22 | 3-6, 8, 9, 13, 15, 21-23, 25-28, 30, 31, 35, 37-39, 48 |
-| M, manual | 22 | 1, 2, 7, 10, 12, 14, 16, 17, 19, 20, 24, 29, 32-34, 36, 42, 45, 47, 49-51 |
-| X, missing | 8 | 11, 18, 40, 41, 43, 44, 46, 52 |
+| A, automatic | 28 | 3-6, 8, 9, 11-13, 15, 21-23, 25-28, 30, 31, 35, 37-39, 45, 46, 48, 52 |
+| M, manual | 20 | 1, 2, 7, 10, 14, 16, 17, 19, 20, 24, 29, 32-34, 36, 42, 47, 49-51 |
+| X, missing | 5 | 18, 40, 41, 43, 44 |
 
 "A" means a script does the step. It does not mean one command does the steps in order.
 
@@ -381,10 +382,13 @@ scripts/install.sh --dry-run    # print each command and file; change nothing
 scripts/install.sh
 ```
 
+`--station-files DIR` gives the operator's values. `--verify` compares the installed files and
+units with the record of the install, and changes nothing.
+
 Run it on the station computer as the station user. Then open `http://127.0.0.1:4101/` on that
 computer and give the station call in the form. `--stage N` runs one stage and `--to N` runs up to
-a stage. Stages 0 and 10 always run. Stages 7 and 9 are not in this version, and stage 8 has its
-first part only.
+a stage. Stages 0 and 10 always run. Stage 7 is not in this version. Stage 8 has its first
+part only. Stage 9 has no SDR receiver chain yet.
 
 | Stage | Steps of section 2 |
 | --- | --- |
@@ -396,6 +400,7 @@ first part only.
 | 5 Web screen | 22, 28 |
 | 6 Settings and service | 8, 27 |
 | 8 Radio, first part | 9, 30, 31 and the controller with no radio. |
+| 9 Receiver, first part | 11, 12, 45, 46, 48, 52 and the station health. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
@@ -423,6 +428,35 @@ hold.
 - Sources, the built web files and the empty captures directory are in
   `~/.local/share/marscom-install/`. The settings file is changed only while it is still the
   installer's example.
+
+Stage 9, records folder:
+
+- A disk that is mounted at `/srv/greybeard-store` is used as it is. The script does not format,
+  clean, move or re-own anything on it. It makes only `greybeard-ale/HOST` where that is missing.
+  It warns when the disk is mounted without `noexec`.
+- A disk that is set up (an `/etc/fstab` line or a mount unit) but not mounted is not replaced by a
+  folder. Nor is a `/srv/greybeard-store` that holds files. The result says `manual`.
+- Otherwise the folder `/var/lib/greybeard-store` is mounted there by
+  `srv-greybeard\x2dstore.mount`, `noexec,nosuid,nodev`, with `bindfs`. A plain bind mount does not
+  work: gale-rx takes a store only when `os.path.ismount` says it is a mount point, and that is
+  false for a bind mount of a folder of the same disk.
+
+Stage 9, station health and time:
+
+- `marscom-health.timer` runs `tools/station_health.py` every 5 minutes. It is the station health of
+  `tools/ale_health.py`, plus a warning when the records store has less than 30 GB free. gale-rx
+  pauses recording below 10 GB. Nothing deletes a recording. The core shows the file
+  (`health-file`).
+- `chrony` replaces systemd-timesyncd. A local time server goes in `DIR/chrony/timesync.conf`, for
+  example `server 192.0.2.10 iburst prefer`. Only `server` lines are accepted. The pools of
+  chrony's own settings stay as the fallback. To undo:
+  `sudo apt-get install -y systemd-timesyncd`, then `sudo systemctl enable --now systemd-timesyncd`,
+  then remove `/etc/chrony/conf.d/greybeard-timesync.conf`.
+- The GPS reader unit is installed. It is enabled only when an Arduino UNO R4 Minima is there by its
+  USB id and answers as `firmware/gps_pps_r4` does. The script uploads no firmware.
+- The record is `~/.local/state/marscom-install/installed.record`, mode 0600: the pins, the
+  checksums of the installed files and the state of the units. It holds no settings file, table or
+  station value. A run that does no work keeps it.
 
 ### The screen from another computer
 
@@ -476,7 +510,10 @@ runs as a system unit with `--web-port` and `--web-root` on its command line, an
 
 ## Not verified
 
-- Stages 7 and 9, the rest of stage 8, and every step of section 2 that the script does not do.
+- Stage 7, the SDR receiver chain of stage 9, the rest of stage 8, and every step of section 2 that
+  the script does not do.
+- A real records disk, a real GPS board and a restart of the computer. The tests use a tmpfs disk
+  and a simulated board.
 - `radio_install.py` on a computer that runs the no-radio controller. Unit tests cover `gale-rx.conf` only.
 - A real Mint 22.3 desktop. The Mint test is a container image: no display manager, no audio
   session, no udev.
