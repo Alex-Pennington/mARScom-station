@@ -68,6 +68,9 @@ else
     pass "unit, status, HTTP 200 (no browser on this target)"
 fi
 
+# shellcheck source=/dev/null  # stage 7, while no call is set
+. "$here/integration/scripts/test_install_screen.sh"
+
 echo "== 4. a send with a made-up call is refused"
 "$bin/appliance-cli" setup TEST-A
 for _ in {1..30}; do

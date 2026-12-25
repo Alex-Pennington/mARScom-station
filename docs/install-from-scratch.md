@@ -3,6 +3,7 @@
 This page records each step the code needs between a stock Linux Mint 22.3 computer and a working
 station. It is the base for one install script. The first version of the script is
 `S:scripts/install.sh` (section 7). It installs the message core and the web screen, with no radio.
+It can also give the screen to your other computers over your VPN.
 
 The first version is proven on disposable computers in GitHub Actions. Everything outside its
 stages comes from reading the code only.
@@ -169,7 +170,7 @@ current source file uses it.
 | 32 | Channel plan and address book in the core | M | Operator forms on the screen (`A:appliance/forms/`). `--fresh` loads them from private files. | `channels_list`, `book_list` | none |
 | 33 | Identity file for each service (own address) | M | `keying.identity_file` in the service table. Operator value. | gale-key accepts the service | R |
 | 34 | STANAG 5066 node address and peer list | M | Operator values. `--fresh` builds the peer list from private files. | Node start log | R |
-| 35 | Kiosk user, `cage chromium libpam-systemd`, kiosk units | A | `B:scripts/install_gale_kiosk.sh`. It changes the boot target, so the desktop no longer starts. | The screen shows on tty1 | none |
+| 35 | Kiosk user, `cage chromium libpam-systemd`, kiosk units (a monitor at the station) | A | `B:scripts/install_gale_kiosk.sh`, over SSH. It changes the boot target, so the desktop no longer starts. `S:scripts/install.sh` does not do it (section 7). | The screen shows on tty1 | none |
 
 ### 2.7 Radio side
 
@@ -199,7 +200,7 @@ current source file uses it.
 | 47 | GPS PPS board firmware | M | `S:firmware/gps_pps_r4/`. An Arduino UNO R4. | Serial output | GPS |
 | 48 | GPS PPS reader unit | A | `B:scripts/install_gps_unit.sh`. | `systemctl --user is-active gps-pps` | GPS |
 | 49 | WWV time decoder | M | A separate public repository, `phoenix-wwv`. Optional. The scanner runs without it. | `wwv_live` exists | SDR |
-| 50 | Firewall | M | The core and the web screen listen on this computer only (`A:appliance/src/web_server.cpp:424-430`). A station needs no inbound rule. NFS is only for an extra compute machine. | `ss -ltn` | none |
+| 50 | Firewall | M | The core and the web screen listen on this computer only (`A:appliance/src/web_server.cpp:421-431`). The remote screen of section 7 adds TCP port 8101 on the VPN address. With a firewall, allow that port on the VPN interface only. NFS is only for an extra compute machine. | `ss -ltn` | none |
 | 51 | Health sample timer | M | `S:deploy/units/greybeard-health.*`. | Timer is enabled | none |
 
 ### 2.10 Proof
@@ -310,7 +311,7 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 | 4 Core | Assemble and install | `ctest` passes | `A:assemble.py`, `A:appliance/packaging/install.sh` |
 | 5 Web | Build | `check-offline.mjs` passes | `npm run build` |
 | 6 Service | Settings, linger, start | Unit active, API `status` ok, HTTP 200 | `appliance-core --check` |
-| 7 Kiosk (option) | Kiosk install | Screen on tty1 | `install_gale_kiosk.sh`, changed to run without SSH |
+| 7 Station screen (option) | Remote: a login proxy on the VPN address. Monitor: the kiosk | Remote: 401 without a login. Monitor: screen on tty1 | nginx. `install_gale_kiosk.sh`, changed to run without SSH |
 | 8 Radio (option) | Assemble the full tree, tables, units, decoders | `radio_install.py --dry-run` shows no change | `radio_install.py --build`, after step 39 is fixed |
 | 9 Receiver (option) | Operator installs SDRplay, then scanner units | `scan_status` reads scanning | `install_scan_unit.sh`, after step 43 is fixed |
 | 10 Lock | Read only | No keying unit active. No `DUMMY_LOAD_CONFIRMED`, `PTT_CONFIRMED` or `ON_AIR_ENABLED` marker | New |
@@ -383,7 +384,7 @@ scripts/install.sh
 
 Run it on the station computer as the station user. Then open `http://127.0.0.1:4101/` on that
 computer and give the station call in the form. `--stage N` runs one stage and `--to N` runs up to
-a stage. Stages 0 and 10 always run. Stages 7, 8 and 9 are not in this version.
+a stage. Stages 0 and 10 always run. Stages 8 and 9 are not in this version.
 
 | Stage | Steps of section 2 |
 | --- | --- |
@@ -394,6 +395,7 @@ a stage. Stages 0 and 10 always run. Stages 7, 8 and 9 are not in this version.
 | 4 Core | 15 (core tree only), 21, 25 |
 | 5 Web screen | 22, 28 |
 | 6 Settings and service | 8, 27 |
+| 7 Station screen | None for the remote screen. Step 35, the monitor, is not in this version. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
 The call (step 29) stays with the operator.
@@ -403,6 +405,57 @@ The call (step 29) stays with the operator.
 - Sources, the built web files and the empty captures directory are in
   `~/.local/share/marscom-install/`. The settings file is changed only while it is still the
   installer's example.
+
+### The station screen (stage 7)
+
+The core serves the screen to the station computer only. Stage 7 can give it to your other
+computers. When the option is not given and there is a terminal, the script asks. With no terminal
+and no option it does nothing and says `not chosen`. A screen that is installed stays.
+
+```sh
+scripts/install.sh --screen remote                 # one WireGuard interface
+scripts/install.sh --screen remote --vpn NAME      # the VPN interface that you name
+scripts/install.sh --stage 7 --screen none         # remove it
+```
+
+- Set up the VPN first. The interface must be a tunnel (WireGuard or `tun`) with a private IPv4
+  address. A LAN interface is refused.
+- Type a password of 8 characters or more, two times. Or give `--screen-password-file FILE`. There
+  is no default password. To change it, give a new file.
+- On your other computer, connect the VPN. Open `http://ADDRESS:8101/`, where `ADDRESS` is the
+  station's VPN address. The script prints this line. The user name is `operator`.
+- Use the address, not a host name. The screen refuses a different name.
+
+What it installs: nginx, with the package's own web site masked, and the unit `marscom-screen`.
+
+- It listens on the VPN address only. The unit also drops packets that arrive on another interface.
+- Without the interface it stays closed. It opens when the interface comes.
+- Each page, file and WebSocket needs the login. The password is stored as a hash that only the
+  service can read. Requests are limited to 2 each second, so guesses are slow.
+- It accepts its own `Host` and `Origin` only. Then it gives the core the loopback names. The core
+  does not change.
+- The web build names `ws://127.0.0.1:4101`. The proxy changes this to its own address as it
+  serves the files.
+- The connection is plain HTTP inside the VPN. The browser then does not let the screen write to
+  the system clipboard. `y` (copy) still keeps the text in the screen's own buffer.
+
+**A remote user can do all that a person at the station can do.** The core cannot tell them apart.
+This includes each `y` question and the STEPS answers. Give the password only to a person who can
+have that control.
+
+### A monitor at the station
+
+Not in this version. `B:scripts/install_gale_kiosk.sh` needs SSH, `sudo -n`, a core that runs as a
+system unit with `--web-port` and `--web-root` on its command line, and a web root below `/opt`.
+This script makes none of these. The plan:
+
+1. Put the kiosk files (`W:kiosk/`) and the units of the script's `--image-root` mode in this
+   stage. That mode already makes a kiosk with no SSH and no station user. It needs only the URL
+   `http://127.0.0.1:4101/`.
+2. Install Mint's `cage chromium libpam-systemd`, and make the system user `gale-kiosk`.
+3. Ask first. The kiosk replaces the desktop at start.
+4. Undo: disable the units, and set the old boot target again.
+5. Prove it on a Mint virtual machine. A container has no screen.
 
 ### What the run showed
 
@@ -416,10 +469,12 @@ The call (step 29) stays with the operator.
 
 ## Not verified
 
-- Stages 7, 8 and 9, and every step of section 2 that the script does not do.
+- Stages 8 and 9, the monitor screen of stage 7, and every step of section 2 that the script does not do.
 - A real Mint 22.3 desktop. The Mint test is a container image: no display manager, no audio
   session, no udev.
 - A restart of the computer with linger on.
+- The remote screen over a real VPN between two computers, a browser other than Chrome, and a
+  telephone or tablet. A `y` question needs a real keyboard.
 - A sudo password prompt. The test account needs no password.
 - Whether the two base repositories hold every file that the private maps name.
 - The DRAWS Pi steps were read from the checklist only.
