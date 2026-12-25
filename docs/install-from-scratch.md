@@ -1,0 +1,380 @@
+# Install a station from a stock Linux Mint 22.3 computer
+
+This page records each step the code needs between a stock Linux Mint 22.3 computer and a working
+station. It is the base for one install script. It does not contain the script.
+
+Everything here comes from reading the code. Nothing was built, run or tried on a host.
+
+## How to read the references
+
+| Short name | Repository |
+| --- | --- |
+| `S:` | mARScom-station (this repository) |
+| `I:` | mARScom (the index) |
+| `A:` | mARScom-apps |
+| `W:` | mARScom-web |
+| `U:` | mARScom-audit |
+| `B:` | greybeard-ale-public, the station base commit that `I:station-tree.py:37` pins |
+| `C:` | phoenix_nest_mars, the core base commit that `I:station-tree.py:38` pins |
+
+A reference is `repository:file:line`.
+
+## Summary
+
+- No installer starts from an empty computer.
+- The message core and the web screen can run today with no radio hardware.
+- The station controller cannot run today with no radio.
+- Parts that a station needs exist only as private files on one build machine.
+
+## 1. What installers exist
+
+| Installer | What it assumes is already there | What it installs |
+| --- | --- | --- |
+| `S:scripts/deploy_station.sh --fresh` (`S:tools/fresh_station.py`) | See below. | See below. |
+| `S:scripts/deploy_station.sh` (deploy only) | The host name equals the map's station name. Checkouts and a private map. (`S:scripts/deploy_station.sh:20-26`) | Copies built and checkout files to their running paths. Restarts nothing. |
+| `S:tools/radio_install.py` | A station user with `sudo -n`. `python3-serial`, `python3-numpy`, `python3-scipy` (`:624`, `:688`). A USB CAT radio and a USB sound card. | Radio table, radio data file, udev port rule, gale-key and gale-rx units, state directories, group `gale-ptt` (`:765-789`). Enables. Starts nothing. |
+| `S:scripts/install_gale_key.sh` | The same Python packages (`:38-39`). An SCU-17 interface, with its serial number (`:21-23`). | gale-key, its approver, udev rules, group `gale-ptt` (`:44-70`). |
+| `S:scripts/install_rx_sched.sh` | The checkout. CMake, a C++ compiler, numpy and scipy (`:31-32`, `:302`). | Builds the decoders and the 110A writer. Installs gale-rx and a user unit (`:9-33`). |
+| `S:scripts/install_scan_unit.sh` | A deployed checkout on an SSH host. A scanner launcher that is not in any public repository (`:249`). | Scanner, engine, link-quality, health and catch-up user units. |
+| `A:appliance/packaging/install.sh` | CMake, a C++ compiler, the development libraries. | Builds, tests and installs the core for one user. User unit and settings file. No root. |
+| `B:scripts/install_core.sh` | SSH to the host, `sudo -n`, a phoenix_nest_mars checkout with `--core-ref`, and a station identity (`:145-156`, `:193-205`). | The core as a system unit. No web files (`:28-29`). |
+| `B:scripts/install_gale_kiosk.sh` | A running core with `--web-port 4101`. Linux Mint's own chromium (`:55-56`). | Kiosk user, `cage chromium libpam-systemd`, web files, kiosk units, boot target `multi-user.target` (`:190`, `:715`, `:921`). |
+| `B:scripts/install_gps_unit.sh` | SSH to the host. The user is in `dialout` (`:62-66`). | The GPS PPS reader user unit. |
+| `B:scripts/store_first_run.sh` | One specific disk. The model and serial number are fixed in the code (`:59`). | Formats and mounts the records store. |
+| `S:examples/scripts/become_alpha.sh` | A fresh Mint 22.3, a prepared USB stick with a saved system image, fixed computer and disk identifiers. | A copy of one existing station. Receive only. |
+| `S:examples/scripts/station_build_voror.sh` | A second machine that drives it over SSH, private SDRplay files, private checkouts. | Packages, SDRplay, SoapySDR, scanner and GPS. Receive only. |
+| `B:deploy/tester-pc/marscom-setup.sh.in` | A PC for an alpha tester. | Remote access for testing and SDR dongle support. It does not install a station. |
+
+`B:image/mkosi.conf` builds an Ubuntu 24.04 factory image. It is not a Mint install.
+
+### Run order that the code implies
+
+1. Assemble the source tree (`I:prepare-suite.sh`).
+2. Build and install the core.
+3. Install web files and the kiosk.
+4. Run `radio_install.py --build`. `--build` calls `install_rx_sched.sh` (`S:tools/radio_install.py:803`).
+5. Install the scanner units.
+6. Install the GPS unit.
+
+No script runs this order.
+
+### What `--fresh` does
+
+`--fresh` runs from the build machine and reaches the station over SSH (`S:tools/fresh_station.py:5-10`).
+
+It needs all of these first:
+
+- A station that is one of two fixed names (`S:tools/fresh_station.py:60`).
+- Private operator files: maps, `station_private/config.json` and units (`S:tools/station_files.py:11-41`).
+  The public repository holds only examples of them.
+- Private "bare files" with the station's values (`S:tools/fresh_station.py:59`, `:691`).
+- A published source pair (`S:tools/suite_release.py`), with checkouts already on the station at the base or target commit.
+- The core already installed and running as a unit, with its data directory (`:1889-1912`).
+- A mounted records store (`B:docs/deploy-station.md`, "A fresh station").
+- `sudo -n` (`:1883`).
+
+It does these things:
+
+- Moves existing checkouts, builds, and copies the mapped files.
+- Installs `chrony` when it is missing (`:2642`). This is the only package it installs.
+- Writes the bare files, mounts the RAM outbox and enables the mapped units.
+- Backs up the core data directory and starts the core on an empty one (`:2451`).
+- Loads the address book and channel plan.
+- **Confirms the DUMMY LOAD step and grants ALE ANSWER by itself** (`:2803-2837`).
+
+It does not do these things:
+
+- Create the user or groups.
+- Install other packages, the SDRplay API, SoapySDR, the browser or the kiosk user.
+- Format or mount the store.
+- Create the units that the map marks as the station's own: core unit and launcher, kiosk units,
+  scanner units, GPS unit, gale-key units and `gale-rx.conf` (`local` lines in `S:deploy/stations/*.map.example`).
+- Clone the main checkouts.
+
+A new install script must not copy the last `--fresh` behaviour. The script must leave transmission locked.
+
+## 2. Ordered steps from stock Mint to a working station
+
+Status: **A** = a public script does it now. **M** = manual now. **X** = missing for a new user.
+
+Radio column: **none** = works without radio hardware. **R** = radio. **SDR** = SDR receiver.
+**GPS** = GPS hardware. **T** = tuner.
+
+### 2.1 Base system
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Linux Mint 22.3 x86_64, network, an account with sudo | M | OS install. `S:examples/scripts/station_build_voror.sh` expects this. | `/etc/os-release` | none |
+| 2 | `sudo -n` for the station user | M | `radio_install.py`, core and kiosk installers refuse without it (`B:scripts/install_core.sh:147`). | `sudo -n true` | none |
+| 3 | Mask ModemManager before a radio is plugged in. Its probe can key a transmitter. | M | Only `S:examples/scripts/become_alpha.sh` does it. The udev rules ignore radio ports only (`S:tools/udev/99-greybeard-scu17.rules`). | `systemctl is-enabled ModemManager` says `masked` | R |
+| 4 | Build packages: `git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev zlib1g-dev libexpat1-dev` | M | `A:appliance/CMakeLists.txt:21-25`; `S:tools/remote_t1_host.sh:8-9`. | `dpkg-query -W` | none |
+| 5 | Runtime packages: `python3-numpy python3-scipy python3-serial alsa-utils acl codec2` | M | numpy and scipy build every burst (`S:scripts/install_rx_sched.sh:302`). serial drives CAT (`S:tools/radio_install.py:624`). `arecord` records (`S:tools/gale_rx.py:2822`). `setfacl` is in the udev rule (`S:tools/udev/99-greybeard-scu17-ports.rules`). `c2enc` and `c2dec` are for voice. | `dpkg-query -W`, `python3 -I -c 'import numpy, scipy, serial'` | none |
+| 6 | Web build tools: `nodejs npm` | M | `W:package.json` build line. Mint's base ships Node 18. `B:docs/deploy-station.md` says the build works on 18. `W:README.md` asks for Node 24 and npm 11. The browser tests need Node 20 or later. Not verified on Mint. | `node --version` | none |
+| 7 | Add the station user to `dialout` | M | `B:scripts/install_gps_unit.sh:62-66`. A new login is needed. | `id -nG` | R, GPS |
+| 8 | Turn on linger for the station user | M | User units must run with nobody logged in (`A:appliance/docs/quick-start.md`, "Start it"). | `loginctl show-user` shows `Linger=yes` | none |
+| 9 | Group `gale-ptt`, with no members | A | `S:tools/radio_install.py:765`; `S:scripts/install_gale_key.sh:44`. | `getent group gale-ptt` | R |
+| 10 | Group for the radio sound card, and keep desktop audio off the card | M | Rules exist for one interface only (`S:tools/udev/71-greybeard-scu17-audio.rules`, `S:tools/wireplumber/`). `radio_install.py` uses `audio` by default. | No session holds the card | R |
+
+### 2.2 Records store
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 11 | A store disk mounted at `/srv/greybeard-store`, ext4, `noexec` | X | The only script is fixed to one disk (`B:scripts/store_first_run.sh:59`). gale-rx keeps recordings in a buffer when the store is not mounted. The core can use a normal directory. | `mountpoint /srv/greybeard-store` | R, SDR |
+| 12 | Store folders for this host, owned by the station user | M | `B:scripts/station_setup.sh` stage 4 checks them only. | Write test as the user | R, SDR |
+
+### 2.3 Sources
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 13 | Clone the index, then fetch the pinned child repositories | A | `I:prepare-suite.sh:13-16`, `I:station-pins.txt`. | Each HEAD equals its pin | none |
+| 14 | Clone the two public base repositories | M | `I:prepare-suite.sh:6-12` takes two local clones. | The base commits exist | none |
+| 15 | Assemble the station tree and the core tree | A | `I:prepare-suite.sh`, `I:station-tree.py`. Needs Git, Python 3.12 and Node (`I:README.md`). | `check-candidate.py` passes | none |
+
+### 2.4 Third-party parts
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 16 | SDRplay API 3.15 from SDRplay. The operator reads and accepts the licence. The API must not be redistributed (`B:docs/terminal-plan.md:385`). | M | `U:harness/CMakeLists.txt:52-53`. `radio_install.py` only detects it (`S:tools/radio_install.py:202`). | `libsdrplay_api.so` is found | SDR |
+| 17 | `sdrplay.service` and the SDRplay udev rule | M | The vendor installer supplies them. The scanner starts the service when it needs it (`S:examples/scripts/ale_scan_alpha.sh`). | `systemctl cat sdrplay` | SDR |
+| 18 | Two kernel settings for the SDR (a free-memory floor and a USB buffer size) | X | Copied from a private machine (`S:examples/scripts/station_build_voror.sh:132-138`). The values are not in a public repository. | `sysctl` | SDR |
+| 19 | `librtlsdr-dev`, for an RTL-SDR in place of SDRplay | M | `U:harness/CMakeLists.txt:74`. | CMake finds librtlsdr | SDR |
+| 20 | MELPe source, side-loaded by eligible members | M | Private. Every build works without it: the maps build it only when it is present (`S:examples/deploy/stations/alpha.map:32`). Never commit it. | Voice status | R |
+
+SoapySDR is not needed by the current code. The old station scripts install SoapySDRPlay3, but no
+current source file uses it.
+
+### 2.5 Build
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 21 | Build the message core | A | `A:appliance/packaging/install.sh` (`cmake`, `ctest`, `cmake --install`). Core sources: `A:assemble.py` or the assembled tree. The script is `packaging/install.sh` in that output. | `ctest` passes, `appliance-core --check` | none |
+| 22 | Build the web screen: `npm ci && npm run build` | M | `W:package.json`. The kiosk installer also does it, but only after the core runs. | `dist/index.html` exists | none |
+| 23 | Build the decoders and the 110A writer | A | `S:scripts/install_rx_sched.sh`, or `radio_install.py --build`. | Binaries in the `bin/` directory | none |
+| 24 | Build the other station programs (scanner, engine, ALE link, 5066 node, recorder) | M | `cmake` in the assembled tree. Only the private maps list the targets. Set `GALE_REPLAY_ONLY=OFF` for SDR support: this repository's own `CMakeLists.txt:25` defaults to `ON`. | Targets exist | none |
+
+### 2.6 Core and screen
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 25 | Core settings file and user unit | A | `A:appliance/packaging/install.sh`. It keeps an existing settings file. | `appliance-core --config FILE --check` | none |
+| 26 | Core as a hardened system unit | A | `B:scripts/install_core.sh` over SSH to the same host. Needs a station identity first. Use this or step 25, not both (`:154`). | `systemctl is-active appliance-core` | none |
+| 27 | Add `web-port`, `web-root`, `link = controller` and a captures directory to the settings | M | `A:appliance/src/main.cpp:1007-1012`. | `--check` says ready | none |
+| 28 | Put the web files in the web root | M | Default `/opt/gale/web` (`A:appliance/src/main.cpp:272`). Another directory works. | HTTP 200 on port 4101 | none |
+| 29 | Give the station call | M | The first start shows a setup form on the web screen (`A:appliance/src/main.cpp:933-965`). Or `appliance-cli setup CALL`. | `appliance-cli status` | none |
+| 30 | Service tables in `/etc/greybeard-ale/services`, root-owned | M | Source `S:plans/services/`. Only the private maps copy them. With none, every send is refused (`A:appliance/src/main.cpp:736`). | `appliance-core --check-services DIR` | R |
+| 31 | Channel tables in `/etc/greybeard-ale/channels`, root-owned | M | Source `S:plans/channels/`. The operator must check the channels against the licence. | gale-rx start log | R, SDR |
+| 32 | Channel plan and address book in the core | M | Operator forms on the screen (`A:appliance/forms/`). `--fresh` loads them from private files. | `channels_list`, `book_list` | none |
+| 33 | Identity file for each service (own address) | M | `keying.identity_file` in the service table. Operator value. | gale-key accepts the service | R |
+| 34 | STANAG 5066 node address and peer list | M | Operator values. `--fresh` builds the peer list from private files. | Node start log | R |
+| 35 | Kiosk user, `cage chromium libpam-systemd`, kiosk units | A | `B:scripts/install_gale_kiosk.sh`. It changes the boot target, so the desktop no longer starts. | The screen shows on tty1 | none |
+
+### 2.7 Radio side
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 36 | Radio menu settings: CAT rate, data port, PTT switch | M | The radio data file holds the CAT rate (`S:plans/radios/`). `S:docs/gale-tx.md` holds the procedure. | A CAT read answers | R |
+| 37 | Radio table, radio data file, port udev rule | A | `S:tools/radio_install.py:773-774`. It needs `--radio` and `--ptt-line`. | `radio_install.py --dry-run` | R |
+| 38 | gale-key, approver and gale-rx units, state directories | A | `S:tools/radio_install.py:777-789`. | `systemctl is-enabled` | R |
+| 39 | `gale-rx.conf` with the interface's USB serial number | X | `radio_install.py` writes no `gale-rx.conf`. `gale_rx.py run` refuses without the value (`S:tools/gale_rx.py:10976`, `:630-632`). So the unit that `radio_install.py` makes cannot start by itself. From code reading. | `gale_rx.py preflight` | R |
+| 40 | RAM outbox mount for transmit audio | X | A private mount file. It is optional with the default outbox. | `findmnt /run/greybeard/tx` | R |
+| 41 | LDG tuner daemon and its unit | X | `S:tools/ldg_tuner.py` exists. No unit and no installer. | Tuner socket exists | T |
+| 42 | Transmit steps: dummy load, PTT, on air | M | By design. A person confirms each one (`S:docs/gale-tx.md`). No install script may do this. | Markers in `/var/lib/gale-key` | R |
+
+### 2.8 Receive chain
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 43 | Scanner launcher and unit | X | `S:scripts/install_scan_unit.sh:249` starts a launcher that is not public. Only `S:examples/scripts/ale_scan_alpha.sh` is. | `scan_status` reads scanning | SDR |
+| 44 | Engine, link-quality, health and catch-up units | X | The same installer writes them, so it stops with step 43. | Units are active | SDR |
+
+### 2.9 Time, network and health
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 45 | `chrony` | M | `--fresh` installs it only on a station that already works. | `chronyc tracking` | none |
+| 46 | Time source setting | X | A private file names the local time server. Internet pools are the fallback (`B:docs/deploy-station.md`, "The station's time"). | `chronyc sources` | GPS |
+| 47 | GPS PPS board firmware | M | `S:firmware/gps_pps_r4/`. An Arduino UNO R4. | Serial output | GPS |
+| 48 | GPS PPS reader unit | A | `B:scripts/install_gps_unit.sh`. | `systemctl --user is-active gps-pps` | GPS |
+| 49 | WWV time decoder | M | A separate public repository, `phoenix-wwv`. Optional. The scanner runs without it. | `wwv_live` exists | SDR |
+| 50 | Firewall | M | The core and the web screen listen on this computer only (`A:appliance/src/web_server.cpp:424-430`). A station needs no inbound rule. NFS is only for an extra compute machine. | `ss -ltn` | none |
+| 51 | Health sample timer | M | `S:deploy/units/greybeard-health.*`. | Timer is enabled | none |
+
+### 2.10 Proof
+
+| # | Step | Status | How, and where the code needs it | Check | Radio |
+| --- | --- | --- | --- | --- | --- |
+| 52 | A record of what was installed, and a check of it | X | `--verify` needs a private map and its manifest (`S:scripts/deploy_station.sh:29-32`). | None for a new user | none |
+
+### Count
+
+| Status | Steps | Numbers |
+| --- | --- | --- |
+| A, automatic | 11 | 9, 13, 15, 21, 23, 25, 26, 35, 37, 38, 48 |
+| M, manual | 32 | 1-8, 10, 12, 14, 16, 17, 19, 20, 22, 24, 27-34, 36, 42, 45, 47, 49-51 |
+| X, missing | 9 | 11, 18, 39, 40, 41, 43, 44, 46, 52 |
+
+"A" means a script does the step. It does not mean one command does the steps in order.
+
+## 3. How stations differ
+
+### The two existing station types
+
+| Part | Station with an FT-897D by SCU-17 and an SDR | Station with an FT-857D by a DRAWS Raspberry Pi |
+| --- | --- | --- |
+| Radio control and keying | gale-key on this computer, PTT on the interface's second port | The Pi keys the radio. This computer orders it over SSH (driver `draws-unit`, `S:examples/plans/radios-bravo.json`) |
+| Audio | USB sound card on this computer | The Pi streams audio to an ALSA loopback here |
+| Installer | `radio_install.py` (with the gap in step 39) | None. `radio_install.py` builds only the `gale-rx` driver (`S:tools/radio_install.py:302`) |
+| Extra computer | None | A Raspberry Pi 4. Packages `git sox alsa-utils libhamlib-utils gpsd gpsd-clients pps-tools chrony rsync`, user `draws`, directories, units, `asound.conf`, boot settings (`C:stations/draws-pi/CHECKLIST.md`) |
+| This computer also needs | The port and sound rules | `snd-aloop` module files, a network buffer sysctl, `draws-rtprecv.service`, `draws-send`, `draws-pull`, `draws-chanload`, the Pi's login and host key (`C:stations/draws-pi/CHECKLIST.md`, steps 22 and 24; `S:examples/deploy/stations/bravo.map`) |
+| Time | A GPS PPS board or network time | The Pi has GPS and serves time |
+| Data file tested for transmit | Yes (`S:plans/radios/ft897d.json`) | No (`S:plans/radios/ft857d.json`) |
+| SDR receiver | SDRplay | SDRplay in the map's table |
+
+The Pi side is manual now. Its checklist has addresses and names of one station in it. A new user
+must change them.
+
+### What a third, unknown station needs
+
+1. A radio data file in `S:plans/radios/`. Eight models exist. `radio_install.py --list` shows which can transmit. A family is offered transmit only when one of its files was tested.
+2. A USB CAT port and a USB sound card. Ports are found when there is one device (`S:docs/radio-install.md`).
+3. A PTT method and `--ptt-line`.
+4. A receive-only row for a radio with no transmit test.
+5. An SDR, if wanted. SDRplay by API. RTL-SDR needs `librtlsdr`; `radio_install.py` adds no table row for it.
+6. An antenna and tuner setting in the radio table.
+7. Its own call, addresses, services and channels.
+8. No second station. `--fresh` expects one: it builds the address book and test peer from the other station's files (`S:tools/fresh_station.py:1051`).
+
+### Station settings and where the operator gives them
+
+| Setting | File | How the operator gives it now |
+| --- | --- | --- |
+| Call | Core data directory | Web setup form, or `appliance-cli setup CALL` |
+| Core settings | `appliance.conf` | Text editor |
+| Services | `/etc/greybeard-ale/services/*.json` | Copy by hand |
+| Channels | `/etc/greybeard-ale/channels/*.json` | Copy and edit by hand |
+| Radios and antennas | `/etc/greybeard-ale/radios.json` | `radio_install.py` |
+| PTT line | `gale-key.conf`, and the core setting `ptt-line` | `--ptt-line`, and the screen. They must agree. |
+| Interface serial number | `gale-rx.conf` | Text editor (step 39) |
+| Own address and 5066 address | `local/<service>/` | Text editor |
+| Address book, channel plan | Core database | Screen forms |
+
+## 4. Dependencies on our own machines or private data
+
+Each row is a fault for a new user.
+
+| Fault | Where |
+| --- | --- |
+| `--fresh` accepts two fixed host names only | `S:tools/fresh_station.py:60` |
+| Station maps, unit files and `station_private/config.json` are private. The public tree holds examples. | `S:tools/station_files.py:11-41` |
+| Station values are kept as private files on the build machine | `S:tools/fresh_station.py:59` |
+| Deploy needs bare Git repositories on the build machine | `S:tools/fresh_station.py:167`, `:3027`, `:3130` |
+| Deploy refuses a commit that is not on the build machine's main branch | `S:tools/fresh_station.py:287` |
+| The default schedule host is one of our station names | `S:tools/gale_rx.py:243` |
+| One behaviour depends on a station name | `S:tools/gale_rx.py:8502` |
+| Test and engineering tools take only our two station names | `S:tools/eng_direct.py:719`, `S:tools/leg_stop.py:13`, `S:tools/mode_table.py:23` |
+| The scanner installer names a launcher that is not public, and an overflow machine of ours | `S:scripts/install_scan_unit.sh:39`, `:249` |
+| The store formatter is fixed to one disk | `B:scripts/store_first_run.sh:59` |
+| SDR kernel settings and the SDRplay copy come from a private machine | `S:examples/scripts/station_build_voror.sh:132-150` |
+| The legacy stage script holds fixed LAN addresses | `B:scripts/station_setup.sh` |
+| Repository documents point to `docs/deploy-station.md`, which is only in the base repository | `S:scripts/deploy_station.sh:5` |
+
+## 5. Design for one install script
+
+### Owner
+
+mARScom-station. It owns the controller, the radio installer and deployment.
+
+### Rules
+
+- One command, run on the station itself. No SSH and no second machine.
+- Stages in a fixed order. Each stage ends with one check. A failed check stops the script.
+- Safe to run again. A stage first tests its check, and skips work that is done.
+- `--dry-run` changes nothing. It prints each command and each file it would write. It does not clone, download or build.
+- One log for each run, under `~/.local/state/marscom-install/`. It holds each step, command and result. It holds no call, address, key or frequency.
+- It never overwrites station records: the core data directory, `/srv/greybeard-store`, `/var/lib/gale-key`. It stops when it finds data that it does not expect.
+- It never downloads or accepts a licence for the SDRplay API.
+- Transmission stays locked at the end. It writes no step marker, calls no `step_confirm`, grants no ALE answer and starts no keying service.
+- Reuse the existing scripts. New code only joins them and checks them.
+
+### Stages
+
+| Stage | Work | Check to pass | Reuse |
+| --- | --- | --- | --- |
+| 0 Preflight | Mint 22.3, x86_64, `sudo -n`, free disk space, existing station data | All true, or stop with the reason | New |
+| 1 Safety | Mask ModemManager | `masked` | The step in `become_alpha.sh` |
+| 2 Packages | apt, the lists in steps 4-6 | Each package installed | New, with `apt-get -s` for dry run |
+| 3 Sources | Fetch the index pins | Each HEAD equals its pin | `prepare-suite.sh` logic |
+| 4 Core | Assemble and install | `ctest` passes | `A:assemble.py`, `A:appliance/packaging/install.sh` |
+| 5 Web | Build | `check-offline.mjs` passes | `npm run build` |
+| 6 Service | Settings, linger, start | Unit active, API `status` ok, HTTP 200 | `appliance-core --check` |
+| 7 Kiosk (option) | Kiosk install | Screen on tty1 | `install_gale_kiosk.sh`, changed to run without SSH |
+| 8 Radio (option) | Assemble the full tree, tables, units, decoders | `radio_install.py --dry-run` shows no change | `radio_install.py --build`, after step 39 is fixed |
+| 9 Receiver (option) | Operator installs SDRplay, then scanner units | `scan_status` reads scanning | `install_scan_unit.sh`, after step 43 is fixed |
+| 10 Lock | Read only | No keying unit active. No `DUMMY_LOAD_CONFIRMED`, `PTT_CONFIRMED` or `ON_AIR_ENABLED` marker | New |
+
+Stage 10 runs at the end of every run, also when an option is skipped.
+
+### Smallest first version: no radio hardware
+
+It runs stages 0, 2, 3, 4, 5, 6 and 10.
+
+- It needs only four public repositories: apps, network, contracts and web.
+- `python3 A:assemble.py <network> <contracts> <new directory>` makes the core source. It needs no base repository.
+- The web build uses only the web checkout (`W:README.md`).
+- Settings: `link = controller`, an empty captures directory, `web-port = 4101`, `web-root` = the built `dist`, and no `station` line.
+- It installs no service tables, no controller, no gale-key and no tools that key. So every send is refused.
+- The operator opens `http://127.0.0.1:4101/` and gives the call in the setup form.
+
+The screen then has no controller, so it has no radio and no receiver to report.
+
+### Can the software run that way today?
+
+**Core and web screen: yes, by the code and by earlier tests. Not tried here.**
+
+- `--link controller` needs a captures directory and a socket path only. It does not need the socket to answer when it starts (`A:appliance/src/main.cpp:1007-1040`). `--check` says frames stay written until the controller serves them (`:827`).
+- The screen starts before the call is set (`A:appliance/src/main.cpp:933-965`).
+- The screen reports that no radio receives (`A:appliance/src/station_view.cpp:2801`).
+- `W:verification/RESULTS.md` records browser tests on a real core with "synthetic stations and no radio", with refusal of protected actions without a controller.
+- The index workflows build the core on `ubuntu-24.04` (`I:.github/workflows/`).
+
+Not verified: the exact screen text for "not connected" on each page, and this set of settings as one install.
+
+**Station controller: no.** `gale_rx.py run` stops without an interface serial number and a named sound card
+(`S:tools/gale_rx.py:10976`, `:10982`). A controller that starts with no radio and reports
+"not connected" is new work. Test fakes exist, but they are not for a station.
+
+## 6. Test without our computers
+
+Use GitHub Actions on `ubuntu-24.04`. It is the base of Mint 22.3.
+
+The job:
+
+1. Run `--dry-run`. Compare the file system and package list before and after. They must be equal.
+2. Run stages 0 to 6 and 10 with the hardware stages off.
+3. Check: unit active, API `status` ok, HTTP 200 and the setup form in a headless browser.
+4. Set a made-up test call. Check that a send is refused.
+5. Run the script again. Nothing must change.
+6. Put a marked file in the data directory. Run again. The file must not change.
+7. Run `radio_install.py --root` and `install_gale_key.sh --root` against a fake root (test options in both).
+
+What this can prove: package names on the Ubuntu base, source pins, builds, services, the web screen, dry run, second run, and record protection.
+
+What it cannot prove:
+
+- Mint's own `chromium` package and the kiosk. The kiosk installer refuses other chromium builds (`B:scripts/install_gale_kiosk.sh:539-544`), and Ubuntu ships chromium as a snap.
+- Mint's desktop, display manager and audio session.
+- udev rules, USB names, ModemManager behaviour, sound cards, PTT lines.
+- SDR, GPS, tuner, timing and anything on air.
+- A boot with linger. This needs a virtual machine that restarts.
+
+A container proves less. It has no systemd and no udev by default. Use it for packages and builds only.
+
+For Mint itself, a virtual machine made from the official Mint 22.3 image is the closest test. It still has no radio.
+
+## Not verified
+
+- No command on this page was run.
+- Package names were taken from the code and the old scripts. They were not checked against a live Mint 22.3.
+- Whether the assembly still passes on a new computer.
+- Whether the two base repositories hold every file that the private maps name.
+- The DRAWS Pi steps were read from the checklist only.
