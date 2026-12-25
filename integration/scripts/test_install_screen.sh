@@ -58,6 +58,11 @@ make_peer() {
     sudo ip netns exec peer wg set wg1 peer "$key" allowed-ips "$vpn/32" endpoint 127.0.0.1:51820 persistent-keepalive 2
 }
 
+# A computer can have nginx already (the CI runner does): then the stage must leave it as it is.
+had_nginx=0
+[[ ! -x /usr/sbin/nginx ]] || had_nginx=1
+nginx_state=$(systemctl is-enabled nginx.service 2>/dev/null || true)
+
 echo "== screen 1: refusals"
 refused 'Give --vpn NAME' --screen remote --screen-password-file "$work/pw"
 refused 'not a VPN tunnel' --screen remote --vpn lo --screen-password-file "$work/pw"
@@ -121,13 +126,21 @@ sudo journalctl -u marscom-screen --no-pager >"$work/journal.txt"
 if sudo grep -rF -- "$pw" "$state" /etc/marscom-screen "$work/ps.txt" "$work/first.txt" "$work/journal.txt"; then
     fail "the password is in a log, a file or the process list"
 fi
-[[ $(systemctl is-enabled nginx.service 2>/dev/null) == masked ]] || fail "the package's web site is not masked"
+if ((had_nginx)); then
+    [[ $(systemctl is-enabled nginx.service 2>/dev/null || true) == "$nginx_state" ]] || fail "the computer's nginx was changed"
+else
+    [[ $(systemctl is-enabled nginx.service 2>/dev/null) == masked ]] || fail "the package's web site is not masked"
+fi
 pass "screen installed; password hashed, not in the log or process list"
 
 echo "== screen 4: a login for every page, file and WebSocket"
-curl -s -K "$work/curl.auth" "$url/" >"$work/page.html"
-asset=$(grep -o 'assets/[^"]*\.js' "$work/page.html" | head -n 1)
-[[ -n $asset ]] || fail "no script in the page"
+status=$(curl -s -o "$work/page.html" -w '%{http_code}' -K "$work/curl.auth" "$url/")
+asset=$(grep -o 'assets/[^"]*\.js' "$work/page.html" | head -n 1) || {
+    echo "HTTP $status"
+    head -c 600 "$work/page.html"
+    sudo journalctl -u marscom-screen --no-pager | tail -n 30
+    fail "no script in the page"
+}
 sleep 10  # the request limit
 expect 401 "$url/"
 expect 401 "$url/$asset"
@@ -256,8 +269,12 @@ screen --screen none | tee "$work/undo.txt"
 grep -q 'Lock check  *done' "$work/undo.txt" || fail "the lock check did not pass"
 [[ -z $(listeners) && ! -e /etc/marscom-screen && ! -e /etc/systemd/system/marscom-screen.service ]] ||
     fail "something is left"
-[[ ! -x /usr/sbin/nginx ]] || fail "nginx is left"
-[[ $(systemctl is-enabled nginx.service 2>/dev/null) != masked ]] || fail "the mask is left"
+if ((had_nginx)); then
+    [[ -x /usr/sbin/nginx ]] || fail "the computer's nginx was removed"
+else
+    [[ ! -x /usr/sbin/nginx ]] || fail "nginx is left"
+fi
+[[ $(systemctl is-enabled nginx.service 2>/dev/null || true) == "$nginx_state" ]] || fail "nginx.service is not as before"
 screen --screen none >"$work/undo2.txt"
 grep -q 'Station screen  *already there' "$work/undo2.txt" || fail "the second undo did something"
 sudo ip netns del peer
