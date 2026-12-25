@@ -205,12 +205,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$script" "$@" 2>&1)
     [[ -z $out ]] || say "$out"
     return "$rc"
 }
+# gale-rx has a start limit against a crash loop, and it counts this script's restarts too: later runs
+# reached it and failed. The count is cleared first.
+restart_rx() {  # restart_rx restart|try-restart
+    ((DRY)) || sudo systemctl reset-failed gale-rx 2>/dev/null || true
+    must sudo systemctl "$1" gale-rx
+}
 restart_both() {
     quiet "$BIN/appliance-core" --check-services "$TABLES/services"
     must systemctl --user restart appliance-core
     if no_radio_conf; then
         systemctl is-enabled -q gale-rx 2>/dev/null || return 0
-        must sudo systemctl restart gale-rx
+        restart_rx restart
         local i  # the lock check reads the controller's own answer
         for ((i = 0; i < 60; i++)); do controller_answers && break; sleep 1; done
     else
@@ -268,7 +274,7 @@ radio_side() {
         *) die "The radio side was not installed." ;;
     esac
     must sudo systemctl daemon-reload
-    must sudo systemctl restart gale-rx
+    restart_rx restart
     for ((i = 0; i < 60; i++)); do radio_controller_answers && break; sleep 1; done
     radio_controller_answers || die "The controller with the radio does not answer. See: journalctl -u gale-rx"
     record "$STATE/radio-side.done" "The radio side of this station was installed by scripts/install.sh."
@@ -308,7 +314,7 @@ radio_refresh() {
     (($? != 10)) || restart=1
     ((restart)) || return 0
     need_sudo "A restart of the controller needs sudo."
-    must sudo systemctl try-restart gale-rx
+    restart_rx try-restart
     systemctl is-active -q gale-rx || return 0
     for ((i = 0; i < 60; i++)); do radio_controller_answers && return 0; sleep 1; done
     die "The controller with the radio does not answer. See: journalctl -u gale-rx"
@@ -818,7 +824,7 @@ work_8() {
     must sudo install -m 644 "$STATE/gale-rx.service" "$RX_UNIT"
     must sudo systemctl daemon-reload
     must sudo systemctl enable gale-rx
-    must sudo systemctl restart gale-rx
+    restart_rx restart
     # The core reads the service tables at its start.
     ((new_tables)) && record "$STATE/restart-needed" "New service tables are installed."
     if [[ -e $STATE/restart-needed ]]; then
@@ -1115,12 +1121,20 @@ family() {
 }
 # No serial port and no sound device is open in the controller or a process of it.
 holds_no_device() {
-    local main pid links
+    local main pid links try
     main=$(systemctl show gale-rx -p MainPID --value)
     [[ $main =~ ^[1-9][0-9]*$ ]] || return 1
     for pid in $(family "$main"); do
-        [[ -d /proc/$pid ]] || continue
-        links=$(sudo find "/proc/$pid/fd" -type l -printf '%l\n') || { [[ ! -d /proc/$pid ]] && continue; return 1; }
+        # A descriptor that closes while find lists it gives an error: list again, three times in all,
+        # and decide on a complete listing only. Any other error fails at once.
+        for try in 1 2 3; do
+            [[ -d /proc/$pid ]] || continue 2
+            links=$(sudo env LC_ALL=C find "/proc/$pid/fd" -type l -printf '%l\n' 2>&1) && break
+            [[ -d /proc/$pid ]] || continue 2
+            ((try < 3)) && grep -q '^find: ' <<<"$links" &&
+                ! grep -E '^(find|sudo|env): ' <<<"$links" |
+                    grep -qvE "^find: '/proc/$pid/fd/[0-9]+': No such file or directory$" || return 1
+        done
         ! grep -qE '^/dev/(tty|serial|snd|scu17|rfcomm)' <<<"$links" || return 1
     done
 }
