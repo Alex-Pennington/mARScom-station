@@ -9,6 +9,10 @@ on:
       - scripts/station_values.py
       - scripts/station_radio.py
       - scripts/install_receiver.sh
+      - scripts/install_modems.sh
+      - integration/scripts/test_modems.sh
+      - integration/scripts/loopback_modems.py
+      - tests/test_station_health.py
       - scripts/station_scan.sh
       - scripts/ale_engine_station.sh
       - scripts/lib_store.sh
@@ -42,7 +46,8 @@ jobs:
           persist-credentials: false
       - name: Install and check
         run: |
-          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh scripts/install_receiver.sh scripts/station_scan.sh
+          python3 -I tests/test_station_health.py
+          shellcheck -S warning scripts/install_modems.sh integration/scripts/test_modems.sh scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh scripts/install_receiver.sh scripts/station_scan.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
       # The other computer is a network namespace, so its own port 4101 is free.
       - name: The screen through an SSH tunnel with a key
@@ -83,7 +88,7 @@ jobs:
       fail-fast: false
       matrix:
         name: [Ubuntu 24.04, Linux Mint 22.3]
-        start: [clean, version 1, values]
+        start: [clean, version 1, values, before modems]
         include:
           - name: Ubuntu 24.04
             image: ubuntu:24.04
@@ -99,6 +104,12 @@ jobs:
         run: |
           git fetch -q --depth=1 origin 28d9c4c20ba8e231f96b62f59d45f571f5bc2177
           git show FETCH_HEAD:scripts/install.sh >v1-install.sh
+      - name: Take the scripts from before the modem programs
+        if: matrix.start == 'before modems'
+        run: |
+          git fetch -q --depth=1 origin 973a0d1
+          mkdir before-modems
+          git archive FETCH_HEAD scripts tools plans examples CMakeLists.txt src | tar -x -C before-modems
       # The kiosk in the container takes tty1, and chromium needs its sandbox.
       - name: Free the first terminal
         run: |
@@ -124,6 +135,10 @@ jobs:
           [ "${{ matrix.start }}" != 'version 1' ] || v1=/home/op-7/station/v1-install.sh
           [ "${{ matrix.start }}" != values ] || first=1
           kiosk=${{ matrix.name == 'Linux Mint 22.3' && matrix.start != 'values' && '1' || '0' }}
+          if [ "${{ matrix.start }}" = 'before modems' ]; then
+            docker exec pc runuser -l op-7 -c "mkdir modems-work && MARSCOM_DISPOSABLE=1 station/integration/scripts/test_modems.sh station/scripts/install.sh modems-work station/before-modems"
+            exit 0
+          fi
           docker exec pc runuser -l op-7 -c "MARSCOM_DISPOSABLE=1 MARSCOM_KIOSK=$kiosk MARSCOM_V1=$v1 MARSCOM_VALUES_FIRST=$first station/integration/scripts/test_install.sh"
   # The existing suites of gale_rx, radio_install and gale_key, on the whole station tree that the
   # index assembles from its pins and the two public base repositories: once as pinned, and once with

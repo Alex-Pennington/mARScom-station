@@ -382,6 +382,8 @@ else
     pass "unit, status, HTTP 200 (no browser on this target)"
 fi
 
+"$here/integration/scripts/test_modems.sh" "$install" "$work" || fail "the modem programs"
+
 echo "== 3a. the controller runs with no radio and opens no device"
 systemctl is-active gale-rx || fail "the controller is not active"
 systemctl is-enabled gale-rx || fail "the controller is not enabled"
@@ -687,7 +689,55 @@ snapshot >"$work/before"
 snapshot >"$work/after"
 diff "$work/before" "$work/after" || fail "the run after it changed something"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the run after it restarted the controller"
-sudo rm -rf /usr/local/lib/greybeard-ale "$lib"
+echo "== 7d. a transmitter on this computer by USB: ale-link, the RTP sender and the live decoders"
+"$install" --stage 9 | tee "$work/live.txt" || { tail -n 60 "$state"/run-*.log; fail "the run failed"; }
+for line in "ale-link = $lib/bin/ale-link" 'audio-source = rtp:239.192.85.9:5008:lo' 'live-socket = /run/gale-rx/live.sock'; do
+    grep -qxF "$line" "$conf" || fail "not in gale-rx.conf: $line"
+done
+grep -qx 'core-unit = appliance-core.service' "$conf" || fail "a setting that was there is lost"
+[[ $(stat -c %a "$conf") == 600 ]] || fail "gale-rx.conf's mode"
+for u in gale-rtp-send gale-live-110a gale-live-110d; do
+    systemctl is-enabled -q "$u" || fail "$u is not enabled"
+done
+sleep 10
+systemctl is-active -q gale-live-110a || { sudo journalctl -u gale-live-110a -n 40; fail "the live 110A decoder"; }
+systemctl is-active -q gale-live-110d || { sudo journalctl -u gale-live-110d -n 40; fail "the live 110D decoder"; }
+"$install" --stage 10 || fail "the lock check failed with the receive units"
+sudo install -d /etc/systemd/system/gale-live-110d.service.d
+printf '[Service]\nNice=0\n' | sudo tee /etc/systemd/system/gale-live-110d.service.d/x.conf >/dev/null
+sudo systemctl daemon-reload
+if "$install" --stage 10; then fail "the lock check passed a changed receive unit"; fi
+sudo rm -rf /etc/systemd/system/gale-live-110d.service.d
+sudo systemctl daemon-reload
+# A burst as the radio's audio, sent by the sender's own program from a file in place of a card.
+sudo systemctl stop gale-rtp-send
+python3 -I "$here/integration/scripts/loopback_modems.py" "$work/live-burst" raw48 "$work/live.raw"
+mark=$(date '+%Y-%m-%d %H:%M:%S')
+python3 -I "$tree/tools/rtp_send.py" --group 239.192.85.9 --port 5008 --iface lo --input "$work/live.raw" --run-s 30 || true
+for _ in {1..60}; do (($(sis_log "$mark" live-burst) == 0)) || break; sleep 1; done
+(($(sis_log "$mark" live-burst) > 0)) ||
+    { sudo journalctl -u gale-live-110a -u gale-rx -n 60; fail "the live decoder gave the controller no burst"; }
+sudo journalctl -u gale-rx --since "$mark" -o cat | grep live-burst
+pass "live decoder to the controller"
+sleep 30  # the recording of that burst ends and is decoded
+snapshot | grep -v '^/srv/' >"$work/before"
+sudo systemctl start gale-rtp-send
+rx_pid=$(systemctl show gale-rx -p MainPID --value)
+live_pid=$(systemctl show gale-live-110a -p MainPID --value)
+"$install" --stage 9 >/dev/null || fail "the run after it failed"
+snapshot | grep -v '^/srv/' >"$work/after"
+diff "$work/before" "$work/after" || fail "the run after it changed something"
+[[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
+[[ $(systemctl show gale-live-110a -p MainPID --value) == "$live_pid" ]] || fail "the live decoder was restarted"
+! systemctl is-active -q gale-key || fail "gale-key was started"
+sudo systemctl disable --now gale-rtp-send gale-live-110a gale-live-110d
+sudo rm /etc/systemd/system/gale-{rtp-send,live-110a,live-110d}.service
+sudo systemctl daemon-reload
+rm "$state/modems.radio" "$state/live.stamp"
+pass "receive chain of a USB transmitter"
+
+sudo rm -rf /usr/local/lib/greybeard-ale
+find "$lib" -maxdepth 1 -type f ! -name BUILD.json -delete
 sudo rm -rf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios
 rm "$state/radio-side.done"
 cp "$work/gale-rx.conf" "$conf"

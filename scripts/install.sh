@@ -1056,11 +1056,13 @@ check_9() {
     health_ok || ok=1
     time_ok || ok=1
     gps_ok || ok=1
+    modems_ok || ok=1
     [[ ! -e $STATE/restart-needed ]] || ok=1
     return "$ok"
 }
 work_9() {
     store_ok || work_store
+    modems_ok || work_modems  # before the receiver: its engine looks for them at its start
     receiver_ok || work_receiver  # before the health unit: it names what is installed
     health_ok || work_health
     time_ok || work_time
@@ -1075,6 +1077,9 @@ work_9() {
 # The receiver (scripts/install_receiver.sh).
 # shellcheck source=scripts/install_receiver.sh
 . "$OWN/scripts/install_receiver.sh"
+# The modem programs (scripts/install_modems.sh).
+# shellcheck source=scripts/install_modems.sh
+. "$OWN/scripts/install_modems.sh"
 
 # ---- The record of the install (--verify) ----
 
@@ -1089,9 +1094,11 @@ installed_record() {
                "$KIOSK_UNIT" "$KIOSK_FALLBACK" "$KIOSK_DIR"/* \
                "$USER_UNITS"/ale-{scan,engine}.service "$SDR_UNIT" "$RECV"/scripts/*.sh "$RECV"/build/ale-{scan,engine} \
                "$TUNER_UNIT" /etc/udev/rules.d/99-greybeard-*.rules /etc/systemd/system/run-greybeard-tx.mount \
-               /etc/systemd/system/gale-key*.service /etc/systemd/system/gale-{key,rx}.service.d/*.conf; do
+               /etc/systemd/system/gale-key*.service /etc/systemd/system/gale-{key,rx}.service.d/*.conf \
+               /etc/systemd/system/gale-{rtp-send,live-110a,live-110d}.service; do
           [[ -f $u ]] && printf '%s\0' "$u"
       done
+      modem_files | while read -r u; do [[ ! -f $u ]] || printf '%s\0' "$u"; done
     } | LC_ALL=C sort -z | xargs -0 -r sha256sum | sed -E "s|  $HOME/|  ~/|" | sed 's/^/file /'
     for u in gale-rx.service "${STORE_UNIT##*/}" chrony.service gale-kiosk.service gale-key.service gale-key-approver.service run-greybeard-tx.mount; do
         printf 'unit %s %s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null || true)"
@@ -1193,6 +1200,10 @@ check_10() {
         say "  A radio is configured. Transmit is locked: no step, no grant, keying is refused."
         units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
     fi
+    local r
+    for r in $units; do  # the RTP sender and the live decoders of scripts/install_modems.sh
+        ! receive_only_unit "$r" || units=$(grep -vxF "$r" <<<"$units")
+    done
     user_units=$(systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
     local entry unit
     for entry in "${CONTROLLER_UNITS[@]}"; do

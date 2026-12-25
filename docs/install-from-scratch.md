@@ -153,8 +153,8 @@ current source file uses it.
 | --- | --- | --- | --- | --- | --- |
 | 21 | Build the message core | A | `A:appliance/packaging/install.sh` (`cmake`, `ctest`, `cmake --install`). Core sources: `A:assemble.py` or the assembled tree. The script is `packaging/install.sh` in that output. | `ctest` passes, `appliance-core --check` | none |
 | 22 | Build the web screen: `npm ci && npm run build` | A | `S:scripts/install.sh` does it. `W:package.json`. The kiosk installer also does it, but only after the core runs. | `dist/index.html` exists | none |
-| 23 | Build the decoders and the 110A writer | A | `S:scripts/install_rx_sched.sh`, or `radio_install.py --build`. | Binaries in the `bin/` directory | none |
-| 24 | Build the other station programs (scanner, engine, ALE link, 5066 node, recorder) | M | `cmake` in the assembled tree. Only the private maps list the targets. Set `GALE_REPLAY_ONLY=OFF` for SDR support: this repository's own `CMakeLists.txt:25` defaults to `ON`. | Targets exist | none |
+| 23 | Build the decoders and the 110A writer | A | `S:scripts/install.sh` stage 9 (`S:scripts/install_modems.sh`). | Binaries in the `bin/` directory | none |
+| 24 | Build the other station programs | A | `S:scripts/install.sh` stage 9: scanner and engine (with the SDRplay receiver), ALE link and 5066 node (`S:scripts/install_modems.sh`). The RSP2 recorder and the 3G ALE programs are manual. | Targets exist | none |
 
 ### 2.6 Core and screen
 
@@ -402,13 +402,13 @@ receiver when it is asked to (below).
 | 6 Settings and service | 8, 27 |
 | 7 Station screen | 35 |
 | 8 Radio, first part | 9, 30, 31 and the controller with no radio. |
-| 9 Receiver, first part | 11, 12, 45, 46, 48, 52 and the station health. |
+| 9 Receiver, first part | 11, 12, 23, 24, 45, 46, 48, 52, the modem programs and the station health. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
 with the operator. Without the own address every send is refused. With `--station-files`, stage 8
 also does steps 29 to 34 from your values (section 8), and steps 37 to 41 for a transmitter on this
-computer by USB. Steps 7, 10, 23 and 36 are still manual.
+computer by USB. Steps 7, 10 and 36 are still manual.
 
 ### Stage 1, quiet the computer
 
@@ -474,8 +474,7 @@ Stage 8, first part:
   flush-buffer` or `gale_rx.py ... decode`, and only on one of the two computers above.
 
 To add a radio, run `radio_install.py` from `~/.local/share/marscom-install/station/tools/`. It
-replaces the unit and the setting. Its `--build` needs the decoder sources, which this tree does not
-hold.
+replaces the unit and the setting. Do not use its `--build`: stage 9 builds the decoders.
 
 - The first run takes the pins of the index's `main`. A later run keeps them.
   `MARSCOM_INDEX_REF=main scripts/install.sh` takes newer pins.
@@ -495,9 +494,38 @@ Stage 9, SDRplay receiver (receive only; `scripts/install_receiver.sh`):
   the station values to `~/greybeard-ale/local/sdr-table.json`, and a value that you change there is kept.
 - Recordings and words go to the records folder, or to `~/greybeard-ale/local` while it is not mounted.
   No step removes them.
-- Not installed: the overflow engine, WWV time (`phoenix-wwv`), the 110A/110D verdicts of the recordings,
-  the link-quality database, the 10-minute catch-up timer, RTL-SDR, and the two kernel settings of step 18
+- Not installed: the overflow engine, WWV time (`phoenix-wwv`), the link-quality database, the 10-minute catch-up timer, RTL-SDR, and the two kernel settings of step 18
   (they are a copy of one computer's `/etc`).
+
+Stage 9, modem programs (`scripts/install_modems.sh`), on every station:
+
+- Built at the pins of `mARScom-modem` and `mARScom-link`, and built again only when a pin changes.
+  A build takes some minutes and runs at nice 19. The build folder is removed after it.
+- In `~/.local/lib/greybeard-ale/rx-sched/bin`: `m110a_rx`, `m110d_rx`, `m110d_tx`, `m110a_tx_file`,
+  `modem_tx_wav`, `m110_lan`, `appc_rx`, `appc_tx`, `ale-rx`, `ale-link`, `s5066-node` and
+  `reencode_check.py`. `BUILD.json` beside `bin/` names the pins.
+- `m110a_tx` (600H, 1200H) is in `~/.local/lib/greybeard-ale/m110a-build/bin`, and a copy of
+  `m110a_tx_file` in `~/.local/lib/greybeard-ale`, where `gale-tx` looks when you run it by hand.
+- `~/greybeard-ale/bin` holds what the receiver's engine needs for the verdict of each recording:
+  `m110a_rx`, `m110d_rx`, `appc_rx`, `modem_tx_wav` and `reencode_check.py`.
+- All of it works without the MELPe source. Digital voice without MELPe stays manual.
+
+On a station with its radio side, stage 9 also adds lines to `gale-rx.conf`, each only where the key
+is absent, and restarts `gale-rx` once:
+
+- `ale-link`: the installed program.
+- For a transmitter on this computer by USB also `audio-source = rtp:239.192.85.9:5008:lo` and
+  `live-socket = /run/gale-rx/live.sock`, and three units: `gale-rtp-send` (the sound card's capture
+  side as an RTP stream on this computer only), `gale-live-110a` (110A and App. C) and
+  `gale-live-110d`. The recorder, `ale-link` and the live decoders read that one stream
+  (`docs/station-controller.md`, "The recorder on a stream"). These units talk no CAT and no PTT.
+  Stage 10 lets them run only while each is exactly as written by the script.
+- An `audio-source` or `ale-audio-source` that you set is kept. Then the sender and the live decoders
+  are not installed. Units of the same programs that were installed another way are not changed.
+
+Still manual: the 5066 node's settings (`s5066-node`, `s5066-air`) and the Appendix A transmitter
+(`gale-appa-tx`), 3G ALE (`ale-rlsu-*`), the link-quality database, the decode deferral settings
+(`defer-lag-s`, `scanner-lag-file`), and the live decoders of a radio on a separate computer.
 
 Stage 9, records folder:
 
@@ -516,7 +544,9 @@ Stage 9, station health and time:
 - `marscom-health.timer` runs `tools/station_health.py` every 5 minutes. It is the station health of
   `tools/ale_health.py`, plus a warning when the records store has less than 30 GB free. gale-rx
   pauses recording below 10 GB. Nothing deletes a recording. The core shows the file
-  (`health-file`).
+  (`health-file`). With no WWV program (`wwv_live`) there is no WWV clock fix, so the health judges
+  the host's clock: it warns only when chrony does not answer, is not synchronised, or has an error
+  bound over 0.5 s. No standard governs that limit.
 - `chrony` replaces systemd-timesyncd. A local time server goes in `DIR/chrony/timesync.conf`, for
   example `server 192.0.2.10 iburst prefer`. Only `server` lines are accepted, with `iburst`, `prefer`, `minpoll` and `maxpoll`. The pools of
   chrony's own settings stay as the fallback (a stock Mint or Ubuntu names internet pools there; a
@@ -674,8 +704,6 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
   installed, a tuner that does not answer makes the controller refuse every transmit**
   (`tuner_pre_tx`). The unit removes the daemon's socket at each stop. A daemon that you switched off
   (`systemctl --user disable --now ldg-tuner`) stays off at a later run.
-- The decoders are not built.
-
 Check your channels against your licence. A new service or channel table on a computer with a radio
 is read at the controller's next start.
 
@@ -689,6 +717,9 @@ is read at the controller's next start.
   radio, and the move from the no-radio controller to it. The test uses a fake root and fake ports.
 - The tuner daemon with a real tuner.
 - Stage 10 on a real station with a radio: the test uses a stand-in for gale-key.
+- The modem programs with a radio: CI proves them in software loopback only. The RTP sender on a
+  real sound card, `ale-link` under the controller on the air, and the CPU load of the live decoders
+  beside the scanner are not tested.
 - Stage 7 on a real monitor: the graphics driver, the seat, the keyboard, `Ctrl+Alt+F2` and a restart.
 - Stage 1 on a computer with a real desktop. The CI computers use a stand-in unit for the display
   manager.
