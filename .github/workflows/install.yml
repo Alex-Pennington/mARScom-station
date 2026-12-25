@@ -7,6 +7,7 @@ on:
       - .github/workflows/install.yml
       - scripts/install.sh
       - integration/scripts/test_install.sh
+      - integration/scripts/test_install_kiosk.sh
       - tools/gale_rx.py
       - tools/radio_install.py
       - tools/gale_key.py
@@ -26,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Install and check
         run: |
-          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh
+          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_install_kiosk.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
       # The other computer is a network namespace, so its own port 4101 is free.
       - name: The screen through an SSH tunnel with a key
@@ -83,6 +84,11 @@ jobs:
         run: |
           git fetch -q --depth=1 origin 28d9c4c20ba8e231f96b62f59d45f571f5bc2177
           git show FETCH_HEAD:scripts/install.sh >v1-install.sh
+      # The kiosk in the container takes tty1, and chromium needs its sandbox.
+      - name: Free the first terminal
+        run: |
+          sudo systemctl stop getty@tty1 || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # A privileged container with systemd as a small computer: only what every desktop has.
       - name: Start the computer
         run: |

@@ -224,6 +224,9 @@ grep -q 'Radio .*a radio is configured: not changed' "$work/radio.txt" || fail "
 sudo rm /etc/greybeard-ale/radios.json
 pass "lock check"
 
+# shellcheck source=/dev/null
+. "$here/integration/scripts/test_install_kiosk.sh"
+
 echo "== extra: refusals and the log"
 mkdir "$work/a home"
 if HOME="$work/a home" "$install" --dry-run; then fail "a home path with a space was accepted"; fi

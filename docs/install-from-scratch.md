@@ -169,7 +169,7 @@ current source file uses it.
 | 32 | Channel plan and address book in the core | M | Operator forms on the screen (`A:appliance/forms/`). `--fresh` loads them from private files. | `channels_list`, `book_list` | none |
 | 33 | Identity file for each service (own address) | M | `keying.identity_file` in the service table. Operator value. | gale-key accepts the service | R |
 | 34 | STANAG 5066 node address and peer list | M | Operator values. `--fresh` builds the peer list from private files. | Node start log | R |
-| 35 | Kiosk user, `cage chromium libpam-systemd`, kiosk units | A | `B:scripts/install_gale_kiosk.sh`. It changes the boot target, so the desktop no longer starts. | The screen shows on tty1 | none |
+| 35 | Kiosk user, `cage chromium libpam-systemd`, kiosk units | A | `S:scripts/install.sh --screen monitor` does it on the station, without SSH (section 7). The old installer is `B:scripts/install_gale_kiosk.sh`. | The screen shows on tty1 | none |
 
 ### 2.7 Radio side
 
@@ -310,7 +310,7 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 | 4 Core | Assemble and install | `ctest` passes | `A:assemble.py`, `A:appliance/packaging/install.sh` |
 | 5 Web | Build | `check-offline.mjs` passes | `npm run build` |
 | 6 Service | Settings, linger, start | Unit active, API `status` ok, HTTP 200 | `appliance-core --check` |
-| 7 Kiosk (option) | Kiosk install | Screen on tty1 | `install_gale_kiosk.sh`, changed to run without SSH |
+| 7 Station screen (option) | Kiosk on tty1 | Unit active, chromium connected to the core | `W:kiosk/` and the unit of `install_gale_kiosk.sh --image-root` |
 | 8 Radio (option) | Assemble the full tree, tables, units, decoders | `radio_install.py --dry-run` shows no change | `radio_install.py --build`, after step 39 is fixed |
 | 9 Receiver (option) | Operator installs SDRplay, then scanner units | `scan_status` reads scanning | `install_scan_unit.sh`, after step 43 is fixed |
 | 10 Lock | Read only | No keying unit active. No `DUMMY_LOAD_CONFIRMED`, `PTT_CONFIRMED` or `ON_AIR_ENABLED` marker | New |
@@ -383,7 +383,7 @@ scripts/install.sh
 
 Run it on the station computer as the station user. Then open `http://127.0.0.1:4101/` on that
 computer and give the station call in the form. `--stage N` runs one stage and `--to N` runs up to
-a stage. Stages 0 and 10 always run. Stages 7 and 9 are not in this version, and stage 8 has its
+a stage. Stages 0 and 10 always run. Stage 9 is not in this version, and stage 8 has its
 first part only.
 
 | Stage | Steps of section 2 |
@@ -395,6 +395,7 @@ first part only.
 | 4 Core | 15 (core tree only), 21, 25 |
 | 5 Web screen | 22, 28 |
 | 6 Settings and service | 8, 27 |
+| 7 Station screen | 35 |
 | 8 Radio, first part | 9, 30, 31 and the controller with no radio. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
@@ -445,19 +446,50 @@ Then open `http://127.0.0.1:4101/` on that computer.
 each `y` question and STEPS answer (dummy load, PTT, on air), training, EMCON, the settings, a
 station restore, a cipher install, and core calls that read or write files as the station user.
 
-### A monitor at the station
+### A monitor at the station (stage 7)
 
-Stage 7, not in this version. `B:scripts/install_gale_kiosk.sh` needs SSH, `sudo -n`, a core that
-runs as a system unit with `--web-port` and `--web-root` on its command line, and a web root below
-`/opt`. This script makes none of these. The plan:
+```sh
+scripts/install.sh --screen monitor            # this station has a monitor
+scripts/install.sh --stage 7 --screen none     # remove it
+```
 
-1. Put the kiosk files (`W:kiosk/`) and the units of the script's `--image-root` mode in stage 7.
-   That mode already makes a kiosk with no SSH and no station user. It needs only the URL
-   `http://127.0.0.1:4101/`.
-2. Install Mint's `cage chromium libpam-systemd`, and make the system user `gale-kiosk`.
-3. Ask first. The kiosk replaces the desktop at start.
-4. Undo: disable the units, and set the old boot target again.
-5. Prove it on a Mint virtual machine. A container has no screen.
+With no option and a terminal, the script asks `Does this station have a monitor?`. With no
+terminal and no option it says `not chosen`, or it keeps the screen that is installed.
+
+The stage needs Linux Mint. Ubuntu's chromium is a snap stub, and the script refuses it. It stops
+if `apt` would remove a package. It installs:
+
+- `cage`, Mint's `chromium` and `libpam-systemd`, and the system user `gale-kiosk`.
+- The files of `W:kiosk/` at the pin: the launcher, the wait page, the PAM file and the chromium
+  policy.
+- The units `gale-kiosk` (on tty1, in place of the login there) and `gale-kiosk-fallback`.
+
+The check: the unit is enabled and active, its chromium holds a connection to `127.0.0.1:4101`,
+and neither chromium nor cage listens on the network. The core does not change.
+
+**The chromium policy is for the whole computer.** Every chromium on it, also the one of your own
+user, then opens the station screen only.
+
+**A login.** `Ctrl+Alt+F2` gives a login while the station screen runs. If the screen fails 5 times
+in 10 minutes, the monitor goes dark between the tries, and then shows a login on tty1. To try
+again: `sudo systemctl reset-failed gale-kiosk && sudo systemctl restart gale-kiosk`.
+
+**The desktop.** The unit starts with `multi-user.target`. If the computer starts the desktop, the
+desktop can take the monitor. The script says so.
+
+`--screen none` removes the units, the files, the policy and the user, and gives tty1 its login
+again. The packages stay.
+
+Left out, against `B:scripts/install_gale_kiosk.sh`:
+
+- The walk relay (a test drives the kiosk through it).
+- `gale-kiosk-vt`, which waits for the core and watches for the end of the tries.
+- The state service. The wait page works without its file: it says that the core is not answering
+  and opens the screen when the core answers. It shows no reason.
+
+GitHub Actions runs the stage on the Mint image with a screen that only exists in memory
+(`WLR_BACKENDS=headless`). Only a real monitor proves the graphics driver, the seat, the keyboard,
+`Ctrl+Alt+F2`, the start with the boot splash, and that the picture is right.
 
 ### What the run showed
 
@@ -476,7 +508,8 @@ runs as a system unit with `--web-port` and `--web-root` on its command line, an
 
 ## Not verified
 
-- Stages 7 and 9, the rest of stage 8, and every step of section 2 that the script does not do.
+- Stage 9, the rest of stage 8, and every step of section 2 that the script does not do.
+- Stage 7 on a real monitor: the graphics driver, the seat, the keyboard, `Ctrl+Alt+F2` and a restart.
 - `radio_install.py` on a computer that runs the no-radio controller. Unit tests cover `gale-rx.conf` only.
 - A real Mint 22.3 desktop. The Mint test is a container image: no display manager, no audio
   session, no udev.
