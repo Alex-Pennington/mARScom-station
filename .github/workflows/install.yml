@@ -7,7 +7,6 @@ on:
       - .github/workflows/install.yml
       - scripts/install.sh
       - integration/scripts/test_install.sh
-      - integration/scripts/test_install_screen.sh
       - tools/gale_rx.py
       - tools/radio_install.py
       - tools/gale_key.py
@@ -27,8 +26,41 @@ jobs:
           persist-credentials: false
       - name: Install and check
         run: |
-          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_install_screen.sh
+          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
+      # The other computer is a network namespace, so its own port 4101 is free.
+      - name: The screen through an SSH tunnel with a key
+        run: |
+          command -v sshd >/dev/null || sudo apt-get install -y --no-install-recommends openssh-server
+          sudo systemctl start ssh
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/key"
+          mkdir -p -m 700 "$HOME/.ssh"
+          cat "$RUNNER_TEMP/key.pub" >>"$HOME/.ssh/authorized_keys"
+          chmod 600 "$HOME/.ssh/authorized_keys"
+          chmod go-w "$HOME"
+          sudo ip netns add other
+          sudo ip link add st0 type veth peer name st1 netns other
+          sudo ip addr add 192.0.2.1/24 dev st0
+          sudo ip link set st0 up
+          sudo ip netns exec other ip addr add 192.0.2.2/24 dev st1
+          sudo ip netns exec other ip link set st1 up
+          sudo ip netns exec other ip link set lo up
+          tunnel() {
+            sudo ip netns exec other ssh -f -N -i "$RUNNER_TEMP/key" -o StrictHostKeyChecking=no \
+              -o UserKnownHostsFile=/dev/null -o ExitOnForwardFailure=yes -L "$1:127.0.0.1:4101" "$USER@192.0.2.1"
+          }
+          code() { sudo ip netns exec other curl -s -o /dev/null --max-time 4 -w '%{http_code}' "$@" || true; }
+          expect() { got=$(code "${@:2}"); echo "$got: ${*: -1}"; [ "$got" = "$1" ]; }
+          ws=(--http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13'
+              -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==')
+          expect 000 http://192.0.2.1:4101/
+          tunnel 4101
+          expect 200 http://127.0.0.1:4101/
+          expect 101 "${ws[@]}" -H 'Origin: http://127.0.0.1:4101' http://127.0.0.1:4101/ws
+          # Another local port is refused, as the document says.
+          tunnel 4102
+          expect 403 http://127.0.0.1:4102/
+          echo "PASS: the screen through an SSH tunnel"
   clean:
     name: ${{ matrix.start }} ${{ matrix.name }}
     strategy:
