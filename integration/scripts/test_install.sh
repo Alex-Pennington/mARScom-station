@@ -148,8 +148,8 @@ prove_values() {
 }
 
 if [[ -n ${MARSCOM_VALUES_FIRST-} ]]; then
+    "$install" --to 2 >/dev/null  # python3, for make_values and the check of the values
     make_values
-    "$install" --to 2 >/dev/null  # python3 for the check of the values
     prove_values
     echo "ALL CHECKS PASSED"
     exit 0
