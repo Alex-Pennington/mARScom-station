@@ -743,14 +743,27 @@ rx_pid=$(systemctl show gale-rx -p MainPID --value)
 echo "== 7c. a later run brings the program files of the radio side to this version"
 tree=$HOME/.local/share/marscom-install/station
 lib=$HOME/.local/lib/greybeard-ale/rx-sched
-rm "$tree/tools/station_health.py"
+# As on a station whose stage 8 ran with an earlier version: a health check that does not know
+# --recorder, and a health unit without it. One full run, as the operator does it.
+health_unit=$HOME/.config/systemd/user/marscom-health.service
+echo 'raise SystemExit("an earlier version")' >"$tree/tools/station_health.py"
+# A stand-in for the scanner's unit: where it is, the health unit names the recorder.
+scan_unit=$HOME/.config/systemd/user/ale-scan.service
+mkdir -p "${scan_unit%/*}" "$HOME/greybeard-ale/local"
+[[ ! -e $scan_unit ]] || fail "a scanner unit is there: this test would replace it"
+printf '%s\n' '[Service]' 'ExecStart=/bin/true' >"$scan_unit"
+[[ ! -f $health_unit ]] || sed -i 's/ --recorder [^ ]*//' "$health_unit"
+systemctl --user daemon-reload
 echo 'an earlier version' >"$state/radio.stamp"
 mkdir -p "$lib"
 echo '# an earlier version' >"$lib/gale_rx.py"
 sudo install -D -m 755 /dev/null /usr/local/lib/greybeard-ale/gale_key.py
 cp "$conf" "$work/conf.kept"
-"$install" --stage 8 | tee "$work/refresh.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
-[[ -f $tree/tools/station_health.py ]] || fail "the tree was not updated"
+"$install" | tee "$work/refresh.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
+cmp "$here/tools/station_health.py" "$tree/tools/station_health.py" || fail "the tree was not updated"
+grep -q -- '--recorder ale-engine.service' "$health_unit" ||
+    fail "the health unit does not name the recorder"
+systemctl --user start marscom-health.service || { journalctl --user -u marscom-health -n 30; fail "the health check failed"; }
 cmp "$tree/tools/gale_rx.py" "$lib/gale_rx.py" || fail "the controller's copy was not updated"
 cmp "$tree/tools/gale_key.py" /usr/local/lib/greybeard-ale/gale_key.py || fail "gale-key's copy was not updated"
 grep -q 'gale-key: .* NOT restarted' "$work/refresh.txt" || fail "the restart of gale-key was not said"
@@ -764,6 +777,9 @@ snapshot >"$work/after"
 diff "$work/before" "$work/after" || fail "the run after it changed something"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the run after it restarted the controller"
 sudo rm -rf /usr/local/lib/greybeard-ale "$lib"
+rm "$scan_unit"
+systemctl --user daemon-reload
+"$install" --stage 9 >/dev/null || fail "stage 9 failed without the stand-in scanner"
 sudo rm -rf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios
 rm "$state/radio-side.done"
 cp "$work/gale-rx.conf" "$conf"
