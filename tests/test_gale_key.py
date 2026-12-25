@@ -1791,6 +1791,34 @@ class StartOrder(InProcess):
         self.assertEqual([o[0] for o in order], ["reconcile", "listen", "listen"], order)
 
 
+class AntennaHashFixed(unittest.TestCase):
+    """The hash with a table of record is a fixed value: a confirmation in force stays in force."""
+
+    TABLE = {"radios": [{"radio": "r1", "transmit": True, "ptt": "gale-key", "radioActiveAntenna": 1}],
+             "antennaTable": [{"antennaIndex": 1}]}
+    HASH = "eb0a0c4fa69fc48a57e25ccca936908d921c42fa4976e095ee9f68bffd11a977"
+
+    def setUp(self):
+        d = tempfile.mkdtemp(prefix="gale-antenna-")
+        self.addCleanup(shutil.rmtree, d)
+        self.radios, self.cdir, self.plan = (os.path.join(d, n) for n in ("radios.json", "channels", "P.channels"))
+        os.mkdir(self.cdir, 0o755)
+        for path, text in ((self.radios, json.dumps(self.TABLE)),
+                           (os.path.join(self.cdir, "s.json"), json.dumps({"channels": [{}, {"ant_tx": 2}]})),
+                           (self.plan, "PNA CHANNEL PLAN 1\nA1|1|USB|net|t|1|3|s|\n")):
+            with open(path, "w") as f:
+                f.write(text)
+            os.chmod(path, 0o644)
+
+    def test_the_table_of_record_s_hash(self):
+        self.assertEqual(radio_mode.current_antenna_hash(self.radios, self.cdir, os.getuid(), ptt="gale-key"),
+                         (self.HASH, None))
+
+    def test_the_plan_is_not_read_beside_a_table_of_record(self):
+        self.assertEqual(radio_mode.current_antenna_hash(self.radios, self.cdir, os.getuid(), ptt="gale-key",
+                                                         plan=self.plan), (self.HASH, None))
+
+
 class StatusInterlock(InProcess):
     """gale-key's status shows the three interlocks without a prepare (asked by gale-term), from the
     same checks plan() makes: {"ok", "why"} each, why "" when ok."""
@@ -1895,6 +1923,49 @@ class StatusInterlock(InProcess):
         self.channel_table([{"label": "A1", "dial_hz": 1, "mode": "USB"}, {"label": "A2", "dial_hz": 2, "mode": "USB",
                                                                             "ant_tx": 2}])
         self.assertEqual(self.il()["dummy_load"]["why"], radio_mode.ANTENNA_CHANGED)
+
+    def fallback(self, *ant_tx, plan=True):
+        """No table of record; the host file names the core's plan, one row a port."""
+        shutil.rmtree(self.chdir, ignore_errors=True)
+        path = os.path.join(self.d, "P.channels")
+        with open(path, "w") as f:
+            f.write("PNA CHANNEL PLAN 1\n" + "".join(
+                f"A{i}|{i}|USB|net|t|1|{port}|amateur|\n" for i, port in enumerate(ant_tx, 1)))
+        with open(self.conf) as f:
+            text = f.read()
+        if plan and "channel-plan" not in text:
+            with open(self.conf, "w") as f:
+                f.write(text + f"\nchannel-plan = {path}\n")
+            self.s = self.service()
+        return path
+
+    def confirm(self):
+        self.assertTrue(self.s.approve("dummy_load")["ok"])
+        self.assertEqual(self.il()["dummy_load"], {"ok": True, "why": ""})
+
+    def test_fallback_void_after_the_ports_in_use_change(self):
+        self.fallback(1)
+        self.confirm()
+        self.fallback(1, 1)
+        self.assertTrue(self.il()["dummy_load"]["ok"], "a channel on a port in use changes nothing")
+        for ports in ((1, 2), (2,), (1, 3)):  # another port in use; a refused service
+            self.fallback(*ports)
+            self.assertEqual(self.il()["dummy_load"], {"ok": False, "why": radio_mode.ANTENNA_CHANGED}, ports)
+            self.same_as_plan(radio_mode.ANTENNA_CHANGED, kind="bench", tone=1000)
+            self.fallback(1)
+            self.assertTrue(self.il()["dummy_load"]["ok"])
+
+    def test_fallback_gale_rx_and_gale_key_hold_one_hash(self):
+        import gale_rx
+        path = self.fallback(1, 2)
+        r = object.__new__(gale_rx.Runner)
+        r.conf = {"radio-table": self.radios, "channels-dir": self.chdir, "host-conf": self.conf}
+        r.owner_uid, r.cat_radio = os.getuid, lambda: "ft897d"
+        here = r.unit_antenna(fresh=True)
+        self.assertEqual(here, gale_key.antenna_now(self.radios, self.chdir, self.s.hc.channel_plan))
+        self.assertNotEqual(here, gale_key.antenna_now(self.radios, self.chdir))
+        os.unlink(path)  # a named plan that is not there is no plan
+        self.assertEqual(r.unit_antenna(fresh=True), gale_key.antenna_now(self.radios, self.chdir))
 
     def test_void_when_it_records_no_antenna_setup_or_the_setup_is_not_known(self):
         self.interlock(antenna=None)  # written before the setup was recorded
