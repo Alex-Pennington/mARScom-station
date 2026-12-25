@@ -402,8 +402,8 @@ first part only.
 
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
 with the operator. Without the own address every send is refused. With `--station-files`, stage 8
-also does steps 29 to 34 from your values (section 8). The radio side (steps 7, 10, 23, 36 to 41)
-is still manual.
+also does steps 29 to 34 from your values (section 8), and steps 37 to 41 for a transmitter on this
+computer by USB. Steps 7, 10, 23 and 36 are still manual.
 
 ### Stage 1, quiet the computer
 
@@ -574,7 +574,12 @@ and the run says so. Paths that point to an old installation are not used.
 | `identity/<service>/own_address.txt` | The service's own calls | `TEST-A` |
 | `identity/<service>/own_5066_address.txt` | Your STANAG 5066 node address (Annex A: 28 bits) | `0x0000101` |
 | `peer/<service>/peer_5066_addresses.txt` | Peers: call and node address | `TEST-B 0x0000102` |
-| `radios.json`, `radios/`, `gale-key.conf`, `ram/`, `chrony/`, `health/` | Not used by this version | |
+| `radios.json`, `radios/` | The radio table and radio data files of a transmitter on this computer | |
+| `gale-key.conf` | The PTT line, the sound card and the port names (`ptt-line`, `audio-card`, `cat-port`, `ptt-port`) | `ptt-line = rts` |
+| `ram/run-greybeard-tx.mount` | The RAM outbox; `uid` and `gid` become the station user's | |
+| `health/idle-cpu.json` | Copied to `~/.config/greybeard-ale/`. No program of this version reads it | |
+| `ldg-tuner.conf` | The tuner's adapter (`port`, `usb-vendor`, `usb-product`, `usb-serial`, `poll-s`) | `usb-vendor = aaaa` |
+| `chrony/` | Not used by this version | |
 | `network/lan.conf`, `plans/*.plan`, `draws/upstream.env`, `draws/pi_known_hosts`, `pi/chrony-allow.conf` | Never installed: reported as manual | |
 | `core.argv`, `test/*.env` | Never used: reported | |
 
@@ -582,17 +587,44 @@ An existing station folder can hold the files of the last two rows. `core.argv` 
 command line, an `.env` file must hold `KEY=VALUE` lines and `pi_known_hosts` must hold host keys.
 The other files of these rows must be text only. The station call is not read from `core.argv`.
 
+### The radio side and the tuner
+
+Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gale-rx` and `ptt`
+`gale-key`. A radio on a separate computer (`draws-unit`) is manual.
+
+- `S:tools/radio_install.py` installs `gale-rx`, `gale-key` and its approver. The radio table is
+  file is installed as it is, the receive-only SDR row too. A PTT port that its transmitting row does
+  not name goes into `gale-key.conf` as a `/dev/serial/by-id/` link.
+- **The station cannot transmit after the install.** `gale-key` and its approver are not enabled and
+  not started, and the port rule does not start `gale-key` at a plug-in. The first open of the PTT
+  port raises both lines for a moment. When the radio is on a dummy load: restart the computer, run
+  `sudo systemctl enable --now gale-key gale-key-approver`, then follow `docs/gale-tx.md`.
+- The controller opens the CAT port. The kernel raises RTS and DTR on it for a moment
+  (`S:tools/radio_drivers.py`, `open_serial`). On the SCU-17 the radio keys from the other port. A
+  radio that takes transmit from a line of its CAT port must have that menu off.
+- A radio that is switched off: the install finishes and says so. Switch the radio on later.
+- USB ports or sound card not there: nothing of the radio side is installed and the controller stays
+  with no radio. Connect the cable and run again.
+- The radio side is installed once. A later run does not change it.
+- With `ldg-tuner.conf`: the daemon (`S:docs/ldg-tuner.md`), its port rule and the user unit
+  `ldg-tuner`. A tuner that is off or unplugged does not stop the install. **With the daemon
+  installed, a tuner that does not answer makes the controller refuse every transmit**
+  (`tuner_pre_tx`).
+- The decoders are not built.
+
 Check your channels against your licence. A new service or channel table on a computer with a radio
 is read at the controller's next start.
 
 ## Not verified
 
-- Stage 9, the radio side of stage 8, and every step of section 2 that the script does not do.
+- Stage 9, and every step of section 2 that the script does not do.
+- The radio side on real hardware: udev, the sound card, the CAT and PTT lines, `gale-rx` with a
+  radio, and the move from the no-radio controller to it. The test uses a fake root and fake ports.
+- The tuner daemon with a real tuner.
 - Stage 10 on a real station with a radio: the test uses a stand-in for gale-key.
 - Stage 7 on a real monitor: the graphics driver, the seat, the keyboard, `Ctrl+Alt+F2` and a restart.
 - Stage 1 on a computer with a real desktop. The CI computers use a stand-in unit for the display
   manager.
-- `radio_install.py` on a computer that runs the no-radio controller. Unit tests cover `gale-rx.conf` only.
 - A real Mint 22.3 desktop. The Mint test is a container image: no display manager, no audio
   session, no udev.
 - A restart of the computer with linger on.

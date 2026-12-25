@@ -7,6 +7,8 @@ on:
       - .github/workflows/install.yml
       - scripts/install.sh
       - scripts/station_values.py
+      - scripts/station_radio.py
+      - tests/test_install_radio.py
       - integration/scripts/test_install.sh
       - integration/scripts/test_install_kiosk.sh
       - tools/gale_rx.py
