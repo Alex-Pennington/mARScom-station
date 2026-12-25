@@ -238,6 +238,22 @@ class Install(Base):
         self.assertTrue(res["dry_run"])
         self.assertTrue(all(c["action"] in ("create", "run") for c in res["changes"]))
 
+    def test_gale_rx_conf_takes_the_radio(self):
+        conf = self.path("/home/member/" + ri.RX_CONF)
+        os.makedirs(os.path.dirname(conf))
+        put(conf, "# mine\nradio = none\ndecode = no\n")  # as scripts/install.sh leaves it, with a line of the operator's
+        code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(read(conf).decode(), "# mine\ndecode = no\nscu17-serial = TEST0000\n")
+        self.assertTrue(any("until it is restarted" in w for w in res["warnings"]), res["warnings"])
+        code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts")
+        self.assertEqual([c["action"] for c in res["changes"] if c["path"].endswith("gale-rx.conf")], ["unchanged"])
+
+    def test_gale_rx_conf_is_written_where_there_is_none(self):
+        code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(read(self.path("/home/member/" + ri.RX_CONF)), b"scu17-serial = TEST0000\n")
+
     def test_five_byte_yaesu_row(self):
         code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts")
         self.assertEqual(code, 0, err)

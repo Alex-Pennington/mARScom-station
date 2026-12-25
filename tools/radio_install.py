@@ -78,6 +78,7 @@ RX_MODULES = ("gale_rx.py", "burst_meta.py", "gale_flac.py", "m110a_check.py", "
               "qrg_plan.py", "ale_schedule.py", "audio_setup.py", "alsa_inventory.py", "ale_ctl.py", "ale_rlsu.py",
               "live_110a.py")
 RX_OPTIONAL = ("gale_voice.py", "gale_melpe.py")
+RX_CONF = ".local/share/greybeard-ale/private/rx-sched/gale-rx.conf"  # under the station user's home
 ETC = "/etc/greybeard-ale"
 STATE = "/var/lib/gale-key"
 SPOOL = "/var/lib/gale-rx/outbox"
@@ -454,6 +455,17 @@ WantedBy=multi-user.target
     return key.encode(), approver.encode()
 
 
+def render_rx_conf(old, serial):
+    """gale-rx.conf for the installed radio: no `radio =` line, so a controller installed with no radio
+    (radio = none, scripts/install.sh) takes this one, and scu17-serial, the CAT port's USB serial number,
+    without which `gale_rx.py run` stops. Every other line is kept."""
+    drop = {"radio", "scu17-serial"} if serial else {"radio"}
+    lines = [ln for ln in old.splitlines() if ln.split("#", 1)[0].partition("=")[0].strip().lower() not in drop]
+    if serial:
+        lines.append(f"scu17-serial = {serial}")
+    return "".join(f"{ln}\n" for ln in lines).encode()
+
+
 def render_rx_unit(a):
     lib = f"{a['home']}/{RX_LIB}"
     env = [("GALE_RX_AUDIO_CARD", a["card"]), ("GALE_RX_TERMINAL", a["terminal"]),
@@ -783,6 +795,22 @@ def run(args, hooks, work):
         plan.file(f"{UNITS}/gale-key.service", key_unit, 0o644)
         plan.file(f"{UNITS}/gale-key-approver.service", approver, 0o644)
     plan.file(f"{UNITS}/gale-rx.service", render_rx_unit(a), 0o644)
+    serial = cat_props.get("ID_SERIAL_SHORT", "")
+    if not re.fullmatch(r"[A-Za-z0-9]{4,32}", serial):  # gale_rx.py check_serial's own form
+        serial = ""
+        result["warnings"].append("the CAT port's USB serial number cannot be read: set scu17-serial in "
+                                  f"~/{RX_CONF} by hand, or the controller does not start")
+    try:
+        with open(f"{rp}{home}/{RX_CONF}", encoding="utf-8") as f:
+            old = f.read()
+    except FileNotFoundError:
+        old = None
+    if serial or old is not None:
+        conf = render_rx_conf(old or "", serial)
+        plan.file(f"{home}/{RX_CONF}", conf, 0o600, root_owned=False)
+        if old is not None and re.search(r"(?m)^\s*radio\s*=\s*none\b", old):
+            result["warnings"].append("the running controller has no radio until it is restarted: restart the "
+                                      "computer, with the radio on a dummy load")
     plan.cmd(["udevadm", "control", "--reload"])
     plan.cmd(["systemctl", "daemon-reload"])
     for unit in (["gale-key.service", "gale-key-approver.service"] if transmit else []) + ["gale-rx.service"]:

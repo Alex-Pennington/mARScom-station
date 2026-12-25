@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Install the mARScom message core and web screen on this computer. No radio hardware is needed.
-# Run it on the station computer as the station user (not as root). sudo can ask for a password.
+# Install the mARScom message core, web screen and station controller on this computer. No radio
+# hardware is needed: the controller runs with no radio (radio = none). Run it on the station computer as the station user (not as root). sudo can ask for a password.
 #
 #   scripts/install.sh              all stages
 #   scripts/install.sh --dry-run    change nothing; print each command and file
@@ -18,7 +18,9 @@
 #   --screen-password-file FILE   the screen password, first line of FILE (else the script asks)
 #
 # Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
-# writes no step marker, grants no ALE answer and installs no keying service and no service table.
+# writes no step marker, grants no ALE answer and installs no keying service. With no radio the
+# controller refuses every request that would key, tune or order a transmission. Stage 8 does not
+# change a computer that has a radio configured.
 # MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
 # Design: docs/install-from-scratch.md.
 set -uo pipefail
@@ -37,7 +39,17 @@ UNIT=$HOME/.config/systemd/user/appliance-core.service
 BIN=$HOME/.local/bin
 EXAMPLE=$HOME/.local/share/appliance-core/appliance.conf.example
 GIT_BASE=https://github.com/Alex-Pennington
-REPOS=(mARScom-apps mARScom-network mARScom-contracts mARScom-web)
+REPOS=(mARScom-apps mARScom-network mARScom-contracts mARScom-web mARScom-modem mARScom-link)
+# The controller's station files are those of the checkout that holds this script. A script copied
+# alone takes the station repository at the index's pin.
+OWN=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ -f $OWN/tools/gale_rx.py ]]; then STATION_SRC=$OWN; else STATION_SRC=$SRC/mARScom-station; REPOS+=(mARScom-station); fi
+TREE=$BASE/station                  # the controller's files: station, modem and link, as one tree
+TABLES=/etc/greybeard-ale
+GALE_DATA=$HOME/.local/share/greybeard-ale/private/rx-sched
+RX_CONF=$GALE_DATA/gale-rx.conf
+RX_UNIT=/etc/systemd/system/gale-rx.service
+CTL=/run/gale-rx/control.sock
 PACKAGES=(ca-certificates git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev
           zlib1g-dev libexpat1-dev python3-numpy python3-scipy python3-serial alsa-utils acl codec2
           nodejs npm)
@@ -52,7 +64,7 @@ SCREEN='' VPN='' ADDR='' PWFILE='' PASSWORD='' SCREEN_NOTE="not chosen"
 
 NAMES=([0]="Preflight" [1]="Mask ModemManager" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
-RESULT=([8]="not in this version" [9]="not in this version")
+RESULT=([9]="not in this version")
 DRY=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
@@ -574,13 +586,149 @@ work_7() {
     say "  See: journalctl -u marscom-screen"
 }
 
+# ---- Stage 8, first part: the station controller with no radio ----
+
+# True when gale-rx.conf says radio = none, read as gale-rx reads it (the last line wins).
+no_radio_conf() {
+    [[ $(awk '{ sub(/#.*/, ""); i = index($0, "="); if (!i) next
+                k = tolower(substr($0, 1, i - 1)); v = substr($0, i + 1); gsub(/[ \t\r]/, "", k)
+                gsub(/^[ \t]+|[ \t\r]+$/, "", v); if (k == "radio") last = v }
+              END { print last }' "$RX_CONF" 2>/dev/null) == none ]]
+}
+# A radio table, or a controller setting that names a radio: radio_install.py's or the operator's.
+radio_configured() { [[ -e $TABLES/radios.json ]] || { [[ -e $RX_CONF ]] && ! no_radio_conf; }; }
+# The running controller's own answer: it has no radio.
+controller_answers() {
+    python3 -I -c 'import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(5)
+s.connect(sys.argv[1])
+s.sendall(b"{\"cmd\":\"status\"}\n")
+r = json.loads(s.makefile().readline())
+sys.exit(not (r.get("ok") is True and r.get("no_radio") is True))' "$CTL" 2>/dev/null
+}
+radio_stamp() {
+    { pin mARScom-modem; pin mARScom-link
+      (cd "$STATION_SRC" && find tools plans scripts -type f ! -path '*/__pycache__/*' -print0 |
+           LC_ALL=C sort -z | xargs -0 sha256sum); } 2>/dev/null | sha256sum | cut -d' ' -f1
+}
+rx_unit() {
+    local user group uid
+    user=$(id -un) group=$(id -gn) uid=$(id -u)
+    printf '%s\n' "[Unit]" "Description=gale-rx: the station controller (scripts/install.sh; no radio connected)" \
+        "After=local-fs.target" "StartLimitIntervalSec=600" "StartLimitBurst=5" "" \
+        "[Service]" "User=$user" "Group=$group" "RuntimeDirectory=gale-rx" "RuntimeDirectoryMode=0700" \
+        "Environment=GALE_RX_CONTROL_SOCKET=$CTL" "Environment=XDG_RUNTIME_DIR=/run/user/$uid" \
+        "Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
+        "ExecStart=/usr/bin/python3 -I $TREE/tools/gale_rx.py run" \
+        "Restart=on-failure" "RestartSec=30" "RestartPreventExitStatus=2" "TimeoutStopSec=20" "NoNewPrivileges=yes" \
+        "" "[Install]" "WantedBy=multi-user.target"
+}
+
+check_8() {
+    radio_configured && return 0
+    no_radio_conf && [[ -f $TREE/tools/gale_rx.py && $(cat "$STATE/radio.stamp" 2>/dev/null) == "$(radio_stamp)" ]] &&
+        [[ -f $TABLES/services/amateur.json && -f $TABLES/channels/amateur.json ]] &&
+        diff -q <(rx_unit) "$RX_UNIT" >/dev/null 2>&1 &&
+        systemctl is-enabled -q gale-rx 2>/dev/null && systemctl is-active -q gale-rx && controller_answers
+}
+build_tree() {
+    local owner name target
+    must rm -rf "$TREE"
+    must mkdir -p "$TREE"
+    must cp -r "$STATION_SRC/tools" "$STATION_SRC/plans" "$STATION_SRC/scripts" "$TREE/"
+    if ((DRY)); then would "copy the modem and link files that the index's station-files.txt names into $TREE"; return 0; fi
+    while read -r owner name target; do
+        must mkdir -p "$TREE/$(dirname "$target")"
+        must cp "$SRC/mARScom-$owner/$name" "$TREE/$target"
+    done < <(awk '($1 == "modem" || $1 == "link") && $3 ~ /^(tools|plans|scripts)\//' "$SRC/mARScom/station-files.txt")
+    [[ -f $TREE/tools/content_check.py && -f $TREE/tools/sis.py ]] || die "The controller's files are not complete."
+}
+work_8() {
+    local i user group table new_tables=0
+    user=$(id -un) group=$(id -gn)
+    if ((!DRY)); then
+        at_pin mARScom-modem && at_pin mARScom-link || die "The sources are not there. Run stage 3 first."
+        grep -q '"radio": ""' "$STATION_SRC/tools/gale_rx.py" 2>/dev/null ||
+            die "$STATION_SRC has no controller that runs with no radio. Run this script from a current mARScom-station checkout."
+        [[ -e $STATE/owns-radio || ! -e $RX_UNIT ]] || die "A controller that this script did not install is here. It is not changed."
+        [[ -x $BIN/appliance-core ]] || die "The message core is not installed. Run stage 4 first."
+    fi
+    record "$STATE/owns-radio" "The station controller on this computer was installed by scripts/install.sh."
+    build_tree
+    getent group gale-ptt >/dev/null || must sudo groupadd --system gale-ptt
+    must sudo install -d -m 755 /var/lib/gale-rx
+    must sudo install -d -m 700 -o "$user" -g "$group" /var/lib/gale-rx/outbox
+    must install -d -m 700 "$GALE_DATA"
+    for table in services/amateur.json channels/amateur.json; do
+        [[ -e $TABLES/$table ]] && continue  # an operator's table is kept
+        must sudo install -D -m 644 "$STATION_SRC/plans/$table" "$TABLES/$table"
+        new_tables=1
+    done
+    if ! no_radio_conf; then
+        record "$RX_CONF" "radio = none"
+        must chmod 600 "$RX_CONF"
+    fi
+    if ((DRY)); then
+        would "write $RX_UNIT"
+    else
+        rx_unit >"$STATE/gale-rx.service" || die "Cannot write $STATE/gale-rx.service"
+    fi
+    must sudo install -m 644 "$STATE/gale-rx.service" "$RX_UNIT"
+    must sudo systemctl daemon-reload
+    must sudo systemctl enable gale-rx
+    must sudo systemctl restart gale-rx
+    # The core reads the service tables at its start.
+    ((new_tables)) && record "$STATE/restart-needed" "New service tables are installed."
+    if [[ -e $STATE/restart-needed ]]; then
+        quiet "$BIN/appliance-core" --check-services "$TABLES/services"
+        must systemctl --user restart appliance-core
+    fi
+    ((DRY)) && return 0
+    record "$STATE/radio.stamp" "$(radio_stamp)"
+    for ((i = 0; i < 60; i++)); do
+        controller_answers && answers && { rm -f "$STATE/restart-needed"; return 0; }
+        sleep 1
+    done
+    say "  See: journalctl -u gale-rx"
+}
+
 # ---- Stage 10: lock check (reads only) ----
 
+running_units() { awk '$3 == "active" || $3 == "activating" || $3 == "reloading" {print $1}'; }
+# A process and every process it started.
+family() {
+    local c
+    echo "$1"
+    for c in $(cat /proc/"$1"/task/*/children 2>/dev/null); do family "$c"; done
+}
+# No serial port and no sound device is open in the controller or a process of it.
+holds_no_device() {
+    local main pid links
+    main=$(systemctl show gale-rx -p MainPID --value)
+    [[ $main =~ ^[1-9][0-9]*$ ]] || return 1
+    for pid in $(family "$main"); do
+        [[ -d /proc/$pid ]] || continue
+        links=$(sudo find "/proc/$pid/fd" -type l -printf '%l\n') || { [[ ! -d /proc/$pid ]] && continue; return 1; }
+        ! grep -qE '^/dev/(tty|serial|snd|scu17|rfcomm)' <<<"$links" || return 1
+    done
+}
+# What the running gale-rx.service really is: this user's, set to radio = none, saying so itself,
+# and holding no device.
+no_radio_controller() {
+    [[ $(systemctl show gale-rx -p User --value) == "$(id -un)" ]] && no_radio_conf && controller_answers && holds_no_device
+}
+
 check_10() {
-    local active found m bad=0
-    active=$({ systemctl list-units --all --plain --no-legend "${KEYING_UNITS[@]}"
-               systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}"; } 2>/dev/null |
-             awk '$3 == "active" || $3 == "activating" || $3 == "reloading" {print $1}')
+    local active found m bad=0 units
+    units=$(systemctl list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
+    if grep -qx gale-rx.service <<<"$units" && no_radio_controller; then
+        say "  gale-rx.service: the controller with no radio. It holds no serial port and no sound device."
+        units=$(grep -vx gale-rx.service <<<"$units")
+    fi
+    active=$({ echo "$units"
+               systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units; } |
+             sed '/^$/d')
     if [[ -n $active ]]; then
         say "  A keying unit is active: ${active//$'\n'/ }" >&2
         bad=1
@@ -616,6 +764,15 @@ stage() {
         RESULT[n]="done"
     fi
     [[ $n:$SCREEN != 7:both ]] || RESULT[7]+=", monitor not built"
+    if ((n == 8)) && [[ ${RESULT[8]} != "would do" ]]; then
+        if radio_configured; then
+            RESULT[8]="a radio is configured: not changed"
+        elif [[ ${RESULT[8]} == "already there" ]]; then
+            RESULT[8]="controller runs, no radio connected (already there)"
+        else
+            RESULT[8]="controller runs, no radio connected"
+        fi
+    fi
     CURRENT=''
 }
 
@@ -639,6 +796,8 @@ finish() {
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
     say "$(printf '      %-22s %s' "Radio and receiver" manual)"
+    say "$(printf '      %-22s %s' "Amateur own address" "manual (sends are refused without it)")"
+    say "$(printf '      %-22s %s' "Channels and licence" manual)"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
     [[ -z $ADDR || ! ${RESULT[7]-} =~ ^(done|already) ]] ||
         say "On your other computers, over the VPN: open http://$ADDR:$SCREEN_PORT/ and log in as operator."
@@ -654,7 +813,7 @@ fi
 trap finish EXIT
 stage 0
 if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; fi
-for n in {1..7}; do
+for n in {1..8}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
     stage "$n"
 done

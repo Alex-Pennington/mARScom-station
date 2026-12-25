@@ -8,6 +8,11 @@ on:
       - scripts/install.sh
       - integration/scripts/test_install.sh
       - integration/scripts/test_install_screen.sh
+      - tools/gale_rx.py
+      - tools/radio_install.py
+      - tools/gale_key.py
+      - tests/test_gale_rx.py
+      - tests/test_radio_install.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,10 +30,12 @@ jobs:
           shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_install_screen.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
   clean:
-    name: clean ${{ matrix.name }}
+    name: ${{ matrix.start }} ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
+        name: [Ubuntu 24.04, Linux Mint 22.3]
+        start: [clean, version 1]
         include:
           - name: Ubuntu 24.04
             image: ubuntu:24.04
@@ -40,6 +47,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Take version 1 of the script
+        run: |
+          git fetch -q --depth=1 origin 28d9c4c20ba8e231f96b62f59d45f571f5bc2177
+          git show FETCH_HEAD:scripts/install.sh >v1-install.sh
       # A privileged container with systemd as a small computer: only what every desktop has.
       - name: Start the computer
         run: |
@@ -56,4 +67,59 @@ jobs:
           docker exec pc chown -R op-7:op-7 /home/op-7/station
       - name: Install and check as user op-7
         run: |
-          docker exec pc runuser -l op-7 -c 'MARSCOM_DISPOSABLE=1 station/integration/scripts/test_install.sh'
+          v1=
+          [ "${{ matrix.start }}" = clean ] || v1=/home/op-7/station/v1-install.sh
+          docker exec pc runuser -l op-7 -c "MARSCOM_DISPOSABLE=1 MARSCOM_V1=$v1 station/integration/scripts/test_install.sh"
+  # The existing suites of gale_rx, radio_install and gale_key, on the whole station tree that the
+  # index assembles from its pins and the two public base repositories: once as pinned, and once with
+  # the station files of this change on it.
+  suites:
+    name: ${{ matrix.suite }} (${{ matrix.tree }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [test_gale_rx, test_gale_rx_ale_link, test_gale_rx_controller, test_gale_rx_recorder,
+                test_gale_rx_store, test_gale_key, test_radio_install]
+        tree: [pins, change]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: change
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom
+          persist-credentials: false
+          path: index
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -m pip install jsonschema==4.26.0 numpy==2.3.5 scipy==1.17.0 pyserial==3.5
+      - run: sudo apt-get update && sudo apt-get install -y libsndfile1 libsqlite3-dev
+      - name: Assemble the station tree
+        run: |
+          base() {
+            git init -q "$2"
+            git -C "$2" fetch -q --depth=1 "https://github.com/Alex-Pennington/$1.git" "$3"
+            git -C "$2" checkout -q FETCH_HEAD
+          }
+          base greybeard-ale-public g 76d5c2b940365713f88582571730d332f2f2e8e6
+          base phoenix_nest_mars p f1e2d4024907cf46389875acc77d6846b5e70cc2
+          bash index/prepare-suite.sh "$PWD/suite" "$PWD/g" "$PWD/p"
+          if [ "${{ matrix.tree }}" = change ]; then
+            cp -r change/tools change/tests change/scripts change/plans suite/station/
+          fi
+      - name: Run the suite
+        working-directory: suite/station
+        run: python3 -I tests/${{ matrix.suite }}.py
+      - name: Before the change, the no-radio tests fail
+        if: always() && matrix.tree == 'pins' && matrix.suite == 'test_gale_rx'
+        run: |
+          cp change/tests/test_gale_rx.py suite/station/tests/
+          cd suite/station
+          if python3 -I tests/test_gale_rx.py NoRadio; then echo "the tests passed without the change"; exit 1; fi
