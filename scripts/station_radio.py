@@ -7,6 +7,8 @@ scripts/install.sh (stage 8; docs/install-from-scratch.md, section 8).
                                           the RAM outbox and the health settings. gale-key is left disabled
   station_radio.py tuner DIR STATE TREE   the tuner daemon's configuration, port rule and user unit
   station_radio.py core-unit - STATE TREE core-unit in gale-rx.conf, so that the controller serves the message core
+  station_radio.py code - STATE TREE      the program files of an installed USB radio side, from TREE; no setting
+  station_radio.py transmitter DIR STATE TREE   exit 0 when the values name a transmitter this script installs
 
 TREE holds the controller's files (tools/, plans/). Output is kinds and counts only, never a value.
 Exit: 0 nothing to restart; 10 restart the units; 11 (radio) the radio's USB ports or sound card are not there,
@@ -312,14 +314,43 @@ def core_unit(host, wait_s=CONF_LOCK_WAIT_S):
     return RESTART
 
 
+def code(host):
+    """Bring the installed copies of the controller's and gale-key's program files to TREE's. Only files that a
+    radio side of radio_install.py has; no setting, unit, record or state, and no service is touched."""
+    lib = f"{host.home}/{host.ri.RX_LIB}"
+    if not os.path.isfile(host.path(f"{lib}/gale_rx.py")):
+        return DONE
+    tools = os.path.join(host.tree, "tools")
+
+    def copies(names, dest, mode, root_owned):
+        plan = host.plan()
+        for n in names:
+            with open(os.path.join(tools, n), "rb") as f:
+                plan.file(f"{dest}/{n}", f.read(), mode(n), root_owned=root_owned)
+        return host.apply(plan)
+    rx = host.ri.RX_MODULES + tuple(n for n in host.ri.RX_OPTIONAL if os.path.exists(os.path.join(tools, n)))
+    changed = copies(rx, lib, lambda n: 0o644 if n.endswith(".py") else 0o755, False)
+    if os.path.isfile(host.path(f"{host.ri.KEY_LIB}/gale_key.py")):
+        if copies(host.ri.KEY_MODULES, host.ri.KEY_LIB, lambda n: 0o755 if n == "gale_key.py" else 0o644, True):
+            changed = True
+            print("  gale-key: its new code is installed, and it is NOT restarted. Restart it with the radio off or on\n"
+                  "  a dummy load: sudo systemctl restart gale-key gale-key-approver")
+    print(f"  radio: controller program files {'updated' if changed else 'already there'}")
+    return RESTART if changed else DONE
+
+
 def main(argv):
-    if len(argv) != 4 or argv[0] not in ("radio", "tuner", "core-unit"):
-        print("usage: station_radio.py radio|tuner|core-unit DIR STATE TREE", file=sys.stderr)
+    if len(argv) != 4 or argv[0] not in ("radio", "tuner", "core-unit", "code", "transmitter"):
+        print("usage: station_radio.py radio|tuner|core-unit|code|transmitter DIR STATE TREE", file=sys.stderr)
         return REFUSED
     try:
         if argv[0] == "core-unit":
             return core_unit(Host(argv[2], argv[3]))
+        if argv[0] == "code":
+            return code(Host(argv[2], argv[3]))
         files = sv.read_values(argv[1])
+        if argv[0] == "transmitter":
+            return 0 if transmit_row(files) else 3
         sv.check(files)
         host = Host(argv[2], argv[3])
         return radio(files, argv[1], host) if argv[0] == "radio" else tuner(files, host)

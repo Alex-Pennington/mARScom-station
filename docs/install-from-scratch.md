@@ -649,7 +649,10 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
 - A radio that is switched off: the install finishes and says so. Switch the radio on later.
 - USB ports or sound card not there: nothing of the radio side is installed and the controller stays
   with no radio. Connect the cable and run again.
-- The radio side is installed once. A later run does not change it.
+- The radio's settings are installed once. A later run does not change settings, the radio table,
+  records or gale-key's state. When the checkout has a new version, a later run updates the program
+  files (the tree, the controller's copy and gale-key's copy) and restarts `gale-rx` once. It never
+  restarts `gale-key`: it says so when gale-key's code changed.
 - With `ldg-tuner.conf`: the daemon (`S:docs/ldg-tuner.md`), its port rule and the user unit
   `ldg-tuner`. A tuner that is off or unplugged does not stop the install. **With the daemon
   installed, a tuner that does not answer makes the controller refuse every transmit**

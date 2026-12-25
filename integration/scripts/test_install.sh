@@ -234,7 +234,14 @@ prove_radio() {
 
     echo "== radio: a transmitter whose USB ports are not there leaves the controller with no radio"
     cp "$here/examples/plans/radios.json" "$values/radios.json"
+    # On the container: a group rule with a password beside NOPASSWD, so that "sudo -v" asks and "sudo -n" runs.
+    if [[ $(id -un) == op-7 ]]; then
+        echo "%$(id -gn) ALL=(ALL:ALL) ALL" | sudo tee /etc/sudoers.d/00-marscom-test >/dev/null
+        sudo -k
+        ! sudo -n -v 2>/dev/null && sudo -n true || fail "the sudo rules do not give the case to test"
+    fi
     "$install" --station-files "$values" | tee "$work/absent.txt" || { tail -n 60 "$state"/run-*.log; fail "the run failed"; }
+    sudo -n rm -f /etc/sudoers.d/00-marscom-test
     grep -q 'USB serial ports or sound card are not there' "$work/absent.txt" || fail "not said"
     grep -q 'Radio .*controller runs, no radio connected' "$work/absent.txt" || fail "stage 8 result"
     ! systemctl cat gale-key >/dev/null 2>&1 || fail "gale-key was installed"
@@ -600,6 +607,31 @@ for _ in {1..30}; do (($(sis_log "$mark" sis-connected) == 0)) || break; sleep 1
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
 "$install" --stage 8 >/dev/null || fail "the second run failed"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "a second run restarted the controller"
+
+echo "== 7c. a later run brings the program files of the radio side to this version"
+tree=$HOME/.local/share/marscom-install/station
+lib=$HOME/.local/lib/greybeard-ale/rx-sched
+rm "$tree/tools/station_health.py"
+echo 'an earlier version' >"$state/radio.stamp"
+mkdir -p "$lib"
+echo '# an earlier version' >"$lib/gale_rx.py"
+sudo install -D -m 755 /dev/null /usr/local/lib/greybeard-ale/gale_key.py
+cp "$conf" "$work/conf.kept"
+"$install" --stage 8 | tee "$work/refresh.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
+[[ -f $tree/tools/station_health.py ]] || fail "the tree was not updated"
+cmp "$tree/tools/gale_rx.py" "$lib/gale_rx.py" || fail "the controller's copy was not updated"
+cmp "$tree/tools/gale_key.py" /usr/local/lib/greybeard-ale/gale_key.py || fail "gale-key's copy was not updated"
+grep -q 'gale-key: .* NOT restarted' "$work/refresh.txt" || fail "the restart of gale-key was not said"
+! systemctl is-active -q gale-key || fail "gale-key was started"
+cmp "$work/conf.kept" "$conf" || fail "gale-rx.conf changed"
+[[ $(systemctl show gale-rx -p MainPID --value) != "$rx_pid" ]] || fail "the controller was not restarted"
+rx_pid=$(systemctl show gale-rx -p MainPID --value)
+snapshot >"$work/before"
+"$install" --stage 8 >/dev/null || fail "the run after it failed"
+snapshot >"$work/after"
+diff "$work/before" "$work/after" || fail "the run after it changed something"
+[[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the run after it restarted the controller"
+sudo rm -rf /usr/local/lib/greybeard-ale "$lib"
 sudo rm -rf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios
 rm "$state/radio-side.done"
 cp "$work/gale-rx.conf" "$conf"

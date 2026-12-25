@@ -232,6 +232,10 @@ apply_values() {
 # ---- Stage 8, the radio side and the tuner, from the station values ----
 # gale-key is installed and never enabled here: the first open of the PTT port raises both lines for a moment.
 
+# "sudo -n true" first: "sudo -v" asks for a password when any rule of the user needs one (verifypw=all),
+# although every command runs without one.
+need_sudo() { sudo -n true 2>/dev/null || sudo -v || die "$1"; }
+
 # The running controller's own answer: it has a radio.
 radio_controller_answers() {
     python3 -I -c 'import json, socket, sys
@@ -247,7 +251,7 @@ radio_side() {
     [[ ! -e $STATE/radio-side.done ]] || return 0
     # A radio that someone else configured is not changed.
     [[ -e $STATE/radio-side.started ]] || ! radio_configured || return 0
-    sudo -v || die "The radio side needs sudo."
+    ! station_py "$RADIO_PY" transmitter "$VALUES" "$STATE" "$TREE" || need_sudo "The radio side needs sudo."
     station_py "$RADIO_PY" radio "$VALUES" "$STATE" "$TREE"
     rc=$?
     case $rc in
@@ -262,18 +266,42 @@ radio_side() {
     record "$STATE/radio-side.done" "The radio side of this station was installed by scripts/install.sh."
 }
 # The controller serves SIS only to the message core's unit (docs/station-controller.md, "core-unit").
-# Only on the radio side that this script installed, and only while the core runs.
+# Returns 10 when the line was added.
 core_unit_side() {
-    local rc i
-    [[ -e $STATE/radio-side.done ]] || return 0
+    local rc
     if ! systemctl --user is-active -q appliance-core; then
         say "  The message core does not run: core-unit is not set in gale-rx.conf. Run again when it does."
         return 0
     fi
     station_py "$RADIO_PY" core-unit - "$STATE" "$TREE"
     rc=$?
-    ((rc == 10)) || { ((rc == 0)) || die "core-unit was not set."; return 0; }
-    must sudo systemctl restart gale-rx
+    ((rc == 0 || rc == 10)) || die "core-unit was not set."
+    return "$rc"
+}
+# A later run of an installed radio side: the program files of the checked-out version (the tree, the
+# controller's and gale-key's copies) and core-unit, then one restart of the controller. Settings, records
+# and gale-key's state are not changed, and gale-key is never restarted.
+radio_refresh() {
+    local i rc stamp restart=0
+    [[ -e $STATE/radio-side.done ]] || return 0
+    stamp=$(radio_stamp)
+    if [[ $(cat "$STATE/radio.stamp" 2>/dev/null) != "$stamp" || ! -d $TREE/tools ]]; then
+        at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
+        need_sudo "New program files of the radio side need sudo."
+        say "  New program files: the controller's tree and copies are brought to this version."
+        build_tree
+        station_py "$RADIO_PY" code - "$STATE" "$TREE"
+        rc=$?
+        ((rc == 0 || rc == 10)) || die "The program files of the radio side were not updated."
+        record "$STATE/radio.stamp" "$stamp"
+        restart=1
+    fi
+    core_unit_side
+    (($? != 10)) || restart=1
+    ((restart)) || return 0
+    need_sudo "A restart of the controller needs sudo."
+    must sudo systemctl try-restart gale-rx
+    systemctl is-active -q gale-rx || return 0
     for ((i = 0; i < 60; i++)); do radio_controller_answers && return 0; sleep 1; done
     die "The controller with the radio does not answer. See: journalctl -u gale-rx"
 }
@@ -1185,7 +1213,7 @@ stage() {
     local had=0
     [[ ! -e $STATE/radio-side.done ]] || had=1
     if ((n == 8)) && [[ -n $VALUES ]]; then apply_values; fi
-    if ((n == 8 && !DRY)); then core_unit_side; fi
+    if ((n == 8 && !DRY)); then radio_refresh; fi
     if ((n == 8)) && [[ ${RESULT[8]} != "would do" ]]; then
         if [[ -e $STATE/radio-side.done ]]; then
             RESULT[8]="controller with the radio$( ((had)) && echo ' (already there)')"

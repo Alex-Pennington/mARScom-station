@@ -164,6 +164,30 @@ class Radio(Base):
                         f"import sys; sys.path.insert(0, sys.argv[1]); import gale_rx; assert {need}", lib], check=True)
         self.assertTrue(os.access(os.path.join(lib, "draws_ssh_held"), os.X_OK))
 
+    def test_new_program_files(self):
+        self.run_step("radio")
+        lib = "/home/member/.local/lib/greybeard-ale/rx-sched"
+        conf = "/etc/greybeard-ale/gale-key.conf"
+        before = self.at(conf)
+        for path in (f"{lib}/gale_rx.py", "/usr/local/lib/greybeard-ale/gale_key.py"):
+            with open(self.root + path, "w") as f:
+                f.write("# an earlier version\n")
+
+        def update():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = sr.code(sr.Host(self.state, TREE, self.root, "/home/member", "member"))
+            return result, out.getvalue()
+        code, out = update()
+        self.assertEqual(code, sr.RESTART, out)
+        self.assertIn("NOT restarted", out)
+        for path, name in ((f"{lib}/gale_rx.py", "gale_rx.py"), ("/usr/local/lib/greybeard-ale/gale_key.py", "gale_key.py")):
+            self.assertEqual(self.at(path), read(os.path.join(TREE, "tools", name)))
+        self.assertEqual(self.at(conf), before)
+        code, out = update()
+        self.assertEqual(code, sr.DONE, out)
+        self.assertNotIn("NOT restarted", out)
+
     def test_radio_off(self):
         code, out = self.run_step("radio", Silent)
         self.assertEqual(code, sr.RESTART, out)
