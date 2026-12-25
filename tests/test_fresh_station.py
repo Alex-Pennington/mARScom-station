@@ -855,6 +855,25 @@ class FreshChannelPlan(StationFixture):
         self.assertNotIn("ITEM-B", out.upper())
 
 
+    def test_fresh_sends_no_tuner_port(self):
+        """Only the station's channel table sets the tuner port (Alex, 2026-12-25): a core-channels.csv
+        that names one still loads, and channel_put carries none."""
+        p = self.payload("20261130T000001Z")
+        p["channels"] = self.channel_plan(complete=True)
+        h = self.host(p)
+        api, sent = h.api, []
+
+        def spy(port, req, timeout=20):
+            if req["cmd"] == "channel_put":
+                sent.append(sorted(req))
+            return api(port, req, timeout)
+
+        h.api = spy
+        rc, out = self.run_station(p, h)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(sent, [["cmd", "name", "service"]] * 3)
+
+
 class StationRun(StationFixture):
     def test_a_run_goes_through_the_channels_the_move_and_the_deploy_to_the_dummy_load(self):
         p = self.payload("20261130T000001Z")

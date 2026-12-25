@@ -87,13 +87,15 @@ def channel_mode(declared):
     return (DIG, m.lower()) if m in ("USB", "LSB") else (DIG, None)
 
 
-def read_channel_table(path, refused=None):
+def read_channel_table(path):
     """The station controller's channel table (gale-rx), read from the core's channel plan, where
     stage 1 leaves it (docs/station-controller.md, "The channel table"). {label: [row, ...]}; a row
-    is {"label", "dial_hz", "mode", "service"}, with "ant_rx" and "ant_tx" (the tuner ports, 1 or
-    2) from the 6th and 7th fields when the line names them: a port left out is 1, as in the table
-    of record. As there, a port that is neither refuses its whole service: none of that service's
-    rows is returned, and (service, why) is appended to refused.
+    is {"label", "dial_hz", "mode", "service"}.
+
+    Only the station's channel table sets the tuner port (Alex, 2026-12-25), and the plan holds
+    operator entries, so no row here carries one: the port is 1. A row whose 6th or 7th field
+    (ant_rx, ant_tx) holds anything but 1 has "other_port": True, and with a tuner fitted it is
+    not keyed (gale_rx.TunerKey).
 
     All digital traffic is upper sideband (Alex, 2026-11-26, #18): a channel whose plan mode is USB
     has a USB dial and is worked in DIG; any other plan mode gives mode None, and the controller
@@ -106,7 +108,7 @@ def read_channel_table(path, refused=None):
     "Stage 1 compatibility"). The core keeps labels only: a row it wrote before keeps its frequency,
     and a row it added since has 0 there. A row with no dial is not a channel here and is left out:
     only the table of record gives it one."""
-    out, bad = {}, {}
+    out = {}
     try:
         with open(path, encoding="utf-8") as f:
             lines = f.read(SETTINGS_MAX_BYTES).splitlines()
@@ -114,7 +116,7 @@ def read_channel_table(path, refused=None):
         return out
     if not lines or lines[0] != CORE_PLAN_HEAD:
         return out
-    for n, ln in enumerate(lines[1:], 2):
+    for ln in lines[1:]:
         p = ln.split("|")
         if len(p) < 5 or not LABEL_RE.fullmatch(p[0]):
             continue
@@ -126,16 +128,10 @@ def read_channel_table(path, refused=None):
             continue
         mode = DIG if p[2].strip().upper() == "USB" else None
         row = {"label": p[0], "dial_hz": hz, "mode": mode, "service": p[7] if len(p) > 7 else ""}
-        for key, port in zip(("ant_rx", "ant_tx"), p[5:7]):
-            if port in ("1", "2"):
-                row[key] = int(port)
-            elif port:
-                bad.setdefault(row["service"], f"line {n} ({p[0]}): {key} must be 1 or 2")
+        if any(port not in ("", "1") for port in p[5:7]):
+            row["other_port"] = True
         out.setdefault(p[0], []).append(row)
-    if refused is not None:
-        refused.extend(sorted(bad.items()))
-    kept = {label: [r for r in rows if r["service"] not in bad] for label, rows in out.items()}
-    return {label: rows for label, rows in kept.items() if rows}
+    return out
 
 
 # ---- the antenna setup the dummy-load confirmation is bound to -----------------------------------
