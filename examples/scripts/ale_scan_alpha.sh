@@ -312,7 +312,10 @@ fi
 # the launcher is still there 5 s later, the watch stops sdrplay.service, writes the
 # "stopped" line the launcher's exit would have, and kills it.
 note() { echo "[ale_scan_alpha] $(date -u +%Y-%m-%dT%H:%M:%SZ) $*" | tee -a "$LOCAL/ale-scan.log" >&2; }
+# GALE_SDRPLAY_SYSTEM=1 (scripts/install.sh): systemd runs sdrplay.service from the start of the computer.
+# The launcher then does not start, stop or reset it, and needs no sudo.
 stop_sdrplay() {
+  [ "${GALE_SDRPLAY_SYSTEM:-0}" = 1 ] && return 0
   sudo -n systemctl stop sdrplay.service 2>/dev/null
   [ "$(systemctl is-active sdrplay.service)" = failed ] && sudo -n systemctl reset-failed sdrplay.service
 }
@@ -358,7 +361,7 @@ if [ ${#STORE_VARS[@]} -gt 0 ]; then
   say "store $STORE in use (write probe passed), checked every $WATCH_SECS s"
 fi
 
-if [ "$(systemctl is-enabled sdrplay.service 2>/dev/null)" = enabled ]; then
+if [ "${GALE_SDRPLAY_SYSTEM:-0}" != 1 ] && [ "$(systemctl is-enabled sdrplay.service 2>/dev/null)" = enabled ]; then
   say "refusing: sdrplay.service is enabled (it must stay disabled)"; exit 1
 fi
 # The RSP2 has one owner: a launcher holds this lock for its run (ale-scan inherits it, so
@@ -371,9 +374,11 @@ fi
 if pgrep -x wwv_live >/dev/null || pgrep -f '[r]sp2_stream.py' >/dev/null; then
   say "refusing: another program (wwv_live / rsp2_stream) has the radio"; exit 1
 fi
-sudo -n systemctl reset-failed sdrplay.service 2>/dev/null
-sudo -n systemctl start sdrplay.service || { say "cannot start sdrplay.service"; exit 1; }
-sleep 2
+if [ "${GALE_SDRPLAY_SYSTEM:-0}" != 1 ]; then
+  sudo -n systemctl reset-failed sdrplay.service 2>/dev/null
+  sudo -n systemctl start sdrplay.service || { say "cannot start sdrplay.service"; exit 1; }
+  sleep 2
+fi
 
 if [ "${GALE_OWN_LINK:-0}" = 1 ]; then
   ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \

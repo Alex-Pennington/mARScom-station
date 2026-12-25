@@ -16,6 +16,10 @@
 #                                   also set the operator's own values (stage 8): call, address
 #                                   book, channel plan, tables, identity and 5066 files
 #
+# Stage 9, the SDRplay receiver (receive only). The vendor's driver is installed only with both:
+#   --sdrplay-run FILE              the SDRplay API 3.15.2 installer for Linux, from the vendor
+#   --accept-sdrplay-licence        you have read the vendor's licence and you accept it
+#
 # Stage 7, the station screen on a monitor. With no option the script asks, or keeps what is there
 # when there is no terminal.
 #   --screen monitor   the monitor shows the station screen from the start of the computer
@@ -83,6 +87,7 @@ KIOSK_FILES=("gale-kiosk-launch $KIOSK_DIR/gale-kiosk-launch 755" "wait.html $KI
              "gale-kiosk.pam /etc/pam.d/gale-kiosk 644"
              "gale-kiosk-policy.json /etc/chromium/policies/managed/gale-kiosk.json 644")
 SCREEN=''
+SDR_RUN='' SDR_ACCEPT=0
 
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
@@ -103,6 +108,8 @@ while (($#)); do
         --stage) ONLY=${2-}; shift ;;
         --to) TO=${2-}; shift ;;
         --station-files) VALUES=${2-}; [[ -n $VALUES ]] || { echo "A directory is missing after --station-files." >&2; exit 2; }; shift ;;
+        --sdrplay-run) SDR_RUN=${2-}; [[ -n $SDR_RUN ]] || { echo "A file is missing after --sdrplay-run." >&2; exit 2; }; shift ;;
+        --accept-sdrplay-licence) SDR_ACCEPT=1 ;;
         --screen) SCREEN=${2:-?}; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1. Use --help." >&2; exit 2 ;;
@@ -183,6 +190,7 @@ check_0() {
             die "A message core that this script did not install is here. It is not changed."
     fi
     [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. Nothing in it is changed or removed."
+    receiver_preflight
     # The values are checked here, before the first change.
     [[ -z $VALUES ]] || values check "$VALUES" || die "The station values are refused. Nothing was changed."
 }
@@ -933,7 +941,7 @@ core_setting_there() { [[ ! -f $CONF ]] || grep -qE "^$1 *=" "$CONF"; }
 health_service() {
     printf '%s\n' "[Unit]" "Description=mARScom station health, with the records store (scripts/install.sh)" "" \
         "[Service]" "Type=oneshot" \
-        "ExecStart=/usr/bin/python3 -I $TREE/tools/station_health.py --dir $TREE --out $HEALTH_DIR --store $STORE --no-scanner" \
+        "ExecStart=/usr/bin/python3 -I $TREE/tools/station_health.py $(health_args)" \
         "SuccessExitStatus=3" "Nice=10"
 }
 health_timer() {
@@ -1052,6 +1060,7 @@ work_gps() {
 check_9() {
     local ok=0
     store_ok || ok=1
+    receiver_ok || ok=1
     health_ok || ok=1
     time_ok || ok=1
     gps_ok || ok=1
@@ -1060,6 +1069,7 @@ check_9() {
 }
 work_9() {
     store_ok || work_store
+    receiver_ok || work_receiver  # before the health unit: it names what is installed
     health_ok || work_health
     time_ok || work_time
     gps_ok || work_gps
@@ -1069,6 +1079,10 @@ work_9() {
         ((DRY)) || rm -f "$STATE/restart-needed"
     fi
 }
+
+# The receiver (scripts/install_receiver.sh).
+# shellcheck source=scripts/install_receiver.sh
+. "$OWN/scripts/install_receiver.sh"
 
 # ---- The record of the install (--verify) ----
 
@@ -1081,6 +1095,7 @@ installed_record() {
       for u in "$BIN/appliance-core" "$BIN/appliance-cli" "$UNIT" "$RX_UNIT" "$STORE_UNIT" \
                "$USER_UNITS"/marscom-health.{service,timer} "$USER_UNITS/gps-pps.service" \
                "$KIOSK_UNIT" "$KIOSK_FALLBACK" "$KIOSK_DIR"/* \
+               "$USER_UNITS"/ale-{scan,engine}.service "$SDR_UNIT" "$RECV"/scripts/*.sh "$RECV"/build/ale-{scan,engine} \
                "$TUNER_UNIT" /etc/udev/rules.d/99-greybeard-*.rules /etc/systemd/system/run-greybeard-tx.mount \
                /etc/systemd/system/gale-key*.service /etc/systemd/system/gale-{key,rx}.service.d/*.conf; do
           [[ -f $u ]] && printf '%s\0' "$u"
