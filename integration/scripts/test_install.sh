@@ -602,6 +602,40 @@ no_stand_in_card() {
     sudo systemctl daemon-reload
 }
 
+echo "== 7a. the device check, while the listed process opens and closes files"
+mkfifo "$work/idle"
+bash -c 'exec 9<>"$1"; while :; do exec 7</dev/null; exec 7<&-; read -rt 0.001 <&9; done' _ "$work/idle" \
+    </dev/null >/dev/null 2>&1 &
+churn=$!
+(
+    eval "$(sed -n '/^family() {/,/^}/p;/^holds_no_device() {/,/^}/p' "$install")"
+    eval 'systemctl() { echo "$churn"; }'  # eval: the stand-in is for this subshell alone
+    for _ in {1..300}; do holds_no_device || fail "a descriptor that closed during the listing failed the check"; done
+    listed() {  # listed TIMES MESSAGE: find says MESSAGE that many times, then lists nothing
+        times=$1 message=$2
+        echo 0 >"$work/finds"
+        sudo() {
+            local n
+            n=$(($(cat "$work/finds") + 1))
+            echo "$n" >"$work/finds"
+            ((n > times)) || { echo "$message" >&2; return 1; }
+        }
+        holds_no_device
+    }
+    gone="find: '/proc/$churn/fd/7': No such file or directory"
+    listed 2 "$gone" || fail "two vanished entries, then a complete listing, did not pass"
+    ! listed 9 "$gone" || fail "a listing that is never complete passed"
+    (($(cat "$work/finds") == 3)) || fail "not three reads"
+    for bad in "find: '/proc/$churn/fd': Permission denied" "$gone"$'\n'"find: '/proc/$churn/fd/8': Permission denied" \
+               'sudo: a password is required'; do
+        ! listed 1 "$bad" || fail "a listing with another error passed: $bad"
+    done
+    sudo() { echo /dev/snd/invented; }
+    ! holds_no_device || fail "an open sound device passed"
+)
+kill "$churn"
+pass "device check"
+
 echo "== 7b. a controller with a radio serves the message core once core-unit is set"
 # The radio table of a transmitter with no hardware behind it: the ports are not there.
 cp "$conf" "$work/gale-rx.conf"
@@ -616,6 +650,9 @@ sudo systemctl restart gale-rx
 sleep 8
 (($(sis_log "$mark" sis-refused) > 0)) ||
     { sudo journalctl -u gale-rx -n 40; fail "with no core-unit the core was not refused: this test proves nothing"; }
+# The unit's start limit is used up, as after several runs of the script: its next restart must still run.
+sudo systemctl reset-failed gale-rx 2>/dev/null || true
+for _ in {1..5}; do sudo systemctl restart gale-rx || fail "the start limit is lower than this test takes it to be"; done
 "$install" --stage 8 | tee "$work/coreunit.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
 grep -q 'core-unit is set' "$work/coreunit.txt" || fail "core-unit was not set"
 grep -qx 'core-unit = appliance-core.service' "$conf" || fail "the line is not there"
