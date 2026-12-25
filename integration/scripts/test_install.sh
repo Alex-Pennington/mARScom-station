@@ -105,6 +105,10 @@ sudo systemctl start display-manager.service
 sudo systemctl set-default graphical.target
 desktop_state >"$work/desktop"
 
+# A CI computer may come with a chrony set up by its provider, which the script keeps.
+HAD_CHRONY=$(dpkg-query -W -f='${db:Status-Status}' chrony 2>/dev/null || true)
+export HAD_CHRONY
+
 echo "== 1. a dry run changes nothing"
 snapshot >"$work/before"
 "$install" --dry-run | tee "$work/dry.txt"

@@ -490,7 +490,8 @@ Stage 9, station health and time:
   (`health-file`).
 - `chrony` replaces systemd-timesyncd. A local time server goes in `DIR/chrony/timesync.conf`, for
   example `server 192.0.2.10 iburst prefer`. Only `server` lines are accepted. The pools of
-  chrony's own settings stay as the fallback. To undo:
+  chrony's own settings stay as the fallback (a stock Mint or Ubuntu names internet pools there; a
+  computer that already has its own chrony settings keeps them). To undo:
   `sudo apt-get install -y systemd-timesyncd`, then `sudo systemctl enable --now systemd-timesyncd`,
   then remove `/etc/chrony/conf.d/greybeard-timesync.conf`.
 - The GPS reader unit is installed. It is enabled only when an Arduino UNO R4 Minima is there by its
