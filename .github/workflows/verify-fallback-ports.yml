@@ -1,0 +1,79 @@
+name: Verify fallback tuner ports
+on:
+  push:
+    branches: [verify/fallback-ports-68]
+permissions:
+  contents: read
+jobs:
+  suites:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: station
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mARScom-modem
+          ref: b2d70973e197953344196055c17b26021c7d690c
+          path: mARScom-modem
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mARScom-link
+          ref: 1d8ad137de130b47bdbf216404d180f5545ff232
+          path: mARScom-link
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mARScom-web
+          ref: 3ed9acce7cdf837b2c92a0fddb2340252800cb83
+          path: mARScom-web
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install numpy==2.3.5 scipy==1.17.0 pyserial==3.5
+      - run: sudo apt-get update && sudo apt-get install -y flac libflac-dev libfftw3-dev libasound2-dev sox
+      - name: Take main's code for "before", with the new test files
+        if: matrix.side == 'before'
+        working-directory: station
+        run: |
+          git checkout -q d84d225d3e6c74f8810d75b4bc1774fb39df8cf3
+          git checkout -q ${{ github.sha }} -- tests/test_tuner_key.py tests/test_gale_rx.py
+      - name: Assemble the station's tools
+        working-directory: station
+        run: |
+          git log --oneline -1
+          git status --short
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGALE_REPLAY_ONLY=ON -DMARSCOM_MODEM=$PWD/../mARScom-modem -DMARSCOM_LINK=$PWD/../mARScom-link
+          cp -n build/runtime/tools/*.py tools/
+          cp -rn integration/tests/. tests/
+          cp -rn integration/tools/. tools/
+          cp -rn integration/scripts/. scripts/
+          cp -n ../mARScom-modem/tests/*.py tests/
+          cp -n ../mARScom-web/operator/tools/*.py tools/
+          cp -n ../mARScom-link/tools/*.py tools/
+          cp -n ../mARScom-modem/tools/*.py tools/ || true
+      - name: Suites
+        working-directory: station
+        run: |
+          status=0
+          for t in test_tuner_key test_gale_rx test_channels test_gale_rx_controller test_gale_rx_ale_link \
+              test_tuner_primitive test_ldg_tuner test_ldg_tuner_protocol test_ldg_tuner_walk \
+              test_ldg_tune_walk test_radio_head test_controller_layers test_gale_key; do
+            echo "::group::$t"
+            rc=0; timeout 2400 python -I tests/$t.py -v > $t.log 2>&1 || rc=$?
+            cat $t.log
+            echo "::endgroup::"
+            echo "SUMMARY $t rc=$rc $(grep -E '^Ran [0-9]+' $t.log | tail -1 || true) $(grep -E '^(OK|FAILED)' $t.log | tail -1 || true)"
+            grep -E '^(FAIL|ERROR):' $t.log | sed "s/^/SUMMARY $t /" || true
+            [ $rc = 0 ] || status=1
+          done
+          exit $status
