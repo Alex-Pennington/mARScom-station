@@ -667,9 +667,10 @@ SERVICES = {SVC_A: {"radio": 30, "operator": 70, "automatic": 40},
             SVC_B: {"radio": 80, "operator": 50, "automatic": 20}}
 
 
-def plan_rows(rows, mode="USB"):
+def plan_rows(rows, mode="USB", ports=(1, 1)):
     """The core's channel plan: name|hz|mode|use|source|ant_rx|ant_tx|service|label."""
-    return "PNA CHANNEL PLAN 1\n" + "".join(f"{n}|{hz}|{mode}|net|test|1|1|{svc}|\n" for n, hz, svc in rows)
+    return "PNA CHANNEL PLAN 1\n" + "".join(
+        f"{n}|{hz}|{mode}|net|test|{ports[0]}|{ports[1]}|{svc}|\n" for n, hz, svc in rows)
 
 
 def service_table(name, listen_only=False, **priority):
@@ -5931,7 +5932,7 @@ class DirectTunerCall(unittest.TestCase):
         self.assertEqual(gale_rx.tuner_socket_path({}), "")
 
     def test_ports_from_the_channel_table_row(self):
-        me = types.SimpleNamespace(chans_record={
+        me = types.SimpleNamespace(chans={
             "T1": [{"label": "T1", "dial_hz": NET_HZ, "service": "svc-a", "ant_rx": 2, "ant_tx": 1},
                    {"label": "T1", "dial_hz": NET_HZ, "service": "svc-b", "ant_rx": 1, "ant_tx": 2}],
             "T2": [{"label": "T2", "dial_hz": PARK_HZ, "service": "svc-a"}]})
@@ -6195,10 +6196,37 @@ class Channels(unittest.TestCase):
         c = self.chans("PNA CHANNEL PLAN 1\nM7|5000000|USB|net|t|1|1\nM9|5000000|LSB|net|t|1|1|x-y|L\n"
                        "A9|14104560|usb|net|t|1|1|svc-a|HFN-A9\nbad label!|1|USB|||\n")
         self.assertEqual(sorted(c), ["A9", "M7", "M9"])
-        self.assertEqual(c["M7"], [{"label": "M7", "dial_hz": 5000000, "mode": "DIG", "service": ""}])
+        self.assertEqual(c["M7"], [{"label": "M7", "dial_hz": 5000000, "mode": "DIG", "service": "",
+                                    "ant_rx": 1, "ant_tx": 1}])
         self.assertEqual((c["M9"][0]["mode"], c["M9"][0]["service"]), (None, "x-y"))
         self.assertEqual((c["A9"][0]["mode"], c["A9"][0]["service"]), ("DIG", SVC_A))
         self.assertEqual(self.chans("NOT A PLAN\nX|1|USB|||\n"), {})
+
+    def test_the_fallback_carries_the_tuner_ports(self):
+        """The 6th and 7th fields are ant_rx and ant_tx, as numbers. A line written before them, or
+        with one empty, names no port there, and loads."""
+        c = self.chans("PNA CHANNEL PLAN 1\n"
+                       f"N1|{NET_HZ}|USB|net|t|2|1|{SVC_A}|\n"
+                       f"N2|{NET_HZ}|USB|net|t|1|2|{SVC_A}|\n"
+                       f"O1|{NET_HZ}|USB|net|t\n"
+                       f"O2|{NET_HZ}|USB|net|t||2|{SVC_A}|\n")
+        ports = {k: (v[0].get("ant_rx"), v[0].get("ant_tx")) for k, v in c.items()}
+        self.assertEqual(ports, {"N1": (2, 1), "N2": (1, 2), "O1": (None, None), "O2": (None, 2)})
+
+    def test_a_bad_port_refuses_its_service_in_the_fallback(self):
+        """As the table of record refuses a service's whole file, and says why, never a dial."""
+        import radio_mode
+        for bad in ("3", "0", "x", " 2"):
+            d = tempfile.mkdtemp(prefix="gale-rx-plan-")
+            self.addCleanup(shutil.rmtree, d, True)
+            path = os.path.join(d, "P.channels")
+            write(path, "PNA CHANNEL PLAN 1\n"
+                        f"N1|{NET_HZ}|USB|net|t|1|2|{SVC_A}|\n"
+                        f"N2|{NET_HZ}|USB|net|t|1|{bad}|{SVC_A}|\n"
+                        f"B1|{NET_HZ}|USB|net|t|1|2|{SVC_B}|\n")
+            refused = []
+            self.assertEqual(sorted(radio_mode.read_channel_table(path, refused)), ["B1"], bad)
+            self.assertEqual(refused, [(SVC_A, "line 3 (N2): ant_tx must be 1 or 2")], bad)
 
     def test_gale_key_holds_no_second_mapping(self):
         """gale-key reads no channel plan: it takes the channel's label, service, dial and mode from

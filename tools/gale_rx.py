@@ -3484,7 +3484,10 @@ class Runner:
             self.log("channel-table", ok=bool(self.chans), count=sum(len(v) for v in self.chans.values()),
                      source="channel table of record")
             return
-        self.chans = radio_mode.read_channel_table(plan) if plan else {}
+        refused = []
+        self.chans = radio_mode.read_channel_table(plan, refused) if plan else {}
+        for svc, why in refused:
+            self.log("CHANNEL-TABLE-REFUSED", file=os.path.basename(plan), service=svc, why=why)
         if not self.chans_from_core_logged:  # stage 1's place, for one release
             self.chans_from_core_logged = True
             self.log("CHANNEL-TABLE-FROM-CORE-PLAN", why="no channel table of record (channels-dir): the core's plan is read")
@@ -7890,7 +7893,7 @@ class Runner:
         """(ant_rx, ant_tx) of the tuned channel's row of the channel table, by its label and service
         and its dial within 50 Hz; 1 and 1 when the row gives none (the daemon's default)."""
         name, svc, hz = target.get("designator"), target.get("service"), target.get("hz")
-        for r in (self.chans_record or {}).get(name, []) if name else []:
+        for r in self.chans.get(name, []) if name else []:
             if svc and r.get("service") not in (None, svc):
                 continue
             if isinstance(r.get("dial_hz"), (int, float)) and isinstance(hz, (int, float)) and abs(r["dial_hz"] - hz) >= 50:

@@ -134,6 +134,21 @@ class TunerSends(rx.Controller):
                       "the schedule's channel told")
         return s
 
+    def test_fallback_table_keys_on_ant_tx_and_back(self):
+        """No table of record: the core's plan names the ports (docs/station-controller.md,
+        "Stage 1 compatibility")."""
+        rx.write(self.core_plan, rx.plan_rows(rx.BASE_ROWS, ports=(1, 2)))
+        s = self.stand()
+        self.start(until=lambda: self.radio.freq == rx.NET_HZ,
+                   **{"tuner-socket": self.tsock, "channels-dir": os.path.join(self.d, "no-channels")})
+        self.wait(lambda: ("tuner_channel", "ok") in s.timeline and s.antenna() == 1, "the schedule's channel told")
+        done = self.send()
+        self.assertTrue(done["ok"], done)
+        self.wait(lambda: s.seen()[-1:] == [("tuner_post_tx", "ok")], "the return")
+        self.assertEqual(s.seen(), ONCE)
+        self.assertEqual(s.antenna(), 1)
+        self.assertTrue(self.events("CHANNEL-TABLE-FROM-CORE-PLAN"))
+
     def send(self, service=rx.SVC_A, updu=b"hi"):
         """One message, and its send-done log line."""
         saps = self.__dict__.setdefault("saps", {})
@@ -367,6 +382,38 @@ class OtherKeyPaths(unittest.TestCase):
         self.r.ask_thread("ale", 7, order, 10)
         self.assertEqual(self.stand.seen(), ONCE * 3)
         self.assertEqual([d[0] for d in self.r.done], ["arq", "arq", "ale"])
+
+    def fallback(self, ant_tx):
+        """The Runner on the core's plan, with no table of record."""
+        path = os.path.join(self.d, "P.channels")
+        rx.write(path, rx.plan_rows([("C1", rx.NET_HZ, rx.SVC_A)], ports=(1, ant_tx)))
+        self.r.chans, self.r.chans_record = gale_rx.radio_mode.read_channel_table(path), None
+
+    def head_send(self):
+        """The antenna each radio-head key went out on."""
+        keyed = []
+
+        class Draws:
+            def send(_, wav, timeout_s, **kw):
+                keyed.append(self.stand.antenna())
+                return gale_rx.radio_head.Outcome(True, 0, "")
+
+            def hold_refusal(_):
+                return None
+
+            def hold_check(_):
+                pass
+        self.r.unit_thread(1, Draws(), os.path.join(self.d, "a.wav"), False, "600S", "C1", rx.SVC_A, "C9")
+        return keyed
+
+    def test_a_fallback_row_keys_on_its_ant_tx(self):
+        self.fallback(2)
+        self.assertEqual((self.head_send(), self.stand.antenna()), ([2], 1))
+
+    def test_a_fallback_row_with_a_bad_port_keys_nothing(self):
+        self.fallback(3)
+        self.assertEqual(self.head_send(), [])
+        self.assertIn("not in the channel table", self.r.done[-1][3].why)
 
     def test_a_radio_head_send(self):
         keyed = []

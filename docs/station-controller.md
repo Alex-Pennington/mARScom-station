@@ -435,7 +435,10 @@ A reload changes nothing the service tables decide, and it is refused while a ra
 
 **Stage 1 compatibility, one release.** With no `/etc/greybeard-ale/channels/` directory the
 controller reads the core's channel plan file as in stage 1 (`radio_mode.read_channel_table`, the
-file the host file's `channel-plan` names) and logs `CHANNEL-TABLE-FROM-CORE-PLAN` once. The core
+file the host file's `channel-plan` names) and logs `CHANNEL-TABLE-FROM-CORE-PLAN` once. A row's
+`ant_rx` and `ant_tx` are the plan's 6th and 7th fields, and a port left out is 1. A port that is
+neither `1` nor `2` refuses every row of its service, logged `CHANNEL-TABLE-REFUSED`, as the table
+of record refuses the service's file. The core
 keeps labels only now: a row it wrote before keeps its old frequency and mode columns, and a row it
 added since has `0` there. Such a row has no dial, so it is not a channel of this fallback and is
 never tuned; only the table of record gives it one. gale-key's installer no longer writes
