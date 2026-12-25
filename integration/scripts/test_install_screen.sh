@@ -122,6 +122,9 @@ grep -q 'Station screen  *done' "$work/first.txt" || fail "stage 7 is not done"
 grep -q 'Lock check  *done' "$work/first.txt" || fail "the lock check did not pass"
 [[ $(sudo stat -c '%U %a' /etc/marscom-screen/htpasswd) == "root 600" ]] || fail "the password file is readable"
 sudo grep -q '^operator:\$6\$' /etc/marscom-screen/htpasswd || fail "the password is not hashed"
+copy=$(sudo stat -L -c '%u %a' /run/marscom-screen/htpasswd)
+[[ $copy == "$(ps -o uid= -p "$(systemctl show marscom-screen -p MainPID --value)" | tr -d ' ') 400" && $copy != "0 400" ]] ||
+    fail "the service's copy of the password file: $copy"
 sudo journalctl -u marscom-screen --no-pager >"$work/journal.txt"
 if sudo grep -rF -- "$pw" "$state" /etc/marscom-screen "$work/ps.txt" "$work/first.txt" "$work/journal.txt"; then
     fail "the password is in a log, a file or the process list"

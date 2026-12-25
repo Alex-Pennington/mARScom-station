@@ -327,7 +327,7 @@ http {
         limit_conn conns 16;
         limit_conn_status 429;
         auth_basic "mARScom station";
-        auth_basic_user_file /run/credentials/marscom-screen.service/htpasswd;
+        auth_basic_user_file /run/marscom-screen/htpasswd;
         auth_delay 1s;
         client_max_body_size 1k;
         client_header_timeout 10s;
@@ -399,8 +399,10 @@ StartLimitIntervalSec=0
 [Service]
 ExecStart=/bin/sh $SCREEN_DIR/run
 DynamicUser=yes
-LoadCredential=htpasswd:$SCREEN_DIR/htpasswd
 RuntimeDirectory=marscom-screen
+# Root keeps the password hash. The service gets a copy that only it can read.
+ExecStartPre=+/usr/bin/install -m 400 $SCREEN_DIR/htpasswd /run/marscom-screen/htpasswd
+ExecStartPre=+/bin/chown --reference=/run/marscom-screen /run/marscom-screen/htpasswd
 # Also drops a packet for the VPN address that arrives on another interface.
 RestrictNetworkInterfaces=lo $VPN
 ProtectSystem=strict
