@@ -431,6 +431,11 @@ hold.
   build (step 6).
 - A send before any service table is installed is refused, with and without a named service.
 - `sudo -n` (step 2) is not necessary for these stages.
+- The controller with `radio = none` starts, the core reports it as answering, and it holds no serial
+  port and no sound device. A send stays refused: the `amateur` service has no address of its own.
+- The same holds on a computer that has version 1 of the script, after a run of this version.
+- With no radio table, the core's `status` still reports `gale_key_fitted` true, and `station_health`
+  reports that the radio table has no radio.
 - A privileged container with systemd runs the full install. The workflow uses one for a clean
   Ubuntu 24.04 and a clean Mint 22.3, and uses the runner for the headless browser.
 
