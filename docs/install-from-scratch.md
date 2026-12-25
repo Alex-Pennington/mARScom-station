@@ -482,6 +482,22 @@ hold.
   `~/.local/share/marscom-install/`. The settings file is changed only while it is still the
   installer's example.
 
+Stage 9, SDRplay receiver (receive only; `scripts/install_receiver.sh`):
+
+- Get `SDRplay_RSP_API-Linux-3.15.2.run` from the vendor, read its licence, then run
+  `scripts/install.sh --sdrplay-run FILE --accept-sdrplay-licence`. The script checks the file against a
+  pinned sha256, extracts it and copies the library, headers and service. It does not run the vendor's
+  installer. A driver that the vendor's installer already put there is used as it is.
+- `sdrplay.service` is enabled. No sudo rule is made.
+- User units `ale-scan` and `ale-engine` in `~/greybeard-ale`. With no receiver, `ale-scan` waits for one.
+- The input is `sdrInput` of the `ale-scan` row. With no `/etc/greybeard-ale/radios.json`, it is copied from
+  the station values to `~/greybeard-ale/local/sdr-table.json`, and a value that you change there is kept.
+- Recordings and words go to the records folder, or to `~/greybeard-ale/local` while it is not mounted.
+  No step removes them.
+- Not installed: the overflow engine, WWV time (`phoenix-wwv`), the 110A/110D verdicts of the recordings,
+  the link-quality database, the 10-minute catch-up timer, RTL-SDR, and the two kernel settings of step 18
+  (they are a copy of one computer's `/etc`).
+
 Stage 9, records folder:
 
 - A disk that is mounted at `/srv/greybeard-store` is used as it is. The script does not format,
@@ -655,7 +671,8 @@ is read at the controller's next start.
 
 ## Not verified
 
-- The SDR receiver chain of stage 9, and every step of section 2 that the script does not do.
+- The SDRplay driver itself, a real receiver, and the build of ale-scan against the vendor's header. CI
+  uses a stand-in driver. Every step of section 2 that the script does not do.
 - A real records disk, a real GPS board and a restart of the computer. The tests use a tmpfs disk
   and a simulated board.
 - The radio side on real hardware: udev, the sound card, the CAT and PTT lines, `gale-rx` with a

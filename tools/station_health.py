@@ -36,6 +36,7 @@ def main(argv=None):
     ap.add_argument("--out", required=True)
     ap.add_argument("--store", default="/srv/greybeard-store")
     ap.add_argument("--warn-gb", type=float, default=30)
+    ap.add_argument("--recorder", help="a user unit that records; a warning when it is not running")
     a, rest = ap.parse_known_args(argv)
     raw = os.path.join(a.out, "raw")
     ale = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ale_health.py")
@@ -48,6 +49,9 @@ def main(argv=None):
     free, problems = store_problems(a.store, a.warn_gb)
     if free is not None:
         health["store_free_gb"] = round(free, 1)
+    if a.recorder and subprocess.run(["systemctl", "--user", "is-active", "-q", a.recorder]).returncode != 0:
+        problems.insert(0, "the recording program is not running: nothing is recorded. See: journalctl --user -u "
+                        + a.recorder)
     health["problems"] = problems + health["problems"]
     health["state"] = "warn" if health["problems"] else "ok"
     path = os.path.join(a.out, "health.json")

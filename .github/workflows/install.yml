@@ -8,6 +8,13 @@ on:
       - scripts/install.sh
       - scripts/station_values.py
       - scripts/station_radio.py
+      - scripts/install_receiver.sh
+      - scripts/station_scan.sh
+      - scripts/ale_engine_station.sh
+      - scripts/lib_store.sh
+      - examples/scripts/ale_scan_alpha.sh
+      - CMakeLists.txt
+      - src/**
       - tests/test_install_radio.py
       - integration/scripts/test_install.sh
       - integration/scripts/test_receiver.sh
@@ -35,7 +42,7 @@ jobs:
           persist-credentials: false
       - name: Install and check
         run: |
-          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh
+          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh scripts/install_receiver.sh scripts/station_scan.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
       # The other computer is a network namespace, so its own port 4101 is free.
       - name: The screen through an SSH tunnel with a key
