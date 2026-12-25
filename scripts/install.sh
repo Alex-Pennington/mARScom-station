@@ -177,7 +177,10 @@ restart_both() {
     quiet "$BIN/appliance-core" --check-services "$TABLES/services"
     must systemctl --user restart appliance-core
     if no_radio_conf; then
-        ! systemctl is-enabled -q gale-rx 2>/dev/null || must sudo systemctl restart gale-rx
+        systemctl is-enabled -q gale-rx 2>/dev/null || return 0
+        must sudo systemctl restart gale-rx
+        local i  # the lock check reads the controller's own answer
+        for ((i = 0; i < 60; i++)); do controller_answers && break; sleep 1; done
     else
         say "  New tables: the controller with a radio reads them at its next start. It is not restarted."
     fi
