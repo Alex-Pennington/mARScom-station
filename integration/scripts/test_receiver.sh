@@ -54,7 +54,7 @@ echo "== r3. time"
 systemctl is-active chrony || fail "chrony is not active"
 systemctl is-enabled chrony
 cmp "$GALE_STATION_FILES/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the server file"
-grep -q '^pool ' /etc/chrony/chrony.conf || fail "no pool to fall back on"
+grep -rqhE '^pool ' /etc/chrony || fail "no pool to fall back on"
 chronyc -n sources | grep -q '192.0.2.10' || fail "chrony does not use the server"
 [[ $(dpkg-query -W -f='${db:Status-Status}' systemd-timesyncd 2>/dev/null) != installed ]] || fail "timesyncd is there"
 mkdir -p "$work/bad/chrony"
