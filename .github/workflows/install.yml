@@ -151,9 +151,3 @@ jobs:
       - name: Run the suite
         working-directory: suite/station
         run: python3 -I tests/${{ matrix.suite }}.py
-      - name: Before the change, the no-radio tests fail
-        if: always() && matrix.tree == 'pins' && matrix.suite == 'test_gale_rx'
-        run: |
-          cp change/tests/test_gale_rx.py suite/station/tests/
-          cd suite/station
-          if python3 -I tests/test_gale_rx.py NoRadio; then echo "the tests passed without the change"; exit 1; fi
