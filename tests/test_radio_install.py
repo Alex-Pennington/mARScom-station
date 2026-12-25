@@ -254,6 +254,17 @@ class Install(Base):
         self.assertEqual(code, 0, err)
         self.assertEqual(read(self.path("/home/member/" + ri.RX_CONF)), b"scu17-serial = TEST0000\n")
 
+    def test_no_keying_start_enables_no_keying_unit(self):
+        code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts", "--no-keying-start", "--dry-run")
+        self.assertEqual(code, 0, err)
+        cmds = [c["path"] for c in res["changes"] if c["kind"] == "cmd"]
+        self.assertIn("systemctl enable gale-rx.service", cmds)
+        self.assertEqual([c for c in cmds if "gale-key" in c], [])
+        code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts", "--no-keying-start")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn(b"SYSTEMD_WANTS", read(self.path(ri.RULES)))
+        self.assertIn(b"gale-ptt", read(self.path(ri.RULES)))
+
     def test_five_byte_yaesu_row(self):
         code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts")
         self.assertEqual(code, 0, err)

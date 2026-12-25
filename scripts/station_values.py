@@ -40,21 +40,28 @@ TIME_SERVER = re.compile(r"server [A-Za-z0-9.:-]+( iburst| prefer)*")
 BOOK_COLUMNS = ("name", "kind", "call", "ri", "ale", "members", "note", "service")
 CHANNEL_COLUMNS = ("name", "label", "service", "ant_rx", "ant_tx")
 # appliance.conf: only `station` is used. The rest is the old installation's plumbing: the script sets its own.
-CONF_KEYS = set("""station db-dir api-port web-port web-root tx-cmd tx-mode captures captures-fallback outbox link
-s5066-peers s5066-port s5066-sap s5066-ttl s5066-confirm appa-port link-socket link-gate no-acks max-attempts
-advisor loopback-pair gale-dir words scan-log wwv-dir store-root terminal-dir lqa-db favourites own-address
-scan-plan radio-file gps-status health-file engine-status radio-recordings services lock keying-file
-rx-schedule-dir""".split())
+# The names are those of the message core (mARScom-apps appliance/src/config.cpp, config_keys).
+CONF_KEYS = set("""station tx-mode tx-level-dbfs tx-cmd tx-arg captures captures-fallback outbox db-dir api-port web-port
+web-root loopback-pair loopback-bps no-acks max-attempts advisor advisor-arg link-socket link-poll-ms link-gate link
+s5066-peers s5066-port s5066-sap s5066-ttl s5066-confirm s5066-broadcast appa-port ack-timeout ack-retries tx-gap
+link-wait expire-h handling raw-rx-log parts-hold-h tuner-socket gale-key-socket gale-key-timeout-ms controller-socket
+controller-timeout-ms services-dir rx-service gale-dir words scan-log wwv-dir gps-status health-file idle-cpu-file
+engine-status lqa-db favourites own-address scan-plan radio-file radio-recordings radio-table store-root terminal-dir
+scan-via modem-rx modem-rx-fallback keying-file world tx-world services ptt-line cat-ptt engineering-readouts
+screen-profile book-auto-add-heard rx-schedule-dir roundtrip-dir roundtrip-trigger lock help-unit help-runner
+help-timeout-s""".split())
+# And per service: SERVICE-words and SERVICE-own-address (service_path_key there).
+SERVICE_KEY = re.compile(rf"{SVC}-(words|own-address)")
 PLACES = {
     "appliance.conf": "conf", "book.csv": "book", "core-channels.csv": "plan", "core-settings.conf": "settings",
     rf"services/{SVC}\.json": "service", rf"channels/{SVC}\.json": "channel",
     rf"identity/{SVC}/own_address\.txt": "identity", rf"identity/{SVC}/own_5066_address\.txt": "address5066",
     rf"peer/{SVC}/peer_5066_addresses\.txt": "peers",
     r"chrony/timesync\.conf": "time",  # stage 9 installs it
-    # The radio side: recognised and checked for form, not installed by this version.
+    # The radio side and the tuner: installed by station_radio.py. Other chrony files: not installed.
     r"radios\.json": "radio", r"radios/[A-Za-z0-9_.-]{1,64}\.json": "radio", r"gale-key\.conf": "radio",
     r"ram/[A-Za-z0-9_.-]{1,64}\.mount": "radio", r"chrony/[A-Za-z0-9_.-]{1,64}": "radio",
-    r"health/[A-Za-z0-9_.-]{1,64}": "radio",
+    r"health/[A-Za-z0-9_.-]{1,64}": "radio", r"ldg-tuner\.conf": "tuner",
     # Files of an existing station folder that this script never installs: checked for form, then reported.
     r"core\.argv": "unused", r"test/[A-Za-z0-9_.-]{1,64}\.env": "unused",
     r"network/lan\.conf": "manual", r"plans/[A-Za-z0-9_.-]{1,64}\.plan": "manual",
@@ -138,7 +145,7 @@ def station_of(files):
     if "appliance.conf" not in files:
         return None
     kv = key_values(files["appliance.conf"], "appliance.conf")
-    if set(kv) - CONF_KEYS:
+    if any(k not in CONF_KEYS and not SERVICE_KEY.fullmatch(k) for k in kv):
         raise Refused("appliance.conf holds a setting that the message core does not have")
     call = kv.get("station", "")
     if call and (not CALL.fullmatch(call) or call == "ALL"):
@@ -187,6 +194,41 @@ def check_form(rel, text):
             raise Refused("draws/pi_known_hosts has a line that is not a host, a key type and a key")
 
 
+TUNER_KEYS = set("""port usb-vendor usb-product usb-serial cat-port rx-argv tx-unlocked socket log memories poll-s
+gale-key-socket""".split())
+
+
+def check_radio(files):
+    """What stage 8 reads of the radio side and the tuner, so that a wrong value is refused before any change."""
+    if "gale-key.conf" in files:
+        key_values(files["gale-key.conf"], "gale-key.conf")
+    if "health/idle-cpu.json" in files:
+        try:
+            json.loads(files["health/idle-cpu.json"])
+        except ValueError:
+            raise Refused("health file is not JSON") from None
+    if "ldg-tuner.conf" in files:
+        kv = key_values(files["ldg-tuner.conf"], "ldg-tuner.conf")
+        forms = (("port", r"/dev/serial/by-(id|path)/[A-Za-z0-9_.:+-]+"), ("usb-vendor", r"[0-9a-f]{4}"),
+                 ("usb-product", r"[0-9a-f]{4}"), ("usb-serial", r"([A-Za-z0-9]{4,32})?"), ("poll-s", r"[0-9.]{1,6}"))
+        if set(kv) - TUNER_KEYS or kv.get("tx-unlocked", "no") != "no" \
+                or any(k in kv and not re.fullmatch(p, kv[k]) for k, p in forms) \
+                or not all(kv.get(k) for k in ("port", "usb-vendor", "usb-product")):
+            raise Refused("ldg-tuner.conf is not a tuner configuration (docs/ldg-tuner.md section 6)")
+        if (kv["usb-vendor"], kv["usb-product"]) == ("10c4", "ea70"):
+            raise Refused("ldg-tuner.conf: the tuner's port is the SCU-17, which keys the radio on RTS")
+    try:
+        rows = json.loads(files.get("radios.json", "{}")).get("radios") or []
+        keyed = any(r.get("transmit") and r.get("driver") == "gale-rx" and r.get("ptt") == "gale-key" for r in rows)
+    except (ValueError, TypeError, AttributeError):
+        return
+    if keyed:
+        line = key_values(files.get("gale-key.conf", ""), "gale-key.conf").get("ptt-line") or key_values(
+            files.get("core-settings.conf", ""), "core-settings.conf").get("ptt-line")
+        if str(line).lower() not in ("rts", "dtr"):
+            raise Refused("a transmitter needs ptt-line = rts or dtr in gale-key.conf or core-settings.conf")
+
+
 def check(files):
     station_of(files)
     check_services(files)
@@ -226,6 +268,7 @@ def check(files):
                 json.loads(text)
             except ValueError:
                 raise Refused(f"{rel.split('/')[0]} file is not JSON") from None
+    check_radio(files)
     if "book.csv" in files:
         for r in rows(files["book.csv"], "book.csv", BOOK_COLUMNS, ("name", "service")):
             if not re.fullmatch(SVC, r["service"]):
@@ -406,12 +449,15 @@ def core(files, state_dir):
     report_not_installed(files)
     state = State(state_dir)
     status, call = wait_core(), station_of(files)
+    if not call:
+        print("  the station call is missing from the station values: put 'station = CALL' in appliance.conf in that\n"
+              "  folder (core.argv is not read), or give it on the screen")
     if call and status.get("setup_needed"):
         api({"cmd": "setup_station", "call": call})
         wait_station()
         print("  station call: set")
     elif status.get("setup_needed"):
-        print("  no station call yet: give it on the screen or in appliance.conf, then run again")
+        print("  no station call yet: the other core values are not set. Give it, then run again")
         return 0
     elif call:  # a call is never replaced
         same = str(status.get("call", "")).upper() == call
@@ -444,9 +490,9 @@ def core(files, state_dir):
                         lambda: str((api({"cmd": "keying_settings"}).get("keying") or {}).get("ptt_line") or "").upper() or None,
                         lambda: api({"cmd": "settings_set", "key": "ptt-line", "value": want}), want)
     state.done()
-    radio = sorted({r.split("/")[0] for r in files if kind_of(r) == "radio"})
-    if radio:
-        print(f"  not installed by this version (manual): {', '.join(radio)}")
+    chrony = sum(1 for r in files if r.startswith("chrony/") and kind_of(r) != "time")
+    if chrony:
+        print(f"  not installed by this version (manual): chrony ({chrony})")
     return 0
 
 

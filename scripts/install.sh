@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Install the mARScom message core, web screen and station controller on this computer. No radio
-# hardware is needed: the controller runs with no radio (radio = none). Run it on the station computer as the station user (not as root). sudo can ask for a password.
+# hardware is needed: without station values the controller runs with no radio (radio = none). Run it on the station computer as the station user (not as root). sudo can ask for a password.
 #
 #   scripts/install.sh              all stages
 #   scripts/install.sh --dry-run    change nothing; print each command and file
@@ -24,9 +24,10 @@
 # Stage 1 turns off the desktop at start and the services that a station does not use. After
 # --keep-desktop or --undo-quiet, later runs keep the desktop until a run with --quiet.
 # Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
-# writes no step marker, grants no ALE answer and installs no keying service. With no radio the
+# writes no step marker, grants no ALE answer and enables no keying service. With no radio the
 # controller refuses every request that would key, tune or order a transmission. Stage 8 does not
-# change a computer that has a radio configured.
+# change a radio that someone else configured. With --station-files it installs the radio side of a
+# transmitter on this computer by USB (gale-key installed, not enabled) and the LDG tuner daemon.
 # MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
 # Design: docs/install-from-scratch.md.
 set -uo pipefail
@@ -84,6 +85,8 @@ NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]
 RESULT=()
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 VALUES_PY=$OWN/scripts/station_values.py
+RADIO_PY=$OWN/scripts/station_radio.py
+TUNER_UNIT=$HOME/.config/systemd/user/ldg-tuner.service
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
 while (($#)); do
@@ -183,11 +186,17 @@ check_0() {
 # ---- The operator's own values (--station-files) ----
 
 # Its output is kinds and counts only: no value, call or file content.
-values() {
-    local out rc
+values() { station_py "$VALUES_PY" "$@"; }
+station_py() {  # station_py SCRIPT ARG...
+    local out rc script=$1
+    shift
     command -v python3 >/dev/null || { say "  --station-files needs python3: run the script once without it first."; return 2; }
-    [[ -f $VALUES_PY ]] || { say "  --station-files needs the whole mARScom-station checkout."; return 2; }
-    out=$(python3 -IB "$VALUES_PY" "$@" 2>&1)
+    [[ -f $script ]] || { say "  --station-files needs the whole mARScom-station checkout."; return 2; }
+    # -I leaves the script's folder out of the path: station_radio.py imports station_values from it.
+    out=$(python3 -IB -c 'import os, runpy, sys
+sys.path.insert(0, os.path.dirname(sys.argv[1]))
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "$script" "$@" 2>&1)
     rc=$?
     [[ -z $out ]] || say "$out"
     return "$rc"
@@ -216,6 +225,53 @@ apply_values() {
     for ((i = 0; i < 60; i++)); do answers && break; sleep 1; done
     values core "$VALUES" "$STATE" || die "The station values were not all set."
     APPLIED=1
+    radio_side
+    tuner_side
+}
+
+# ---- Stage 8, the radio side and the tuner, from the station values ----
+# gale-key is installed and never enabled here: the first open of the PTT port raises both lines for a moment.
+
+# The running controller's own answer: it has a radio.
+radio_controller_answers() {
+    python3 -I -c 'import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(5)
+s.connect(sys.argv[1])
+s.sendall(b"{\"cmd\":\"status\"}\n")
+r = json.loads(s.makefile().readline())
+sys.exit(not (r.get("ok") is True and not r.get("no_radio")))' "$CTL" 2>/dev/null
+}
+radio_side() {
+    local rc i
+    [[ ! -e $STATE/radio-side.done ]] || return 0
+    # A radio that someone else configured is not changed.
+    [[ -e $STATE/radio-side.started ]] || ! radio_configured || return 0
+    sudo -v || die "The radio side needs sudo."
+    station_py "$RADIO_PY" radio "$VALUES" "$STATE" "$TREE"
+    rc=$?
+    case $rc in
+        0 | 11) return 0 ;;
+        10) ;;
+        *) die "The radio side was not installed." ;;
+    esac
+    must sudo systemctl daemon-reload
+    must sudo systemctl restart gale-rx
+    for ((i = 0; i < 60; i++)); do radio_controller_answers && break; sleep 1; done
+    radio_controller_answers || die "The controller with the radio does not answer. See: journalctl -u gale-rx"
+    record "$STATE/radio-side.done" "The radio side of this station was installed by scripts/install.sh."
+}
+tuner_side() {
+    local rc
+    station_py "$RADIO_PY" tuner "$VALUES" "$STATE" "$TREE"
+    rc=$?
+    ((rc == 0 || rc == 10)) || die "The tuner was not installed."
+    [[ -f $TUNER_UNIT ]] || return 0
+    ((rc == 10)) || [[ ! -e $STATE/tuner.enabled ]] || return 0
+    must systemctl --user daemon-reload
+    must systemctl --user enable ldg-tuner
+    must systemctl --user restart ldg-tuner
+    record "$STATE/tuner.enabled" "The tuner daemon was enabled by scripts/install.sh."
 }
 
 # ---- Stage 1: ModemManager, then no desktop and no unused services ----
@@ -633,7 +689,7 @@ r = json.loads(s.makefile().readline())
 sys.exit(not (r.get("ok") is True and r.get("no_radio") is True))' "$CTL" 2>/dev/null
 }
 radio_stamp() {
-    { pin mARScom-modem; pin mARScom-link
+    { pin mARScom-modem; pin mARScom-link; pin mARScom-web
       (cd "$STATION_SRC" && find tools plans scripts -type f ! -path '*/__pycache__/*' -print0 |
            LC_ALL=C sort -z | xargs -0 sha256sum); } 2>/dev/null | sha256sum | cut -d' ' -f1
 }
@@ -662,18 +718,20 @@ build_tree() {
     must rm -rf "$TREE"
     must mkdir -p "$TREE"
     must cp -r "$STATION_SRC/tools" "$STATION_SRC/plans" "$STATION_SRC/scripts" "$TREE/"
-    if ((DRY)); then would "copy the modem and link files that the index's station-files.txt names into $TREE"; return 0; fi
+    if ((DRY)); then would "copy the modem, link and web files that the index's station-files.txt names into $TREE"; return 0; fi
     while read -r owner name target; do
         must mkdir -p "$TREE/$(dirname "$target")"
         must cp "$SRC/mARScom-$owner/$name" "$TREE/$target"
-    done < <(awk '($1 == "modem" || $1 == "link") && $3 ~ /^(tools|plans|scripts)\//' "$SRC/mARScom/station-files.txt")
-    [[ -f $TREE/tools/content_check.py && -f $TREE/tools/sis.py ]] || die "The controller's files are not complete."
+    done < <(awk '(($1 == "modem" || $1 == "link") && $3 ~ /^(tools|plans|scripts)\//) ||
+                  ($1 == "web" && $3 == "tools/gale_msg.py")' "$SRC/mARScom/station-files.txt")
+    [[ -f $TREE/tools/content_check.py && -f $TREE/tools/sis.py && -f $TREE/tools/gale_msg.py ]] ||
+        die "The controller's files are not complete."
 }
 work_8() {
     local i user group table new_tables=0
     user=$(id -un) group=$(id -gn)
     if ((!DRY)); then
-        at_pin mARScom-modem && at_pin mARScom-link || die "The sources are not there. Run stage 3 first."
+        at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
         grep -q '"radio": ""' "$STATION_SRC/tools/gale_rx.py" 2>/dev/null ||
             die "$STATION_SRC has no controller that runs with no radio. Run this script from a current mARScom-station checkout."
         [[ -e $STATE/owns-radio || ! -e $RX_UNIT ]] || die "A controller that this script did not install is here. It is not changed."
@@ -958,14 +1016,16 @@ installed_record() {
     { find "$TREE/tools" "$TREE/plans" "$TREE/scripts" "$WEB" -type f ! -path '*/__pycache__/*' -print0 2>/dev/null
       for u in "$BIN/appliance-core" "$BIN/appliance-cli" "$UNIT" "$RX_UNIT" "$STORE_UNIT" \
                "$USER_UNITS"/marscom-health.{service,timer} "$USER_UNITS/gps-pps.service" \
-               "$KIOSK_UNIT" "$KIOSK_FALLBACK" "$KIOSK_DIR"/*; do
+               "$KIOSK_UNIT" "$KIOSK_FALLBACK" "$KIOSK_DIR"/* \
+               "$TUNER_UNIT" /etc/udev/rules.d/99-greybeard-*.rules /etc/systemd/system/run-greybeard-tx.mount \
+               /etc/systemd/system/gale-key*.service /etc/systemd/system/gale-{key,rx}.service.d/*.conf; do
           [[ -f $u ]] && printf '%s\0' "$u"
       done
     } | LC_ALL=C sort -z | xargs -0 -r sha256sum | sed -E "s|  $HOME/|  ~/|" | sed 's/^/file /'
-    for u in gale-rx.service "${STORE_UNIT##*/}" chrony.service gale-kiosk.service; do
+    for u in gale-rx.service "${STORE_UNIT##*/}" chrony.service gale-kiosk.service gale-key.service gale-key-approver.service run-greybeard-tx.mount; do
         printf 'unit %s %s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null || true)"
     done
-    for u in appliance-core.service marscom-health.timer gps-pps.service; do
+    for u in appliance-core.service marscom-health.timer gps-pps.service ldg-tuner.service; do
         printf 'unit-user %s %s\n' "$u" "$(systemctl --user is-enabled "$u" 2>/dev/null || true)"
     done
 }
@@ -1073,8 +1133,13 @@ stage() {
         "check_$n" || die "Stage $n (${NAMES[n]}) did not pass its check."
         RESULT[n]="done"
     fi
+    local had=0
+    [[ ! -e $STATE/radio-side.done ]] || had=1
+    if ((n == 8)) && [[ -n $VALUES ]]; then apply_values; fi
     if ((n == 8)) && [[ ${RESULT[8]} != "would do" ]]; then
-        if radio_configured; then
+        if [[ -e $STATE/radio-side.done ]]; then
+            RESULT[8]="controller with the radio$( ((had)) && echo ' (already there)')"
+        elif radio_configured; then
             RESULT[8]="a radio is configured: not changed"
         elif [[ ${RESULT[8]} == "already there" ]]; then
             RESULT[8]="controller runs, no radio connected (already there)"
@@ -1086,11 +1151,6 @@ stage() {
         RESULT[9]="records folder, health and time${GPS_STATE:+; $GPS_STATE} (${RESULT[9]})"
     fi
     CURRENT=''
-    if ((n == 8)) && [[ -n $VALUES ]]; then
-        CURRENT=8
-        apply_values
-        CURRENT=''
-    fi
 }
 
 finish() {
@@ -1112,7 +1172,9 @@ finish() {
     done
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
-    say "$(printf '      %-22s %s' "Radio and receiver" manual)"
+    local side="manual"
+    [[ ! -e $STATE/radio-side.done ]] || side="radio installed; receiver manual"
+    say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
     local own="manual (sends are refused without it)" chans=manual
     ((!APPLIED)) || [[ ! -f $VALUES/identity/amateur/own_address.txt ]] || own="from the station values"
     ((!APPLIED)) || [[ ! -f $VALUES/core-channels.csv ]] || chans="plan from the station values; check your licence"
@@ -1124,6 +1186,10 @@ finish() {
         say "Every chromium on this computer now opens the station screen only."
         [[ $(systemctl get-default 2>/dev/null) != graphical.target ]] ||
             say "The desktop still starts with the computer and can take the monitor."
+    fi
+    if [[ -e $STATE/radio-side.done ]] && ! systemctl is-enabled -q gale-key 2>/dev/null; then
+        say "This station cannot transmit: gale-key is installed and not enabled. When the radio is on a dummy load:"
+        say "restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', then docs/gale-tx.md."
     fi
     local m
     for m in "${NOTES[@]}"; do say "      manual: $m"; done
