@@ -235,7 +235,9 @@ def tuner_rule(kv, user):
 def tuner_unit(host):
     return ("[Unit]\nDescription=ldg-tuner: the LDG AT-200PC daemon (scripts/install.sh)\n\n"
             f"[Service]\nExecStart=/usr/bin/python3 -I {host.tree}/tools/ldg_tuner.py --conf "
-            f"{host.home}/{TUNER_CONF} serve\nRestart=on-failure\nRestartSec=30\nNoNewPrivileges=yes\n\n"
+            f"{host.home}/{TUNER_CONF} serve\n"
+            # A killed daemon leaves its socket, and the controller takes a socket for a fitted tuner.
+            "ExecStopPost=-/bin/rm -f %t/ldg-tuner/control.sock\nRestart=on-failure\nRestartSec=30\nNoNewPrivileges=yes\n\n"
             "[Install]\nWantedBy=default.target\n")
 
 

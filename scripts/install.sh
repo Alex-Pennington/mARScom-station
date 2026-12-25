@@ -283,7 +283,13 @@ tuner_side() {
     rc=$?
     ((rc == 0 || rc == 10)) || die "The tuner was not installed."
     [[ -f $TUNER_UNIT ]] || return 0
-    ((rc == 10)) || [[ ! -e $STATE/tuner.enabled ]] || return 0
+    if [[ -e $STATE/tuner.enabled ]]; then
+        ((rc == 10)) || return 0
+        must systemctl --user daemon-reload
+        # A daemon that the operator switched off stays off.
+        ! systemctl --user is-enabled -q ldg-tuner || must systemctl --user try-restart ldg-tuner
+        return 0
+    fi
     must systemctl --user daemon-reload
     must systemctl --user enable ldg-tuner
     must systemctl --user restart ldg-tuner
@@ -1100,18 +1106,22 @@ locked_radio() {
     values locked
 }
 
-# The controller's recordings mover: a transient user unit (docs/rx-scheduler.md, section 7a). It moves
-# files and cannot key. Its whole command, as systemd shows it:
-mover_command() {
-    local re='^\{ path=[^ ;]*/python3[0-9.]* ; argv\[\]=[^ ;]*/python3[0-9.]* -I [^ ;]*/gale_rx\.py --private [^ ;]+ flush-buffer( --keep [^ ;]+)* ; ignore_errors=[^}]*\}$'
+# The controller's own transient user units (docs/rx-scheduler.md, sections 4 and 7a): the recordings
+# mover, which moves files, and the decoder, which reads recordings. Neither can key. Each line: the
+# unit's name, then the gale_rx.py command it runs.
+CONTROLLER_UNITS=('gale-rx-mover.service flush-buffer( --keep [^ ;]+)*'
+                  'gale-rx-decode.service decode( --no-ale)?( --recover)? [^ ;]+')
+# The whole command of such a unit, as systemd shows it: gale_rx_command EXECSTART ARGUMENTS.
+gale_rx_command() {
+    local re='^\{ path=[^ ;]*/python3[0-9.]* ; argv\[\]=[^ ;]*/python3[0-9.]* -I [^ ;]*/gale_rx\.py --private [^ ;]+ '"$2"' ; ignore_errors=[^}]*\}$'
     [[ $1 =~ $re ]]
 }
-# True when the user unit gale-rx-mover runs that command, or has ended since it was listed.
-mover_only() {
+# True when the user unit UNIT runs that command, or has ended since it was listed.
+runs_only() {  # runs_only UNIT ARGUMENTS
     local cmd state
-    cmd=$(systemctl --user show gale-rx-mover.service -p ExecStart --value 2>/dev/null)
-    ! mover_command "$cmd" || return 0
-    state=$(systemctl --user show gale-rx-mover.service -p ActiveState --value 2>/dev/null)
+    cmd=$(systemctl --user show "$1" -p ExecStart --value 2>/dev/null)
+    ! gale_rx_command "$cmd" "$2" || return 0
+    state=$(systemctl --user show "$1" -p ActiveState --value 2>/dev/null)
     [[ $state == inactive || $state == failed || $state == deactivating ]]
 }
 
@@ -1127,11 +1137,15 @@ check_10() {
         units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
     fi
     user_units=$(systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
-    if grep -qx gale-rx-mover.service <<<"$user_units" && { [[ -e $TABLES/radios.json ]] || no_radio_controller; } &&
-        mover_only; then
-        say "  gale-rx-mover.service (user): the controller's recordings mover. It only moves files."
-        user_units=$(grep -vx gale-rx-mover.service <<<"$user_units")
-    fi
+    local entry unit
+    for entry in "${CONTROLLER_UNITS[@]}"; do
+        unit=${entry%% *}
+        if grep -qxF "$unit" <<<"$user_units" && { [[ -e $TABLES/radios.json ]] || no_radio_controller; } &&
+            runs_only "$unit" "${entry#* }"; then
+            say "  $unit (user): the controller's own work on recordings. It cannot key."
+            user_units=$(grep -vxF "$unit" <<<"$user_units")
+        fi
+    done
     active=$(printf '%s\n' "$units" "$user_units" | sed '/^$/d')
     if [[ -n $active ]]; then
         say "  A keying unit is active: ${active//$'\n'/ }" >&2

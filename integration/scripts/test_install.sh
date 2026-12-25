@@ -75,7 +75,7 @@ del t["channels"][0]
 json.dump(t, open(sys.argv[2], "w"))' "$here/plans/channels/amateur.json" "$values/channels/amateur.json"
     echo '{}' >"$values/radios.json"
     mkdir -p "$values/chrony"
-    echo 'server 192.0.2.10 iburst prefer' >"$values/chrony/timesync.conf"
+    echo 'server 192.0.2.10 iburst prefer minpoll 2 maxpoll 4' >"$values/chrony/timesync.conf"
     # The other files of an existing station folder: checked for form, reported, never installed.
     mkdir -p "$values/network" "$values/plans" "$values/test" "$values/draws" "$values/pi"
     printf '/usr/bin/true --station TEST-C \\\n  --api-port 1\n' >"$values/core.argv"
@@ -184,6 +184,26 @@ ask("tuner_channel", {"freq_hz": 7000000, "ant_rx": 1, "ant_tx": 1})
 sys.exit(ask("tuner_pre_tx")["ok"] is not False)' || fail "tuner_pre_tx did not refuse with no tuner"
     pass "tuner absent"
 
+    echo "== tuner: a stopped daemon leaves no socket, and a later run does not switch it on again"
+    local sock=$XDG_RUNTIME_DIR/ldg-tuner/control.sock unit=$HOME/.config/systemd/user/ldg-tuner.service
+    local without=$work/no-tuner-values v
+    [[ -S $sock ]] || fail "the daemon has no socket"
+    systemctl --user disable --now ldg-tuner
+    [[ ! -e $sock ]] || fail "the socket stayed after the stop"
+    rm -rf "$without"
+    cp -r "$values" "$without"
+    rm "$without/ldg-tuner.conf"
+    sed -i '/^ExecStopPost=/d' "$unit"  # as an earlier run left it: the next run with the file changes it
+    for v in "$without" "$values"; do
+        "$install" --station-files "$v" >"$work/off.txt" || { cat "$work/off.txt"; fail "a run with the tuner off failed"; }
+        ! systemctl --user is-enabled -q ldg-tuner || fail "the run enabled the tuner daemon again"
+        ! systemctl --user is-active -q ldg-tuner || fail "the run started the tuner daemon again"
+    done
+    grep -q '^ExecStopPost=' "$unit" || fail "the unit was not updated"
+    systemctl --user daemon-reload
+    systemctl --user enable --now ldg-tuner
+    pass "tuner off stays off"
+
     echo "== values: a value that the operator changed is kept"
     cli identity_set service=amateur addresses=TESTC >/dev/null
     "$install" --station-files "$values" | tee "$work/values3.txt"
@@ -248,7 +268,7 @@ fi
 # Station values with a time server only (invented: a documentation address).
 export TIME_VALUES=$work/time-values
 mkdir -p "$TIME_VALUES/chrony"
-echo 'server 192.0.2.10 iburst prefer' >"$TIME_VALUES/chrony/timesync.conf"
+echo 'server 192.0.2.10 iburst prefer minpoll 2 maxpoll 4' >"$TIME_VALUES/chrony/timesync.conf"
 
 # Stand-ins, as on a desktop: a CI computer has no display manager and only some of the units.
 quiet_units=(cups.service cups.socket cups.path cups-browsed.service bluetooth.service kerneloops.service
@@ -476,6 +496,17 @@ prove_mover() {
     if "$install" --stage 10; then fail "the lock check passed a system unit of the mover's name"; fi
     sudo systemctl stop gale-rx-mover
     "$install" --stage 10 || fail "the lock check failed after the mover ended"
+    args=(--private "$work" decode --no-ale "$work/invented.flac")
+    systemd-run --user --quiet --unit=gale-rx-decode --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" "${args[@]}"
+    "$install" --stage 10 | tee "$work/decode.txt" || fail "the lock check failed on a decode"
+    grep -q 'gale-rx-decode.service (user)' "$work/decode.txt" || fail "the decoder is not reported"
+    systemctl --user stop gale-rx-decode
+    systemd-run --user --quiet --unit=gale-rx-decode --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" --private "$work" run
+    if "$install" --stage 10; then fail "the lock check passed another command under the decoder's name"; fi
+    systemctl --user stop gale-rx-decode
+    sudo systemd-run --quiet --unit=gale-rx-decode --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" "${args[@]}"
+    if "$install" --stage 10; then fail "the lock check passed a system unit of the decoder's name"; fi
+    sudo systemctl stop gale-rx-decode
 }
 
 echo "== 7. the lock check fails when a marker is present"

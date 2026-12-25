@@ -221,6 +221,21 @@ class CoreUnit(Base):
         self.assertEqual(self.conf(), "decode = no\n")
 
 
+class TimeServer(unittest.TestCase):
+    def check(self, line):
+        sv.check({"chrony/timesync.conf": line + "\n"})
+
+    def test_server_lines(self):
+        for tail in ("", " iburst prefer", " iburst prefer minpoll 2 maxpoll 4", " maxpoll 24 minpoll -7"):
+            self.check("server 192.0.2.10" + tail)
+
+    def test_refused(self):
+        for line in ("server 192.0.2.10 minpoll -8", "server 192.0.2.10 maxpoll 25", "server 192.0.2.10 minpoll",
+                     "server 192.0.2.10 minpoll 2.5", "server 192.0.2.10 key 1", "allow all"):
+            with self.assertRaises(sv.Refused, msg=line):
+                self.check(line)
+
+
 class Tuner(Base):
     def setUp(self):
         super().setUp()
@@ -238,6 +253,8 @@ class Tuner(Base):
         self.assertNotIn("/home/old", conf)
         self.assertIn('ENV{ID_SERIAL_SHORT}=="TUNER000"', self.at(sr.TUNER_RULES))
         self.assertIn("ldg_tuner.py", self.at("/home/member/.config/systemd/user/ldg-tuner.service"))
+        self.assertIn("ExecStopPost=-/bin/rm -f %t/ldg-tuner/control.sock\n",
+                      self.at("/home/member/.config/systemd/user/ldg-tuner.service"))
         self.assertEqual(self.run_step("tuner")[0], sr.DONE)
         with open(self.root + self.conf, "a") as f:
             f.write("poll-s = 9\n")

@@ -36,7 +36,8 @@ CALL = re.compile(r"[A-Z0-9-]{1,16}")
 ADDRESS = re.compile(r"[A-Z0-9@]{1,15}")
 ADDR_5066 = re.compile(r"0x[0-9A-Fa-f]{1,7}")
 LABEL = re.compile(r"[A-Za-z0-9./_-]{1,16}")
-TIME_SERVER = re.compile(r"server [A-Za-z0-9.:-]+( iburst| prefer)*")
+POLL = r"(-[1-7]|1?[0-9]|2[0-4])"  # chrony.conf(5): minpoll and maxpoll, -7 to 24
+TIME_SERVER = re.compile(rf"server [A-Za-z0-9.:-]+( iburst| prefer| (min|max)poll {POLL})*")
 BOOK_COLUMNS = ("name", "kind", "call", "ri", "ale", "members", "note", "service")
 CHANNEL_COLUMNS = ("name", "label", "service", "ant_rx", "ant_tx")
 # appliance.conf: only `station` is used. The rest is the old installation's plumbing: the script sets its own.
@@ -262,7 +263,7 @@ def check(files):
         elif kind == "time":
             # chrony reads this file: a server line only, no other directive.
             if any(not TIME_SERVER.fullmatch(ln) for ln in lines(text)):
-                raise Refused(f"{rel} may hold only 'server HOST [iburst] [prefer]' lines")
+                raise Refused(f"{rel} may hold only 'server HOST [iburst] [prefer] [minpoll N] [maxpoll N]' lines")
         elif kind == "radio" and rel.endswith(".json"):
             try:
                 json.loads(text)
