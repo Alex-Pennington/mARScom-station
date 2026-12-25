@@ -1218,7 +1218,6 @@ def validate(station, m, sets, blob):
                     continue
                 if (svc, name) not in planned:
                     row = {"name": channel["label"], "service": svc}
-                    row.update({k: channel[k] for k in ("ant_rx", "ant_tx") if k in channel})
                     planned[svc, name] = row
                     chan_rows.append(row)
                 planned[svc, name]["ale_role"] = role
@@ -2745,7 +2744,8 @@ class Station:
         # 6b. the channel plan, through the core's own call (channel_put, core docs/api.md at ebb2e76)
         for c in p["channels"]:
             req = {"cmd": "channel_put", "name": c["name"], "service": c["service"]}
-            req.update({k: c[k] for k in ("label", "ant_rx", "ant_tx") if c.get(k) not in (None, "")})
+            if c.get("label") not in (None, ""):  # no tuner port: the station's channel table alone sets it
+                req["label"] = c["label"]
             r = sx.api(p["port"], req)
             if not r.get("ok") or r.get("result") not in ("added", "replaced", "same"):
                 raise Failed(f"channel_put refused a {c.get('ale_role', 'calling')} channel")

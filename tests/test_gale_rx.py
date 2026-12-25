@@ -667,9 +667,10 @@ SERVICES = {SVC_A: {"radio": 30, "operator": 70, "automatic": 40},
             SVC_B: {"radio": 80, "operator": 50, "automatic": 20}}
 
 
-def plan_rows(rows, mode="USB"):
+def plan_rows(rows, mode="USB", ports=(1, 1)):
     """The core's channel plan: name|hz|mode|use|source|ant_rx|ant_tx|service|label."""
-    return "PNA CHANNEL PLAN 1\n" + "".join(f"{n}|{hz}|{mode}|net|test|1|1|{svc}|\n" for n, hz, svc in rows)
+    return "PNA CHANNEL PLAN 1\n" + "".join(
+        f"{n}|{hz}|{mode}|net|test|{ports[0]}|{ports[1]}|{svc}|\n" for n, hz, svc in rows)
 
 
 def service_table(name, listen_only=False, **priority):
@@ -6199,6 +6200,16 @@ class Channels(unittest.TestCase):
         self.assertEqual((c["M9"][0]["mode"], c["M9"][0]["service"]), (None, "x-y"))
         self.assertEqual((c["A9"][0]["mode"], c["A9"][0]["service"]), ("DIG", SVC_A))
         self.assertEqual(self.chans("NOT A PLAN\nX|1|USB|||\n"), {})
+
+    def test_the_fallback_gives_no_tuner_port(self):
+        """Only the station's channel table sets the port (Alex, 2026-12-25). A row of the plan that
+        names another port than 1, or no port number at all, says so; a port left out does not."""
+        rows = {"A1": "1|1", "A2": "|", "A3": "1|", "B1": "1|2", "B2": "2|1", "B3": "1|3", "B4": "x|1", "B5": "1| 1"}
+        c = self.chans("PNA CHANNEL PLAN 1\n" + f"O1|{NET_HZ}|USB|net|t\n"
+                       + "".join(f"{n}|{NET_HZ}|USB|net|t|{ports}|{SVC_A}|\n" for n, ports in rows.items()))
+        self.assertEqual(sorted(k for k, v in c.items() if v[0].get("other_port")), ["B1", "B2", "B3", "B4", "B5"])
+        self.assertEqual(sorted(c), sorted(["O1", *rows]))
+        self.assertFalse([k for k, v in c.items() if "ant_rx" in v[0] or "ant_tx" in v[0]])
 
     def test_gale_key_holds_no_second_mapping(self):
         """gale-key reads no channel plan: it takes the channel's label, service, dial and mode from

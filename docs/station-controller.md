@@ -325,7 +325,7 @@ controller and for the scanner's scan set, below), the installer writes nothing 
 | `dial_hz` | `hfChannelRxFreq` and `hfChannelTxFreq` as one value, because every channel here is simplex. Whole Hz at the row's dial. ALE follow-on traffic dials must be on 100 Hz boundaries |
 | `mode` | `hfChannelRxMode` and `hfChannelTxMode` as one value. [The controller's channel record](../tools/gale_rx.py#L3987) maps USB rows to DIG (statement 9 of [1]) and assigns other rows no tunable mode. [ALE follow-on selection](../tools/channels.py#L167) can match USB or LSB on the wire. [The controller's follow-on move](../tools/ale_ctl.py#L1314) refuses a row with no tunable mode |
 | `use` | Optional. Departure: no MIB column. What the channel is for, as the screens show it: 0 to 40 printable characters, never a frequency (no run of four digits). Left out, the core keeps the use it holds |
-| `ant_rx`, `ant_tx` | Optional, Physical. The tuner ports the channel receives and transmits on, `1` or `2` (`docs/ldg-tuner.md`, rule 7). Left out, each is 1 for the tuner, and the core keeps the ports it holds |
+| `ant_rx`, `ant_tx` | Optional, Physical. The tuner ports the channel receives and transmits on, `1` or `2` (`docs/ldg-tuner.md`, rule 7). Left out, each is 1 |
 | `ale_net`, `ale_role` | Optional pair for AQC-ALE follow-on. [The loader](../tools/channels.py#L103) requires a net of 1 to 32 letters, digits, underscores or hyphens, starting with a letter, and a role of `calling`, `data` or `voice`. Omit both to keep the row outside the follow-on mapping |
 
 [Follow-on selection](../tools/channels.py#L167) considers eligible traffic rows in table order
@@ -424,8 +424,8 @@ dial, and the naming file is the station user's 0600, never in the repo.
 "Where the tables live", which says "Shipped and locked. The kiosk shows the tables ... It never
 edits them, and no API call writes them. A change is a new table, written by the installer." No
 request here writes the table. The core's API has no call that carries a dial (its `docs/api.md`,
-`channel_put`). The kiosk edits only the core's label entry for a channel: label, use and tuner
-ports. For a row of the table of record it does not change the service and does not remove the
+`channel_put`). The kiosk edits only the core's label entry for a channel: label and use.
+For a row of the table of record it does not change the service and does not remove the
 row, because the table gives both (the core's `docs/api.md`, `channels_reload`).
 
 **Departure from the loader's rule 1.** The service tables and the radio table are still read at
@@ -435,7 +435,14 @@ A reload changes nothing the service tables decide, and it is refused while a ra
 
 **Stage 1 compatibility, one release.** With no `/etc/greybeard-ale/channels/` directory the
 controller reads the core's channel plan file as in stage 1 (`radio_mode.read_channel_table`, the
-file the host file's `channel-plan` names) and logs `CHANNEL-TABLE-FROM-CORE-PLAN` once. The core
+file the host file's `channel-plan` names) and logs `CHANNEL-TABLE-FROM-CORE-PLAN` once. Only the
+station's channel table sets the tuner port (Alex, 2026-12-25), so in this fallback the port is
+always 1: the plan holds operator entries, and its `ant_rx` and `ant_tx` set nothing. With a tuner
+fitted, a key on a channel whose plan row holds anything but 1 in either is refused before the
+tuner is asked: "the station's channel table does not give this channel's antenna port, and the old
+entry names another one: give the station its channel table of record with this channel's ports:
+not keyed". No `channel_put` changes a plan row's ports, so the table of record is the only way to
+key that channel. Receiving on it is on port 1. With no tuner fitted it keys. The core
 keeps labels only now: a row it wrote before keeps its old frequency and mode columns, and a row it
 added since has `0` there. Such a row has no dial, so it is not a channel of this fallback and is
 never tuned; only the table of record gives it one. gale-key's installer no longer writes
@@ -447,8 +454,8 @@ directory, the core's plan is never read for a frequency.
 labels only (the core's `docs/api.md`, "Services" and `channel_put`), from the table of record:
 `channel_put` with `name` (the row's label, the core's designator), `label` (the same, when it
 fits the core's everyday-label rule: 1 to 16 letters, digits or `- / . _`, with a letter),
-`service`, and `use`, `ant_rx` and `ant_tx` when the row carries them. It never sends a frequency
-or a mode, and reads none back. A row the core holds in another service is not moved without
+`service`, and `use` when the row carries it. The core takes no tuner port: it ignores `ant_rx` and
+`ant_tx` in a `channel_put`, with a note. It never sends a frequency or a mode, and reads none back. A row the core holds in another service is not moved without
 `--move-service`. Its other sources (scan plans, `checkerboard.json`, a park file) give it labels
 only; a dial it reads there is used to check that the sources agree, and never leaves the tool.
 
@@ -2119,8 +2126,10 @@ logged, never on a command line, and the daemon's reply carries none.
     receives there. So **two-port channels cannot meet the 141B answer windows**: ALE answers
     inside Twr, RLSU replies and slotted responses ("Keying inside 141B timing"). Antenna
     switching has no clause of its own in MIL-STD-188-141 or STANAG 5066.
-  - With `tuner-via-core = yes` the core holds the ports: the controller sends neither
-    `tuner_channel` to the daemon nor checks which port `tuner_pre_tx` names.
+  - With `tuner-via-core = yes` the core tells the daemon the channel: the controller sends no
+    `tuner_channel` to it. It still checks the port `tuner_pre_tx` names against the channel's row of
+    its own table in force (1 when the row gives none): another port, or a channel the table does
+    not give, keys nothing.
 - **A tune is a transmit, and the controller orders it only as the bench step's key.** The tuner
   daemon's own `tuner_tune` is always refused on a real port. A tune runs only from
   `tools/ldg_tune_walk.py`, on the carrier of the bench step this section's steps run: 1000 Hz for

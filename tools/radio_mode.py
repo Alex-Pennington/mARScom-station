@@ -92,6 +92,11 @@ def read_channel_table(path):
     stage 1 leaves it (docs/station-controller.md, "The channel table"). {label: [row, ...]}; a row
     is {"label", "dial_hz", "mode", "service"}.
 
+    Only the station's channel table sets the tuner port (Alex, 2026-12-25), and the plan holds
+    operator entries, so no row here carries one: the port is 1. A row whose 6th or 7th field
+    (ant_rx, ant_tx) holds anything but 1 has "other_port": True, and with a tuner fitted it is
+    not keyed (gale_rx.TunerKey).
+
     All digital traffic is upper sideband (Alex, 2026-11-26, #18): a channel whose plan mode is USB
     has a USB dial and is worked in DIG; any other plan mode gives mode None, and the controller
     never tunes it. service is the 8th field exactly as written, "" when the row has none: the
@@ -122,8 +127,10 @@ def read_channel_table(path):
         if hz <= 0:  # a label-only row (the core's, since it keeps labels only): no dial here
             continue
         mode = DIG if p[2].strip().upper() == "USB" else None
-        out.setdefault(p[0], []).append({"label": p[0], "dial_hz": hz, "mode": mode,
-                                         "service": p[7] if len(p) > 7 else ""})
+        row = {"label": p[0], "dial_hz": hz, "mode": mode, "service": p[7] if len(p) > 7 else ""}
+        if any(port not in ("", "1") for port in p[5:7]):
+            row["other_port"] = True
+        out.setdefault(p[0], []).append(row)
     return out
 
 

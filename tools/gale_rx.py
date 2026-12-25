@@ -1911,6 +1911,8 @@ TUNER_STOP_WAIT_S = 10.0  # at a stop: how long a key under way is waited for
 TUNER_RX_ON_TX = "the receiver may still be on the transmit antenna"
 TUNER_STOPPED = "the station controller stopped before the key: not keyed"
 TUNER_CLAIM_GONE = "the claim was released before the key: not keyed"
+TUNER_NO_PORT = ("the station's channel table does not give this channel's antenna port, and the old entry names "
+                 "another one: give the station its channel table of record with this channel's ports: not keyed")
 # A claim is never released while a key under it is under way: the release waits for the key to end, so the radio is
 # never retuned to the schedule under a burst (choice 6, 2026-12-01: Har's courtesy TWAS after Twa was keying through
 # draws-send when the claim was released at UNLINKED, the 857Draws unit was tuned to its park under it, draws-send
@@ -10188,6 +10190,10 @@ class TunerKey:
             return None
         t0 = time.monotonic()
         try:
+            row = self.r.channel_of(self.service, self.channel)[0]
+            if row is not None and row.get("other_port"):  # a row of the fallback table: the tuner is not asked
+                self.r.log("tuner-pre-tx", ok=False, why_code="port-not-in-table", why=TUNER_NO_PORT)
+                return TUNER_NO_PORT
             if not self.r.tuner_lock.acquire(timeout=TUNER_LOCK_S):
                 return self.refused("tuner_pre_tx", "busy", "an earlier key's tuner sequence has not ended")
             self.locked = True
@@ -10207,10 +10213,9 @@ class TunerKey:
         return self.refused("tuner_post_tx", self.r.tuner_owed["why_code"], TUNER_RX_ON_TX)
 
     def want(self):
-        """The key's channel as tuner_channel takes it, or None when the core holds the ports
-        (tuner-via-core). Raises Refused for a channel the table does not give."""
-        if self.r.conf.get("tuner-via-core") == "yes":
-            return None
+        """The key's channel as tuner_channel takes it, from the table in force. Raises Refused for a
+        channel the table does not give. With tuner-via-core it is not sent: tuner_pre_tx's answer is
+        checked against it."""
         row, why = self.r.channel_of(self.service, self.channel)
         if row is None:
             raise Refused(why)
@@ -10229,13 +10234,14 @@ class TunerKey:
         except Refused as e:
             return self.refused("tuner_channel", "no-channel", str(e))
         # The daemon switches to the port of the channel it was last told: tell it again unless it
-        # accepted this one.
-        if want is not None and self.r.tuner_told != want:
+        # accepted this one. With tuner-via-core the core tells it, and nothing is sent from here.
+        direct = self.r.conf.get("tuner-via-core") != "yes"
+        if direct and self.r.tuner_told != want:
             why = self.tell(want) or self.stopped()
             if why:
                 return why
         ok, code, reason, rep = tuner_request(self.path, "tuner_pre_tx", None, TUNER_PRE_TIMEOUT_S)
-        if code == "refused-no-channel" and want is not None:  # the daemon was restarted
+        if code == "refused-no-channel" and direct:  # the daemon was restarted
             why = self.tell(want) or self.stopped()
             if why:
                 return why
@@ -10245,7 +10251,7 @@ class TunerKey:
         if not ok:
             return self.refused("tuner_pre_tx", code, reason)
         result = rep.get("result") if isinstance(rep.get("result"), dict) else {}
-        if want is not None and result.get("antenna") != want["ant_tx"]:
+        if result.get("antenna") != want["ant_tx"]:
             return self.refused("tuner_pre_tx", "wrong-antenna", "the tuner answered another port than the channel's")
         return None
 
