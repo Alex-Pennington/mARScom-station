@@ -805,12 +805,13 @@ cmp "$tree/tools/gale_rx.py" "$lib/gale_rx.py" || fail "the controller's copy wa
 cmp "$tree/tools/gale_key.py" /usr/local/lib/greybeard-ale/gale_key.py || fail "gale-key's copy was not updated"
 grep -q 'gale-key: .* NOT restarted' "$work/refresh.txt" || fail "the restart of gale-key was not said"
 ! systemctl is-active -q gale-key || fail "gale-key was started"
-cmp "$work/conf.kept" "$conf" || fail "gale-rx.conf changed"
+# Stage 9 adds its lines for this USB transmitter; what was there stays as it was.
+diff "$work/conf.kept" <(grep -vE '^(ale-link|audio-source|live-socket) = ' "$conf") || fail "gale-rx.conf changed"
 [[ $(systemctl show gale-rx -p MainPID --value) != "$rx_pid" ]] || fail "the controller was not restarted"
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
-snapshot >"$work/before"
+snapshot | grep -v '^/srv/' >"$work/before"  # the store: the live stream records from here on
 "$install" --stage 8 >/dev/null || fail "the run after it failed"
-snapshot >"$work/after"
+snapshot | grep -v '^/srv/' >"$work/after"
 diff "$work/before" "$work/after" || fail "the run after it changed something"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the run after it restarted the controller"
 echo "== 7d. a transmitter on this computer by USB: ale-link, the RTP sender and the live decoders"
