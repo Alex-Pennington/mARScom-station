@@ -75,6 +75,15 @@ json.dump(t, open(sys.argv[2], "w"))' "$here/plans/channels/amateur.json" "$valu
     echo '{}' >"$values/radios.json"
     mkdir -p "$values/chrony"
     echo 'server 192.0.2.10 iburst prefer' >"$values/chrony/timesync.conf"
+    # The other files of an existing station folder: checked for form, reported, never installed.
+    mkdir -p "$values/network" "$values/plans" "$values/test" "$values/draws" "$values/pi"
+    printf '/usr/bin/true --station TEST-C \\\n  --api-port 1\n' >"$values/core.argv"
+    printf 'word = invented\n' >"$values/network/lan.conf"
+    printf 'invented\n' >"$values/plans/invented.plan"
+    printf '# invented\nNAME=invented\n' >"$values/test/invented.env"
+    printf 'NAME="invented words"\n' >"$values/draws/upstream.env"
+    printf 'host.invalid ssh-ed25519 AAAA\n' >"$values/draws/pi_known_hosts"
+    printf 'allow invented\n' >"$values/pi/chrony-allow.conf"
 }
 cli() { "$bin/appliance-cli" api "$@"; }
 no_values_in_log() {
@@ -84,7 +93,7 @@ prove_values() {
     echo "== values: bad values are refused before any change"
     local bad
     snapshot >"$work/before"
-    for bad in unknown call table link time; do
+    for bad in unknown call table link time folder argv env hosts; do
         rm -rf "$work/bad"
         cp -r "$values" "$work/bad"
         case $bad in
@@ -93,6 +102,10 @@ prove_values() {
             table) echo '{}' >"$work/bad/channels/amateur.json" ;;
             link) ln -s /etc/passwd "$work/bad/book2.csv" ;;
             time) echo 'allow all' >"$work/bad/chrony/timesync.conf" ;;
+            folder) echo x >"$work/bad/network/other.conf" ;;
+            argv) echo "/usr/bin/true 'no end" >"$work/bad/core.argv" ;;
+            env) echo 'no equals sign' >"$work/bad/draws/upstream.env" ;;
+            hosts) echo 'short' >"$work/bad/draws/pi_known_hosts" ;;
         esac
         if "$install" --station-files "$work/bad" >"$work/bad.txt" 2>&1; then fail "accepted: $bad"; fi
         grep -q 'Nothing was changed' "$work/bad.txt" || { cat "$work/bad.txt"; fail "no plain refusal: $bad"; }
@@ -113,6 +126,10 @@ prove_values() {
         fail "the 5066 address"
     cmp "$values/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the time server file"
     grep -q 'manual.*radios.json' "$work/values.txt" || fail "the radio files are not listed as manual"
+    grep -qF 'not installed by this version (manual): draws (2), network (1), pi (1), plans (1)' "$work/values.txt" ||
+        fail "the manual files are not reported"
+    grep -qF 'not used: core.argv (1), test (1)' "$work/values.txt" || fail "the unused files are not reported"
+    ! grep -rq 'invented' /etc/greybeard-ale "$HOME/greybeard-ale" || fail "a file that is not installed was installed"
     pass "first run with values"
 
     echo "== values: a second run changes nothing"

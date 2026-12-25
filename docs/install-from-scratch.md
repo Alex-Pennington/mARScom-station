@@ -611,6 +611,12 @@ and the run says so. Paths that point to an old installation are not used.
 | `peer/<service>/peer_5066_addresses.txt` | Peers: call and node address | `TEST-B 0x0000102` |
 | `chrony/timesync.conf` | Your local time server, `server` lines only (stage 9) | `server 192.0.2.10 iburst prefer` |
 | `radios.json`, `radios/`, `gale-key.conf`, `ram/`, other `chrony/` files, `health/` | Not used by this version | |
+| `network/lan.conf`, `plans/*.plan`, `draws/upstream.env`, `draws/pi_known_hosts`, `pi/chrony-allow.conf` | Never installed: reported as manual | |
+| `core.argv`, `test/*.env` | Never used: reported | |
+
+An existing station folder can hold the files of the last two rows. `core.argv` must parse as a
+command line, an `.env` file must hold `KEY=VALUE` lines and `pi_known_hosts` must hold host keys.
+The other files of these rows must be text only. The station call is not read from `core.argv`.
 
 Check your channels against your licence. A new service or channel table on a computer with a radio
 is read at the controller's next start.
