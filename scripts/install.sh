@@ -388,23 +388,39 @@ wait \$proxy
 exit 1
 EOF
 }
+# Linux accepts a packet for the VPN address on any interface. This rule drops the others.
+screen_guard() {
+    cat <<EOF
+# Made by scripts/install.sh, stage 7.
+table inet marscom_screen
+delete table inet marscom_screen
+table inet marscom_screen {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        tcp dport $SCREEN_PORT iifname != "lo" iifname != "$VPN" drop
+    }
+}
+EOF
+}
 screen_unit() {
     cat <<EOF
 # Made by scripts/install.sh, stage 7.
 [Unit]
 Description=mARScom station screen for the VPN
-After=network.target wg-quick@$VPN.service
+After=network.target nftables.service wg-quick@$VPN.service
+PartOf=nftables.service
 StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/bin/sh $SCREEN_DIR/run
 DynamicUser=yes
 RuntimeDirectory=marscom-screen
+# The guard comes first: without it the screen stays closed.
+ExecStartPre=+/usr/sbin/nft -f $SCREEN_DIR/guard.nft
+ExecStopPost=+-/usr/sbin/nft delete table inet marscom_screen
 # Root keeps the password hash. The service gets a copy that only it can read.
 ExecStartPre=+/usr/bin/install -m 400 $SCREEN_DIR/htpasswd /run/marscom-screen/htpasswd
 ExecStartPre=+/bin/chown --reference=/run/marscom-screen /run/marscom-screen/htpasswd
-# Also drops a packet for the VPN address that arrives on another interface.
-RestrictNetworkInterfaces=lo $VPN
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -495,9 +511,9 @@ check_7() {
         [[ ! -e $SCREEN_UNIT && ! -e $SCREEN_DIR ]]
         return
     fi
-    [[ -x /usr/sbin/nginx && $(cat "$SCREEN_DIR/interface" 2>/dev/null) == "$VPN" ]] &&
+    [[ -x /usr/sbin/nginx && -x /usr/sbin/nft && $(cat "$SCREEN_DIR/interface" 2>/dev/null) == "$VPN" ]] &&
         same screen_conf "$SCREEN_DIR/nginx.conf" && same screen_run "$SCREEN_DIR/run" &&
-        same screen_unit "$SCREEN_UNIT" && password_current &&
+        same screen_guard "$SCREEN_DIR/guard.nft" && same screen_unit "$SCREEN_UNIT" && password_current &&
         systemctl is-enabled -q marscom-screen 2>/dev/null && screen_answers
 }
 put() {  # put FILE MODE: write standard input as root
@@ -519,22 +535,27 @@ screen_remove() {
     must sudo rm -rf "$SCREEN_DIR"
 }
 work_7() {
-    local i hash
+    local i hash missing=()
     if [[ $SCREEN == none ]]; then
         screen_remove
         return
     fi
     must sudo mkdir -p "$SCREEN_DIR"
+    [[ -x /usr/sbin/nft ]] || missing+=(nftables)  # its own service stays off
     if [[ ! -x /usr/sbin/nginx ]]; then
         # The package starts a web site on every address. Its own service stays masked.
         echo "This stage installed nginx." | put "$SCREEN_DIR/made-nginx" 644
         must sudo systemctl mask nginx.service
+        missing+=(nginx)
+    fi
+    if ((${#missing[@]})); then
         must sudo apt-get -o DPkg::Lock::Timeout=600 update
-        must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends nginx
+        must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
     fi
     echo "$VPN" | put "$SCREEN_DIR/interface" 644
     screen_conf | put "$SCREEN_DIR/nginx.conf" 644
     screen_run | put "$SCREEN_DIR/run" 644
+    screen_guard | put "$SCREEN_DIR/guard.nft" 644
     screen_unit | put "$SCREEN_UNIT" 644
     if ! password_current; then
         if ((DRY)); then

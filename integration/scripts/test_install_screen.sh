@@ -244,6 +244,7 @@ wait_open
 make_peer
 sleep 2
 [[ $(peer_code -K "$work/curl.auth" "$url/") == 200 ]] || fail "the VPN peer cannot log in after the restart"
+[[ $(lan_code "$url/") == 000 ]] || fail "the VPN address is reachable from the LAN after the restart"
 pass "closed without the interface; opens when it comes"
 
 echo "== screen 9: a second run changes nothing; a new password replaces the old one"
@@ -266,6 +267,7 @@ expect 200 -u "operator:another-$pw" "$url/"
 pass "second run and new password"
 
 echo "== screen 10: undo"
+sudo nft list table inet marscom_screen >/dev/null || fail "no guard rule"
 screen --screen none --dry-run >/dev/null
 [[ -n $(listeners) ]] || fail "the dry run of the undo closed the screen"
 screen --screen none | tee "$work/undo.txt"
@@ -278,6 +280,7 @@ else
     [[ ! -x /usr/sbin/nginx ]] || fail "nginx is left"
 fi
 [[ $(systemctl is-enabled nginx.service 2>/dev/null || true) == "$nginx_state" ]] || fail "nginx.service is not as before"
+if sudo nft list table inet marscom_screen >/dev/null 2>&1; then fail "the guard rule is left"; fi
 screen --screen none >"$work/undo2.txt"
 grep -q 'Station screen  *already there' "$work/undo2.txt" || fail "the second undo did something"
 sudo ip netns del peer

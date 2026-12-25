@@ -426,9 +426,12 @@ scripts/install.sh --stage 7 --screen none         # remove it
   station's VPN address. The script prints this line. The user name is `operator`.
 - Use the address, not a host name. The screen refuses a different name.
 
-What it installs: nginx, with the package's own web site masked, and the unit `marscom-screen`.
+What it installs: nginx, with the package's own web site masked, the unit `marscom-screen` and,
+if it is missing, the package `nftables`. The undo leaves `nftables` installed.
 
-- It listens on the VPN address only. The unit also drops packets that arrive on another interface.
+- It listens on the VPN address only. A firewall rule of its own drops port 8101 from every other
+  interface. A command that empties all firewall rules also removes this one, until
+  `sudo systemctl restart marscom-screen`.
 - Without the interface it stays closed. It opens when the interface comes.
 - Each page, file and WebSocket needs the login. The password is stored as a hash that only the
   service can read. Requests are limited to 2 each second, so guesses are slow.
