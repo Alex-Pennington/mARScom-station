@@ -151,8 +151,8 @@ work_2() {
     local missing
     mapfile -t missing < <(missing_packages)
     ((${#missing[@]})) || die "The packages are installed, but python3 cannot import numpy, scipy and serial."
-    must sudo apt-get update
-    must sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${missing[@]}"
+    must sudo apt-get -o DPkg::Lock::Timeout=600 update
+    must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
 }
 
 # ---- Stage 3: sources at the index's pins ----

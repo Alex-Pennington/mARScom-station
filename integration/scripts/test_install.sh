@@ -40,6 +40,8 @@ pass "dry run"
 echo "== 2. full run"
 "$install" || { tail -n 60 "$state"/run-*.log; fail "the full run failed"; }
 pass "full run"
+echo "node $(/usr/bin/node --version), npm $(/usr/bin/npm --version)"
+grep -h -A2 EBADENGINE "$state"/run-*.log | grep -E 'package|current' | head -n 12 || true
 
 echo "== 3. unit active, API status ok, HTTP 200, setup form"
 systemctl --user is-active appliance-core || fail "the unit is not active"
@@ -77,6 +79,11 @@ rc=0
 reply=$("$bin/appliance-cli" send --to TEST-B "INSTALL TEST" 2>&1) || rc=$?
 echo "$reply (exit $rc)"
 if ((rc == 0)) || grep -q '"ok": *true' <<<"$reply"; then fail "the send was accepted"; fi
+# And with a service named: there is no service table, so it is refused too.
+rc=0
+reply=$("$bin/appliance-cli" api send to=TEST-B body="INSTALL TEST" service=amateur 2>&1) || rc=$?
+echo "$reply (exit $rc)"
+if ((rc == 0)) || grep -q '"ok": *true' <<<"$reply"; then fail "the send with a service was accepted"; fi
 [[ -z $(find "$data" -name '*.wav') ]] || fail "a burst was written"
 pass "send refused"
 
