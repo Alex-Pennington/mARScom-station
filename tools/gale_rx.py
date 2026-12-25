@@ -10213,10 +10213,9 @@ class TunerKey:
         return self.refused("tuner_post_tx", self.r.tuner_owed["why_code"], TUNER_RX_ON_TX)
 
     def want(self):
-        """The key's channel as tuner_channel takes it, or None when the core holds the ports
-        (tuner-via-core). Raises Refused for a channel the table does not give."""
-        if self.r.conf.get("tuner-via-core") == "yes":
-            return None
+        """The key's channel as tuner_channel takes it, from the table in force. Raises Refused for a
+        channel the table does not give. With tuner-via-core it is not sent: tuner_pre_tx's answer is
+        checked against it."""
         row, why = self.r.channel_of(self.service, self.channel)
         if row is None:
             raise Refused(why)
@@ -10235,13 +10234,14 @@ class TunerKey:
         except Refused as e:
             return self.refused("tuner_channel", "no-channel", str(e))
         # The daemon switches to the port of the channel it was last told: tell it again unless it
-        # accepted this one.
-        if want is not None and self.r.tuner_told != want:
+        # accepted this one. With tuner-via-core the core tells it, and nothing is sent from here.
+        direct = self.r.conf.get("tuner-via-core") != "yes"
+        if direct and self.r.tuner_told != want:
             why = self.tell(want) or self.stopped()
             if why:
                 return why
         ok, code, reason, rep = tuner_request(self.path, "tuner_pre_tx", None, TUNER_PRE_TIMEOUT_S)
-        if code == "refused-no-channel" and want is not None:  # the daemon was restarted
+        if code == "refused-no-channel" and direct:  # the daemon was restarted
             why = self.tell(want) or self.stopped()
             if why:
                 return why
@@ -10251,7 +10251,7 @@ class TunerKey:
         if not ok:
             return self.refused("tuner_pre_tx", code, reason)
         result = rep.get("result") if isinstance(rep.get("result"), dict) else {}
-        if want is not None and result.get("antenna") != want["ant_tx"]:
+        if result.get("antenna") != want["ant_tx"]:
             return self.refused("tuner_pre_tx", "wrong-antenna", "the tuner answered another port than the channel's")
         return None
 

@@ -2126,8 +2126,10 @@ logged, never on a command line, and the daemon's reply carries none.
     receives there. So **two-port channels cannot meet the 141B answer windows**: ALE answers
     inside Twr, RLSU replies and slotted responses ("Keying inside 141B timing"). Antenna
     switching has no clause of its own in MIL-STD-188-141 or STANAG 5066.
-  - With `tuner-via-core = yes` the core holds the ports: the controller sends neither
-    `tuner_channel` to the daemon nor checks which port `tuner_pre_tx` names.
+  - With `tuner-via-core = yes` the core tells the daemon the channel: the controller sends no
+    `tuner_channel` to it. It still checks the port `tuner_pre_tx` names against the channel's row of
+    its own table in force (1 when the row gives none): another port, or a channel the table does
+    not give, keys nothing.
 - **A tune is a transmit, and the controller orders it only as the bench step's key.** The tuner
   daemon's own `tuner_tune` is always refused on a real port. A tune runs only from
   `tools/ldg_tune_walk.py`, on the carrier of the bench step this section's steps run: 1000 Hz for

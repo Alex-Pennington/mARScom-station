@@ -425,6 +425,41 @@ class OtherKeyPaths(unittest.TestCase):
             self.assertEqual((keyed, self.stand.seen()), ([], []), ports)
             self.assertEqual(self.r.done[-1][3].why, gale_rx.TUNER_NO_PORT, ports)
 
+    def via_core(self, table_port, core_port):
+        """tuner-via-core: the core has told the daemon core_port, the table in force says table_port."""
+        self.r.conf["tuner-via-core"] = "yes"
+        row = dict(self.r.chans["C1"][0], ant_tx=table_port)
+        self.r.chans = self.r.chans_record = {"C1": [row]}
+        ok = gale_rx.tuner_request(self.r.conf["tuner-socket"], "tuner_channel",
+                                   {"freq_hz": rx.NET_HZ, "ant_rx": 1, "ant_tx": core_port}, 30)[0]
+        self.assertTrue(ok)
+        keyed = []
+
+        class Draws:
+            def send(_, wav, timeout_s, **kw):
+                keyed.append(self.stand.antenna())
+                return gale_rx.radio_head.Outcome(True, 0, "")
+
+            def hold_refusal(_):
+                return None
+
+            def hold_check(_):
+                pass
+        del self.stand.timeline[:]
+        self.r.unit_thread(1, Draws(), os.path.join(self.d, "a.wav"), False, "600S", "C1", rx.SVC_A, "C9")
+        self.assertNotIn("tuner_channel", [e[0] for e in self.stand.timeline], "nothing new is sent")
+        return keyed
+
+    def test_via_core_another_port_than_the_table_s_keys_nothing(self):
+        self.assertEqual(self.via_core(table_port=1, core_port=2), [])
+        self.assertIn("wrong-antenna", self.r.done[-1][3].why)
+        self.assertEqual(self.stand.seen(), [("tuner_pre_tx", "ok"), ("tuner_post_tx", "ok")])
+        self.assertEqual(self.stand.antenna(), 1, "back to receive")
+
+    def test_via_core_the_table_s_port_keys(self):
+        self.assertEqual(self.via_core(table_port=2, core_port=2), [2])
+        self.assertEqual(self.stand.antenna(), 1)
+
     def test_a_radio_head_send(self):
         keyed = []
 
