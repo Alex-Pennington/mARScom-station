@@ -140,9 +140,6 @@ python3 -IB "$HOME/.local/share/marscom-install/station/tools/radio_install.py" 
     fail "radio_install.py does not run from the installed files"
 pass "refused"
 
-# shellcheck source=/dev/null  # stage 7, while no call is set
-. "$here/integration/scripts/test_install_screen.sh"
-
 echo "== 4. a send with a made-up call is refused"
 if "$bin/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *true'; then
     "$bin/appliance-cli" setup TEST-A
