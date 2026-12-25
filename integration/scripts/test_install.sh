@@ -69,6 +69,37 @@ if [[ -n ${MARSCOM_V1-} ]]; then
     pass "version 1 is installed"
 fi
 
+# Stand-ins, as on a desktop: a CI computer has no display manager and only some of the units.
+quiet_units=(cups.service cups.socket cups.path cups-browsed.service bluetooth.service kerneloops.service
+             switcheroo-control.service accounts-daemon.service networkd-dispatcher.service anacron.timer
+             fwupd-refresh.timer man-db.timer motd-news.timer plocate-updatedb.timer)
+fake() {
+    printf '%s\n' '[Service]' 'ExecStart=/bin/sleep infinity' '[Install]' 'WantedBy=multi-user.target' |
+        sudo tee "/etc/systemd/system/$1" >/dev/null
+}
+desktop_state() {
+    local u
+    systemctl get-default
+    for u in "${quiet_units[@]}"; do echo "$u $(systemctl is-enabled "$u" 2>/dev/null || true)"; done
+    for u in kerneloops.service display-manager.service; do echo "$u $(systemctl is-active "$u" || true)"; done
+}
+desktop_is_off() {
+    local u
+    [[ $(systemctl get-default) == multi-user.target ]] || fail "the default target is $(systemctl get-default)"
+    for u in "${quiet_units[@]}"; do
+        [[ $(systemctl is-enabled "$u" 2>/dev/null) != enabled ]] || fail "$u is enabled"
+    done
+    ! systemctl is-active -q kerneloops.service || fail "kerneloops.service runs"
+}
+! systemctl cat display-manager.service >/dev/null 2>&1 || fail "this test needs a computer with no display manager"
+fake display-manager.service
+systemctl cat kerneloops.service >/dev/null 2>&1 || fake kerneloops.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now kerneloops.service
+sudo systemctl start display-manager.service
+sudo systemctl set-default graphical.target
+desktop_state >"$work/desktop"
+
 echo "== 1. a dry run changes nothing"
 snapshot >"$work/before"
 "$install" --dry-run | tee "$work/dry.txt"
@@ -76,11 +107,28 @@ snapshot >"$work/after"
 diff "$work/before" "$work/after" || fail "the dry run changed something"
 grep -q 'would run: sudo systemctl enable gale-rx' "$work/dry.txt" || fail "the dry run printed no command"
 [[ ! -e $HOME/.local/share/greybeard-ale && ! -e $HOME/greybeard-ale ]] || fail "the dry run made controller data"
+grep -q 'would run: sudo systemctl set-default multi-user.target' "$work/dry.txt" || fail "the dry run did not name the target"
+desktop_state | diff "$work/desktop" - || fail "the dry run changed the desktop"
 pass "dry run"
+
+echo "== 1a. --keep-desktop, a run in the desktop, the undo"
+"$install" --keep-desktop --stage 1
+[[ $(systemctl is-enabled ModemManager.service 2>/dev/null) == masked ]] || fail "ModemManager is not masked"
+desktop_state | diff "$work/desktop" - || fail "--keep-desktop changed the desktop"
+DISPLAY=:0 "$install" --stage 1 | tee "$work/indesktop.txt"
+desktop_is_off
+systemctl is-active -q display-manager.service || fail "the desktop that the script runs in was stopped"
+grep -q 'goes away at the next start' "$work/indesktop.txt" || fail "the script did not say when the desktop goes"
+"$install" --undo-quiet
+desktop_state | diff "$work/desktop" - || fail "the undo did not restore the desktop"
+[[ ! -e $state/quiet.record ]] || fail "the record is still there"
+pass "keep, run in the desktop, undo"
 
 echo "== 2. full run"
 "$install" | tee "$work/full.txt" || { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the full run failed"; }
 grep -q 'Radio .*controller runs, no radio connected' "$work/full.txt" || fail "stage 8 did not say that the controller runs"
+desktop_is_off
+! systemctl is-active -q display-manager.service || fail "the display manager runs"
 pass "full run"
 echo "node $(/usr/bin/node --version), npm $(/usr/bin/npm --version)"
 grep -h -A2 EBADENGINE "$state"/run-*.log | grep -E 'package|current' | head -n 12 || true
@@ -181,6 +229,7 @@ pid=$(systemctl --user show appliance-core -p MainPID --value)
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
 conf=$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
 conf_mark=$(stat -c '%s %Y' "$conf")
+record_mark=$(sha256sum "$state/quiet.record")
 snapshot >"$work/before"
 "$install" | tee "$work/second.txt"
 snapshot >"$work/after"
@@ -190,7 +239,17 @@ diff "$work/before" "$work/after" || fail "the second run changed something"
 [[ $(stat -c '%s %Y' "$conf") == "$conf_mark" ]] || fail "gale-rx.conf changed"
 [[ $(grep -c 'already there$' "$work/second.txt") == 7 ]] || fail "stages 1 to 6 and the call must be already there"
 grep -q 'Radio .*controller runs, no radio connected (already there)' "$work/second.txt" || fail "stage 8 did work again"
+[[ $(sha256sum "$state/quiet.record") == "$record_mark" ]] || fail "the second run changed the record"
+desktop_is_off
 pass "second run"
+
+echo "== 5a. the undo after a full run, then off again"
+"$install" --undo-quiet
+desktop_state | diff "$work/desktop" - || fail "the undo did not restore the desktop"
+"$install" --stage 1
+desktop_is_off
+! systemctl is-active -q display-manager.service || fail "the display manager runs"
+pass "undo and again"
 
 echo "== 6. a marked file in the data directory survives"
 echo marked >"$data/marked-file"

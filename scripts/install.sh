@@ -8,7 +8,10 @@
 #   scripts/install.sh --dry-run    change nothing; print each command and file
 #   scripts/install.sh --stage N    run stage N only
 #   scripts/install.sh --to N       run the stages up to N
+#   scripts/install.sh --keep-desktop  stage 1 masks ModemManager only; the desktop and services stay
+#   scripts/install.sh --undo-quiet    put back what stage 1 turned off, then stop
 #
+# Stage 1 turns off the desktop at start and the services that a station does not use.
 # Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
 # writes no step marker, grants no ALE answer and installs no keying service. With no radio the
 # controller refuses every request that would key, tune or order a transmission. Stage 8 does not
@@ -47,18 +50,24 @@ PACKAGES=(ca-certificates git build-essential cmake pkg-config python3 libsqlite
           nodejs npm)
 KEYING_UNITS=('gale-key*' 'gale-rx*' 'gale-live*' 'gale-appa*' 'gale-rtp*')
 MARKERS=(DUMMY_LOAD_CONFIRMED PTT_CONFIRMED ON_AIR_ENABLED)
+QUIET_UNITS=(cups.service cups.socket cups.path cups-browsed.service bluetooth.service kerneloops.service
+             switcheroo-control.service accounts-daemon.service networkd-dispatcher.service anacron.timer
+             fwupd-refresh.timer man-db.timer motd-news.timer plocate-updatedb.timer)
+QUIET_RECORD=$STATE/quiet.record    # what stage 1 turned off, for --undo-quiet
 KEY_STATE=/var/lib/gale-key
 URL=http://127.0.0.1:4101/
 
-NAMES=([0]="Preflight" [1]="Mask ModemManager" [2]="Packages" [3]="Sources" [4]="Message core"
+NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Kiosk" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=([7]="not in this version" [9]="not in this version")
-DRY=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
+DRY=0 KEEP=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
 while (($#)); do
     case $1 in
         --dry-run) DRY=1 ;;
+        --keep-desktop) KEEP=1 ;;
+        --undo-quiet) UNDO=1 ;;
         --stage) ONLY=${2-}; shift ;;
         --to) TO=${2-}; shift ;;
         -h|--help) usage; exit 0 ;;
@@ -141,12 +150,72 @@ check_0() {
     [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. This script does not touch it."
 }
 
-# ---- Stage 1: ModemManager ----
+# ---- Stage 1: ModemManager, then no desktop and no unused services ----
 
-check_1() { [[ $(systemctl is-enabled ModemManager.service 2>/dev/null) == masked ]]; }
+mm_masked() { [[ $(systemctl is-enabled ModemManager.service 2>/dev/null) == masked ]]; }
+unit_enabled() { [[ $(systemctl is-enabled "$1" 2>/dev/null) == enabled ]]; }
+dm_active() { systemctl is-active -q display-manager.service; }
+# True in a terminal of the desktop. (The DISPLAY of ssh -X has a host name before the colon.)
+in_desktop() { [[ ${DISPLAY-} == :* || -n ${WAYLAND_DISPLAY-} ]]; }
+desktop_off() {
+    local u
+    [[ $(systemctl get-default 2>/dev/null) == multi-user.target ]] || return 1
+    in_desktop || ! dm_active || return 1
+    for u in "${QUIET_UNITS[@]}"; do ! unit_enabled "$u" || return 1; done
+}
+# The state before the change. A unit that an earlier run recorded keeps its first entry.
+before_off() {
+    local u
+    grep -qs '^target ' "$QUIET_RECORD" || echo "target $(systemctl get-default)"
+    for u in "${QUIET_UNITS[@]}" display-manager.service; do
+        ! grep -qs " $u\$" "$QUIET_RECORD" || continue
+        ! unit_enabled "$u" || echo "enabled $u"
+        ! systemctl is-active -q "$u" || echo "active $u"
+    done
+}
+turn_off() {
+    local u new enabled=() running=()
+    say "  Turns off the desktop at start and the services that a station does not use. Undo: --undo-quiet."
+    new=$(before_off)
+    [[ -z $new ]] || record "$QUIET_RECORD" "$(cat "$QUIET_RECORD" 2>/dev/null; echo "$new")"
+    [[ $(systemctl get-default) == multi-user.target ]] || must sudo systemctl set-default multi-user.target
+    for u in "${QUIET_UNITS[@]}"; do
+        if unit_enabled "$u"; then enabled+=("$u")
+        elif systemctl is-active -q "$u"; then running+=("$u"); fi
+    done
+    if ((${#enabled[@]})); then must sudo systemctl disable --now "${enabled[@]}"; fi
+    if ((${#running[@]})); then must sudo systemctl stop "${running[@]}"; fi
+    dm_active || return 0
+    if in_desktop; then
+        say "  This runs in the desktop, so the desktop is not stopped. It goes away at the next start."
+    else
+        must sudo systemctl stop display-manager.service
+        run sudo systemctl start getty@tty1.service
+    fi
+}
+undo_quiet() {
+    local kind what target='' enabled=() running=()
+    [[ -f $QUIET_RECORD ]] || { say "Nothing to undo: this script has no record of a change."; return 0; }
+    while read -r kind what; do
+        case $kind in
+            target) target=$what ;;
+            enabled) enabled+=("$what") ;;
+            active) running+=("$what") ;;
+        esac
+    done <"$QUIET_RECORD"
+    [[ -z $target ]] || must sudo systemctl set-default "$target"
+    if ((${#enabled[@]})); then must sudo systemctl enable "${enabled[@]}"; fi
+    if ((${#running[@]})); then must sudo systemctl start "${running[@]}"; fi
+    ((DRY)) || rm -f "$QUIET_RECORD"
+    say "$( ((DRY)) && echo 'Dry run: nothing was changed.' || echo 'Put back. ModemManager stays masked.')"
+}
+check_1() { mm_masked && { ((KEEP)) || desktop_off; }; }
 work_1() {
-    must sudo systemctl mask ModemManager.service
-    ! systemctl is-active -q ModemManager.service || must sudo systemctl stop ModemManager.service
+    if ! mm_masked; then
+        must sudo systemctl mask ModemManager.service
+        ! systemctl is-active -q ModemManager.service || must sudo systemctl stop ModemManager.service
+    fi
+    ((KEEP)) || desktop_off || turn_off
 }
 
 # ---- Stage 2: packages ----
@@ -506,6 +575,11 @@ if ((!DRY)); then
     mkdir -p "$STATE" || { echo "Cannot make $STATE" >&2; exit 1; }
     LOG=$STATE/run-$(date -u +%Y%m%dT%H%M%SZ)-$$.log
     : >"$LOG"
+fi
+if ((UNDO)); then
+    ((EUID != 0)) || die "Do not run this script as root. Run it as the station user."
+    undo_quiet
+    exit 0
 fi
 trap finish EXIT
 stage 0
