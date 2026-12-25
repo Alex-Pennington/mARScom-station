@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for scripts/station_radio.py, the radio side and tuner step of scripts/install.sh.
+
+  STATION_TREE=DIR python3 -I tests/test_install_radio.py
+
+STATION_TREE holds the controller's files (tools/, plans/), as scripts/install.sh assembles them. No radio, no
+sudo, no systemd and no real port is reached: a fake root, a fake CAT port and a table for udevadm. Ports,
+serials and values are made up."""
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+TREE = os.environ.get("STATION_TREE") or REPO
+sys.path[:0] = [os.path.join(REPO, "scripts"), os.path.join(TREE, "tools")]
+
+import radio_drivers  # noqa: E402
+import station_radio as sr  # noqa: E402
+import station_values as sv  # noqa: E402
+
+SCRATCH = os.path.join(REPO, ".t", "tmp")
+CAT = "usb-Invented_CP2105_TEST0000-if00-port0"
+PTT = "usb-Invented_CP2105_TEST0000-if01-port0"
+TUNER = "usb-Invented_Adapter_TUNER000-if00-port0"
+BY_ID = "/dev/serial/by-id/"
+
+
+def props(path):
+    n = os.path.basename(path)
+    if n == TUNER:
+        return {"ID_VENDOR_ID": "aaaa", "ID_MODEL_ID": "bbbb", "ID_SERIAL_SHORT": "TUNER000", "ID_USB_INTERFACE_NUM": "00"}
+    return {"ID_VENDOR_ID": "10c4", "ID_MODEL_ID": "ea70", "ID_SERIAL_SHORT": "TEST0000",
+            "ID_USB_INTERFACE_NUM": "00" if n == CAT else "01"}
+
+
+class Port:
+    """A CAT port that answers Read Frequency & Mode with a made-up dial in DIG."""
+
+    def __init__(self):
+        self.buf, self.timeout = b"", None
+
+    def write(self, b):
+        if bytes(b)[-1:] == b"\x03":
+            self.buf = bytes.fromhex("00700000") + b"\x0a"
+        return len(b)
+
+    def read(self, n):
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def reset_input_buffer(self):
+        self.buf = b""
+
+    flush = close = lambda self: None
+
+
+class Silent(Port):
+    def write(self, b):
+        return len(b)
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        os.makedirs(SCRATCH, exist_ok=True)
+        top = tempfile.mkdtemp(prefix="ir.", dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, top, True)
+        self.root, self.values, self.state = (os.path.join(top, n) for n in ("root", "values", "state"))
+        for d in (self.root + BY_ID, self.values, self.state, self.root + "/home/member"):
+            os.makedirs(d)
+        with open(os.path.join(REPO, "examples", "plans", "radios.json"), encoding="utf-8") as f:
+            self.table = json.load(f)
+        self.table["radios"][1]["sdrInput"] = "C"
+        self.put("radios.json", json.dumps(self.table))
+        self.put("gale-key.conf", "ptt-port = /dev/scu17-ptt\nptt-line = rts\naudio-card = CODEC\n"
+                 "station-dir = /home/old/greybeard-ale\noutbox = /run/greybeard/tx\n")
+        self.put("ram/run-greybeard-tx.mount", "[Mount]\nWhat=tmpfs\nType=tmpfs\nWhere=/run/greybeard/tx\n"
+                 "Options=size=256M,mode=0700,uid=4321,gid=4321,nosuid,nodev,noexec\n"
+                 "[Install]\nWantedBy=multi-user.target\n")
+        self.put("health/idle-cpu.json", "{}\n")
+        self.plug_radio()
+
+    def put(self, rel, text):
+        path = os.path.join(self.values, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def port(self, name):
+        with open(self.root + BY_ID + name, "w"):
+            pass
+
+    def plug_radio(self):
+        self.port(CAT)
+        self.port(PTT)
+        card = self.root + "/proc/asound/card1"
+        for sub in ("pcm0c", "pcm0p"):
+            os.makedirs(os.path.join(card, sub))
+        for name, text in (("id", "CODEC\n"), ("usbid", "0000:0000\n")):
+            with open(os.path.join(card, name), "w") as f:
+                f.write(text)
+        os.symlink(card, self.root + "/proc/asound/CODEC")
+
+    def run_step(self, step, port=Port):
+        hooks = {"missing_packages": lambda: [], "udev_props": props,
+                 "opener": lambda spec, path: radio_drivers.open_driver(spec, port=port())}
+        files = sv.read_values(self.values)
+        sv.check(files)
+        host = sr.Host(self.state, TREE, self.root, "/home/member", "member", hooks)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sr.radio(files, self.values, host) if step == "radio" else sr.tuner(files, host)
+        return code, out.getvalue()
+
+    def at(self, path):
+        return read(self.root + path)
+
+    def installed(self):
+        return sorted(os.path.join(d, f) for top in ("etc", "usr", "var", "home")
+                      for d, _, fs in os.walk(os.path.join(self.root, top)) for f in fs)
+
+
+class Radio(Base):
+    def check_installed(self, out):
+        self.assertNotIn("TEST0000", out)
+        table = json.loads(self.at("/etc/greybeard-ale/radios.json"))
+        want = json.loads(json.dumps(self.table))
+        want["radios"][0].update(cat_port=BY_ID + CAT, ptt_port=BY_ID + PTT)
+        self.assertEqual(table, want)
+        self.assertEqual(table["radios"][1]["sdrInput"], "C")
+        rules = self.at("/etc/udev/rules.d/99-greybeard-radio-ports.rules")
+        self.assertIn("gale-ptt", rules)
+        self.assertNotIn("SYSTEMD_WANTS", rules)
+        conf = self.at("/etc/greybeard-ale/gale-key.conf")
+        for line in ("ptt-line = rts", "outbox = /run/greybeard/tx", "keyed-dir = /run/greybeard/tx/keyed",
+                     "station-dir = /home/member/greybeard-ale"):
+            self.assertIn(line + "\n", conf)
+        self.assertIn("uid=1000,gid=1000", self.at("/etc/systemd/system/run-greybeard-tx.mount"))
+        for unit in ("gale-rx", "gale-key"):
+            self.assertIn("RequiresMountsFor", self.at(f"/etc/systemd/system/{unit}.service.d/greybeard-tx.conf"))
+        self.assertEqual(os.listdir(self.root + "/var/lib/gale-key"), [])  # no step marker
+        self.assertEqual(self.at("/home/member/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf"),
+                         "scu17-serial = TEST0000\n")
+
+    def test_radio_on(self):
+        code, out = self.run_step("radio")
+        self.assertEqual(code, sr.RESTART, out)
+        self.assertNotIn("DOES NOT ANSWER", out)
+        self.check_installed(out)
+        lib = self.root + "/home/member/.local/lib/greybeard-ale/rx-sched"
+        subprocess.run([sys.executable, "-IBc", "import sys; sys.path.insert(0, sys.argv[1]); import gale_rx", lib],
+                       check=True)
+
+    def test_radio_off(self):
+        code, out = self.run_step("radio", Silent)
+        self.assertEqual(code, sr.RESTART, out)
+        self.assertIn("THE RADIO DOES NOT ANSWER", out)
+        self.check_installed(out)
+
+    def test_usb_not_there(self):
+        os.remove(self.root + BY_ID + CAT)
+        os.remove(self.root + BY_ID + PTT)
+        code, out = self.run_step("radio")
+        self.assertEqual(code, sr.ABSENT, out)
+        self.assertEqual([p for p in self.installed() if "idle-cpu" not in p], [])
+
+    def test_bad_mount_is_refused_before_any_change(self):
+        self.put("ram/run-greybeard-tx.mount", "[Mount]\nWhat=tmpfs\n")
+        with self.assertRaises(sv.Refused):
+            self.run_step("radio")
+        self.assertFalse(os.path.exists(self.root + "/etc"))
+
+
+class Tuner(Base):
+    def setUp(self):
+        super().setUp()
+        self.put("ldg-tuner.conf", f"port = {BY_ID}{TUNER}\nusb-vendor = aaaa\nusb-product = bbbb\n"
+                 "usb-serial = TUNER000\nlog = /home/old/tuner.jsonl\n")
+        self.conf = "/home/member/.config/greybeard-ale/ldg-tuner.conf"
+
+    def test_absent_then_again_then_operator_change(self):
+        code, out = self.run_step("tuner")
+        self.assertEqual(code, sr.RESTART, out)
+        self.assertIn("not there", out)
+        self.assertNotIn("TUNER000", out)
+        conf = self.at(self.conf)
+        self.assertIn(f"cat-port = {BY_ID}{CAT}\n", conf)
+        self.assertNotIn("/home/old", conf)
+        self.assertIn('ENV{ID_SERIAL_SHORT}=="TUNER000"', self.at(sr.TUNER_RULES))
+        self.assertIn("ldg_tuner.py", self.at("/home/member/.config/systemd/user/ldg-tuner.service"))
+        self.assertEqual(self.run_step("tuner")[0], sr.DONE)
+        with open(self.root + self.conf, "a") as f:
+            f.write("poll-s = 9\n")
+        code, out = self.run_step("tuner")
+        self.assertEqual(code, sr.DONE, out)
+        self.assertIn("kept as you changed it 1", out)
+        self.assertIn("poll-s = 9", self.at(self.conf))
+
+    def test_radio_port_is_refused(self):
+        self.put("ldg-tuner.conf", f"port = {BY_ID}{PTT}\nusb-vendor = aaaa\nusb-product = bbbb\n"
+                 "usb-serial = TEST0000\n")
+        with self.assertRaises(sv.Refused):
+            self.run_step("tuner")
+
+
+if __name__ == "__main__":
+    unittest.main()

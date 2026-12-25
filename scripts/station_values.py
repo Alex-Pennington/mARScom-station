@@ -49,10 +49,10 @@ PLACES = {
     rf"services/{SVC}\.json": "service", rf"channels/{SVC}\.json": "channel",
     rf"identity/{SVC}/own_address\.txt": "identity", rf"identity/{SVC}/own_5066_address\.txt": "address5066",
     rf"peer/{SVC}/peer_5066_addresses\.txt": "peers",
-    # The radio side: recognised and checked for form, not installed by this version.
+    # The radio side and the tuner: installed by station_radio.py. chrony: not installed.
     r"radios\.json": "radio", r"radios/[A-Za-z0-9_.-]{1,64}\.json": "radio", r"gale-key\.conf": "radio",
     r"ram/[A-Za-z0-9_.-]{1,64}\.mount": "radio", r"chrony/[A-Za-z0-9_.-]{1,64}": "radio",
-    r"health/[A-Za-z0-9_.-]{1,64}": "radio",
+    r"health/[A-Za-z0-9_.-]{1,64}": "radio", r"ldg-tuner\.conf": "tuner",
     # Files of an existing station folder that this script never installs: checked for form, then reported.
     r"core\.argv": "unused", r"test/[A-Za-z0-9_.-]{1,64}\.env": "unused",
     r"network/lan\.conf": "manual", r"plans/[A-Za-z0-9_.-]{1,64}\.plan": "manual",
@@ -185,6 +185,41 @@ def check_form(rel, text):
             raise Refused("draws/pi_known_hosts has a line that is not a host, a key type and a key")
 
 
+TUNER_KEYS = set("""port usb-vendor usb-product usb-serial cat-port rx-argv tx-unlocked socket log memories poll-s
+gale-key-socket""".split())
+
+
+def check_radio(files):
+    """What stage 8 reads of the radio side and the tuner, so that a wrong value is refused before any change."""
+    if "gale-key.conf" in files:
+        key_values(files["gale-key.conf"], "gale-key.conf")
+    if "health/idle-cpu.json" in files:
+        try:
+            json.loads(files["health/idle-cpu.json"])
+        except ValueError:
+            raise Refused("health file is not JSON") from None
+    if "ldg-tuner.conf" in files:
+        kv = key_values(files["ldg-tuner.conf"], "ldg-tuner.conf")
+        forms = (("port", r"/dev/serial/by-(id|path)/[A-Za-z0-9_.:+-]+"), ("usb-vendor", r"[0-9a-f]{4}"),
+                 ("usb-product", r"[0-9a-f]{4}"), ("usb-serial", r"([A-Za-z0-9]{4,32})?"), ("poll-s", r"[0-9.]{1,6}"))
+        if set(kv) - TUNER_KEYS or kv.get("tx-unlocked", "no") != "no" \
+                or any(k in kv and not re.fullmatch(p, kv[k]) for k, p in forms) \
+                or not all(kv.get(k) for k in ("port", "usb-vendor", "usb-product")):
+            raise Refused("ldg-tuner.conf is not a tuner configuration (docs/ldg-tuner.md section 6)")
+        if (kv["usb-vendor"], kv["usb-product"]) == ("10c4", "ea70"):
+            raise Refused("ldg-tuner.conf: the tuner's port is the SCU-17, which keys the radio on RTS")
+    try:
+        rows = json.loads(files.get("radios.json", "{}")).get("radios") or []
+        keyed = any(r.get("transmit") and r.get("driver") == "gale-rx" and r.get("ptt") == "gale-key" for r in rows)
+    except (ValueError, TypeError, AttributeError):
+        return
+    if keyed:
+        line = key_values(files.get("gale-key.conf", ""), "gale-key.conf").get("ptt-line") or key_values(
+            files.get("core-settings.conf", ""), "core-settings.conf").get("ptt-line")
+        if str(line).lower() not in ("rts", "dtr"):
+            raise Refused("a transmitter needs ptt-line = rts or dtr in gale-key.conf or core-settings.conf")
+
+
 def check(files):
     station_of(files)
     check_services(files)
@@ -220,6 +255,7 @@ def check(files):
                 json.loads(text)
             except ValueError:
                 raise Refused(f"{rel.split('/')[0]} file is not JSON") from None
+    check_radio(files)
     if "book.csv" in files:
         for r in rows(files["book.csv"], "book.csv", BOOK_COLUMNS, ("name", "service")):
             if not re.fullmatch(SVC, r["service"]):
@@ -438,9 +474,9 @@ def core(files, state_dir):
                         lambda: str((api({"cmd": "keying_settings"}).get("keying") or {}).get("ptt_line") or "").upper() or None,
                         lambda: api({"cmd": "settings_set", "key": "ptt-line", "value": want}), want)
     state.done()
-    radio = sorted({r.split("/")[0] for r in files if kind_of(r) == "radio"})
-    if radio:
-        print(f"  not installed by this version (manual): {', '.join(radio)}")
+    chrony = sum(1 for r in files if r.startswith("chrony/"))
+    if chrony:
+        print(f"  not installed by this version (manual): chrony ({chrony})")
     return 0
 
 

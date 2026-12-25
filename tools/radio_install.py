@@ -29,6 +29,12 @@ For an agent, a setup GUI or a person: no questions, flags in, an exit code and,
   --no-radio-check   do not ask the radio; the ports must then be given
   --build            also run scripts/install_rx_sched.sh to build the decoders into the rx-sched lib
   --core-port N      the message core's port on 127.0.0.1, written into gale-rx's unit
+  --table FILE       install this radio table (the operator's radios.json) in place of the generated one. Its
+                     transmitting row gets the found ports when it names no /dev/serial/by-id/ link. Its data files come from radios/
+                     beside FILE, else from plans/radios/
+  --outbox DIR       the outbox gale-key keys from (default /var/lib/gale-rx/outbox); keyed-dir is DIR/keyed
+  --no-keying-start  install gale-key and its approver but enable neither, and give the port rule no
+                     gale-key start: nothing opens the PTT port until a person enables gale-key
 
 Exit: 0 ready for the steps (warnings may be listed); 1 a change failed part way; 2 refused before any change
 (a bad argument, an unknown model, a missing package); 3 not found or not answering (no radio, a radio that does
@@ -326,7 +332,7 @@ def build_table(model, name, cat_port, ptt_port, transmit, sdr, sdr_input, card)
                                       for a, b in patch]}
 
 
-def validate_table(table, model, work):
+def validate_table(table, model, work, files=None):
     """The table as the controller reads it (gale_rx.load_radio_table), from a staged copy owned by this user."""
     try:
         import gale_rx
@@ -337,10 +343,14 @@ def validate_table(table, model, work):
     with open(os.path.join(d, "radios.json"), "wb") as f:
         f.write(jdump(table))
     os.chmod(os.path.join(d, "radios.json"), 0o644)
-    dest = os.path.join(d, gale_rx.RADIO_FILES, model["file"])
-    with open(dest, "wb") as f, open(os.path.join(radios_dir(), model["file"]), "rb") as src:
-        f.write(src.read())
-    os.chmod(dest, 0o644)
+    if files is None:
+        with open(os.path.join(radios_dir(), model["file"]), "rb") as src:
+            files = {model["file"]: src.read()}
+    for n, data in files.items():
+        dest = os.path.join(d, gale_rx.RADIO_FILES, n)
+        with open(dest, "wb") as f:
+            f.write(data)
+        os.chmod(dest, 0o644)
     try:
         gale_rx.load_radio_table(os.path.join(d, "radios.json"), os.getuid())
     except gale_rx.Refused as e:
@@ -379,7 +389,37 @@ def match_key(props):
             ifn.lower() if re.fullmatch(r"[0-9a-fA-F]{2}", ifn) else None)
 
 
-def render_rules(cat_props, ptt_props, user):
+def load_table(path, model, cat_port, ptt_port):
+    """(table, {data file name: bytes}) from an operator's radios.json: one transmitting gale-rx row of this
+    model, keyed by gale-key. A row with no by-id port of its own gets the found one."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            table = json.load(f)
+        mine = [r for r in table["radios"] if r.get("transmit")]
+        if len(mine) != 1 or mine[0].get("driver") != "gale-rx" or mine[0].get("ptt") != "gale-key" \
+                or mine[0].get("driver_file") != model["file"]:
+            raise Refused("--table must hold one transmitting row, driver gale-rx, keyed by gale-key, with the "
+                          "data file of --radio")
+        for key, port in (("cat_port", cat_port), ("ptt_port", ptt_port)):
+            if not str(mine[0].get(key, "")).startswith(BY_ID):
+                mine[0][key] = port
+        names = sorted({r["driver_file"] for r in table["radios"] if r.get("driver_file")})
+        if any(os.path.basename(n) != n for n in names):
+            raise Refused("--table names a data file that is not a plain name")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        raise Refused("--table is not a radio table") from None
+    files = {}
+    for n in names:
+        own = os.path.join(os.path.dirname(path), "radios", n)
+        try:
+            with open(own if os.path.isfile(own) else os.path.join(radios_dir(), n), "rb") as f:
+                files[n] = f.read()
+        except OSError:
+            raise Refused("--table names a data file that is in neither radios/ beside it nor plans/radios/") from None
+    return table, files
+
+
+def render_rules(cat_props, ptt_props, user, start_keying=True):
     head = ("# SPDX-License-Identifier: GPL-3.0-or-later\n# The radio's own ports (tools/radio_install.py): ModemManager\n"
             "# off both, the CAT port open to the station user by ACL, the PTT port root:gale-ptt 0660 and held by\n"
             "# gale-key alone. Takes effect at the next plug-in of the cable or the next boot (never udevadm trigger).\n")
@@ -390,6 +430,8 @@ def render_rules(cat_props, ptt_props, user):
             raise Refused("the CAT and PTT ports cannot be told apart by their USB identity and interface number: a "
                           "rule for one would match the other")
         out += udev_block("greybeard_radio_ptt_end", ptt_props, user, "PTT")
+    if not start_keying:
+        out = "".join(ln for ln in out.splitlines(True) if "SYSTEMD_WANTS" not in ln)
     return out.encode()
 
 
@@ -398,7 +440,8 @@ def render_key_conf(a):
             f"# The kiosk's settings take the place of ptt-line once written. docs/gale-tx.md.\n"
             f"ptt-line = {a['ptt_line']}\ncat-ptt = off\naudio-card = {a['card']}\n"
             f"station-dir = {a['home']}/greybeard-ale\nstate-dir = {STATE}\nsocket = /run/gale-key/key.sock\n"
-            f"unkey-socket = /run/gale-key/unkey.sock\nrx-socket = /run/gale-rx/control.sock\noutbox = {SPOOL}\n").encode()
+            f"unkey-socket = /run/gale-key/unkey.sock\nrx-socket = /run/gale-rx/control.sock\noutbox = {a.get('outbox') or SPOOL}\n"
+            + (f"keyed-dir = {a['outbox']}/keyed\n" if a.get("outbox") else "")).encode()
 
 
 def render_key_units(a):
@@ -656,6 +699,9 @@ def parser():
     p.add_argument("--no-radio-check", action="store_true")
     p.add_argument("--build", action="store_true")
     p.add_argument("--core-port")
+    p.add_argument("--table")
+    p.add_argument("--outbox")
+    p.add_argument("--no-keying-start", action="store_true")
     p.add_argument("--root", default="")
     p.add_argument("--home")
     return p
@@ -763,14 +809,21 @@ def run(args, hooks, work):
     result["audio"] = {"card": card, "group": args.audio_group}
     result["sdr"] = {"device": sdr_dev, "api": sdr_api, "row": bool(sdr)}
 
-    table = build_table(model, name, cat, ptt, transmit, bool(sdr), args.sdr_input, card)
-    validate_table(table, model, work)
+    if args.table:
+        if not transmit:
+            raise Refused("--table is for a transmitting radio")
+        table, data_files = load_table(args.table, model, cat, ptt)
+    else:
+        table = build_table(model, name, cat, ptt, transmit, bool(sdr), args.sdr_input, card)
+        with open(os.path.join(radios_dir(), model["file"]), "rb") as f:
+            data_files = {model["file"]: f.read()}
+    validate_table(table, model, work, data_files)
     a = {"user": user, "group": group, "uid": uid, "home": home, "card": card, "audio_group": args.audio_group,
          "ptt_line": args.ptt_line, "terminal": args.terminal or socket.gethostname().split(".")[0].lower(),
-         "core_port": args.core_port}
+         "core_port": args.core_port, "outbox": args.outbox}
     if not TERMINAL_RE.match(a["terminal"]):
         raise Refused("this host's name is not a store folder name: give --terminal")
-    rules = render_rules(cat_props, ptt_props, user)
+    rules = render_rules(cat_props, ptt_props, user, not args.no_keying_start)
 
     plan = Plan(root, user, home, rp, runner, hooks.get("owner_of"))
     if transmit:
@@ -784,8 +837,8 @@ def run(args, hooks, work):
         plan.dir(SPOOL, 0o700, user, group)
     plan.file(RULES, rules, 0o644)
     plan.file(f"{ETC}/radios.json", jdump(table), 0o644)
-    with open(os.path.join(radios_dir(), model["file"]), "rb") as f:
-        plan.file(f"{ETC}/radios/{model['file']}", f.read(), 0o644)
+    for n, data in data_files.items():
+        plan.file(f"{ETC}/radios/{n}", data, 0o644)
     for m in RX_MODULES + tuple(x for x in RX_OPTIONAL if os.path.exists(os.path.join(HERE, x))):
         with open(os.path.join(HERE, m), "rb") as f:
             plan.file(f"{home}/{RX_LIB}/{m}", f.read(), 0o644, root_owned=False)
@@ -813,7 +866,8 @@ def run(args, hooks, work):
                                       "computer, with the radio on a dummy load")
     plan.cmd(["udevadm", "control", "--reload"])
     plan.cmd(["systemctl", "daemon-reload"])
-    for unit in (["gale-key.service", "gale-key-approver.service"] if transmit else []) + ["gale-rx.service"]:
+    keying = ["gale-key.service", "gale-key-approver.service"] if transmit and not args.no_keying_start else []
+    for unit in keying + ["gale-rx.service"]:
         plan.cmd(["systemctl", "enable", unit])
 
     plan.check()
@@ -840,6 +894,9 @@ def run(args, hooks, work):
                       "plug-in of the radio's USB cable or the next boot, with the radio on a dummy load. Nothing was "
                       "keyed and no marker was written.") if transmit else \
         "ready: receive only; services enabled, none started."
+    if transmit and args.no_keying_start:
+        result["next"] = ("gale-rx enabled; gale-key and its approver installed, not enabled and not started. Nothing "
+                          "was keyed and no marker was written.")
     return result
 
 

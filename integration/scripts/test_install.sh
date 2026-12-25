@@ -26,6 +26,7 @@ snapshot() {
         find "$HOME" /etc /usr/local /opt /srv /var/lib/gale-key /var/lib/gale-rx -xdev \
             \( -path "$work" -o -path "$state" -o -path "$data" -o -path "$HOME/work" -o -path "$HOME/actions-runner" \
                -o -path "$HOME/runners" -o -path "$HOME/.local/share/greybeard-ale" -o -path "$HOME/greybeard-ale" \
+               -o -path "$HOME/.local/state/greybeard-ale" \
                -o -name __pycache__ \) -prune -o ! -type d -printf '%p %s %T@\n' 2>/dev/null || true
         dpkg-query -W -f='${Package} ${Version} ${db:Status-Status}\n'
         systemctl list-unit-files --no-legend
@@ -82,6 +83,9 @@ json.dump(t, open(sys.argv[2], "w"))' "$here/plans/channels/amateur.json" "$valu
     printf 'NAME="invented words"\n' >"$values/draws/upstream.env"
     printf 'host.invalid ssh-ed25519 AAAA\n' >"$values/draws/pi_known_hosts"
     printf 'allow invented\n' >"$values/pi/chrony-allow.conf"
+    # A tuner adapter that is not there: the tuner is off or unplugged.
+    printf '%s\n' 'port = /dev/serial/by-id/usb-Invented_Adapter_TUNER000-if00-port0' 'usb-vendor = aaaa' \
+        'usb-product = bbbb' 'usb-serial = TUNER000' >"$values/ldg-tuner.conf"
 }
 cli() { "$bin/appliance-cli" api "$@"; }
 no_values_in_log() {
@@ -91,7 +95,7 @@ prove_values() {
     echo "== values: bad values are refused before any change"
     local bad
     snapshot >"$work/before"
-    for bad in unknown call table link folder argv env hosts; do
+    for bad in unknown call table link folder argv env hosts tuner ptt; do
         rm -rf "$work/bad"
         cp -r "$values" "$work/bad"
         case $bad in
@@ -103,6 +107,9 @@ prove_values() {
             argv) echo "/usr/bin/true 'no end" >"$work/bad/core.argv" ;;
             env) echo 'no equals sign' >"$work/bad/draws/upstream.env" ;;
             hosts) echo 'short' >"$work/bad/draws/pi_known_hosts" ;;
+            tuner) sed -i -e 's/aaaa/10c4/' -e 's/bbbb/ea70/' "$work/bad/ldg-tuner.conf" ;;
+            ptt) rm "$work/bad/core-settings.conf"
+                 cp "$here/examples/plans/radios.json" "$work/bad/radios.json" ;;
         esac
         if "$install" --station-files "$work/bad" >"$work/bad.txt" 2>&1; then fail "accepted: $bad"; fi
         grep -q 'Nothing was changed' "$work/bad.txt" || { cat "$work/bad.txt"; fail "no plain refusal: $bad"; }
@@ -121,7 +128,10 @@ prove_values() {
     cmp "$values/channels/amateur.json" /etc/greybeard-ale/channels/amateur.json || fail "the channel table"
     cmp "$values/identity/amateur/own_5066_address.txt" "$HOME/greybeard-ale/local/amateur/own_5066_address.txt" ||
         fail "the 5066 address"
-    grep -q 'manual.*radios.json' "$work/values.txt" || fail "the radio files are not listed as manual"
+    grep -q 'no transmitter on this computer keyed by gale-key' "$work/values.txt" ||
+        fail "a radio table with no transmitter was not reported"
+    systemctl --user is-enabled -q ldg-tuner || fail "the tuner daemon is not enabled"
+    systemctl --user is-active -q ldg-tuner || fail "the tuner daemon is not active"
     grep -qF 'not installed by this version (manual): draws (2), network (1), pi (1), plans (1)' "$work/values.txt" ||
         fail "the manual files are not reported"
     grep -qF 'not used: core.argv (1), test (1)' "$work/values.txt" || fail "the unused files are not reported"
@@ -140,6 +150,25 @@ prove_values() {
     [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
     ! grep -E 'set [1-9]|changed it [1-9]' "$work/values2.txt" || fail "the second run set or kept a value"
     pass "second run with values"
+
+    echo "== tuner: off or absent, the controller's transmit request to it is refused"
+    python3 -I -c 'import json, os, socket, sys, time
+path = os.environ["XDG_RUNTIME_DIR"] + "/ldg-tuner/control.sock"
+for _ in range(30):
+    if os.path.exists(path):
+        break
+    time.sleep(1)
+def ask(cmd, args=None):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(40)
+    s.connect(path)
+    s.sendall((json.dumps({"id": 1, "cmd": cmd, **({"args": args} if args else {})}) + "\n").encode())
+    r = json.loads(s.makefile().readline())
+    print(cmd, r["ok"], (r.get("error") or {}).get("code"))
+    return r
+ask("tuner_channel", {"freq_hz": 7000000, "ant_rx": 1, "ant_tx": 1})
+sys.exit(ask("tuner_pre_tx")["ok"] is not False)' || fail "tuner_pre_tx did not refuse with no tuner"
+    pass "tuner absent"
 
     echo "== values: a value that the operator changed is kept"
     cli identity_set service=amateur addresses=TESTC >/dev/null
@@ -162,6 +191,23 @@ prove_values() {
     "$install" --stage 10 || fail "the lock check failed"
     no_values_in_log
     pass "locked with values"
+    prove_radio
+}
+prove_radio() {
+    echo "== radio: the step on a fake root (radio on, radio off, ports not there)"
+    STATION_TREE=$HOME/.local/share/marscom-install/station python3 -IB "$here/tests/test_install_radio.py" ||
+        fail "the radio step"
+
+    echo "== radio: a transmitter whose USB ports are not there leaves the controller with no radio"
+    cp "$here/examples/plans/radios.json" "$values/radios.json"
+    "$install" --station-files "$values" | tee "$work/absent.txt" || { tail -n 60 "$state"/run-*.log; fail "the run failed"; }
+    grep -q 'USB serial ports or sound card are not there' "$work/absent.txt" || fail "not said"
+    grep -q 'Radio .*controller runs, no radio connected' "$work/absent.txt" || fail "stage 8 result"
+    ! systemctl cat gale-key >/dev/null 2>&1 || fail "gale-key was installed"
+    [[ ! -e /etc/greybeard-ale/radios.json && ! -e $state/radio-side.done ]] || fail "the radio side was installed"
+    no_device_open
+    no_values_in_log
+    pass "radio not there"
 }
 
 if [[ -n ${MARSCOM_VALUES_FIRST-} ]]; then

@@ -31,6 +31,9 @@ Run it as the station user, not as root. It uses `sudo -n` for the root steps on
 | `--user`, `--terminal`, `--core-port`, `--sdr-input` | The station user, the store folder name, the core's port, the SDRplay input |
 | `--no-radio-check` | Do not ask the radio. The CAT port must then be given |
 | `--build` | Also run `scripts/install_rx_sched.sh --system-unit GROUP` to build the decoders |
+| `--table FILE` | Install this radio table in place of the generated one (`radios/` beside it gives the data files) |
+| `--outbox DIR` | The outbox `gale-key` keys from; `keyed-dir` is `DIR/keyed` |
+| `--no-keying-start` | Install `gale-key` and its approver, enable neither, and give the port rule no start of `gale-key` |
 
 Exit codes: `0` ready for the steps; `1` a change failed part way; `2` refused before any change (a bad
 argument, an unknown model, a missing package); `3` not found or not answering (no radio, a radio that does not
