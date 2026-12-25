@@ -361,6 +361,12 @@ EOF
 }
 # The unit of this script, or of the same steps done by hand. Another kiosk is not ours.
 kiosk_ours() { grep -qsxF "Description=$KIOSK_DESCRIPTION" "$KIOSK_UNIT"; }
+# A Linux Mint computer, or an apt that offers Mint's chromium.
+mint_chromium() {
+    # shellcheck source=/dev/null
+    [[ $(. /etc/os-release && echo "${ID-}") == linuxmint ||
+       $(apt-cache policy chromium 2>/dev/null | awk '/Candidate:/ {print $2}') == *linuxmint* ]]
+}
 # All questions and refusals of stage 7 come before the other stages start.
 screen_plan() {
     local answer
@@ -372,8 +378,7 @@ screen_plan() {
         [[ $answer != [yY]* ]] || SCREEN=monitor
     fi
     [[ $SCREEN == monitor ]] || return 0
-    # shellcheck source=/dev/null
-    [[ $(. /etc/os-release && echo "${ID-}") == linuxmint ]] ||
+    mint_chromium ||
         die "The monitor screen needs the chromium package of Linux Mint. Ubuntu's chromium is a snap stub."
     [[ ! -e $KIOSK_UNIT ]] || kiosk_ours || die "A kiosk that this script did not install is here. It is not changed."
 }

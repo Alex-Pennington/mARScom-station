@@ -10,8 +10,8 @@ kiosk() { "$install" --stage 7 "$@"; }
 unit=/etc/systemd/system/gale-kiosk.service
 dropin=/etc/systemd/system/gale-kiosk.service.d
 
-# shellcheck source=/dev/null
-if [[ $(. /etc/os-release && echo "$ID") != linuxmint ]]; then
+# MARSCOM_KIOSK=1 says that this computer must run the kiosk, so a skip cannot pass for a run.
+if [[ ${MARSCOM_KIOSK-} != 1 ]]; then
     snapshot >"$work/before"
     if kiosk --screen monitor </dev/null >"$work/kiosk.txt" 2>&1; then fail "Ubuntu's chromium was accepted"; fi
     grep -q "Ubuntu's chromium is a snap stub" "$work/kiosk.txt" || { cat "$work/kiosk.txt"; fail "no reason given"; }
