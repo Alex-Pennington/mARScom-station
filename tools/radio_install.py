@@ -82,7 +82,7 @@ RX_MODULES = ("gale_rx.py", "burst_meta.py", "gale_flac.py", "m110a_check.py", "
               "daylog.py", "cat_guard.py", "radio_mode.py", "radio_drivers.py", "frontend_set.py", "radio_frontend.py",
               "services.py", "sis.py", "gale_tx.py", "scan_driver.py", "scan_set.py", "merge_plan.py", "channels.py",
               "qrg_plan.py", "ale_schedule.py", "audio_setup.py", "alsa_inventory.py", "ale_ctl.py", "ale_rlsu.py",
-              "live_110a.py")
+              "live_110a.py", "radio_head.py", "draws_ssh_held", "arq_ctl.py", "appa_tx.py")
 RX_OPTIONAL = ("gale_voice.py", "gale_melpe.py")
 RX_CONF = ".local/share/greybeard-ale/private/rx-sched/gale-rx.conf"  # under the station user's home
 ETC = "/etc/greybeard-ale"
@@ -845,7 +845,7 @@ def run(args, hooks, work):
         plan.file(f"{ETC}/radios/{n}", data, 0o644)
     for m in RX_MODULES + tuple(x for x in RX_OPTIONAL if os.path.exists(os.path.join(HERE, x))):
         with open(os.path.join(HERE, m), "rb") as f:
-            plan.file(f"{home}/{RX_LIB}/{m}", f.read(), 0o644, root_owned=False)
+            plan.file(f"{home}/{RX_LIB}/{m}", f.read(), 0o644 if m.endswith(".py") else 0o755, root_owned=False)
     if transmit:
         key_unit, approver = render_key_units(a)
         plan.file(f"{ETC}/gale-key.conf", render_key_conf(a), 0o644)

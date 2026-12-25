@@ -8,6 +8,7 @@ STATION_TREE holds the controller's files (tools/, plans/), as scripts/install.s
 sudo, no systemd and no real port is reached: a fake root, a fake CAT port and a table for udevadm. Ports,
 serials and values are made up."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -158,8 +159,34 @@ class Radio(Base):
         self.assertNotIn("DOES NOT ANSWER", out)
         self.check_installed(out)
         lib = self.root + "/home/member/.local/lib/greybeard-ale/rx-sched"
-        subprocess.run([sys.executable, "-IBc", "import sys; sys.path.insert(0, sys.argv[1]); import gale_rx", lib],
-                       check=True)
+        need = "gale_rx.sis and gale_rx.ale_ctl and gale_rx.arq_ctl and gale_rx.radio_head"
+        subprocess.run([sys.executable, "-IBc",
+                        f"import sys; sys.path.insert(0, sys.argv[1]); import gale_rx; assert {need}", lib], check=True)
+        self.assertTrue(os.access(os.path.join(lib, "draws_ssh_held"), os.X_OK))
+
+    def test_new_program_files(self):
+        self.run_step("radio")
+        lib = "/home/member/.local/lib/greybeard-ale/rx-sched"
+        conf = "/etc/greybeard-ale/gale-key.conf"
+        before = self.at(conf)
+        for path in (f"{lib}/gale_rx.py", "/usr/local/lib/greybeard-ale/gale_key.py"):
+            with open(self.root + path, "w") as f:
+                f.write("# an earlier version\n")
+
+        def update():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                result = sr.code(sr.Host(self.state, TREE, self.root, "/home/member", "member"))
+            return result, out.getvalue()
+        code, out = update()
+        self.assertEqual(code, sr.RESTART, out)
+        self.assertIn("NOT restarted", out)
+        for path, name in ((f"{lib}/gale_rx.py", "gale_rx.py"), ("/usr/local/lib/greybeard-ale/gale_key.py", "gale_key.py")):
+            self.assertEqual(self.at(path), read(os.path.join(TREE, "tools", name)))
+        self.assertEqual(self.at(conf), before)
+        code, out = update()
+        self.assertEqual(code, sr.DONE, out)
+        self.assertNotIn("NOT restarted", out)
 
     def test_radio_off(self):
         code, out = self.run_step("radio", Silent)
@@ -181,6 +208,58 @@ class Radio(Base):
         self.assertFalse(os.path.exists(self.root + "/etc"))
 
 
+class CoreUnit(Base):
+    CONF = "/home/member/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf"
+
+    def conf(self, text=None):
+        path = self.root + self.CONF
+        if text is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        return read(path)
+
+    def run_core_unit(self):
+        host = sr.Host(self.state, TREE, self.root, "/home/member", "member")
+        with contextlib.redirect_stdout(io.StringIO()):
+            return sr.core_unit(host, wait_s=0.2)
+
+    def test_added_once(self):
+        self.conf("# mine\nscu17-serial = TEST0000")
+        self.assertEqual(self.run_core_unit(), sr.RESTART)
+        self.assertEqual(self.conf(), "# mine\nscu17-serial = TEST0000\ncore-unit = appliance-core.service\n")
+        self.assertEqual(self.run_core_unit(), sr.DONE)
+
+    def test_another_value_is_kept(self):
+        for text in ("core-unit = other.service\n", "core-cgroup = /user.slice/x\n"):
+            self.conf(text)
+            self.assertEqual(self.run_core_unit(), sr.DONE)
+            self.assertEqual(self.conf(), text)
+
+    def test_nothing_is_written_under_another_lock(self):
+        self.conf("decode = no\n")
+        fd = os.open(os.path.dirname(self.root + self.CONF), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertEqual(self.run_core_unit(), sr.FAILED)
+        self.assertEqual(self.conf(), "decode = no\n")
+
+
+class TimeServer(unittest.TestCase):
+    def check(self, line):
+        sv.check({"chrony/timesync.conf": line + "\n"})
+
+    def test_server_lines(self):
+        for tail in ("", " iburst prefer", " iburst prefer minpoll 2 maxpoll 4", " maxpoll 24 minpoll -7"):
+            self.check("server 192.0.2.10" + tail)
+
+    def test_refused(self):
+        for line in ("server 192.0.2.10 minpoll -8", "server 192.0.2.10 maxpoll 25", "server 192.0.2.10 minpoll",
+                     "server 192.0.2.10 minpoll 2.5", "server 192.0.2.10 key 1", "allow all"):
+            with self.assertRaises(sv.Refused, msg=line):
+                self.check(line)
+
+
 class Tuner(Base):
     def setUp(self):
         super().setUp()
@@ -198,6 +277,8 @@ class Tuner(Base):
         self.assertNotIn("/home/old", conf)
         self.assertIn('ENV{ID_SERIAL_SHORT}=="TUNER000"', self.at(sr.TUNER_RULES))
         self.assertIn("ldg_tuner.py", self.at("/home/member/.config/systemd/user/ldg-tuner.service"))
+        self.assertIn("ExecStopPost=-/bin/rm -f %t/ldg-tuner/control.sock\n",
+                      self.at("/home/member/.config/systemd/user/ldg-tuner.service"))
         self.assertEqual(self.run_step("tuner")[0], sr.DONE)
         with open(self.root + self.conf, "a") as f:
             f.write("poll-s = 9\n")

@@ -6,11 +6,15 @@ scripts/install.sh (stage 8; docs/install-from-scratch.md, section 8).
   station_radio.py radio DIR STATE TREE   gale-rx and gale-key for the operator's radio (tools/radio_install.py),
                                           the RAM outbox and the health settings. gale-key is left disabled
   station_radio.py tuner DIR STATE TREE   the tuner daemon's configuration, port rule and user unit
+  station_radio.py core-unit - STATE TREE core-unit in gale-rx.conf, so that the controller serves the message core
+  station_radio.py code - STATE TREE      the program files of an installed USB radio side, from TREE; no setting
+  station_radio.py transmitter DIR STATE TREE   exit 0 when the values name a transmitter this script installs
 
 TREE holds the controller's files (tools/, plans/). Output is kinds and counts only, never a value.
 Exit: 0 nothing to restart; 10 restart the units; 11 (radio) the radio's USB ports or sound card are not there,
 nothing of the radio side was installed; 1 failed; 2 refused."""
 import contextlib
+import fcntl
 import getpass
 import io
 import json
@@ -19,6 +23,7 @@ import pwd
 import re
 import subprocess
 import sys
+import time
 
 import station_values as sv
 
@@ -32,6 +37,8 @@ MOUNT = "ram/run-greybeard-tx.mount"
 MOUNT_UNIT = "run-greybeard-tx.mount"
 TX_DIR = "/run/greybeard/tx"
 SCU17 = ("10c4", "ea70")
+CORE_UNIT = "appliance-core.service"  # the user unit of the message core
+CONF_LOCK_WAIT_S = 10.0  # docs/station-controller.md, "The lock on gale-rx.conf"
 DONE, RESTART, ABSENT, FAILED, REFUSED = 0, 10, 11, 1, 2
 
 
@@ -230,7 +237,9 @@ def tuner_rule(kv, user):
 def tuner_unit(host):
     return ("[Unit]\nDescription=ldg-tuner: the LDG AT-200PC daemon (scripts/install.sh)\n\n"
             f"[Service]\nExecStart=/usr/bin/python3 -I {host.tree}/tools/ldg_tuner.py --conf "
-            f"{host.home}/{TUNER_CONF} serve\nRestart=on-failure\nRestartSec=30\nNoNewPrivileges=yes\n\n"
+            f"{host.home}/{TUNER_CONF} serve\n"
+            # A killed daemon leaves its socket, and the controller takes a socket for a fitted tuner.
+            "ExecStopPost=-/bin/rm -f %t/ldg-tuner/control.sock\nRestart=on-failure\nRestartSec=30\nNoNewPrivileges=yes\n\n"
             "[Install]\nWantedBy=default.target\n")
 
 
@@ -273,12 +282,75 @@ def tuner(files, host):
     return RESTART if changed else DONE
 
 
+def core_unit(host, wait_s=CONF_LOCK_WAIT_S):
+    """Add core-unit to gale-rx.conf where it names none, under the lock on the file's directory
+    (docs/station-controller.md, "core-unit"). Another core-unit, or a core-cgroup, is left as it is."""
+    path = host.path(os.path.join(host.home, host.ri.RX_CONF))
+    if not os.path.isfile(path):
+        return DONE
+    fd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        end = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= end:
+                    print("  gale-rx.conf is locked by another installer: core-unit is not set. Run again")
+                    return FAILED
+                time.sleep(0.1)
+        lines = sv.read_text(path).splitlines()
+        pairs = [ln.split("#", 1)[0].partition("=") for ln in lines]
+        have = {k.strip().lower(): v.strip() for k, sep, v in pairs if sep}
+        if have.get("core-unit") or have.get("core-cgroup"):
+            return DONE
+        lines = [ln for ln, (k, sep, _v) in zip(lines, pairs) if not (sep and k.strip().lower() == "core-unit")]
+        sv.write_private(path + ".new", "".join(f"{ln}\n" for ln in [*lines, f"core-unit = {CORE_UNIT}"]))
+        os.replace(path + ".new", path)
+    finally:
+        os.close(fd)
+    print("  gale-rx.conf: core-unit is set, so that the controller serves the message core")
+    return RESTART
+
+
+def code(host):
+    """Bring the installed copies of the controller's and gale-key's program files to TREE's. Only files that a
+    radio side of radio_install.py has; no setting, unit, record or state, and no service is touched."""
+    lib = f"{host.home}/{host.ri.RX_LIB}"
+    if not os.path.isfile(host.path(f"{lib}/gale_rx.py")):
+        return DONE
+    tools = os.path.join(host.tree, "tools")
+
+    def copies(names, dest, mode, root_owned):
+        plan = host.plan()
+        for n in names:
+            with open(os.path.join(tools, n), "rb") as f:
+                plan.file(f"{dest}/{n}", f.read(), mode(n), root_owned=root_owned)
+        return host.apply(plan)
+    rx = host.ri.RX_MODULES + tuple(n for n in host.ri.RX_OPTIONAL if os.path.exists(os.path.join(tools, n)))
+    changed = copies(rx, lib, lambda n: 0o644 if n.endswith(".py") else 0o755, False)
+    if os.path.isfile(host.path(f"{host.ri.KEY_LIB}/gale_key.py")):
+        if copies(host.ri.KEY_MODULES, host.ri.KEY_LIB, lambda n: 0o755 if n == "gale_key.py" else 0o644, True):
+            changed = True
+            print("  gale-key: its new code is installed, and it is NOT restarted. Restart it with the radio off or on\n"
+                  "  a dummy load: sudo systemctl restart gale-key gale-key-approver")
+    print(f"  radio: controller program files {'updated' if changed else 'already there'}")
+    return RESTART if changed else DONE
+
+
 def main(argv):
-    if len(argv) != 4 or argv[0] not in ("radio", "tuner"):
-        print("usage: station_radio.py radio|tuner DIR STATE TREE", file=sys.stderr)
+    if len(argv) != 4 or argv[0] not in ("radio", "tuner", "core-unit", "code", "transmitter"):
+        print("usage: station_radio.py radio|tuner|core-unit|code|transmitter DIR STATE TREE", file=sys.stderr)
         return REFUSED
     try:
+        if argv[0] == "core-unit":
+            return core_unit(Host(argv[2], argv[3]))
+        if argv[0] == "code":
+            return code(Host(argv[2], argv[3]))
         files = sv.read_values(argv[1])
+        if argv[0] == "transmitter":
+            return 0 if transmit_row(files) else 3
         sv.check(files)
         host = Host(argv[2], argv[3])
         return radio(files, argv[1], host) if argv[0] == "radio" else tuner(files, host)

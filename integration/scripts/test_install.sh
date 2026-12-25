@@ -75,7 +75,7 @@ del t["channels"][0]
 json.dump(t, open(sys.argv[2], "w"))' "$here/plans/channels/amateur.json" "$values/channels/amateur.json"
     echo '{}' >"$values/radios.json"
     mkdir -p "$values/chrony"
-    echo 'server 192.0.2.10 iburst prefer' >"$values/chrony/timesync.conf"
+    echo 'server 192.0.2.10 iburst prefer minpoll 2 maxpoll 4' >"$values/chrony/timesync.conf"
     # The other files of an existing station folder: checked for form, reported, never installed.
     mkdir -p "$values/network" "$values/plans" "$values/test" "$values/draws" "$values/pi"
     printf '/usr/bin/true --station TEST-C \\\n  --api-port 1\n' >"$values/core.argv"
@@ -184,6 +184,26 @@ ask("tuner_channel", {"freq_hz": 7000000, "ant_rx": 1, "ant_tx": 1})
 sys.exit(ask("tuner_pre_tx")["ok"] is not False)' || fail "tuner_pre_tx did not refuse with no tuner"
     pass "tuner absent"
 
+    echo "== tuner: a stopped daemon leaves no socket, and a later run does not switch it on again"
+    local sock=$XDG_RUNTIME_DIR/ldg-tuner/control.sock unit=$HOME/.config/systemd/user/ldg-tuner.service
+    local without=$work/no-tuner-values v
+    [[ -S $sock ]] || fail "the daemon has no socket"
+    systemctl --user disable --now ldg-tuner
+    [[ ! -e $sock ]] || fail "the socket stayed after the stop"
+    rm -rf "$without"
+    cp -r "$values" "$without"
+    rm "$without/ldg-tuner.conf"
+    sed -i '/^ExecStopPost=/d' "$unit"  # as an earlier run left it: the next run with the file changes it
+    for v in "$without" "$values"; do
+        "$install" --station-files "$v" >"$work/off.txt" || { cat "$work/off.txt"; fail "a run with the tuner off failed"; }
+        ! systemctl --user is-enabled -q ldg-tuner || fail "the run enabled the tuner daemon again"
+        ! systemctl --user is-active -q ldg-tuner || fail "the run started the tuner daemon again"
+    done
+    grep -q '^ExecStopPost=' "$unit" || fail "the unit was not updated"
+    systemctl --user daemon-reload
+    systemctl --user enable --now ldg-tuner
+    pass "tuner off stays off"
+
     echo "== values: a value that the operator changed is kept"
     cli identity_set service=amateur addresses=TESTC >/dev/null
     "$install" --station-files "$values" | tee "$work/values3.txt"
@@ -214,7 +234,14 @@ prove_radio() {
 
     echo "== radio: a transmitter whose USB ports are not there leaves the controller with no radio"
     cp "$here/examples/plans/radios.json" "$values/radios.json"
+    # On the container: a group rule with a password beside NOPASSWD, so that "sudo -v" asks and "sudo -n" runs.
+    if [[ $(id -un) == op-7 ]]; then
+        echo "%$(id -gn) ALL=(ALL:ALL) ALL" | sudo tee /etc/sudoers.d/00-marscom-test >/dev/null
+        sudo -k
+        ! sudo -n -v 2>/dev/null && sudo -n true || fail "the sudo rules do not give the case to test"
+    fi
     "$install" --station-files "$values" | tee "$work/absent.txt" || { tail -n 60 "$state"/run-*.log; fail "the run failed"; }
+    sudo -n rm -f /etc/sudoers.d/00-marscom-test
     grep -q 'USB serial ports or sound card are not there' "$work/absent.txt" || fail "not said"
     grep -q 'Radio .*controller runs, no radio connected' "$work/absent.txt" || fail "stage 8 result"
     ! systemctl cat gale-key >/dev/null 2>&1 || fail "gale-key was installed"
@@ -248,7 +275,7 @@ fi
 # Station values with a time server only (invented: a documentation address).
 export TIME_VALUES=$work/time-values
 mkdir -p "$TIME_VALUES/chrony"
-echo 'server 192.0.2.10 iburst prefer' >"$TIME_VALUES/chrony/timesync.conf"
+echo 'server 192.0.2.10 iburst prefer minpoll 2 maxpoll 4' >"$TIME_VALUES/chrony/timesync.conf"
 
 # Stand-ins, as on a desktop: a CI computer has no display manager and only some of the units.
 quiet_units=(cups.service cups.socket cups.path cups-browsed.service bluetooth.service kerneloops.service
@@ -467,7 +494,7 @@ prove_mover() {
     echo 'import time; time.sleep(300)' >"$work/mover/gale_rx.py"
     systemd-run --user --quiet --unit=gale-rx-mover --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" "${args[@]}"
     "$install" --stage 10 | tee "$work/mover.txt" || fail "the lock check failed on the recordings mover"
-    grep -q 'recordings mover' "$work/mover.txt" || fail "the mover is not reported"
+    grep -q 'gale-rx-mover.service (user)' "$work/mover.txt" || fail "the mover is not reported"
     systemctl --user stop gale-rx-mover
     systemd-run --user --quiet --unit=gale-rx-mover --collect sleep 300
     if "$install" --stage 10; then fail "the lock check passed another command under the mover's name"; fi
@@ -476,6 +503,17 @@ prove_mover() {
     if "$install" --stage 10; then fail "the lock check passed a system unit of the mover's name"; fi
     sudo systemctl stop gale-rx-mover
     "$install" --stage 10 || fail "the lock check failed after the mover ended"
+    args=(--private "$work" decode --no-ale "$work/invented.flac")
+    systemd-run --user --quiet --unit=gale-rx-decode --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" "${args[@]}"
+    "$install" --stage 10 | tee "$work/decode.txt" || fail "the lock check failed on a decode"
+    grep -q 'gale-rx-decode.service (user)' "$work/decode.txt" || fail "the decoder is not reported"
+    systemctl --user stop gale-rx-decode
+    systemd-run --user --quiet --unit=gale-rx-decode --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" --private "$work" run
+    if "$install" --stage 10; then fail "the lock check passed another command under the decoder's name"; fi
+    systemctl --user stop gale-rx-decode
+    sudo systemd-run --quiet --unit=gale-rx-decode --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" "${args[@]}"
+    if "$install" --stage 10; then fail "the lock check passed a system unit of the decoder's name"; fi
+    sudo systemctl stop gale-rx-decode
 }
 
 echo "== 7. the lock check fails when a marker is present"
@@ -546,6 +584,116 @@ if "$install" --stage 10; then fail "the lock check passed a gale-key that does 
 sudo systemctl stop gale-key
 sudo rm -rf /run/gale-key /etc/greybeard-ale/radios.json
 pass "lock check with a radio"
+
+# The CI computers have no sound support, and a controller with a radio does not start without its card.
+# A drop-in starts the installed controller with only its card folder moved to an invented one.
+CARD_DROPIN=/etc/systemd/system/gale-rx.service.d/test-card.conf
+stand_in_card() {  # CARD
+    mkdir -p "$work/asound/$1"
+    echo "$1" >"$work/asound/$1/id"
+    printf '%s\n' 'import sys' "sys.path.insert(0, '$HOME/.local/share/marscom-install/station/tools')" 'import gale_rx' \
+        "gale_rx.asound_dir = lambda: '$work/asound'" 'sys.exit(gale_rx.main(sys.argv[1:]))' >"$work/card.py"
+    sudo mkdir -p "${CARD_DROPIN%/*}"
+    printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=/usr/bin/python3 -I $work/card.py run" | sudo tee "$CARD_DROPIN" >/dev/null
+    sudo systemctl daemon-reload
+}
+no_stand_in_card() {
+    sudo rm "$CARD_DROPIN"
+    sudo systemctl daemon-reload
+}
+
+echo "== 7a. the device check, while the listed process opens and closes files"
+mkfifo "$work/idle"
+bash -c 'exec 9<>"$1"; while :; do exec 7</dev/null; exec 7<&-; read -rt 0.001 <&9; done' _ "$work/idle" \
+    </dev/null >/dev/null 2>&1 &
+churn=$!
+(
+    eval "$(sed -n '/^family() {/,/^}/p;/^holds_no_device() {/,/^}/p' "$install")"
+    eval 'systemctl() { echo "$churn"; }'  # eval: the stand-in is for this subshell alone
+    for _ in {1..300}; do holds_no_device || fail "a descriptor that closed during the listing failed the check"; done
+    listed() {  # listed TIMES MESSAGE: find says MESSAGE that many times, then lists nothing
+        times=$1 message=$2
+        echo 0 >"$work/finds"
+        sudo() {
+            local n
+            n=$(($(cat "$work/finds") + 1))
+            echo "$n" >"$work/finds"
+            ((n > times)) || { echo "$message" >&2; return 1; }
+        }
+        holds_no_device
+    }
+    gone="find: '/proc/$churn/fd/7': No such file or directory"
+    listed 2 "$gone" || fail "two vanished entries, then a complete listing, did not pass"
+    ! listed 9 "$gone" || fail "a listing that is never complete passed"
+    (($(cat "$work/finds") == 3)) || fail "not three reads"
+    for bad in "find: '/proc/$churn/fd': Permission denied" "$gone"$'\n'"find: '/proc/$churn/fd/8': Permission denied" \
+               'sudo: a password is required'; do
+        ! listed 1 "$bad" || fail "a listing with another error passed: $bad"
+    done
+    sudo() { echo /dev/snd/invented; }
+    ! holds_no_device || fail "an open sound device passed"
+)
+kill "$churn"
+pass "device check"
+
+echo "== 7b. a controller with a radio serves the message core once core-unit is set"
+# The radio table of a transmitter with no hardware behind it: the ports are not there.
+cp "$conf" "$work/gale-rx.conf"
+sudo install -D -m 644 "$here/examples/plans/radios.json" /etc/greybeard-ale/radios.json
+sudo install -D -m 644 "$here/plans/radios/ft897d.json" /etc/greybeard-ale/radios/ft897d.json
+stand_in_card CODEC
+printf '%s\n' 'scu17-serial = TEST0000' 'preflight = no' >"$conf"
+touch "$state/radio-side.done"
+sis_log() { sudo journalctl -u gale-rx --since "$1" -o cat | grep -c "$2" || true; }
+mark=$(date '+%Y-%m-%d %H:%M:%S')
+sudo systemctl restart gale-rx
+sleep 8
+(($(sis_log "$mark" sis-refused) > 0)) ||
+    { sudo journalctl -u gale-rx -n 40; fail "with no core-unit the core was not refused: this test proves nothing"; }
+# The unit's start limit is used up, as after several runs of the script: its next restart must still run.
+sudo systemctl reset-failed gale-rx 2>/dev/null || true
+for _ in {1..5}; do sudo systemctl restart gale-rx || fail "the start limit is lower than this test takes it to be"; done
+"$install" --stage 8 | tee "$work/coreunit.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
+grep -q 'core-unit is set' "$work/coreunit.txt" || fail "core-unit was not set"
+grep -qx 'core-unit = appliance-core.service' "$conf" || fail "the line is not there"
+mark=$(date '+%Y-%m-%d %H:%M:%S')
+for _ in {1..30}; do (($(sis_log "$mark" sis-connected) == 0)) || break; sleep 1; done
+(($(sis_log "$mark" sis-connected) > 0)) || { sudo journalctl -u gale-rx -n 60; fail "the core was not accepted"; }
+(($(sis_log "$mark" sis-refused) == 0)) || fail "the core is still refused"
+rx_pid=$(systemctl show gale-rx -p MainPID --value)
+"$install" --stage 8 >/dev/null || fail "the second run failed"
+[[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "a second run restarted the controller"
+
+echo "== 7c. a later run brings the program files of the radio side to this version"
+tree=$HOME/.local/share/marscom-install/station
+lib=$HOME/.local/lib/greybeard-ale/rx-sched
+rm "$tree/tools/station_health.py"
+echo 'an earlier version' >"$state/radio.stamp"
+mkdir -p "$lib"
+echo '# an earlier version' >"$lib/gale_rx.py"
+sudo install -D -m 755 /dev/null /usr/local/lib/greybeard-ale/gale_key.py
+cp "$conf" "$work/conf.kept"
+"$install" --stage 8 | tee "$work/refresh.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
+[[ -f $tree/tools/station_health.py ]] || fail "the tree was not updated"
+cmp "$tree/tools/gale_rx.py" "$lib/gale_rx.py" || fail "the controller's copy was not updated"
+cmp "$tree/tools/gale_key.py" /usr/local/lib/greybeard-ale/gale_key.py || fail "gale-key's copy was not updated"
+grep -q 'gale-key: .* NOT restarted' "$work/refresh.txt" || fail "the restart of gale-key was not said"
+! systemctl is-active -q gale-key || fail "gale-key was started"
+cmp "$work/conf.kept" "$conf" || fail "gale-rx.conf changed"
+[[ $(systemctl show gale-rx -p MainPID --value) != "$rx_pid" ]] || fail "the controller was not restarted"
+rx_pid=$(systemctl show gale-rx -p MainPID --value)
+snapshot >"$work/before"
+"$install" --stage 8 >/dev/null || fail "the run after it failed"
+snapshot >"$work/after"
+diff "$work/before" "$work/after" || fail "the run after it changed something"
+[[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the run after it restarted the controller"
+sudo rm -rf /usr/local/lib/greybeard-ale "$lib"
+sudo rm -rf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios
+rm "$state/radio-side.done"
+cp "$work/gale-rx.conf" "$conf"
+no_stand_in_card
+sudo systemctl restart gale-rx
+pass "core-unit"
 
 make_values
 prove_values

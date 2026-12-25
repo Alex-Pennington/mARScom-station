@@ -209,12 +209,18 @@ runpy.run_path(sys.argv[0], run_name="__main__")' "$script" "$@" 2>&1)
     [[ -z $out ]] || say "$out"
     return "$rc"
 }
+# gale-rx has a start limit against a crash loop, and it counts this script's restarts too: later runs
+# reached it and failed. The count is cleared first.
+restart_rx() {  # restart_rx restart|try-restart
+    ((DRY)) || sudo systemctl reset-failed gale-rx 2>/dev/null || true
+    must sudo systemctl "$1" gale-rx
+}
 restart_both() {
     quiet "$BIN/appliance-core" --check-services "$TABLES/services"
     must systemctl --user restart appliance-core
     if no_radio_conf; then
         systemctl is-enabled -q gale-rx 2>/dev/null || return 0
-        must sudo systemctl restart gale-rx
+        restart_rx restart
         local i  # the lock check reads the controller's own answer
         for ((i = 0; i < 60; i++)); do controller_answers && break; sleep 1; done
     else
@@ -240,6 +246,10 @@ apply_values() {
 # ---- Stage 8, the radio side and the tuner, from the station values ----
 # gale-key is installed and never enabled here: the first open of the PTT port raises both lines for a moment.
 
+# "sudo -n true" first: "sudo -v" asks for a password when any rule of the user needs one (verifypw=all),
+# although every command runs without one.
+need_sudo() { sudo -n true 2>/dev/null || sudo -v || die "$1"; }
+
 # The running controller's own answer: it has a radio.
 radio_controller_answers() {
     python3 -I -c 'import json, socket, sys
@@ -255,7 +265,7 @@ radio_side() {
     [[ ! -e $STATE/radio-side.done ]] || return 0
     # A radio that someone else configured is not changed.
     [[ -e $STATE/radio-side.started ]] || ! radio_configured || return 0
-    sudo -v || die "The radio side needs sudo."
+    ! station_py "$RADIO_PY" transmitter "$VALUES" "$STATE" "$TREE" || need_sudo "The radio side needs sudo."
     station_py "$RADIO_PY" radio "$VALUES" "$STATE" "$TREE"
     rc=$?
     case $rc in
@@ -264,10 +274,50 @@ radio_side() {
         *) die "The radio side was not installed." ;;
     esac
     must sudo systemctl daemon-reload
-    must sudo systemctl restart gale-rx
+    restart_rx restart
     for ((i = 0; i < 60; i++)); do radio_controller_answers && break; sleep 1; done
     radio_controller_answers || die "The controller with the radio does not answer. See: journalctl -u gale-rx"
     record "$STATE/radio-side.done" "The radio side of this station was installed by scripts/install.sh."
+}
+# The controller serves SIS only to the message core's unit (docs/station-controller.md, "core-unit").
+# Returns 10 when the line was added.
+core_unit_side() {
+    local rc
+    if ! systemctl --user is-active -q appliance-core; then
+        say "  The message core does not run: core-unit is not set in gale-rx.conf. Run again when it does."
+        return 0
+    fi
+    station_py "$RADIO_PY" core-unit - "$STATE" "$TREE"
+    rc=$?
+    ((rc == 0 || rc == 10)) || die "core-unit was not set."
+    return "$rc"
+}
+# A later run of an installed radio side: the program files of the checked-out version (the tree, the
+# controller's and gale-key's copies) and core-unit, then one restart of the controller. Settings, records
+# and gale-key's state are not changed, and gale-key is never restarted.
+radio_refresh() {
+    local i rc stamp restart=0
+    [[ -e $STATE/radio-side.done ]] || return 0
+    stamp=$(radio_stamp)
+    if [[ $(cat "$STATE/radio.stamp" 2>/dev/null) != "$stamp" || ! -d $TREE/tools ]]; then
+        at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
+        need_sudo "New program files of the radio side need sudo."
+        say "  New program files: the controller's tree and copies are brought to this version."
+        build_tree
+        station_py "$RADIO_PY" code - "$STATE" "$TREE"
+        rc=$?
+        ((rc == 0 || rc == 10)) || die "The program files of the radio side were not updated."
+        record "$STATE/radio.stamp" "$stamp"
+        restart=1
+    fi
+    core_unit_side
+    (($? != 10)) || restart=1
+    ((restart)) || return 0
+    need_sudo "A restart of the controller needs sudo."
+    restart_rx try-restart
+    systemctl is-active -q gale-rx || return 0
+    for ((i = 0; i < 60; i++)); do radio_controller_answers && return 0; sleep 1; done
+    die "The controller with the radio does not answer. See: journalctl -u gale-rx"
 }
 tuner_side() {
     local rc
@@ -275,7 +325,13 @@ tuner_side() {
     rc=$?
     ((rc == 0 || rc == 10)) || die "The tuner was not installed."
     [[ -f $TUNER_UNIT ]] || return 0
-    ((rc == 10)) || [[ ! -e $STATE/tuner.enabled ]] || return 0
+    if [[ -e $STATE/tuner.enabled ]]; then
+        ((rc == 10)) || return 0
+        must systemctl --user daemon-reload
+        # A daemon that the operator switched off stays off.
+        ! systemctl --user is-enabled -q ldg-tuner || must systemctl --user try-restart ldg-tuner
+        return 0
+    fi
     must systemctl --user daemon-reload
     must systemctl --user enable ldg-tuner
     must systemctl --user restart ldg-tuner
@@ -768,7 +824,7 @@ work_8() {
     must sudo install -m 644 "$STATE/gale-rx.service" "$RX_UNIT"
     must sudo systemctl daemon-reload
     must sudo systemctl enable gale-rx
-    must sudo systemctl restart gale-rx
+    restart_rx restart
     # The core reads the service tables at its start.
     ((new_tables)) && record "$STATE/restart-needed" "New service tables are installed."
     if [[ -e $STATE/restart-needed ]]; then
@@ -1072,12 +1128,20 @@ family() {
 }
 # No serial port and no sound device is open in the controller or a process of it.
 holds_no_device() {
-    local main pid links
+    local main pid links try
     main=$(systemctl show gale-rx -p MainPID --value)
     [[ $main =~ ^[1-9][0-9]*$ ]] || return 1
     for pid in $(family "$main"); do
-        [[ -d /proc/$pid ]] || continue
-        links=$(sudo find "/proc/$pid/fd" -type l -printf '%l\n') || { [[ ! -d /proc/$pid ]] && continue; return 1; }
+        # A descriptor that closes while find lists it gives an error: list again, three times in all,
+        # and decide on a complete listing only. Any other error fails at once.
+        for try in 1 2 3; do
+            [[ -d /proc/$pid ]] || continue 2
+            links=$(sudo env LC_ALL=C find "/proc/$pid/fd" -type l -printf '%l\n' 2>&1) && break
+            [[ -d /proc/$pid ]] || continue 2
+            ((try < 3)) && grep -q '^find: ' <<<"$links" &&
+                ! grep -E '^(find|sudo|env): ' <<<"$links" |
+                    grep -qvE "^find: '/proc/$pid/fd/[0-9]+': No such file or directory$" || return 1
+        done
         ! grep -qE '^/dev/(tty|serial|snd|scu17|rfcomm)' <<<"$links" || return 1
     done
 }
@@ -1099,18 +1163,22 @@ locked_radio() {
     values locked
 }
 
-# The controller's recordings mover: a transient user unit (docs/rx-scheduler.md, section 7a). It moves
-# files and cannot key. Its whole command, as systemd shows it:
-mover_command() {
-    local re='^\{ path=[^ ;]*/python3[0-9.]* ; argv\[\]=[^ ;]*/python3[0-9.]* -I [^ ;]*/gale_rx\.py --private [^ ;]+ flush-buffer( --keep [^ ;]+)* ; ignore_errors=[^}]*\}$'
+# The controller's own transient user units (docs/rx-scheduler.md, sections 4 and 7a): the recordings
+# mover, which moves files, and the decoder, which reads recordings. Neither can key. Each line: the
+# unit's name, then the gale_rx.py command it runs.
+CONTROLLER_UNITS=('gale-rx-mover.service flush-buffer( --keep [^ ;]+)*'
+                  'gale-rx-decode.service decode( --no-ale)?( --recover)? [^ ;]+')
+# The whole command of such a unit, as systemd shows it: gale_rx_command EXECSTART ARGUMENTS.
+gale_rx_command() {
+    local re='^\{ path=[^ ;]*/python3[0-9.]* ; argv\[\]=[^ ;]*/python3[0-9.]* -I [^ ;]*/gale_rx\.py --private [^ ;]+ '"$2"' ; ignore_errors=[^}]*\}$'
     [[ $1 =~ $re ]]
 }
-# True when the user unit gale-rx-mover runs that command, or has ended since it was listed.
-mover_only() {
+# True when the user unit UNIT runs that command, or has ended since it was listed.
+runs_only() {  # runs_only UNIT ARGUMENTS
     local cmd state
-    cmd=$(systemctl --user show gale-rx-mover.service -p ExecStart --value 2>/dev/null)
-    ! mover_command "$cmd" || return 0
-    state=$(systemctl --user show gale-rx-mover.service -p ActiveState --value 2>/dev/null)
+    cmd=$(systemctl --user show "$1" -p ExecStart --value 2>/dev/null)
+    ! gale_rx_command "$cmd" "$2" || return 0
+    state=$(systemctl --user show "$1" -p ActiveState --value 2>/dev/null)
     [[ $state == inactive || $state == failed || $state == deactivating ]]
 }
 
@@ -1126,11 +1194,15 @@ check_10() {
         units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
     fi
     user_units=$(systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
-    if grep -qx gale-rx-mover.service <<<"$user_units" && { [[ -e $TABLES/radios.json ]] || no_radio_controller; } &&
-        mover_only; then
-        say "  gale-rx-mover.service (user): the controller's recordings mover. It only moves files."
-        user_units=$(grep -vx gale-rx-mover.service <<<"$user_units")
-    fi
+    local entry unit
+    for entry in "${CONTROLLER_UNITS[@]}"; do
+        unit=${entry%% *}
+        if grep -qxF "$unit" <<<"$user_units" && { [[ -e $TABLES/radios.json ]] || no_radio_controller; } &&
+            runs_only "$unit" "${entry#* }"; then
+            say "  $unit (user): the controller's own work on recordings. It cannot key."
+            user_units=$(grep -vxF "$unit" <<<"$user_units")
+        fi
+    done
     active=$(printf '%s\n' "$units" "$user_units" | sed '/^$/d')
     if [[ -n $active ]]; then
         say "  A keying unit is active: ${active//$'\n'/ }" >&2
@@ -1170,6 +1242,7 @@ stage() {
     local had=0
     [[ ! -e $STATE/radio-side.done ]] || had=1
     if ((n == 8)) && [[ -n $VALUES ]]; then apply_values; fi
+    if ((n == 8 && !DRY)); then radio_refresh; fi
     if ((n == 8)) && [[ ${RESULT[8]} != "would do" ]]; then
         if [[ -e $STATE/radio-side.done ]]; then
             RESULT[8]="controller with the radio$( ((had)) && echo ' (already there)')"
@@ -1222,8 +1295,11 @@ finish() {
             say "The desktop still starts with the computer and can take the monitor."
     fi
     if [[ -e $STATE/radio-side.done ]] && ! systemctl is-enabled -q gale-key 2>/dev/null; then
-        say "This station cannot transmit: gale-key is installed and not enabled. When the radio is on a dummy load:"
-        say "restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', then docs/gale-tx.md."
+        say "This station cannot transmit: gale-key is installed and not enabled. Until gale-key is started, the radio"
+        say "stays on the frequency set by hand: the controller defers every tune."
+        say "The first start of gale-key can raise the PTT line for a moment: switch the radio off or connect it to a"
+        say "dummy load. Then restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', and"
+        say "follow docs/gale-tx.md."
     fi
     local m
     for m in "${NOTES[@]}"; do say "      manual: $m"; done

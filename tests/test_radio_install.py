@@ -9,6 +9,7 @@ No radio, no sudo, no systemd and no real port is reached. Each test builds a fa
 side is a fake serial port under the real family driver (Yaesu 5-byte) or a stand-in driver, and udevadm's answer
 is a table. Serials, ports and frequencies are made-up test values.
 """
+import ast
 import contextlib
 import io
 import json
@@ -221,6 +222,49 @@ class NotFound(Base):
         code, res, _ = self.goj("--radio", "ft897d", "--ptt-line", "rts")
         self.assertEqual(code, 3)
         self.assertIn("--cat-port", res["error"])
+
+
+class Modules(unittest.TestCase):
+    # Only command-line and engineering paths import these, inside a function: the controller runs without them.
+    COMMAND_ONLY = {"eng_direct.py", "eng_takeover.py"}
+
+    def test_rx_modules_hold_all_that_the_controller_imports_or_runs(self):
+        tools = os.path.dirname(ri.__file__)
+
+        def refs(name):
+            """(file, inside a function) for every import of a file here and every one joined to a path."""
+            with open(os.path.join(tools, name), encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            inside = {id(n) for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                      for n in ast.walk(fn)}
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Import):
+                    names = [a.name.split(".")[0] + ".py" for a in n.names]
+                elif isinstance(n, ast.ImportFrom) and n.module:
+                    names = [n.module.split(".")[0] + ".py"]
+                elif isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "join":
+                    names = [a.value for a in n.args if isinstance(a, ast.Constant) and isinstance(a.value, str)
+                             and a.value.endswith((".py", "_held"))]
+                else:
+                    continue
+                for x in names:
+                    if os.path.isfile(os.path.join(tools, x)):
+                        yield x, id(n) in inside
+
+        seen, todo = set(), ["gale_rx.py"]
+        while todo:
+            name = todo.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            if not name.endswith(".py"):
+                continue
+            for x, lazy in refs(name):
+                if x in self.COMMAND_ONLY:
+                    self.assertTrue(lazy, f"{name} imports {x} when it loads")
+                else:
+                    todo.append(x)
+        self.assertEqual(sorted(seen - set(ri.RX_MODULES) - set(ri.RX_OPTIONAL)), [])
 
 
 class Install(Base):

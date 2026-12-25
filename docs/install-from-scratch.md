@@ -469,8 +469,9 @@ Stage 8, first part:
   only on its own answer, and a unit that does not answer fails.
 - On a computer with no radio, stage 10 lets `gale-rx.service` run only when it is this user's, is set to `radio = none`, says so
   on its socket, and holds no serial port and no sound device open.
-- Stage 10 also lets the controller's recordings mover run: the user unit `gale-rx-mover.service`,
-  only while its command is `gale_rx.py ... flush-buffer`, and only on one of the two computers above.
+- Stage 10 also lets the controller's own work on recordings run: the user units
+  `gale-rx-mover.service` and `gale-rx-decode.service`, each only while its command is `gale_rx.py ...
+  flush-buffer` or `gale_rx.py ... decode`, and only on one of the two computers above.
 
 To add a radio, run `radio_install.py` from `~/.local/share/marscom-install/station/tools/`. It
 replaces the unit and the setting. Its `--build` needs the decoder sources, which this tree does not
@@ -517,7 +518,7 @@ Stage 9, station health and time:
   pauses recording below 10 GB. Nothing deletes a recording. The core shows the file
   (`health-file`).
 - `chrony` replaces systemd-timesyncd. A local time server goes in `DIR/chrony/timesync.conf`, for
-  example `server 192.0.2.10 iburst prefer`. Only `server` lines are accepted. The pools of
+  example `server 192.0.2.10 iburst prefer`. Only `server` lines are accepted, with `iburst`, `prefer`, `minpoll` and `maxpoll`. The pools of
   chrony's own settings stay as the fallback (a stock Mint or Ubuntu names internet pools there; a
   computer that already has its own chrony settings keeps them). To undo:
   `sudo apt-get install -y systemd-timesyncd`, then `sudo systemctl enable --now systemd-timesyncd`,
@@ -651,19 +652,28 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
   not name goes into `gale-key.conf` as a `/dev/serial/by-id/` link.
 - **The station cannot transmit after the install.** `gale-key` and its approver are not enabled and
   not started, and the port rule does not start `gale-key` at a plug-in. The first open of the PTT
-  port raises both lines for a moment. When the radio is on a dummy load: restart the computer, run
+  port raises both lines for a moment. With the radio off or on a dummy load: restart the computer, run
   `sudo systemctl enable --now gale-key gale-key-approver`, then follow `docs/gale-tx.md`.
+- Until `gale-key` is started, the controller defers every tune (the keyed guard), so the radio stays on
+  the frequency set by hand.
+- While the message core runs, `gale-rx.conf` gets `core-unit = appliance-core.service`, under the lock
+  on the file's directory, and the controller is restarted. Another `core-unit`, or a `core-cgroup`, is
+  left as it is. Without the line the controller refuses every SIS client.
 - The controller opens the CAT port. The kernel raises RTS and DTR on it for a moment
   (`S:tools/radio_drivers.py`, `open_serial`). On the SCU-17 the radio keys from the other port. A
   radio that takes transmit from a line of its CAT port must have that menu off.
 - A radio that is switched off: the install finishes and says so. Switch the radio on later.
 - USB ports or sound card not there: nothing of the radio side is installed and the controller stays
   with no radio. Connect the cable and run again.
-- The radio side is installed once. A later run does not change it.
+- The radio's settings are installed once. A later run does not change settings, the radio table,
+  records or gale-key's state. When the checkout has a new version, a later run updates the program
+  files (the tree, the controller's copy and gale-key's copy) and restarts `gale-rx` once. It never
+  restarts `gale-key`: it says so when gale-key's code changed.
 - With `ldg-tuner.conf`: the daemon (`S:docs/ldg-tuner.md`), its port rule and the user unit
   `ldg-tuner`. A tuner that is off or unplugged does not stop the install. **With the daemon
   installed, a tuner that does not answer makes the controller refuse every transmit**
-  (`tuner_pre_tx`).
+  (`tuner_pre_tx`). The unit removes the daemon's socket at each stop. A daemon that you switched off
+  (`systemctl --user disable --now ldg-tuner`) stays off at a later run.
 - The decoders are not built.
 
 Check your channels against your licence. A new service or channel table on a computer with a radio
