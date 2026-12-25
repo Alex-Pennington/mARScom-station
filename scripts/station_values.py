@@ -15,6 +15,7 @@ import io
 import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -52,6 +53,10 @@ PLACES = {
     r"radios\.json": "radio", r"radios/[A-Za-z0-9_.-]{1,64}\.json": "radio", r"gale-key\.conf": "radio",
     r"ram/[A-Za-z0-9_.-]{1,64}\.mount": "radio", r"chrony/[A-Za-z0-9_.-]{1,64}": "radio",
     r"health/[A-Za-z0-9_.-]{1,64}": "radio",
+    # Files of an existing station folder that this script never installs: checked for form, then reported.
+    r"core\.argv": "unused", r"test/[A-Za-z0-9_.-]{1,64}\.env": "unused",
+    r"network/lan\.conf": "manual", r"plans/[A-Za-z0-9_.-]{1,64}\.plan": "manual",
+    r"draws/upstream\.env": "manual", r"draws/pi_known_hosts": "manual", r"pi/chrony-allow\.conf": "manual",
 }
 
 
@@ -161,12 +166,33 @@ def check_services(files):
             raise Refused(f"services/{name}.json: identity_file must be {name}/own_address.txt or null")
 
 
+def check_form(rel, text):
+    """The form of a file that is not installed, where its form is public: a command line, an environment file or a
+    known_hosts file. The other files are only read as text."""
+    live = [s for s in (ln.strip() for ln in text.splitlines()) if s and not s.startswith("#")]
+    if rel == "core.argv":
+        try:
+            ok = bool(shlex.split(text.replace("\\\n", " "), comments=True))
+        except ValueError:
+            ok = False
+        if not ok:
+            raise Refused("core.argv does not parse as a command line")
+    elif rel.endswith(".env"):
+        if any("=" not in s for s in live):
+            raise Refused(f"{rel.split('/')[0]}: an environment file has a line that is not KEY=VALUE")
+    elif rel == "draws/pi_known_hosts":
+        if any(len(s.split()) < 3 for s in live):
+            raise Refused("draws/pi_known_hosts has a line that is not a host, a key type and a key")
+
+
 def check(files):
     station_of(files)
     check_services(files)
     for rel, text in files.items():
         kind = kind_of(rel)
-        if kind == "channel":
+        if kind in ("unused", "manual"):
+            check_form(rel, text)
+        elif kind == "channel":
             try:
                 t = json.loads(text)
                 ok = t["service"] == os.path.basename(rel)[:-5] and t["channels"] and all(
@@ -362,7 +388,16 @@ def wait_station():
     raise Refused("the message core did not start the station")
 
 
+def report_not_installed(files):
+    """Folder names and counts only: a file name can be the operator's own."""
+    for kind, what in (("manual", "not installed by this version (manual)"), ("unused", "not used")):
+        found = [r.split("/")[0] for r in files if kind_of(r) == kind]
+        if found:
+            print(f"  {what}: {', '.join(f'{d} ({found.count(d)})' for d in sorted(set(found)))}")
+
+
 def core(files, state_dir):
+    report_not_installed(files)
     state = State(state_dir)
     status, call = wait_core(), station_of(files)
     if call and status.get("setup_needed"):
