@@ -60,6 +60,57 @@ no_device_open() {
     if grep -x arecord /proc/[0-9]*/comm 2>/dev/null; then fail "a recorder runs"; fi
 }
 
+# The CI computers have no sound support, and a controller with a radio does not start without its card.
+# A drop-in starts the installed controller with only its card folder moved to an invented one.
+CARD_DROPIN=/etc/systemd/system/gale-rx.service.d/test-card.conf
+stand_in_card() {  # CARD
+    mkdir -p "$work/asound/$1"
+    echo "$1" >"$work/asound/$1/id"
+    printf '%s\n' 'import sys' "sys.path.insert(0, '$HOME/.local/share/marscom-install/station/tools')" 'import gale_rx' \
+        "gale_rx.asound_dir = lambda: '$work/asound'" 'sys.exit(gale_rx.main(sys.argv[1:]))' >"$work/card.py"
+    sudo mkdir -p "${CARD_DROPIN%/*}"
+    printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=/usr/bin/python3 -I $work/card.py run" | sudo tee "$CARD_DROPIN" >/dev/null
+    sudo systemctl daemon-reload
+}
+no_stand_in_card() {
+    sudo rm "$CARD_DROPIN"
+    sudo systemctl daemon-reload
+}
+
+echo "== 7a. the device check, while the listed process opens and closes files"
+mkfifo "$work/idle"
+bash -c 'exec 9<>"$1"; while :; do exec 7</dev/null; exec 7<&-; read -rt 0.001 <&9; done' _ "$work/idle" \
+    </dev/null >/dev/null 2>&1 &
+churn=$!
+(
+    eval "$(sed -n '/^family() {/,/^}/p;/^holds_no_device() {/,/^}/p' "$install")"
+    eval 'systemctl() { echo "$churn"; }'  # eval: the stand-in is for this subshell alone
+    for _ in {1..300}; do holds_no_device || fail "a descriptor that closed during the listing failed the check"; done
+    listed() {  # listed TIMES MESSAGE: find says MESSAGE that many times, then lists nothing
+        times=$1 message=$2
+        echo 0 >"$work/finds"
+        sudo() {
+            local n
+            n=$(($(cat "$work/finds") + 1))
+            echo "$n" >"$work/finds"
+            ((n > times)) || { echo "$message" >&2; return 1; }
+        }
+        holds_no_device
+    }
+    gone="find: '/proc/$churn/fd/7': No such file or directory"
+    listed 2 "$gone" || fail "two vanished entries, then a complete listing, did not pass"
+    ! listed 9 "$gone" || fail "a listing that is never complete passed"
+    (($(cat "$work/finds") == 3)) || fail "not three reads"
+    for bad in "find: '/proc/$churn/fd': Permission denied" "$gone"$'\n'"find: '/proc/$churn/fd/8': Permission denied" \
+               'sudo: a password is required'; do
+        ! listed 1 "$bad" || fail "a listing with another error passed: $bad"
+    done
+    sudo() { echo /dev/snd/invented; }
+    ! holds_no_device || fail "an open sound device passed"
+)
+kill "$churn"
+pass "device check"
+
 # Invented values only.
 make_values() {
     mkdir -p "$values/channels" "$values/identity/amateur" "$values/peer/amateur"
@@ -661,57 +712,6 @@ sudo systemctl stop gale-key
 sudo rm -rf /run/gale-key /etc/greybeard-ale/radios.json
 pass "lock check with a radio"
 
-# The CI computers have no sound support, and a controller with a radio does not start without its card.
-# A drop-in starts the installed controller with only its card folder moved to an invented one.
-CARD_DROPIN=/etc/systemd/system/gale-rx.service.d/test-card.conf
-stand_in_card() {  # CARD
-    mkdir -p "$work/asound/$1"
-    echo "$1" >"$work/asound/$1/id"
-    printf '%s\n' 'import sys' "sys.path.insert(0, '$HOME/.local/share/marscom-install/station/tools')" 'import gale_rx' \
-        "gale_rx.asound_dir = lambda: '$work/asound'" 'sys.exit(gale_rx.main(sys.argv[1:]))' >"$work/card.py"
-    sudo mkdir -p "${CARD_DROPIN%/*}"
-    printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=/usr/bin/python3 -I $work/card.py run" | sudo tee "$CARD_DROPIN" >/dev/null
-    sudo systemctl daemon-reload
-}
-no_stand_in_card() {
-    sudo rm "$CARD_DROPIN"
-    sudo systemctl daemon-reload
-}
-
-echo "== 7a. the device check, while the listed process opens and closes files"
-mkfifo "$work/idle"
-bash -c 'exec 9<>"$1"; while :; do exec 7</dev/null; exec 7<&-; read -rt 0.001 <&9; done' _ "$work/idle" \
-    </dev/null >/dev/null 2>&1 &
-churn=$!
-(
-    eval "$(sed -n '/^family() {/,/^}/p;/^holds_no_device() {/,/^}/p' "$install")"
-    eval 'systemctl() { echo "$churn"; }'  # eval: the stand-in is for this subshell alone
-    for _ in {1..300}; do holds_no_device || fail "a descriptor that closed during the listing failed the check"; done
-    listed() {  # listed TIMES MESSAGE: find says MESSAGE that many times, then lists nothing
-        times=$1 message=$2
-        echo 0 >"$work/finds"
-        sudo() {
-            local n
-            n=$(($(cat "$work/finds") + 1))
-            echo "$n" >"$work/finds"
-            ((n > times)) || { echo "$message" >&2; return 1; }
-        }
-        holds_no_device
-    }
-    gone="find: '/proc/$churn/fd/7': No such file or directory"
-    listed 2 "$gone" || fail "two vanished entries, then a complete listing, did not pass"
-    ! listed 9 "$gone" || fail "a listing that is never complete passed"
-    (($(cat "$work/finds") == 3)) || fail "not three reads"
-    for bad in "find: '/proc/$churn/fd': Permission denied" "$gone"$'\n'"find: '/proc/$churn/fd/8': Permission denied" \
-               'sudo: a password is required'; do
-        ! listed 1 "$bad" || fail "a listing with another error passed: $bad"
-    done
-    sudo() { echo /dev/snd/invented; }
-    ! holds_no_device || fail "an open sound device passed"
-)
-kill "$churn"
-pass "device check"
-
 echo "== 7b. a controller with a radio serves the message core once core-unit is set"
 # The radio table of a transmitter with no hardware behind it: the ports are not there.
 cp "$conf" "$work/gale-rx.conf"
@@ -732,11 +732,11 @@ for _ in {1..5}; do sudo systemctl restart gale-rx || fail "the start limit is l
 "$install" --stage 8 | tee "$work/coreunit.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
 grep -q 'core-unit is set' "$work/coreunit.txt" || fail "core-unit was not set"
 grep -qx 'core-unit = appliance-core.service' "$conf" || fail "the line is not there"
-mark=$(date '+%Y-%m-%d %H:%M:%S')
-for _ in {1..30}; do (($(sis_log "$mark" sis-connected) == 0)) || break; sleep 1; done
-(($(sis_log "$mark" sis-connected) > 0)) || { sudo journalctl -u gale-rx -n 60; fail "the core was not accepted"; }
-(($(sis_log "$mark" sis-refused) == 0)) || fail "the core is still refused"
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
+new_log() { sudo journalctl -u gale-rx _PID="$rx_pid" -o cat | grep -c "$1" || true; }
+for _ in {1..30}; do (($(new_log sis-connected) == 0)) || break; sleep 1; done
+(($(new_log sis-connected) > 0)) || { sudo journalctl -u gale-rx -n 60; fail "the core was not accepted"; }
+(($(new_log sis-refused) == 0)) || fail "the core is still refused"
 "$install" --stage 8 >/dev/null || fail "the second run failed"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "a second run restarted the controller"
 
