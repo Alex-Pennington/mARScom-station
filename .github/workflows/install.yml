@@ -33,13 +33,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # A controller with a radio needs its sound card by name: two loopback cards stand in.
-      - name: Sound cards with no hardware
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
-          sudo modprobe snd-aloop enable=1,1 id=CODEC,Draws857
-          cat /proc/asound/cards
       - name: Install and check
         run: |
           shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh
@@ -95,13 +88,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # A controller with a radio needs its sound card by name: two loopback cards stand in.
-      - name: Sound cards with no hardware
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q "linux-modules-extra-$(uname -r)"
-          sudo modprobe snd-aloop enable=1,1 id=CODEC,Draws857
-          cat /proc/asound/cards
       - name: Take version 1 of the script
         run: |
           git fetch -q --depth=1 origin 28d9c4c20ba8e231f96b62f59d45f571f5bc2177

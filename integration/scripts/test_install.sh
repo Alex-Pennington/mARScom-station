@@ -659,12 +659,29 @@ sudo systemctl stop gale-key
 sudo rm -rf /run/gale-key /etc/greybeard-ale/radios.json
 pass "lock check with a radio"
 
+# The CI computers have no sound support, and a controller with a radio does not start without its card.
+# A drop-in starts the installed controller with only its card folder moved to an invented one.
+CARD_DROPIN=/etc/systemd/system/gale-rx.service.d/test-card.conf
+stand_in_card() {  # CARD
+    mkdir -p "$work/asound/$1"
+    echo "$1" >"$work/asound/$1/id"
+    printf '%s\n' 'import sys' "sys.path.insert(0, '$HOME/.local/share/marscom-install/station/tools')" 'import gale_rx' \
+        "gale_rx.asound_dir = lambda: '$work/asound'" 'sys.exit(gale_rx.main(sys.argv[1:]))' >"$work/card.py"
+    sudo mkdir -p "${CARD_DROPIN%/*}"
+    printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=/usr/bin/python3 -I $work/card.py run" | sudo tee "$CARD_DROPIN" >/dev/null
+    sudo systemctl daemon-reload
+}
+no_stand_in_card() {
+    sudo rm "$CARD_DROPIN"
+    sudo systemctl daemon-reload
+}
+
 echo "== 7b. a controller with a radio serves the message core once core-unit is set"
 # The radio table of a transmitter with no hardware behind it: the ports are not there.
 cp "$conf" "$work/gale-rx.conf"
 sudo install -D -m 644 "$here/examples/plans/radios.json" /etc/greybeard-ale/radios.json
 sudo install -D -m 644 "$here/plans/radios/ft897d.json" /etc/greybeard-ale/radios/ft897d.json
-[[ -e /proc/asound/CODEC/id ]] || fail "no sound card CODEC: sudo modprobe snd-aloop id=CODEC"
+stand_in_card CODEC
 printf '%s\n' 'scu17-serial = TEST0000' 'preflight = no' >"$conf"
 touch "$state/radio-side.done"
 sis_log() { sudo journalctl -u gale-rx --since "$1" -o cat | grep -c "$2" || true; }
@@ -711,6 +728,7 @@ sudo rm -rf /usr/local/lib/greybeard-ale "$lib"
 sudo rm -rf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios
 rm "$state/radio-side.done"
 cp "$work/gale-rx.conf" "$conf"
+no_stand_in_card
 sudo systemctl restart gale-rx
 pass "core-unit"
 
