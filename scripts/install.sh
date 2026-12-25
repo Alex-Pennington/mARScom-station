@@ -60,6 +60,7 @@ URL=http://127.0.0.1:4101/
 SCREEN_DIR=/etc/marscom-screen
 SCREEN_UNIT=/etc/systemd/system/marscom-screen.service
 SCREEN_PORT=8101
+UFW_COMMENT="marscom-screen, made by scripts/install.sh"
 SCREEN='' VPN='' ADDR='' PWFILE='' PASSWORD='' SCREEN_NOTE="not chosen"
 
 NAMES=([0]="Preflight" [1]="Mask ModemManager" [2]="Packages" [3]="Sources" [4]="Message core"
@@ -518,6 +519,53 @@ except urllib.error.HTTPError as e:
 sys.exit(1)' "http://$ADDR:$SCREEN_PORT/" 2>/dev/null
 }
 same() { diff -q <("$1") "$2" >/dev/null 2>&1; }  # same FUNCTION FILE
+# ufw of Mint and Ubuntu, when it is active, drops the port. The stage adds one rule for the VPN
+# interface and records it in $SCREEN_DIR/ufw-rule. It never enables ufw or changes another rule.
+ufw_active() {
+    local status
+    [[ -x /usr/sbin/ufw ]] || return 1
+    status=$(sudo env LC_ALL=C ufw status) || die "Cannot read the state of ufw."
+    [[ $status == "Status: active"* ]]
+}
+ufw_rule() {  # ufw_rule INTERFACE: its rule for the screen port, anybody's, as "ufw show added" writes it
+    local added
+    [[ -x /usr/sbin/ufw ]] || return 0
+    added=$(sudo env LC_ALL=C ufw show added) || die "Cannot read the rules of ufw."
+    grep -E "^ufw [a-z]+( log(-all)?)? in on ${1//./\\.} to any port $SCREEN_PORT proto tcp( comment .*)?\$" <<<"$added" || true
+}
+ufw_recorded() { cat "$SCREEN_DIR/ufw-rule" 2>/dev/null; }
+ufw_remove() {
+    local old
+    old=$(ufw_recorded) || return 0
+    # Delete it only while it is still the rule as this stage wrote it.
+    if [[ $(ufw_rule "$old") == "ufw allow in on $old to any port $SCREEN_PORT proto tcp comment '$UFW_COMMENT'" ]]; then
+        must sudo ufw delete allow in on "$old" to any port "$SCREEN_PORT" proto tcp
+    fi
+    must sudo rm -f "$SCREEN_DIR/ufw-rule"
+}
+ufw_add() {
+    local old
+    old=$(ufw_recorded) && [[ $old != "$VPN" ]] && ufw_remove  # the VPN interface changed
+    ufw_active || return 0
+    [[ -z $(ufw_rule "$VPN") ]] || return 0  # a rule of the operator is not changed
+    echo "$VPN" | put "$SCREEN_DIR/ufw-rule" 644
+    must sudo ufw allow in on "$VPN" to any port "$SCREEN_PORT" proto tcp comment "$UFW_COMMENT"
+}
+ufw_ok() {
+    local old
+    old=$(ufw_recorded) && [[ $old != "$VPN" ]] && return 1
+    ufw_active || return 0
+    [[ -n $(ufw_rule "$VPN") ]]
+}
+# What the test from this computer cannot see.
+firewall_note() {
+    say "This script tests the screen from this computer only: it cannot see a firewall that blocks other computers."
+    if systemctl is-active -q firewalld 2>/dev/null; then
+        say "firewalld is active. This script does not change it: open TCP port $SCREEN_PORT on $VPN yourself."
+    elif ufw_active && [[ $(ufw_rule "$VPN") != "ufw allow "* ]]; then
+        say "A rule of ufw blocks TCP port $SCREEN_PORT on $VPN. This script does not change it: open the port yourself."
+    fi
+}
 check_7() {
     if [[ $SCREEN == none ]]; then
         [[ ! -e $SCREEN_UNIT && ! -e $SCREEN_DIR ]]
@@ -526,7 +574,7 @@ check_7() {
     [[ -x /usr/sbin/nginx && -x /usr/sbin/nft && $(cat "$SCREEN_DIR/interface" 2>/dev/null) == "$VPN" ]] &&
         same screen_conf "$SCREEN_DIR/nginx.conf" && same screen_run "$SCREEN_DIR/run" &&
         same screen_guard "$SCREEN_DIR/guard.nft" && same screen_unit "$SCREEN_UNIT" && password_current &&
-        systemctl is-enabled -q marscom-screen 2>/dev/null && screen_answers
+        ufw_ok && systemctl is-enabled -q marscom-screen 2>/dev/null && screen_answers
 }
 put() {  # put FILE MODE: write standard input as root
     if ((DRY)); then cat >/dev/null; would "write $1"; return 0; fi
@@ -544,6 +592,7 @@ screen_remove() {
         must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y nginx nginx-common
         must sudo systemctl unmask nginx.service
     fi
+    ufw_remove
     must sudo rm -rf "$SCREEN_DIR"
 }
 work_7() {
@@ -578,6 +627,7 @@ work_7() {
             printf 'operator:%s\n' "$hash" | put "$SCREEN_DIR/htpasswd" 600
         fi
     fi
+    ufw_add
     must sudo systemctl daemon-reload
     must sudo systemctl enable marscom-screen
     must sudo systemctl restart marscom-screen
@@ -799,8 +849,10 @@ finish() {
     say "$(printf '      %-22s %s' "Amateur own address" "manual (sends are refused without it)")"
     say "$(printf '      %-22s %s' "Channels and licence" manual)"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
-    [[ -z $ADDR || ! ${RESULT[7]-} =~ ^(done|already) ]] ||
+    if [[ -n $ADDR && ${RESULT[7]-} =~ ^(done|already) ]]; then
         say "On your other computers, over the VPN: open http://$ADDR:$SCREEN_PORT/ and log in as operator."
+        firewall_note
+    fi
     [[ -z $LOG ]] || say "The log is $LOG"
     exit "$rc"
 }

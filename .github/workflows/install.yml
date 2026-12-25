@@ -8,6 +8,7 @@ on:
       - scripts/install.sh
       - integration/scripts/test_install.sh
       - integration/scripts/test_install_screen.sh
+      - integration/scripts/test_install_ufw.sh
       - tools/gale_rx.py
       - tools/radio_install.py
       - tools/gale_key.py
@@ -29,6 +30,23 @@ jobs:
         run: |
           shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_install_screen.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
+  # Stage 7 alone with ufw really active. The script before the ufw rule shows the fault first.
+  ufw:
+    name: ufw active on ubuntu-24.04
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Take the script before the ufw rule
+        run: |
+          git fetch -q --depth=1 origin a9101edc0d6a7f8c69f93fc398a1aafb146119c2
+          git show FETCH_HEAD:scripts/install.sh >before-ufw-install.sh
+      - name: Check the firewall rule
+        run: |
+          shellcheck -S warning integration/scripts/test_install_ufw.sh
+          MARSCOM_DISPOSABLE=1 integration/scripts/test_install_ufw.sh before-ufw-install.sh
   clean:
     name: ${{ matrix.start }} ${{ matrix.name }}
     strategy:

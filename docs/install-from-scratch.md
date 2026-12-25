@@ -452,6 +452,15 @@ if it is missing, the package `nftables`. The undo leaves `nftables` installed.
 - It listens on the VPN address only. A firewall rule of its own drops port 8101 from every other
   interface. A command that empties all firewall rules also removes this one, until
   `sudo systemctl restart marscom-screen`.
+- When `ufw` is active, the stage adds one rule: TCP 8101 in on the VPN interface. The rule has
+  the comment `marscom-screen, made by scripts/install.sh`. A new `--vpn` moves it, and
+  `--screen none` removes it. The stage never enables `ufw` and changes no other rule.
+- If you enable `ufw` after the install, run `scripts/install.sh --stage 7` again. It adds the rule.
+- A rule of your own for the same interface and port is not changed. If it blocks the port, the
+  script says so.
+- With `firewalld` or another firewall, open TCP port 8101 on the VPN interface yourself.
+- The script tests the screen from the station itself, so it cannot see a firewall that blocks
+  other computers.
 - Without the interface it stays closed. It opens when the interface comes.
 - Each page, file and WebSocket needs the login. The password is stored as a hash that only the
   service can read. Requests are limited to 2 each second, so guesses are slow.
