@@ -150,7 +150,8 @@ def read_channel_table(path, refused=None):
 #   - the patchConnectionsTable rows naming one of its ports;
 #   - the tuner ports channels transmit on: the channel table of record's ant_tx, as the set of
 #     ports in use (1 where a row leaves it out). Adding a channel on a port already in use changes
-#     nothing; the first channel on another port does. None when there is no table of record.
+#     nothing; the first channel on another port does. With no table of record, the same from the
+#     fallback table (read_channel_table of the host file's channel-plan); None with neither.
 # Any change to these voids the confirmation, until the dummy load is confirmed again.
 
 RADIO_TABLE = "/etc/greybeard-ale/radios.json"
@@ -193,11 +194,18 @@ def owned_json(path, owner_uid):
         raise ValueError("not JSON")
 
 
-def tx_ports(channels_dir, owner_uid):
+def tx_ports(channels_dir, owner_uid, plan=None):
     """{"ports": the tuner ports the channel table of record's rows transmit on, sorted, "unread":
-    the files that could not be read}, or None when the table of record's directory is not there."""
+    the files that could not be read}. With no table of record's directory: the same from the
+    fallback table of the core's plan file (plan), "unread" the services it refuses, or None when
+    there is no plan file either."""
     if not os.path.isdir(channels_dir):
-        return None
+        if not plan or not os.path.isfile(plan):
+            return None
+        refused = []
+        table = read_channel_table(plan, refused)
+        return {"ports": sorted({r.get("ant_tx", 1) for rows in table.values() for r in rows}),
+                "unread": [service for service, _ in refused]}
     ports, unread = set(), []
     for name in sorted(os.listdir(channels_dir)):
         if not name.endswith(".json") or name.startswith("."):
@@ -246,12 +254,12 @@ def antenna_hash(setup):
     return hashlib.sha256(json.dumps(setup, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def current_antenna_hash(radio_table, channels_dir, owner_uid, radio=None, ptt=None):
+def current_antenna_hash(radio_table, channels_dir, owner_uid, radio=None, ptt=None, plan=None):
     """(hash, None) for the antenna setup the station's tables give now, or (None, why) when it is
     not known: the dummy load cannot be confirmed, and a confirmation does not hold."""
     try:
         table = owned_json(radio_table, owner_uid)
-        setup = antenna_setup(table, radio=radio, ptt=ptt, ports=tx_ports(channels_dir, owner_uid))
+        setup = antenna_setup(table, radio=radio, ptt=ptt, ports=tx_ports(channels_dir, owner_uid, plan))
     except (ValueError, OSError) as e:
         return None, f"the radio table {radio_table}: {e}: the antenna setup is not known"
     return antenna_hash(setup), None

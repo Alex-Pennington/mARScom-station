@@ -435,8 +435,9 @@ service asks it on, and the unit whose control group it takes requests from.
 `channel-plan`, `amateur-plan`, `dig-sideband`, `identity`, `mode`, `cat-port`, `cat-baud` and
 `cat-backend` are retired. The installer writes none of them: `--channel-plan` and any other
 `--*-plan` option are taken and ignored for one release, with a NOTE, and the channels come from
-the station controller (`docs/station-controller.md`, "The channel table"). A host file an older installer wrote still loads: gale-key reads none of them, and lists
-them in `status` as `retired_host_keys`.
+the station controller (`docs/station-controller.md`, "The channel table"). A host file an older installer wrote still loads: gale-key lists
+them in `status` as `retired_host_keys` and reads none of them, except `channel-plan` for the
+antenna setup ("The dummy-load interlock", below).
 
 **The service tables** are read once at start through `tools/services.py`, from
 `/etc/greybeard-ale/services` (`docs/services.md`). `status` lists each service and any table the
@@ -520,7 +521,12 @@ gale-rx share):
   in the channel table of record (`channels-dir`, default `/etc/greybeard-ale/channels`;
   `docs/station-controller.md`, "The channel table"), and the names of its files that could not be
   read. Adding a channel on a port already in use changes nothing; the first channel on another
-  port does. With no table of record this part is null.
+  port does. With no table of record, the same set comes from the fallback table
+  (`docs/station-controller.md`, "Stage 1 compatibility"): the core's plan file that the host
+  file's `channel-plan` names, with the services it refuses in place of the unread files. gale-key
+  reads that retired key for this alone. With no table of record and no plan file this part is
+  null. On a station in the fallback, a confirmation written when this part was always null there
+  is void once: confirm the dummy load again.
 
 The radio table and every channel file are believed only when owned by root and writable by no one
 else. Both are read again on every check, so an edit voids the confirmation at once, before any

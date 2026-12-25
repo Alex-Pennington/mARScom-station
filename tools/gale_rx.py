@@ -5543,7 +5543,8 @@ class Runner:
         if fresh or c is None or mono - c[0] >= UNIT_ANTENNA_CACHE_S:
             c = self.antenna_cache = (mono, radio_mode.current_antenna_hash(
                 self.conf.get("radio-table") or DEFAULTS["radio-table"], self.channels_dir(), self.owner_uid(),
-                radio=self.cat_radio()))
+                radio=self.cat_radio(),
+                plan=radio_mode.host_channel_plan(self.conf.get("host-conf") or radio_mode.HOST_CONF)))
         return c[1]
 
     def gate_why(self, g=None, err=None, now=None):
