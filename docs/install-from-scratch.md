@@ -388,8 +388,8 @@ units with the record of the install, and changes nothing.
 
 Run it on the station computer as the station user. Then open `http://127.0.0.1:4101/` on that
 computer and give the station call in the form. `--stage N` runs one stage and `--to N` runs up to
-a stage. Stages 0 and 10 always run. Stage 8 has its first part only. Stage 9 has no SDR
-receiver chain yet.
+a stage. Stages 0 and 10 always run. Stage 8 has its first part only. Stage 9 installs the SDRplay
+receiver when it is asked to (below).
 
 | Stage | Steps of section 2 |
 | --- | --- |
