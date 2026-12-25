@@ -3263,6 +3263,7 @@ class Runner:
     """The scheduler. The capture (arecord, and this loop writing the FLAC) comes first; CAT,
     the schedule copy and decoding fit round it."""
 
+    no_radio = False  # radio = none, set in __init__
     tuner_lock = threading.Lock()  # one key's tuner sequence at a time (TunerKey)
     tuner_told = None  # the channel the tuner daemon last accepted (tuner_channel's args), or None
     tuner_child_order = None  # the order the tuner-channel child carries
