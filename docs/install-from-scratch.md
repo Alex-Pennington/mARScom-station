@@ -304,7 +304,7 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 | Stage | Work | Check to pass | Reuse |
 | --- | --- | --- | --- |
 | 0 Preflight | Mint 22.3 or Ubuntu 24.04, x86_64, sudo (it can ask for a password), free disk space, existing station data | All true, or stop with the reason | New |
-| 1 Safety | Mask ModemManager | `masked` | The step in `become_alpha.sh` |
+| 1 Quiet the computer | Mask ModemManager. No desktop at start, unused services off | `masked`, `multi-user.target`, units not enabled | The step in `become_alpha.sh`; the rest is new |
 | 2 Packages | apt, the lists in steps 4-6 | Each package installed | New |
 | 3 Sources | Fetch the index pins | Each HEAD equals its pin | `prepare-suite.sh` logic |
 | 4 Core | Assemble and install | `ctest` passes | `A:assemble.py`, `A:appliance/packaging/install.sh` |
@@ -389,7 +389,7 @@ first part only.
 | Stage | Steps of section 2 |
 | --- | --- |
 | 0 Preflight | Checks only. Refuses root, another system, a home path with a space, and core data that the script did not make. |
-| 1 ModemManager | 3 |
+| 1 Quiet the computer | 3, and no desktop at start (below). |
 | 2 Packages | 4, 5, 6 |
 | 3 Sources | 13, for apps, network, contracts, web, modem and link. Step 14 is not needed. |
 | 4 Core | 15 (core tree only), 21, 25 |
@@ -401,6 +401,48 @@ first part only.
 
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
 with the operator. Without the own address every send is refused.
+
+### Stage 1, quiet the computer
+
+A station runs as few processes as it can. Stage 1 masks ModemManager first. Then it sets the
+default target to `multi-user.target`, stops the display manager, starts `getty@tty1` and runs
+`disable --now` on the units below that are on the computer. A login at the station is then a text
+login.
+With an installed station screen it does not start `getty@tty1`: that login would stop the screen.
+
+| Unit off | Why |
+| --- | --- |
+| `cups.service`, `cups.socket`, `cups.path`, `cups-browsed.service` | Printing. A station prints nothing. |
+| `bluetooth.service` | A station uses no Bluetooth device. |
+| `kerneloops.service` | Sends kernel crash reports to a public server. |
+| `switcheroo-control.service` | Selects a graphics card for desktop programs. |
+| `accounts-daemon.service` | User accounts for the desktop and its login screen. |
+| `networkd-dispatcher.service` | Scripts for systemd-networkd. NetworkManager runs the network. |
+| `anacron.timer` | Starts missed daily jobs during the day. |
+| `fwupd-refresh.timer` | Fetches firmware update lists. |
+| `man-db.timer` | Rebuilds the index of the manual pages. |
+| `motd-news.timer` | Fetches news for the login message. |
+| `plocate-updatedb.timer` | Reads the whole disk to index file names. |
+
+| Kept | Why |
+| --- | --- |
+| `ssh` | Access from another computer and the tunnel for the screen. |
+| `NetworkManager`, `wpa_supplicant` | The network. A station can use Wi-Fi. |
+| `avahi-daemon` | Computers are found by their `.local` name. |
+| `systemd-timesyncd` | The clock. |
+| `polkit`, `rtkit`, `udisks2`, `upower` | System services that other programs ask. |
+| `cron` | Scheduled jobs. |
+| `apt-daily` timers, unattended upgrades | Security updates. |
+
+- `--keep-desktop` masks ModemManager only. Use it on a computer that is also a desktop.
+- After `--keep-desktop` or `--undo-quiet`, later runs keep the desktop and say so. The choice is in
+  `~/.local/state/marscom-install/keep-desktop`. `scripts/install.sh --quiet` removes it and turns
+  the desktop and the units off again.
+- Run in a terminal of the desktop, the script does not stop the desktop. The desktop goes away at
+  the next start.
+- The script records the old default target and the units that it turned off in
+  `~/.local/state/marscom-install/quiet.record`. `scripts/install.sh --undo-quiet` puts back that
+  record and removes it. ModemManager stays masked.
 
 Stage 8, first part:
 
@@ -510,6 +552,8 @@ GitHub Actions runs the stage on the Mint image with a screen that only exists i
 
 - Stage 9, the rest of stage 8, and every step of section 2 that the script does not do.
 - Stage 7 on a real monitor: the graphics driver, the seat, the keyboard, `Ctrl+Alt+F2` and a restart.
+- Stage 1 on a computer with a real desktop. The CI computers use a stand-in unit for the display
+  manager.
 - `radio_install.py` on a computer that runs the no-radio controller. Unit tests cover `gale-rx.conf` only.
 - A real Mint 22.3 desktop. The Mint test is a container image: no display manager, no audio
   session, no udev.

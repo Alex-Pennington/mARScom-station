@@ -77,7 +77,16 @@ grep -q 'Lock check  *done' "$work/kiosk.txt" || fail "the lock check did not pa
 shows
 pass "kiosk installed by the question; chromium is on the core, nothing listens"
 
+# Stage 1 on a station that still runs a desktop stops the desktop, not the station screen.
 pid=$(systemctl show gale-kiosk -p MainPID --value)
+sudo systemctl start display-manager.service  # the stand-in of test_install.sh
+"$install" --quiet --stage 1 </dev/null >"$work/quiet.txt" || { cat "$work/quiet.txt"; fail "stage 1 failed"; }
+! systemctl is-active -q display-manager.service || fail "the display manager runs"
+sleep 5
+[[ $(systemctl show gale-kiosk -p MainPID --value) == "$pid" ]] || { journal; fail "stage 1 stopped the kiosk"; }
+shows
+pass "kiosk stays when stage 1 stops a desktop"
+
 snapshot >"$work/before"
 kiosk --screen monitor >"$work/again.txt"
 kiosk </dev/null >"$work/again2.txt"
