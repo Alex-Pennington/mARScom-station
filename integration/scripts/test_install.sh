@@ -590,13 +590,15 @@ echo "== 7b. a controller with a radio serves the message core once core-unit is
 cp "$conf" "$work/gale-rx.conf"
 sudo install -D -m 644 "$here/examples/plans/radios.json" /etc/greybeard-ale/radios.json
 sudo install -D -m 644 "$here/plans/radios/ft897d.json" /etc/greybeard-ale/radios/ft897d.json
-echo 'scu17-serial = TEST0000' >"$conf"
+[[ -e /proc/asound/CODEC/id ]] || fail "no sound card CODEC: sudo modprobe snd-aloop id=CODEC"
+printf '%s\n' 'scu17-serial = TEST0000' 'preflight = no' >"$conf"
 touch "$state/radio-side.done"
 sis_log() { sudo journalctl -u gale-rx --since "$1" -o cat | grep -c "$2" || true; }
 mark=$(date '+%Y-%m-%d %H:%M:%S')
 sudo systemctl restart gale-rx
 sleep 8
-(($(sis_log "$mark" sis-refused) > 0)) || fail "with no core-unit the core was not refused: this test proves nothing"
+(($(sis_log "$mark" sis-refused) > 0)) ||
+    { sudo journalctl -u gale-rx -n 40; fail "with no core-unit the core was not refused: this test proves nothing"; }
 "$install" --stage 8 | tee "$work/coreunit.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
 grep -q 'core-unit is set' "$work/coreunit.txt" || fail "core-unit was not set"
 grep -qx 'core-unit = appliance-core.service' "$conf" || fail "the line is not there"
