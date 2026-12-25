@@ -3,6 +3,7 @@
 # Prove scripts/install.sh on a disposable computer (docs/install-from-scratch.md, section 6).
 # It installs packages and changes the system: never run it on a computer that you keep.
 #   MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh [CHROME]
+# MARSCOM_VALUES_FIRST=1: the first run has the station values (invented), and only they are proven.
 # MARSCOM_V1=FILE: first run FILE, version 1 of the script (no controller), and prove the upgrade.
 set -euo pipefail
 [[ ${MARSCOM_DISPOSABLE-} == 1 ]] || { echo "Set MARSCOM_DISPOSABLE=1 on a disposable computer only." >&2; exit 2; }
@@ -12,6 +13,7 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "$HOME/install-test.XXXXXX")
 mkdir "$work/a folder with a space"
 cp -r "$here/scripts" "$here/tools" "$here/plans" "$work/a folder with a space/"
+values=$work/values
 install="$work/a folder with a space/scripts/install.sh"
 bin=$HOME/.local/bin data=$HOME/.local/share/phoenix-nest-mars state=$HOME/.local/state/marscom-install
 
@@ -55,6 +57,103 @@ no_device_open() {
     if grep -E '^/dev/(tty|serial|snd|scu17|rfcomm)' <<<"$links"; then fail "the controller opened a device"; fi
     if grep -x arecord /proc/[0-9]*/comm 2>/dev/null; then fail "a recorder runs"; fi
 }
+
+# Invented values only.
+make_values() {
+    mkdir -p "$values/channels" "$values/identity/amateur" "$values/peer/amateur"
+    printf 'station = TEST-A\ndb-dir = /old/place\n' >"$values/appliance.conf"
+    printf 'name,service\nTEST-B,amateur\n' >"$values/book.csv"
+    printf 'name,service\n14BALE,amateur\n' >"$values/core-channels.csv"
+    printf 'ptt-line = RTS\n' >"$values/core-settings.conf"
+    printf 'TESTA\n' >"$values/identity/amateur/own_address.txt"
+    printf '0x0000101\n' >"$values/identity/amateur/own_5066_address.txt"
+    printf 'TESTB 0x0000102\n' >"$values/peer/amateur/peer_5066_addresses.txt"
+    python3 -I -c 'import json, sys
+t = json.load(open(sys.argv[1]))
+del t["channels"][0]
+json.dump(t, open(sys.argv[2], "w"))' "$here/plans/channels/amateur.json" "$values/channels/amateur.json"
+    echo '{}' >"$values/radios.json"
+}
+cli() { "$bin/appliance-cli" api "$@"; }
+no_values_in_log() {
+    if grep -hE 'TEST-?[ABC]|0x000010[12]' "$state"/run-*.log; then fail "the log holds a value"; fi
+}
+prove_values() {
+    echo "== values: bad values are refused before any change"
+    local bad
+    snapshot >"$work/before"
+    for bad in unknown call table link; do
+        rm -rf "$work/bad"
+        cp -r "$values" "$work/bad"
+        case $bad in
+            unknown) echo x >"$work/bad/surprise.sh" ;;
+            call) echo 'station = not a call' >"$work/bad/appliance.conf" ;;
+            table) echo '{}' >"$work/bad/channels/amateur.json" ;;
+            link) ln -s /etc/passwd "$work/bad/book2.csv" ;;
+        esac
+        if "$install" --station-files "$work/bad" >"$work/bad.txt" 2>&1; then fail "accepted: $bad"; fi
+        grep -q 'Nothing was changed' "$work/bad.txt" || { cat "$work/bad.txt"; fail "no plain refusal: $bad"; }
+    done
+    snapshot >"$work/after"
+    diff "$work/before" "$work/after" || fail "a refused run changed something"
+    pass "bad values"
+
+    echo "== values: first run"
+    "$install" --station-files "$values" | tee "$work/values.txt" || { tail -n 60 "$state"/run-*.log; fail "the values run failed"; }
+    ! grep -E 'TEST-?[ABC]|0x000010[12]' "$work/values.txt" || fail "a value is on the screen"
+    grep -q '"TESTA"' <<<"$(cli identity_get service=amateur)" || fail "the own address is not set"
+    grep -q 'TEST-B' <<<"$(cli book_list)" || fail "the book entry is not there"
+    grep -q '14BALE' <<<"$(cli channels_list)" || fail "the channel is not there"
+    grep -q 'RTS' <<<"$(cli keying_settings)" || fail "the PTT line setting is not there"
+    cmp "$values/channels/amateur.json" /etc/greybeard-ale/channels/amateur.json || fail "the channel table"
+    cmp "$values/identity/amateur/own_5066_address.txt" "$HOME/greybeard-ale/local/amateur/own_5066_address.txt" ||
+        fail "the 5066 address"
+    grep -q 'manual.*radios.json' "$work/values.txt" || fail "the radio files are not listed as manual"
+    pass "first run with values"
+
+    echo "== values: a second run changes nothing"
+    local pid rx_pid
+    pid=$(systemctl --user show appliance-core -p MainPID --value)
+    rx_pid=$(systemctl show gale-rx -p MainPID --value)
+    snapshot >"$work/before"
+    "$install" --station-files "$values" | tee "$work/values2.txt"
+    snapshot >"$work/after"
+    diff "$work/before" "$work/after" || fail "the second run changed something"
+    [[ $(systemctl --user show appliance-core -p MainPID --value) == "$pid" ]] || fail "the core was restarted"
+    [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
+    ! grep -E 'set [1-9]|changed it [1-9]' "$work/values2.txt" || fail "the second run set or kept a value"
+    pass "second run with values"
+
+    echo "== values: a value that the operator changed is kept"
+    cli identity_set service=amateur addresses=TESTC >/dev/null
+    "$install" --station-files "$values" | tee "$work/values3.txt"
+    grep -q 'own address: set 0, already there 0, kept as you changed it 1' "$work/values3.txt" || fail "not reported as kept"
+    grep -q '"TESTC"' <<<"$(cli identity_get service=amateur)" || fail "the operator's address was replaced"
+    pass "operator value kept"
+
+    echo "== values: tune, key and send are still refused"
+    local request reply
+    for request in '{"cmd":"tune","service":"amateur","channel":"14BALE"}' '{"cmd":"key"}' \
+                   '{"cmd":"step","step":"dummy_load"}' '{"cmd":"grant","mode":"routing"}'; do
+        reply=$(controller "$request")
+        grep -q '"ok": false' <<<"$reply" && grep -q 'no radio is connected' <<<"$reply" || fail "not refused: $request"
+    done
+    "$bin/appliance-cli" send --to TEST-B "INSTALL TEST" || true
+    sleep 3
+    no_device_open
+    [[ ! -e /var/lib/gale-key ]] || fail "gale-key state is there"
+    "$install" --stage 10 || fail "the lock check failed"
+    no_values_in_log
+    pass "locked with values"
+}
+
+if [[ -n ${MARSCOM_VALUES_FIRST-} ]]; then
+    "$install" --to 2 >/dev/null  # python3, for make_values and the check of the values
+    make_values
+    prove_values
+    echo "ALL CHECKS PASSED"
+    exit 0
+fi
 
 if [[ -n ${MARSCOM_V1-} ]]; then
     echo "== 0. version 1 of the script, then a station call"
@@ -298,6 +397,49 @@ pass "lock check"
 
 # shellcheck source=/dev/null
 . "$here/integration/scripts/test_install_kiosk.sh"
+
+echo "== 7a. a station with a radio: gale-key may run, and only while it says that it is locked"
+# A stand-in for gale-key's status; the radio table and the controller setting are a radio's.
+cat >"$work/fake_key.py" <<'PY'
+import os, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.bind("/run/gale-key/key.sock")
+s.listen()
+while True:
+    c, _ = s.accept()
+    c.recv(4096)
+    with open(sys.argv[1], "rb") as f:
+        c.sendall(f.read().strip() + b"\n")
+    c.close()
+PY
+key_reply() {  # READY GRANTS ON_AIR
+    printf '{"ok": true, "service": "gale-key", "keyed": false, "ready": %s, "grants": %s, "interlock": {"dummy_load": {"ok": false}, "ptt_line": {"ok": false}, "on_air": {"ok": %s}}}\n' "$@" >"$work/key.json"
+}
+row='{"radios": [{"radio": "a", "driver": "gale-rx", "transmit": true, "ptt": "PTT"}]}'
+sudo sh -c "echo '${row/PTT/gale-key}' >/etc/greybeard-ale/radios.json"
+sudo install -d -m 700 -o "$(id -un)" /run/gale-key
+key_reply false '[]' false
+sudo systemd-run --quiet --unit=gale-key --uid="$(id -un)" --collect /usr/bin/python3 -I "$work/fake_key.py" "$work/key.json"
+for _ in {1..30}; do [[ -S /run/gale-key/key.sock ]] && break; sleep 1; done
+"$install" --stage 10 | tee "$work/locked.txt" || fail "the lock check failed on a locked radio station"
+grep -q 'Transmit is locked' "$work/locked.txt" || fail "the lock is not reported"
+for bad in "true [] false" 'false [{"mode":"ale"}] false' "false [] true"; do
+    read -r ready grants air <<<"$bad"
+    key_reply "$ready" "$grants" "$air"
+    if "$install" --stage 10; then fail "the lock check passed: $bad"; fi
+done
+key_reply false '[]' false
+sudo sh -c "echo '${row/PTT/draws-send}' >/etc/greybeard-ale/radios.json"
+if "$install" --stage 10; then fail "the lock check passed a transmitter that gale-key does not key"; fi
+sudo sh -c "echo '${row/PTT/gale-key}' >/etc/greybeard-ale/radios.json"
+echo nonsense >"$work/key.json"
+if "$install" --stage 10; then fail "the lock check passed a gale-key that does not answer"; fi
+sudo systemctl stop gale-key
+sudo rm -rf /run/gale-key /etc/greybeard-ale/radios.json
+pass "lock check with a radio"
+
+make_values
+prove_values
 
 echo "== extra: refusals and the log"
 mkdir "$work/a home"

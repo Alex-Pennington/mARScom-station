@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The operator's station values for scripts/install.sh (--station-files DIR; docs/install-from-scratch.md).
+
+  station_values.py check  DIR          validate every file; change nothing
+  station_values.py tables DIR STATE    install the service and channel tables, the 5066 files and gale-dir
+  station_values.py core   DIR STATE    call, identity, book, channel plan and settings, through the core's calls
+  station_values.py locked              read only: is a station with a radio still locked
+
+It prints kinds and counts only, never a value, a call or a file's content. Exit 2: refused, nothing changed.
+tables exits 10 when the core and the controller must restart."""
+import csv
+import hashlib
+import io
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+HOME = os.path.expanduser("~")
+ETC = "/etc/greybeard-ale"
+CONF = os.path.join(HOME, ".config/phoenix-nest-mars/appliance.conf")
+GALE_DIR = os.path.join(HOME, "greybeard-ale/local")  # where gale-rx and gale-key read identity files
+API_PORT = 4100
+KEY_SOCKET = "/run/gale-key/key.sock"
+MAX_BYTES, MAX_FILES = 256 * 1024, 200
+SVC = r"[a-z0-9_-]{1,32}"
+CALL = re.compile(r"[A-Z0-9-]{1,16}")
+ADDRESS = re.compile(r"[A-Z0-9@]{1,15}")
+ADDR_5066 = re.compile(r"0x[0-9A-Fa-f]{1,7}")
+LABEL = re.compile(r"[A-Za-z0-9./_-]{1,16}")
+BOOK_COLUMNS = ("name", "kind", "call", "ri", "ale", "members", "note", "service")
+CHANNEL_COLUMNS = ("name", "label", "service", "ant_rx", "ant_tx")
+# appliance.conf: only `station` is used. The rest is the old installation's plumbing: the script sets its own.
+CONF_KEYS = set("""station db-dir api-port web-port web-root tx-cmd tx-mode captures captures-fallback outbox link
+s5066-peers s5066-port s5066-sap s5066-ttl s5066-confirm appa-port link-socket link-gate no-acks max-attempts
+advisor loopback-pair gale-dir words scan-log wwv-dir store-root terminal-dir lqa-db favourites own-address
+scan-plan radio-file gps-status health-file engine-status radio-recordings services lock keying-file
+rx-schedule-dir""".split())
+PLACES = {
+    "appliance.conf": "conf", "book.csv": "book", "core-channels.csv": "plan", "core-settings.conf": "settings",
+    rf"services/{SVC}\.json": "service", rf"channels/{SVC}\.json": "channel",
+    rf"identity/{SVC}/own_address\.txt": "identity", rf"identity/{SVC}/own_5066_address\.txt": "address5066",
+    rf"peer/{SVC}/peer_5066_addresses\.txt": "peers",
+    # The radio side: recognised and checked for form, not installed by this version.
+    r"radios\.json": "radio", r"radios/[A-Za-z0-9_.-]{1,64}\.json": "radio", r"gale-key\.conf": "radio",
+    r"ram/[A-Za-z0-9_.-]{1,64}\.mount": "radio", r"chrony/[A-Za-z0-9_.-]{1,64}": "radio",
+    r"health/[A-Za-z0-9_.-]{1,64}": "radio",
+}
+
+
+class Refused(Exception):
+    pass
+
+
+def kind_of(rel):
+    return next((k for p, k in PLACES.items() if re.fullmatch(p, rel)), None)
+
+
+def read_values(top):
+    if not os.path.isdir(top):
+        raise Refused("the station values are not a directory")
+    out = {}
+    for dp, dns, fns in os.walk(top):
+        for n in dns + fns:
+            if os.path.islink(os.path.join(dp, n)):
+                raise Refused("the values directory holds a symbolic link")
+        dns[:] = sorted(d for d in dns if d != ".git")
+        for fn in sorted(fns):
+            path = os.path.join(dp, fn)
+            rel = os.path.relpath(path, top)
+            if fn.endswith((".orig", ".MISSING")) or rel == "README.md":
+                continue
+            if not kind_of(rel):
+                where = rel.split("/")[0] if rel.split("/")[0] in ("services", "channels", "identity", "peer") else "the top folder"
+                raise Refused(f"a file in {where} has no place: see docs/install-from-scratch.md, section 8")
+            if not os.path.isfile(path) or os.path.getsize(path) > MAX_BYTES or len(out) >= MAX_FILES:
+                raise Refused("the values directory holds a file that is too large, too many, or not a plain file")
+            with open(path, "rb") as f:
+                data = f.read()
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                raise Refused("a values file is not UTF-8 text") from None
+            if "\0" in text:
+                raise Refused("a values file is not text")
+            out[rel] = text
+    return out
+
+
+def lines(text):
+    return [s for s in (ln.split("#", 1)[0].strip() for ln in text.splitlines()) if s]
+
+
+def key_values(text, name):
+    out = {}
+    for ln in lines(text):
+        k, sep, v = ln.partition("=")
+        if not sep:
+            raise Refused(f"{name} has a line that is not key = value")
+        v = v.strip()
+        if len(v) > 1 and v[0] == v[-1] == '"':
+            v = v[1:-1]
+        out[k.strip().lower()] = v
+    return out
+
+
+def rows(text, name, columns, need):
+    try:
+        reader = csv.DictReader(io.StringIO(text), strict=True)
+        head, out = reader.fieldnames or [], list(reader)
+    except csv.Error:
+        raise Refused(f"{name} does not parse") from None
+    if not set(need) <= set(head) or not set(head) <= set(columns):
+        raise Refused(f"{name} must have the columns {', '.join(need)}, and only {', '.join(columns)}")
+    for r in out:
+        if None in r or any(v is None for v in r.values()) or any(not r[c].strip() for c in need):
+            raise Refused(f"{name} has a row with a missing or an extra field")
+        if any(not v.isprintable() for v in r.values()):
+            raise Refused(f"{name} has a control character in a field")
+    return out
+
+
+def station_of(files):
+    if "appliance.conf" not in files:
+        return None
+    kv = key_values(files["appliance.conf"], "appliance.conf")
+    if set(kv) - CONF_KEYS:
+        raise Refused("appliance.conf holds a setting that the message core does not have")
+    call = kv.get("station", "")
+    if call and (not CALL.fullmatch(call) or call == "ALL"):
+        raise Refused("appliance.conf: station is not a call (A-Z, 0-9 and -, at most 16)")
+    return call or None
+
+
+def check_services(files):
+    """The service tables, read by the controller's own loader from a private copy."""
+    tables = {r: t for r, t in files.items() if kind_of(r) == "service"}
+    if not tables:
+        return
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import services
+    with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
+        for rel, text in tables.items():
+            with open(os.path.join(d, os.path.basename(rel)), "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(os.path.join(d, os.path.basename(rel)), 0o600)
+        loaded = services.load_all(d, owner_uid=os.getuid(), quiet=True)
+    for rel in tables:
+        name = os.path.basename(rel)[:-5]
+        if name not in loaded:
+            raise Refused(f"services/{name}.json is not a service table that the controller accepts (docs/services.md)")
+        idf = loaded[name]["keying"]["identity_file"]
+        if idf is not None and idf != f"{name}/own_address.txt":
+            raise Refused(f"services/{name}.json: identity_file must be {name}/own_address.txt or null")
+
+
+def check(files):
+    station_of(files)
+    check_services(files)
+    for rel, text in files.items():
+        kind = kind_of(rel)
+        if kind == "channel":
+            try:
+                t = json.loads(text)
+                ok = t["service"] == os.path.basename(rel)[:-5] and t["channels"] and all(
+                    LABEL.fullmatch(c["label"]) and type(c["dial_hz"]) is int and 100000 <= c["dial_hz"] <= 60000000
+                    and re.fullmatch(r"[A-Z]{2,4}", c["mode"]) for c in t["channels"])
+            except (ValueError, KeyError, TypeError):
+                ok = False
+            if not ok:
+                raise Refused(f"{rel} is not a channel table (service, and channels with label, dial_hz and mode)")
+        elif kind == "identity":
+            calls = [w for ln in lines(text) for w in re.split(r"[\s,]+", ln) if w]
+            if not calls or len(calls) > 32 or any(not ADDRESS.fullmatch(c.upper()) for c in calls):
+                raise Refused(f"{rel} must hold calls (1 to 15 of A-Z, 0-9 and @)")
+        elif kind == "address5066":
+            v = lines(text)
+            if len(v) != 1 or not ADDR_5066.fullmatch(v[0]) or not 1 <= int(v[0], 16) <= 0x0FFFFFFE:
+                raise Refused(f"{rel} must hold one 5066 node address, 0x and 1 to 7 hex digits (STANAG 5066 Annex A)")
+        elif kind == "peers":
+            for ln in lines(text):
+                w = ln.split()
+                if len(w) != 2 or not ADDRESS.fullmatch(w[0]) or not ADDR_5066.fullmatch(w[1]):
+                    raise Refused(f"{rel} must hold one 'CALL 0xADDRESS' pair on each line")
+        elif kind == "radio" and rel.endswith(".json"):
+            try:
+                json.loads(text)
+            except ValueError:
+                raise Refused(f"{rel.split('/')[0]} file is not JSON") from None
+    if "book.csv" in files:
+        for r in rows(files["book.csv"], "book.csv", BOOK_COLUMNS, ("name", "service")):
+            if not re.fullmatch(SVC, r["service"]):
+                raise Refused("book.csv: a service is not a service name")
+    if "core-channels.csv" in files:
+        for r in rows(files["core-channels.csv"], "core-channels.csv", CHANNEL_COLUMNS, ("name", "service")):
+            if not CALL.fullmatch(r["name"].upper()) or not re.fullmatch(SVC, r["service"]) \
+                    or (r.get("label") and not LABEL.fullmatch(r["label"])):
+                raise Refused("core-channels.csv: a name, service or label has a wrong form")
+    if "core-settings.conf" in files:
+        for k, v in key_values(files["core-settings.conf"], "core-settings.conf").items():
+            if k != "ptt-line" or v not in ("RTS", "DTR"):
+                raise Refused("core-settings.conf may set only ptt-line = RTS or DTR")
+
+
+# ---- apply: never over a value that the operator changed later ----------------------------------------------
+
+class State:
+    """What this script last set, as hashes: a value that differs from both is the operator's."""
+
+    def __init__(self, path):
+        self.path = os.path.join(path, "values.json")
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                self.old = json.load(f)
+        except (OSError, ValueError):
+            self.old = {}
+        self.new = dict(self.old)
+        self.count = {}
+
+    @staticmethod
+    def h(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    def apply(self, kind, key, read, write, wanted, default=None):
+        """Set wanted with write() unless it is there (by read()) or the operator changed it. The state holds
+        what was asked and what read back after it, so a core that rewrites a value does not look changed."""
+        key, current = self.h([kind, key]), read()
+        old = self.old.get(key) or [None, None]
+        mine = current is not None and old[1] == self.h(current)
+        if current == wanted or (mine and old[0] == self.h(wanted)):
+            what = "already"
+        elif current is None or current == default or mine:
+            what = "set"
+            write()
+        else:
+            what = "kept"
+        if what != "kept":
+            self.new[key] = [self.h(wanted), self.h(read())]
+        self.count.setdefault(kind, {"set": 0, "already": 0, "kept": 0})[what] += 1
+        return what
+
+    def done(self):
+        if self.new != self.old:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.new, f, sort_keys=True)
+        for kind, c in self.count.items():
+            print(f"  {kind}: set {c['set']}, already there {c['already']}, kept as you changed it {c['kept']}")
+
+
+def read_text(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read(MAX_BYTES)
+    except FileNotFoundError:
+        return None
+
+
+def write_private(path, text):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+def install_table(state_dir, dest, text):
+    stage = os.path.join(state_dir, "table.new")
+    write_private(stage, text)
+    subprocess.run(["sudo", "install", "-D", "-m", "644", stage, dest], check=True)
+    os.unlink(stage)
+
+
+def tables(files, state_dir):
+    state, restart = State(state_dir), False
+    for rel, text in sorted(files.items()):
+        kind = kind_of(rel)
+        if kind in ("service", "channel"):
+            dest = os.path.join(ETC, rel)
+            # The public table that stage 8 installed counts as not changed by the operator.
+            what = state.apply(f"{kind} tables", rel, lambda: read_text(dest),
+                               lambda: install_table(state_dir, dest, text), text,
+                               read_text(os.path.join(REPO, "plans", rel)))
+        elif kind in ("address5066", "peers"):
+            dest = os.path.join(GALE_DIR, rel.split("/", 1)[1])
+            what = state.apply("5066 node address" if kind == "address5066" else "5066 peer list", rel,
+                               lambda: read_text(dest), lambda: write_private(dest, text), text)
+        else:
+            continue
+        restart = restart or what == "set"
+    if any(kind_of(r) == "identity" for r in files):
+        conf = read_text(CONF) or ""
+        kv = key_values(conf, "appliance.conf")
+        if not kv.get("gale-dir"):
+            # The core reads identity files where the controller reads them.
+            os.makedirs(GALE_DIR, mode=0o700, exist_ok=True)
+            with open(CONF, "a", encoding="utf-8") as f:
+                f.write(f"gale-dir = {GALE_DIR}\n")
+            restart = True
+        elif kv["gale-dir"] != GALE_DIR:
+            print("  note: appliance.conf names another gale-dir: the controller does not read identity files there")
+    state.done()
+    return 10 if restart else 0
+
+
+def api(req):
+    with socket.create_connection(("127.0.0.1", API_PORT), timeout=20) as s:
+        s.sendall(json.dumps(req).encode() + b"\n")
+        r = json.loads(s.makefile("r", encoding="utf-8").readline())
+    if r.get("ok") is not True:
+        raise Refused(f"the message core refused the call {req['cmd']} (see: journalctl --user -u appliance-core)")
+    return r
+
+
+def wait_core():
+    for _ in range(60):
+        try:
+            return api({"cmd": "setup_status"})
+        except (OSError, ValueError):
+            time.sleep(1)
+    raise Refused("the message core does not answer")
+
+
+def book_entry(want):
+    """The book's entry for want's name and service, as the fields want names; None when there is none."""
+    for e in api({"cmd": "book_list"}).get("entries") or []:
+        if str(e.get("name", "")).upper() == want["name"] and e.get("service") == want["service"]:
+            out = {k: (" ".join(e[k]) if isinstance(e.get(k), list) else str(e.get(k) or "")).upper() for k in want}
+            out["service"] = want["service"]
+            return out
+    return None
+
+
+def book_import(row):
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=list(row))
+    w.writeheader()
+    w.writerow(row)
+    if api({"cmd": "book_import", "csv": buf.getvalue(), "source": "install"}).get("imported") != 1:
+        raise Refused("the message core did not take an address book row")
+
+
+def channel(want):
+    for c in api({"cmd": "channels_list"}).get("channels") or []:
+        if str(c.get("name", "")).upper() == want["name"] and c.get("held") is not False:
+            return {k: str(c.get(k) or "") if k == "service" else str(c.get(k) or "").upper() for k in want}
+    return None
+
+
+def wait_station():
+    """The running station, after the call was given: setup mode answers only the setup calls."""
+    for _ in range(60):
+        time.sleep(1)
+        if not wait_core().get("setup_needed"):
+            return
+    raise Refused("the message core did not start the station")
+
+
+def core(files, state_dir):
+    state = State(state_dir)
+    status, call = wait_core(), station_of(files)
+    if call and status.get("setup_needed"):
+        api({"cmd": "setup_station", "call": call})
+        wait_station()
+        print("  station call: set")
+    elif status.get("setup_needed"):
+        print("  no station call yet: give it on the screen or in appliance.conf, then run again")
+        return 0
+    elif call:  # a call is never replaced
+        same = str(status.get("call", "")).upper() == call
+        print(f"  station call: {'already there' if same else 'kept as you changed it'}")
+    for rel, text in sorted(files.items()):
+        if kind_of(rel) != "identity":
+            continue
+        svc = rel.split("/")[1]
+        want = list(dict.fromkeys(w.upper() for ln in lines(text) for w in re.split(r"[\s,]+", ln) if w))
+        state.apply("own address", svc,
+                    lambda: [a.upper() for a in api({"cmd": "identity_get", "service": svc}).get("addresses") or []] or None,
+                    lambda: api({"cmd": "identity_set", "service": svc, "addresses": " ".join(want)}), want)
+    if "book.csv" in files:
+        for r in rows(files["book.csv"], "book.csv", BOOK_COLUMNS, ("name", "service")):
+            want = {k: v.strip().upper() for k, v in r.items() if v.strip()}
+            want["service"] = r["service"]
+            state.apply("address book", [r["service"], want["name"]], lambda: book_entry(want),
+                        lambda: book_import(r), want)
+    if "core-channels.csv" in files:
+        for r in rows(files["core-channels.csv"], "core-channels.csv", CHANNEL_COLUMNS, ("name", "service")):
+            want = {"name": r["name"].upper(), "service": r["service"]}
+            if r.get("label"):
+                want["label"] = r["label"].upper()
+            state.apply("channel plan", want["name"], lambda: channel(want),
+                        lambda: api({"cmd": "channel_put", **want}), want)
+    if "core-settings.conf" in files:
+        want = key_values(files["core-settings.conf"], "core-settings.conf").get("ptt-line")
+        if want:
+            state.apply("core settings", "ptt-line",
+                        lambda: str((api({"cmd": "keying_settings"}).get("keying") or {}).get("ptt_line") or "").upper() or None,
+                        lambda: api({"cmd": "settings_set", "key": "ptt-line", "value": want}), want)
+    state.done()
+    radio = sorted({r.split("/")[0] for r in files if kind_of(r) == "radio"})
+    if radio:
+        print(f"  not installed by this version (manual): {', '.join(radio)}")
+    return 0
+
+
+# ---- the lock on a station with a radio (read only) ---------------------------------------------------------
+
+def locked():
+    """None when nothing on this computer can key: else why. A radio head (draws-send) keys without gale-key."""
+    try:
+        with open(os.path.join(ETC, "radios.json"), encoding="utf-8") as f:
+            table = json.load(f)
+        if any(r.get("transmit") and r.get("ptt") != "gale-key" for r in table["radios"]):
+            return "a transmitter in the radio table is not keyed by gale-key"
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return "the radio table cannot be read"
+    active = subprocess.run(["systemctl", "is-active", "-q", "gale-key"]).returncode == 0
+    if not active:
+        return None  # nothing keys without it, and it holds standing grants in memory only
+    try:
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(10)
+            s.connect(KEY_SOCKET)
+            s.sendall(b'{"cmd":"status"}\n')
+            r = json.loads(s.makefile("r", encoding="utf-8").readline())
+        if r["ok"] is not True or r["service"] != "gale-key":
+            return "gale-key does not answer its status"
+        if r["keyed"] is not False or r["ready"] is not False:
+            return "gale-key says that it can key"
+        if r["grants"] != []:
+            return "gale-key holds a standing grant"
+        if any(r["interlock"][k]["ok"] is not False for k in ("dummy_load", "ptt_line", "on_air")):
+            return "a gale-key step is confirmed"
+    except (OSError, ValueError, KeyError, TypeError):
+        return "gale-key does not answer its status"
+    return None
+
+
+def main(argv):
+    try:
+        if argv[:1] == ["locked"] and len(argv) == 1:
+            why = locked()
+            if why:
+                print(f"  {why}")
+            return 1 if why else 0
+        if len(argv) == 2 and argv[0] == "check":
+            check(read_values(argv[1]))
+            return 0
+        if len(argv) == 3 and argv[0] in ("tables", "core"):
+            files = read_values(argv[1])
+            check(files)
+            return (tables if argv[0] == "tables" else core)(files, argv[2])
+        print("usage: station_values.py check DIR | tables DIR STATE | core DIR STATE | locked", file=sys.stderr)
+        return 2
+    except Refused as e:
+        print(f"  {e}")
+        return 2
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        print(f"  station values failed: {type(e).__name__}")  # never the message: it can hold a value
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
