@@ -470,16 +470,15 @@ def interlock_text(now=None, extra=None, antenna=None):
             + (f"antenna = {antenna}\n" if antenna else ""))
 
 
-def antenna_now(radio_table=None, channels_dir=None, plan=None):
+def antenna_now(radio_table=None, channels_dir=None):
     """(hash, None) for the antenna setup of the radio gale-key keys (the radio table's row that
     transmits with ptt gale-key), as the station's tables give it now; (None, why) when it is not
     known. Read on every check: an edit voids the confirmation at once."""
     return radio_mode.current_antenna_hash(radio_table or radio_mode.RADIO_TABLE,
-                                           channels_dir or radio_mode.CHANNELS_DIR, marker_uid(), ptt="gale-key",
-                                           plan=plan)
+                                           channels_dir or radio_mode.CHANNELS_DIR, marker_uid(), ptt="gale-key")
 
 
-def check_interlock(path, dummy_load_flag, now=None, radio_table=None, channels_dir=None, plan=None):
+def check_interlock(path, dummy_load_flag, now=None, radio_table=None, channels_dir=None):
     """None when the dummy-load interlock holds; raises Interlock with the reason otherwise. It
     holds until it is cleared or the antenna setup changes: no age limit, no day limit."""
     if not dummy_load_flag:
@@ -515,7 +514,7 @@ def check_interlock(path, dummy_load_flag, now=None, radio_table=None, channels_
     recorded = kv.get("antenna", "")
     if not radio_mode.HASH_RE.fullmatch(recorded):
         raise Interlock(radio_mode.ANTENNA_NONE)
-    current, why = antenna_now(radio_table, channels_dir, plan)
+    current, why = antenna_now(radio_table, channels_dir)
     if why:
         raise Interlock(why)
     if current != recorded:
@@ -1732,13 +1731,6 @@ class HostConf:
         # "The dummy-load interlock"): the root installer's paths by default (radio_table: above, with the PTT port).
         self.channels_dir = expand(g("channels-dir", radio_mode.CHANNELS_DIR))
 
-    @property
-    def channel_plan(self):
-        """The retired channel-plan line, read for one thing: the fallback table's transmit ports in
-        the antenna setup, so that gale-key and gale-rx work out one hash. Read on every use, as
-        gale-rx reads it."""
-        return radio_mode.host_channel_plan(self.path)
-
 
 def read_identity(path, pattern):
     """(call or None, why). The ID call is the first address in the service's identity file (one
@@ -2085,7 +2077,7 @@ class Approver:
         d = self.hc.state_dir
         if step == "dummy_load":
             # The antenna setup, read here, from the files: the confirmation is bound to it.
-            antenna, why = antenna_now(self.hc.radio_table, self.hc.channels_dir, self.hc.channel_plan)
+            antenna, why = antenna_now(self.hc.radio_table, self.hc.channels_dir)
             if why:
                 raise Interlock(why)
             now = utc_now()
@@ -2358,7 +2350,7 @@ class Service:
             raise Interlock("the dummy load is not confirmed (the dummy-load step, on the kiosk)")
         check_interlock(os.path.join(self.hc.state_dir, INTERLOCK_NAME), True,
                         datetime.datetime.fromtimestamp(now, datetime.timezone.utc),
-                        self.hc.radio_table, self.hc.channels_dir, self.hc.channel_plan)
+                        self.hc.radio_table, self.hc.channels_dir)
 
     def check_ptt_line(self, m, method):
         """Raises Interlock unless PTT_CONFIRMED holds for the PTT method in use."""
@@ -2806,7 +2798,7 @@ class Service:
             return self.step_binding(step, None), CLEAR_QUESTION, PHRASES["clear"]
         k = Keying(self.hc)
         if step == "dummy_load":
-            _, why = antenna_now(self.hc.radio_table, self.hc.channels_dir, self.hc.channel_plan)
+            _, why = antenna_now(self.hc.radio_table, self.hc.channels_dir)
             if why:
                 raise Interlock(why)
             return (self.step_binding(step, k.method),

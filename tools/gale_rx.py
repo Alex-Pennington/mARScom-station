@@ -1911,6 +1911,8 @@ TUNER_STOP_WAIT_S = 10.0  # at a stop: how long a key under way is waited for
 TUNER_RX_ON_TX = "the receiver may still be on the transmit antenna"
 TUNER_STOPPED = "the station controller stopped before the key: not keyed"
 TUNER_CLAIM_GONE = "the claim was released before the key: not keyed"
+TUNER_NO_PORT = ("the station's channel table does not give this channel's antenna port, and the old entry names "
+                 "another one: give the station its channel table of record with this channel's ports: not keyed")
 # A claim is never released while a key under it is under way: the release waits for the key to end, so the radio is
 # never retuned to the schedule under a burst (choice 6, 2026-12-01: Har's courtesy TWAS after Twa was keying through
 # draws-send when the claim was released at UNLINKED, the 857Draws unit was tuned to its park under it, draws-send
@@ -3484,10 +3486,7 @@ class Runner:
             self.log("channel-table", ok=bool(self.chans), count=sum(len(v) for v in self.chans.values()),
                      source="channel table of record")
             return
-        refused = []
-        self.chans = radio_mode.read_channel_table(plan, refused) if plan else {}
-        for svc, why in refused:
-            self.log("CHANNEL-TABLE-REFUSED", file=os.path.basename(plan), service=svc, why=why)
+        self.chans = radio_mode.read_channel_table(plan) if plan else {}
         if not self.chans_from_core_logged:  # stage 1's place, for one release
             self.chans_from_core_logged = True
             self.log("CHANNEL-TABLE-FROM-CORE-PLAN", why="no channel table of record (channels-dir): the core's plan is read")
@@ -5543,8 +5542,7 @@ class Runner:
         if fresh or c is None or mono - c[0] >= UNIT_ANTENNA_CACHE_S:
             c = self.antenna_cache = (mono, radio_mode.current_antenna_hash(
                 self.conf.get("radio-table") or DEFAULTS["radio-table"], self.channels_dir(), self.owner_uid(),
-                radio=self.cat_radio(),
-                plan=radio_mode.host_channel_plan(self.conf.get("host-conf") or radio_mode.HOST_CONF)))
+                radio=self.cat_radio()))
         return c[1]
 
     def gate_why(self, g=None, err=None, now=None):
@@ -7894,7 +7892,7 @@ class Runner:
         """(ant_rx, ant_tx) of the tuned channel's row of the channel table, by its label and service
         and its dial within 50 Hz; 1 and 1 when the row gives none (the daemon's default)."""
         name, svc, hz = target.get("designator"), target.get("service"), target.get("hz")
-        for r in self.chans.get(name, []) if name else []:
+        for r in (self.chans_record or {}).get(name, []) if name else []:
             if svc and r.get("service") not in (None, svc):
                 continue
             if isinstance(r.get("dial_hz"), (int, float)) and isinstance(hz, (int, float)) and abs(r["dial_hz"] - hz) >= 50:
@@ -10192,6 +10190,10 @@ class TunerKey:
             return None
         t0 = time.monotonic()
         try:
+            row = self.r.channel_of(self.service, self.channel)[0]
+            if row is not None and row.get("other_port"):  # a row of the fallback table: the tuner is not asked
+                self.r.log("tuner-pre-tx", ok=False, why_code="port-not-in-table", why=TUNER_NO_PORT)
+                return TUNER_NO_PORT
             if not self.r.tuner_lock.acquire(timeout=TUNER_LOCK_S):
                 return self.refused("tuner_pre_tx", "busy", "an earlier key's tuner sequence has not ended")
             self.locked = True
