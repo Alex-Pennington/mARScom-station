@@ -1,10 +1,10 @@
 # Install a station from a stock Linux Mint 22.3 computer
 
 This page records each step the code needs between a stock Linux Mint 22.3 computer and a working
-station. It is the base for one install script. The first version of the script is
-`S:scripts/install.sh` (section 7). It installs the message core and the web screen, with no radio.
+station. It is the base for one install script. The script is `S:scripts/install.sh` (section 7).
+It installs the message core, the web screen and the station controller, with no radio.
 
-The first version is proven on disposable computers in GitHub Actions. Everything outside its
+The script is proven on disposable computers in GitHub Actions. Everything outside its
 stages comes from reading the code only.
 
 ## How to read the references
@@ -23,10 +23,10 @@ A reference is `repository:file:line`.
 
 ## Summary
 
-- `S:scripts/install.sh` installs the message core and the web screen on a new computer.
+- `S:scripts/install.sh` installs the message core, the web screen and the station controller on a
+  new computer with no radio. The controller refuses every request that would key, tune or transmit.
 - No installer starts from an empty computer for the radio side.
-- The message core and the web screen run with no radio hardware.
-- The station controller cannot run today with no radio.
+- The message core, the web screen and the station controller run with no radio hardware.
 - Parts that a station needs exist only as private files on one build machine.
 
 ## 1. What installers exist
@@ -115,7 +115,7 @@ Radio column: **none** = works without radio hardware. **R** = radio. **SDR** = 
 | 6 | Web build tools: `nodejs npm` | A | `S:scripts/install.sh` does it. `W:package.json` build line. Mint's base ships Node 18. `B:docs/deploy-station.md` says the build works on 18. `W:README.md` asks for Node 24 and npm 11. The browser tests need Node 20 or later. On the Mint 22.3 image, Node 18.19 and npm 9.2 build the web screen. npm warns that the browser test packages want a newer Node. | `node --version` | none |
 | 7 | Add the station user to `dialout` | M | `B:scripts/install_gps_unit.sh:62-66`. A new login is needed. | `id -nG` | R, GPS |
 | 8 | Turn on linger for the station user | A | `S:scripts/install.sh` does it. User units must run with nobody logged in (`A:appliance/docs/quick-start.md`, "Start it"). | `loginctl show-user` shows `Linger=yes` | none |
-| 9 | Group `gale-ptt`, with no members | A | `S:tools/radio_install.py:765`; `S:scripts/install_gale_key.sh:44`. | `getent group gale-ptt` | R |
+| 9 | Group `gale-ptt`, with no members | A | `S:scripts/install.sh` does it, as do `S:tools/radio_install.py` and `S:scripts/install_gale_key.sh`. | `getent group gale-ptt` | R |
 | 10 | Group for the radio sound card, and keep desktop audio off the card | M | Rules exist for one interface only (`S:tools/udev/71-greybeard-scu17-audio.rules`, `S:tools/wireplumber/`). `radio_install.py` uses `audio` by default. | No session holds the card | R |
 
 ### 2.2 Records store
@@ -129,7 +129,7 @@ Radio column: **none** = works without radio hardware. **R** = radio. **SDR** = 
 
 | # | Step | Status | How, and where the code needs it | Check | Radio |
 | --- | --- | --- | --- | --- | --- |
-| 13 | Clone the index, then fetch the pinned child repositories | A | `I:prepare-suite.sh:13-16`, `I:station-pins.txt`. | Each HEAD equals its pin | none |
+| 13 | Clone the index, then fetch the pinned child repositories | A | `S:scripts/install.sh` does it. `I:prepare-suite.sh:13-16`, `I:station-pins.txt`. | Each HEAD equals its pin | none |
 | 14 | Clone the two public base repositories | M | `I:prepare-suite.sh:6-12` takes two local clones. | The base commits exist | none |
 | 15 | Assemble the station tree and the core tree | A | `I:prepare-suite.sh`, `I:station-tree.py`. Needs Git, Python 3.12 and Node (`I:README.md`). | `check-candidate.py` passes | none |
 
@@ -164,8 +164,8 @@ current source file uses it.
 | 27 | Add `web-port`, `web-root`, `link = controller` and a captures directory to the settings | A | `S:scripts/install.sh` does it. `A:appliance/src/main.cpp:1007-1012`. | `--check` says ready | none |
 | 28 | Put the web files in the web root | A | `S:scripts/install.sh` does it. Default `/opt/gale/web` (`A:appliance/src/main.cpp:272`). Another directory works. | HTTP 200 on port 4101 | none |
 | 29 | Give the station call | M | The first start shows a setup form on the web screen (`A:appliance/src/main.cpp:933-965`). Or `appliance-cli setup CALL`. | `appliance-cli status` | none |
-| 30 | Service tables in `/etc/greybeard-ale/services`, root-owned | M | Source `S:plans/services/`. Only the private maps copy them. With none, every send is refused (`A:appliance/src/main.cpp:736`). | `appliance-core --check-services DIR` | R |
-| 31 | Channel tables in `/etc/greybeard-ale/channels`, root-owned | M | Source `S:plans/channels/`. The operator must check the channels against the licence. | gale-rx start log | R, SDR |
+| 30 | Service tables in `/etc/greybeard-ale/services`, root-owned | A | `S:scripts/install.sh` installs the public `amateur` table and keeps a table that is there. Sends stay refused until the operator gives the service's own address (step 33). | `appliance-core --check-services DIR` | R |
+| 31 | Channel tables in `/etc/greybeard-ale/channels`, root-owned | A | `S:scripts/install.sh` installs the public `amateur` table. The operator must still check the channels against the licence. | gale-rx start log | R, SDR |
 | 32 | Channel plan and address book in the core | M | Operator forms on the screen (`A:appliance/forms/`). `--fresh` loads them from private files. | `channels_list`, `book_list` | none |
 | 33 | Identity file for each service (own address) | M | `keying.identity_file` in the service table. Operator value. | gale-key accepts the service | R |
 | 34 | STANAG 5066 node address and peer list | M | Operator values. `--fresh` builds the peer list from private files. | Node start log | R |
@@ -178,7 +178,7 @@ current source file uses it.
 | 36 | Radio menu settings: CAT rate, data port, PTT switch | M | The radio data file holds the CAT rate (`S:plans/radios/`). `S:docs/gale-tx.md` holds the procedure. | A CAT read answers | R |
 | 37 | Radio table, radio data file, port udev rule | A | `S:tools/radio_install.py:773-774`. It needs `--radio` and `--ptt-line`. | `radio_install.py --dry-run` | R |
 | 38 | gale-key, approver and gale-rx units, state directories | A | `S:tools/radio_install.py:777-789`. | `systemctl is-enabled` | R |
-| 39 | `gale-rx.conf` with the interface's USB serial number | X | `radio_install.py` writes no `gale-rx.conf`. `gale_rx.py run` refuses without the value (`S:tools/gale_rx.py:10976`, `:630-632`). So the unit that `radio_install.py` makes cannot start by itself. From code reading. | `gale_rx.py preflight` | R |
+| 39 | `gale-rx.conf` with the interface's USB serial number | A | `S:tools/radio_install.py` writes it, and removes `radio = none`. `gale_rx.py run` refuses without the value when a radio is configured. From unit tests only. | `gale_rx.py preflight` | R |
 | 40 | RAM outbox mount for transmit audio | X | A private mount file. It is optional with the default outbox. | `findmnt /run/greybeard/tx` | R |
 | 41 | LDG tuner daemon and its unit | X | `S:tools/ldg_tuner.py` exists. No unit and no installer. | Tuner socket exists | T |
 | 42 | Transmit steps: dummy load, PTT, on air | M | By design. A person confirms each one (`S:docs/gale-tx.md`). No install script may do this. | Markers in `/var/lib/gale-key` | R |
@@ -212,9 +212,9 @@ current source file uses it.
 
 | Status | Steps | Numbers |
 | --- | --- | --- |
-| A, automatic | 19 | 3-6, 8, 9, 13, 15, 21-23, 25-28, 35, 37, 38, 48 |
-| M, manual | 24 | 1, 2, 7, 10, 12, 14, 16, 17, 19, 20, 24, 29-34, 36, 42, 45, 47, 49-51 |
-| X, missing | 9 | 11, 18, 39, 40, 41, 43, 44, 46, 52 |
+| A, automatic | 22 | 3-6, 8, 9, 13, 15, 21-23, 25-28, 30, 31, 35, 37-39, 48 |
+| M, manual | 22 | 1, 2, 7, 10, 12, 14, 16, 17, 19, 20, 24, 29, 32-34, 36, 42, 45, 47, 49-51 |
+| X, missing | 8 | 11, 18, 40, 41, 43, 44, 46, 52 |
 
 "A" means a script does the step. It does not mean one command does the steps in order.
 
@@ -328,7 +328,8 @@ It runs stages 0 to 6 and 10.
 - It installs no service tables, no controller, no gale-key and no tools that key. So every send is refused.
 - The operator opens `http://127.0.0.1:4101/` and gives the call in the setup form.
 
-The screen then has no controller, so it has no radio and no receiver to report.
+This list is the first version. The script now also runs the first part of stage 8: the controller
+with no radio. The screen then has a controller that answers and reports no radio.
 
 ### Can the software run that way today?
 
@@ -342,9 +343,8 @@ The screen then has no controller, so it has no radio and no receiver to report.
 
 Not verified: the exact screen text for "not connected" on each page.
 
-**Station controller: no.** `gale_rx.py run` stops without an interface serial number and a named sound card
-(`S:tools/gale_rx.py:10976`, `:10982`). A controller that starts with no radio and reports
-"not connected" is new work. Test fakes exist, but they are not for a station.
+**Station controller: yes, with `radio = none`** (`S:docs/station-controller.md`, "No radio"). With a
+radio configured it still stops without an interface serial number and a named sound card.
 
 ## 6. Test without our computers
 
@@ -374,7 +374,7 @@ A container proves less. It has no systemd and no udev by default. Use it for pa
 
 For Mint itself, a virtual machine made from the official Mint 22.3 image is the closest test. It still has no radio.
 
-## 7. The install script, first version
+## 7. The install script
 
 ```sh
 scripts/install.sh --dry-run    # print each command and file; change nothing
@@ -383,20 +383,40 @@ scripts/install.sh
 
 Run it on the station computer as the station user. Then open `http://127.0.0.1:4101/` on that
 computer and give the station call in the form. `--stage N` runs one stage and `--to N` runs up to
-a stage. Stages 0 and 10 always run. Stages 7, 8 and 9 are not in this version.
+a stage. Stages 0 and 10 always run. Stages 7 and 9 are not in this version, and stage 8 has its
+first part only.
 
 | Stage | Steps of section 2 |
 | --- | --- |
 | 0 Preflight | Checks only. Refuses root, another system, a home path with a space, and core data that the script did not make. |
 | 1 ModemManager | 3 |
 | 2 Packages | 4, 5, 6 |
-| 3 Sources | 13, for apps, network, contracts and web only. Step 14 is not needed. |
+| 3 Sources | 13, for apps, network, contracts, web, modem and link. Step 14 is not needed. |
 | 4 Core | 15 (core tree only), 21, 25 |
 | 5 Web screen | 22, 28 |
 | 6 Settings and service | 8, 27 |
+| 8 Radio, first part | 9, 30, 31 and the controller with no radio. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
-The call (step 29) stays with the operator.
+The call (step 29), the service's own address (step 33) and the licence check of the channels stay
+with the operator. Without the own address every send is refused.
+
+Stage 8, first part:
+
+- The controller's files are `station` (`tools/`, `plans/`, `scripts/` of the checkout that holds
+  the script), with the `modem` and `link` files that `I:station-files.txt` names, at their pins. They
+  are in `~/.local/share/marscom-install/station/`. No base repository is needed. A script copied
+  alone takes `station` at the index's pin, and stops if that controller has no no-radio mode.
+- It writes `radio = none`, installs `gale-rx.service`, and enables and starts it. The unit uses the
+  core's default controller socket, `/run/gale-rx/control.sock`. It installs no gale-key and no
+  approver, and writes no step marker.
+- A computer with a radio table, or a `gale-rx.conf` that names a radio, is not changed.
+- Stage 10 lets `gale-rx.service` run only when it is this user's, is set to `radio = none`, says so
+  on its socket, and holds no serial port and no sound device open.
+
+To add a radio, run `radio_install.py` from `~/.local/share/marscom-install/station/tools/`. It
+replaces the unit and the setting. Its `--build` needs the decoder sources, which this tree does not
+hold.
 
 - The first run takes the pins of the index's `main`. A later run keeps them.
   `MARSCOM_INDEX_REF=main scripts/install.sh` takes newer pins.
@@ -411,12 +431,18 @@ The call (step 29) stays with the operator.
   build (step 6).
 - A send before any service table is installed is refused, with and without a named service.
 - `sudo -n` (step 2) is not necessary for these stages.
+- The controller with `radio = none` starts, the core reports it as answering, and it holds no serial
+  port and no sound device. A send stays refused: the `amateur` service has no address of its own.
+- The same holds on a computer that has version 1 of the script, after a run of this version.
+- With no radio table, the core's `status` still reports `gale_key_fitted` true, and `station_health`
+  reports that the radio table has no radio.
 - A privileged container with systemd runs the full install. The workflow uses one for a clean
   Ubuntu 24.04 and a clean Mint 22.3, and uses the runner for the headless browser.
 
 ## Not verified
 
-- Stages 7, 8 and 9, and every step of section 2 that the script does not do.
+- Stages 7 and 9, the rest of stage 8, and every step of section 2 that the script does not do.
+- `radio_install.py` on a computer that runs the no-radio controller. Unit tests cover `gale-rx.conf` only.
 - A real Mint 22.3 desktop. The Mint test is a container image: no display manager, no audio
   session, no udev.
 - A restart of the computer with linger on.

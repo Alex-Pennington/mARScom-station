@@ -74,6 +74,21 @@ Each interface and table here says which standard of roadmap section 3.4 it foll
 | CAT | None: roadmap section 3.4 found no standard for one radio's own CAT commands | Protocol families in the controller's own code and one data file per radio (D16 [1]). Below, "Radio drivers" |
 | The scanning call and the scan | 141B A.4.2.1 (2 channels per second), A.5.2.5.1, A.5.5.3.1 (Tsc, 2 Trw per channel), A.5.5.3.2 (stop scan on TO self, Twce), Table A-XV (Ts = C x Td, Tsc >= Ts, Ts max, Twce = 2 Ts), Annex B (Twrt = Twr + Tt) | The scanning receiver is not the radio that answers: the RSP2 hears the call and the FT-897D, moved to the channel during Tsc, answers it. A wideband receiver decodes every channel of a window at once, so the rate is met per cycle (Ts = C / 2 s) and not by stepping one channel at a time. The caller calls on one channel and does not move to the next scanned channel when no response comes (A.5.5.2.3, A.5.5.3.1 "normally"). While the scanner reads WWV it hears no call. Below, "A call heard on the scanner" |
 
+## No radio
+
+`radio = none` in `gale-rx.conf` runs the controller on a computer with no radio. No standard
+governs it. `scripts/install.sh` writes it.
+
+- It serves the control socket. It opens no serial port, no sound card and no SIS socket. It reads no
+  radio table, follows no schedule and asks no gale-key.
+- It answers `status`, `cpu_activity`, `channels`, `channels_reload`, `scan_status`, `services_on`
+  and `step_cancel`. It refuses every other request. So nothing keys, tunes or orders a transmission.
+- `status` carries `no_radio: true` and `connected: {radio, sound_card, receiver}`, all false.
+- The value is `none` or the key is left out. Any other value is a stop.
+
+`tools/radio_install.py` removes the line and writes `scu17-serial` when it installs a radio. The
+controller takes the change at its next start.
+
 ## The radio table (Data link and Physical)
 
 Radios are data, like services: one row per radio, and nothing assumes there is only one [1,

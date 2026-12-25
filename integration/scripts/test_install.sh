@@ -3,6 +3,7 @@
 # Prove scripts/install.sh on a disposable computer (docs/install-from-scratch.md, section 6).
 # It installs packages and changes the system: never run it on a computer that you keep.
 #   MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh [CHROME]
+# MARSCOM_V1=FILE: first run FILE, version 1 of the script (no controller), and prove the upgrade.
 set -euo pipefail
 [[ ${MARSCOM_DISPOSABLE-} == 1 ]] || { echo "Set MARSCOM_DISPOSABLE=1 on a disposable computer only." >&2; exit 2; }
 chrome=${1-}
@@ -10,8 +11,8 @@ export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 here=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "$HOME/install-test.XXXXXX")
 mkdir "$work/a folder with a space"
-cp "$here/scripts/install.sh" "$work/a folder with a space/"
-install="$work/a folder with a space/install.sh"
+cp -r "$here/scripts" "$here/tools" "$here/plans" "$work/a folder with a space/"
+install="$work/a folder with a space/scripts/install.sh"
 bin=$HOME/.local/bin data=$HOME/.local/share/phoenix-nest-mars state=$HOME/.local/state/marscom-install
 
 pass() { echo "PASS: $*"; }
@@ -20,25 +21,66 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # What a run can change. The logs, the live data of the core and the files of the CI runner stay out.
 snapshot() {
     {
-        find "$HOME" /etc /usr/local /opt /srv /var/lib/gale-key -xdev \
+        find "$HOME" /etc /usr/local /opt /srv /var/lib/gale-key /var/lib/gale-rx -xdev \
             \( -path "$work" -o -path "$state" -o -path "$data" -o -path "$HOME/work" -o -path "$HOME/actions-runner" \
-               -o -path "$HOME/runners" \) -prune -o ! -type d -printf '%p %s %T@\n' 2>/dev/null || true
+               -o -path "$HOME/runners" -o -path "$HOME/.local/share/greybeard-ale" -o -path "$HOME/greybeard-ale" \
+               -o -name __pycache__ \) -prune -o ! -type d -printf '%p %s %T@\n' 2>/dev/null || true
         dpkg-query -W -f='${Package} ${Version} ${db:Status-Status}\n'
         systemctl list-unit-files --no-legend
     } | sort
 }
+
+# One request to the controller's socket, and its reply.
+controller() {
+    python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+s.connect("/run/gale-rx/control.sock")
+s.sendall(sys.argv[1].encode() + b"\n")
+sys.stdout.write(s.makefile().readline())' "$1"
+}
+# What every process of the controller holds open.
+controller_fds() {
+    local pid
+    pid=$(systemctl show gale-rx -p MainPID --value)
+    [[ $pid != 0 ]] || fail "the controller has no process"
+    for pid in $pid $(cat /proc/"$pid"/task/*/children 2>/dev/null); do
+        sudo find "/proc/$pid/fd" -type l -printf '%l\n' 2>/dev/null || true
+    done
+}
+no_device_open() {
+    local links
+    links=$(controller_fds)
+    grep -q '^socket:' <<<"$links" || fail "the controller's open files were not read"
+    if grep -E '^/dev/(tty|serial|snd|scu17|rfcomm)' <<<"$links"; then fail "the controller opened a device"; fi
+    if grep -x arecord /proc/[0-9]*/comm 2>/dev/null; then fail "a recorder runs"; fi
+}
+
+if [[ -n ${MARSCOM_V1-} ]]; then
+    echo "== 0. version 1 of the script, then a station call"
+    cp "$MARSCOM_V1" "$work/v1-install.sh"
+    bash "$work/v1-install.sh" || { tail -n 60 "$state"/run-*.log; fail "version 1 failed"; }
+    ! systemctl cat gale-rx >/dev/null 2>&1 || fail "version 1 installed a controller"
+    "$bin/appliance-cli" setup TEST-A
+    for _ in {1..30}; do
+        "$bin/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && break
+        sleep 1
+    done
+    pass "version 1 is installed"
+fi
 
 echo "== 1. a dry run changes nothing"
 snapshot >"$work/before"
 "$install" --dry-run | tee "$work/dry.txt"
 snapshot >"$work/after"
 diff "$work/before" "$work/after" || fail "the dry run changed something"
-grep -q 'would run: sudo env DEBIAN_FRONTEND' "$work/dry.txt" || grep -q 'would run: npm' "$work/dry.txt" ||
-    fail "the dry run printed no command"
+grep -q 'would run: sudo systemctl enable gale-rx' "$work/dry.txt" || fail "the dry run printed no command"
+[[ ! -e $HOME/.local/share/greybeard-ale && ! -e $HOME/greybeard-ale ]] || fail "the dry run made controller data"
 pass "dry run"
 
 echo "== 2. full run"
-"$install" || { tail -n 60 "$state"/run-*.log; fail "the full run failed"; }
+"$install" | tee "$work/full.txt" || { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the full run failed"; }
+grep -q 'Radio .*controller runs, no radio connected' "$work/full.txt" || fail "stage 8 did not say that the controller runs"
 pass "full run"
 echo "node $(/usr/bin/node --version), npm $(/usr/bin/npm --version)"
 grep -h -A2 EBADENGINE "$state"/run-*.log | grep -E 'package|current' | head -n 12 || true
@@ -48,7 +90,7 @@ systemctl --user is-active appliance-core || fail "the unit is not active"
 "$bin/appliance-cli" status || fail "status"
 code=$(python3 -I -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:4101/").status)')
 [[ $code == 200 ]] || fail "HTTP $code"
-if [[ -n $chrome ]]; then
+if [[ -n $chrome && -z ${MARSCOM_V1-} ]]; then
     cat >"$work/form.js" <<'JS'
 const { chromium } = require(process.argv[2]);
 (async () => {
@@ -68,8 +110,40 @@ else
     pass "unit, status, HTTP 200 (no browser on this target)"
 fi
 
+echo "== 3a. the controller runs with no radio and opens no device"
+systemctl is-active gale-rx || fail "the controller is not active"
+systemctl is-enabled gale-rx || fail "the controller is not enabled"
+reply=$(controller '{"cmd":"status"}')
+python3 -I -c 'import json, sys
+r = json.loads(sys.argv[1])
+assert r["ok"] and r["no_radio"] and r["radios"] == [], r
+assert r["connected"] == {"radio": False, "sound_card": False, "receiver": False}, r
+assert r["services"] == ["amateur"] and r["sis"]["sockets"] == [], r
+print(r["why"])' "$reply" || fail "the status is not that of a station with no radio"
+reply=$(controller '{"cmd":"scan_status"}')
+grep -q '"receivers": \[\]' <<<"$reply" || fail "a receiver is reported: $reply"
+no_device_open
+pass "controller, no radio, no device"
+
+echo "== 3b. every request that keys, tunes or orders a transmission is refused"
+for request in '{"cmd":"claim","service":"amateur"}' '{"cmd":"tune","service":"amateur","channel":"14BALE"}' \
+               '{"cmd":"prepare","kind":"standing:routing","service":"amateur"}' '{"cmd":"grant","mode":"routing"}' \
+               '{"cmd":"step_prepare","step":"bench","service":"amateur"}' '{"cmd":"step","step":"dummy_load"}' \
+               '{"cmd":"key"}' '{"cmd":"frontend"}' '{"cmd":"scan_hold"}' '{"cmd":"audio_set"}' '{"cmd":"radio"}'; do
+    reply=$(controller "$request")
+    echo "$request -> $reply"
+    grep -q '"ok": false' <<<"$reply" && grep -q 'no radio is connected' <<<"$reply" || fail "not refused: $request"
+done
+[[ ! -e /var/lib/gale-key ]] || fail "gale-key state is there"
+! systemctl cat gale-key gale-key-approver >/dev/null 2>&1 || fail "gale-key is installed"
+python3 -IB "$HOME/.local/share/marscom-install/station/tools/radio_install.py" --list >/dev/null ||
+    fail "radio_install.py does not run from the installed files"
+pass "refused"
+
 echo "== 4. a send with a made-up call is refused"
-"$bin/appliance-cli" setup TEST-A
+if "$bin/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *true'; then
+    "$bin/appliance-cli" setup TEST-A
+fi
 for _ in {1..30}; do
     "$bin/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && break
     sleep 1
@@ -87,14 +161,35 @@ if ((rc == 0)) || grep -q '"ok": *true' <<<"$reply"; then fail "the send with a 
 [[ -z $(find "$data" -name '*.wav') ]] || fail "a burst was written"
 pass "send refused"
 
+echo "== 4a. the core reports a controller that answers, and no radio"
+for _ in {1..60}; do
+    status=$("$bin/appliance-cli" api status)
+    health=$("$bin/appliance-cli" api station_health)
+    grep -q '"controller": *"answering"' <<<"$status" && grep -q 'radio table has no radio' <<<"$health" && break
+    sleep 1
+done
+grep -o '"keying": *{[^}]*' <<<"$status" || true
+grep -q '"controller": *"answering"' <<<"$status" || fail "the core does not report the controller as answering"
+grep -q 'radio table has no radio' <<<"$health" || fail "the core does not report that there is no radio"
+code=$(python3 -I -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:4101/").status)')
+[[ $code == 200 ]] || fail "HTTP $code"
+no_device_open
+pass "the core and the web screen"
+
 echo "== 5. a second run changes nothing"
 pid=$(systemctl --user show appliance-core -p MainPID --value)
+rx_pid=$(systemctl show gale-rx -p MainPID --value)
+conf=$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
+conf_mark=$(stat -c '%s %Y' "$conf")
 snapshot >"$work/before"
 "$install" | tee "$work/second.txt"
 snapshot >"$work/after"
 diff "$work/before" "$work/after" || fail "the second run changed something"
 [[ $(systemctl --user show appliance-core -p MainPID --value) == "$pid" ]] || fail "the core was restarted"
+[[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
+[[ $(stat -c '%s %Y' "$conf") == "$conf_mark" ]] || fail "gale-rx.conf changed"
 [[ $(grep -c 'already there$' "$work/second.txt") == 7 ]] || fail "stages 1 to 6 and the call must be already there"
+grep -q 'Radio .*controller runs, no radio connected (already there)' "$work/second.txt" || fail "stage 8 did work again"
 pass "second run"
 
 echo "== 6. a marked file in the data directory survives"
@@ -112,6 +207,21 @@ if "$install" --stage 10; then fail "the lock check passed with a marker"; fi
 sudo rm /var/lib/gale-key/DUMMY_LOAD_CONFIRMED
 sudo rmdir /var/lib/gale-key
 "$install" --stage 10 || fail "the lock check failed without a marker"
+# Another keying unit, and a controller whose setting no longer says that it has no radio.
+sudo systemd-run --quiet --unit=gale-key-test --collect sleep 300
+if "$install" --stage 10; then fail "the lock check passed with a keying unit"; fi
+sudo systemctl stop gale-key-test
+cp "$conf" "$work/gale-rx.conf"
+: >"$conf"
+if "$install" --stage 10; then fail "the lock check passed a controller that is not set to no radio"; fi
+cp "$work/gale-rx.conf" "$conf"
+"$install" --stage 10 || fail "the lock check failed with the controller restored"
+# A computer with a radio configured is not changed.
+sudo sh -c 'echo "{}" >/etc/greybeard-ale/radios.json'
+"$install" --stage 8 | tee "$work/radio.txt"
+grep -q 'Radio .*a radio is configured: not changed' "$work/radio.txt" || fail "stage 8 did not leave a radio alone"
+[[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
+sudo rm /etc/greybeard-ale/radios.json
 pass "lock check"
 
 echo "== extra: refusals and the log"

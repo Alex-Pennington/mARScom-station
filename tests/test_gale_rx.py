@@ -13351,6 +13351,82 @@ class FlushCpuAccounting(unittest.TestCase):
                 p.wait()
 
 
+class NoRadio(Base):
+    """radio = none: the controller of a computer with no radio (docs/station-controller.md, "No radio")."""
+
+    REFUSED = ({"cmd": "claim", "service": "svc-a"}, {"cmd": "tune", "service": "svc-a"}, {"cmd": "release"},
+               {"cmd": "prepare", "kind": "standing:routing"}, {"cmd": "grant"}, {"cmd": "revoke"}, {"cmd": "key"},
+               {"cmd": "step_prepare", "step": "bench"}, {"cmd": "step", "step": "dummy_load"}, {"cmd": "steps"},
+               {"cmd": "frontend"}, {"cmd": "tx_read"}, {"cmd": "radio"}, {"cmd": "rx_status"},
+               {"cmd": "eeprom_read"}, {"cmd": "scan_hold"}, {"cmd": "scan_record"}, {"cmd": "audio"},
+               {"cmd": "audio_set"}, {"cmd": "voice_audio"}, {"cmd": "sis_payload_mode"}, {"cmd": "arq_tx_mode"},
+               {"cmd": "arq_test_drop"}, {"cmd": "payload_test_park"}, {"cmd": "ale_lqa_channel"},
+               {"cmd": "a-request-added-later"})
+
+    def no_radio(self, **kw):
+        kw.setdefault("radio", "none")
+        kw.setdefault("scu17-serial", "")
+        kw.setdefault("audio-card", "NOCARD")
+        self.sock = os.path.join(self.d, "c.sock")
+        self.conf(**{"control-socket": self.sock, "live-socket": os.path.join(self.d, "l.sock"), **kw})
+
+    def test_serves_its_socket_opens_nothing_and_refuses_every_order(self):
+        self.no_radio()
+        p = self.start_tool("run")
+        try:
+            end = time.monotonic() + 30
+            while not os.path.exists(self.sock):
+                self.assertIsNone(p.poll(), "the controller stopped")
+                self.assertLess(time.monotonic(), end, "no control socket")
+                time.sleep(0.1)
+            status = ask_unix(self.sock, {"cmd": "status"})
+            self.assertTrue(status["ok"] and status["no_radio"], status)
+            self.assertEqual(status["connected"], {"radio": False, "sound_card": False, "receiver": False})
+            self.assertEqual(status["radios"], [])  # the radio table on this computer is not read
+            self.assertIn("no radio is connected", status["why"])
+            self.assertEqual(status["sis"]["sockets"], [])
+            self.assertEqual(ask_unix(self.sock, {"cmd": "scan_status"})["receivers"], [])
+            for req in self.REFUSED:
+                out = ask_unix(self.sock, req)
+                self.assertFalse(out["ok"], req)
+                self.assertIn("no radio is connected", out["reason"], req)
+            time.sleep(1.5)  # passes of the loop, in which a recorder or a tune would start
+        finally:
+            p.send_signal(signal.SIGTERM)
+            p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.bad_opens(), [])
+        self.assertFalse(os.path.exists(self.env["FAKE_ARECORD_LOG"]), "a recorder ran")
+        self.assertFalse(os.path.exists(os.path.join(self.d, "l.sock")))
+        self.assertEqual(self.keyer.requests, [], "gale-key was asked")
+        events = {e.get("event") for e in self.log_events()}
+        self.assertNotIn("cat-open", events)
+        self.assertNotIn("arecord-start", events)
+
+    def test_an_unknown_value_is_a_stop_never_none(self):
+        for value in ("None", "no", "off", "nonexistent"):
+            self.no_radio(radio=value)
+            self.assertEqual(self.run_tool("run").returncode, 2, value)
+            self.assertFalse(os.path.exists(self.sock))
+            p = self.run_tool("preflight")
+            self.assertEqual(p.returncode, 2, value)
+            self.assertFalse(json.loads(p.stdout)["ok"])
+            self.assertEqual(self.run_tool("check").returncode, 2, value)
+
+    def test_a_configured_radio_still_needs_its_serial_and_its_card(self):
+        for missing in ({"scu17-serial": ""}, {"scu17-serial": "TEST", "audio-card": "NOCARD"}):
+            self.no_radio(radio="", **missing)
+            self.assertEqual(self.run_tool("run").returncode, 2, missing)
+            self.assertFalse(os.path.exists(self.sock))
+
+    def test_preflight_and_check_say_that_there_is_no_radio(self):
+        self.no_radio()
+        for cmd in ("preflight", "check"):
+            p = self.run_tool(cmd)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertIn("no radio is connected", json.loads(p.stdout)["radio"])
+
+
 # Keep the cases and shared fixtures here. Each manifest entry runs its
 # own classes so the long real-time fixtures can run in separate processes.
 TEST_PARTS = {
