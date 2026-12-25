@@ -593,8 +593,8 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
 `gale-key`. A radio on a separate computer (`draws-unit`) is manual.
 
 - `S:tools/radio_install.py` installs `gale-rx`, `gale-key` and its approver. The radio table is
-  yours; its rows, the receive-only SDR row too, are not changed. The transmitting row gets the
-  `/dev/serial/by-id/` ports when it names none.
+  file is installed as it is, the receive-only SDR row too. A PTT port that its transmitting row does
+  not name goes into `gale-key.conf` as a `/dev/serial/by-id/` link.
 - **The station cannot transmit after the install.** `gale-key` and its approver are not enabled and
   not started, and the port rule does not start `gale-key` at a plug-in. The first open of the PTT
   port raises both lines for a moment. When the radio is on a dummy load: restart the computer, run

@@ -39,11 +39,18 @@ LABEL = re.compile(r"[A-Za-z0-9./_-]{1,16}")
 BOOK_COLUMNS = ("name", "kind", "call", "ri", "ale", "members", "note", "service")
 CHANNEL_COLUMNS = ("name", "label", "service", "ant_rx", "ant_tx")
 # appliance.conf: only `station` is used. The rest is the old installation's plumbing: the script sets its own.
-CONF_KEYS = set("""station db-dir api-port web-port web-root tx-cmd tx-mode captures captures-fallback outbox link
-s5066-peers s5066-port s5066-sap s5066-ttl s5066-confirm appa-port link-socket link-gate no-acks max-attempts
-advisor loopback-pair gale-dir words scan-log wwv-dir store-root terminal-dir lqa-db favourites own-address
-scan-plan radio-file gps-status health-file engine-status radio-recordings services lock keying-file
-rx-schedule-dir""".split())
+# The names are those of the message core (mARScom-apps appliance/src/config.cpp, config_keys).
+CONF_KEYS = set("""station tx-mode tx-level-dbfs tx-cmd tx-arg captures captures-fallback outbox db-dir api-port web-port
+web-root loopback-pair loopback-bps no-acks max-attempts advisor advisor-arg link-socket link-poll-ms link-gate link
+s5066-peers s5066-port s5066-sap s5066-ttl s5066-confirm s5066-broadcast appa-port ack-timeout ack-retries tx-gap
+link-wait expire-h handling raw-rx-log parts-hold-h tuner-socket gale-key-socket gale-key-timeout-ms controller-socket
+controller-timeout-ms services-dir rx-service gale-dir words scan-log wwv-dir gps-status health-file idle-cpu-file
+engine-status lqa-db favourites own-address scan-plan radio-file radio-recordings radio-table store-root terminal-dir
+scan-via modem-rx modem-rx-fallback keying-file world tx-world services ptt-line cat-ptt engineering-readouts
+screen-profile book-auto-add-heard rx-schedule-dir roundtrip-dir roundtrip-trigger lock help-unit help-runner
+help-timeout-s""".split())
+# And per service: SERVICE-words and SERVICE-own-address (service_path_key there).
+SERVICE_KEY = re.compile(rf"{SVC}-(words|own-address)")
 PLACES = {
     "appliance.conf": "conf", "book.csv": "book", "core-channels.csv": "plan", "core-settings.conf": "settings",
     rf"services/{SVC}\.json": "service", rf"channels/{SVC}\.json": "channel",
@@ -136,7 +143,7 @@ def station_of(files):
     if "appliance.conf" not in files:
         return None
     kv = key_values(files["appliance.conf"], "appliance.conf")
-    if set(kv) - CONF_KEYS:
+    if any(k not in CONF_KEYS and not SERVICE_KEY.fullmatch(k) for k in kv):
         raise Refused("appliance.conf holds a setting that the message core does not have")
     call = kv.get("station", "")
     if call and (not CALL.fullmatch(call) or call == "ALL"):
@@ -436,12 +443,15 @@ def core(files, state_dir):
     report_not_installed(files)
     state = State(state_dir)
     status, call = wait_core(), station_of(files)
+    if not call:
+        print("  the station call is missing from the station values: put 'station = CALL' in appliance.conf in that\n"
+              "  folder (core.argv is not read), or give it on the screen")
     if call and status.get("setup_needed"):
         api({"cmd": "setup_station", "call": call})
         wait_station()
         print("  station call: set")
     elif status.get("setup_needed"):
-        print("  no station call yet: give it on the screen or in appliance.conf, then run again")
+        print("  no station call yet: the other core values are not set. Give it, then run again")
         return 0
     elif call:  # a call is never replaced
         same = str(status.get("call", "")).upper() == call

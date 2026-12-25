@@ -219,7 +219,8 @@ def tuner_rule(kv, user):
     if kv.get("usb-serial") and "/by-id/" in kv["port"]:
         match = f'ENV{{ID_SERIAL_SHORT}}=="{kv["usb-serial"]}"'
     else:
-        match = f'ENV{{ID_PATH}}=="{re.sub(r"-port[0-9]+$", "", name)}"'
+        path = re.sub(r"-port[0-9]+$", "", name).replace("-usbv2-", "-usb-")  # udev links both; ID_PATH says usb
+        match = f'ENV{{ID_PATH}}=="{path}"'
     return ("# The LDG tuner's adapter (scripts/install.sh, docs/ldg-tuner.md section 6).\n"
             f'ACTION!="remove", SUBSYSTEM=="tty", ENV{{ID_VENDOR_ID}}=="{kv["usb-vendor"]}", '
             f'ENV{{ID_MODEL_ID}}=="{kv["usb-product"]}", {match}, ENV{{ID_MM_DEVICE_IGNORE}}="1", '

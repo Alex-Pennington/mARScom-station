@@ -135,16 +135,14 @@ class Base(unittest.TestCase):
 class Radio(Base):
     def check_installed(self, out):
         self.assertNotIn("TEST0000", out)
+        self.assertEqual(self.at("/etc/greybeard-ale/radios.json"), read(os.path.join(self.values, "radios.json")))
         table = json.loads(self.at("/etc/greybeard-ale/radios.json"))
-        want = json.loads(json.dumps(self.table))
-        want["radios"][0].update(cat_port=BY_ID + CAT, ptt_port=BY_ID + PTT)
-        self.assertEqual(table, want)
         self.assertEqual(table["radios"][1]["sdrInput"], "C")
         rules = self.at("/etc/udev/rules.d/99-greybeard-radio-ports.rules")
         self.assertIn("gale-ptt", rules)
         self.assertNotIn("SYSTEMD_WANTS", rules)
         conf = self.at("/etc/greybeard-ale/gale-key.conf")
-        for line in ("ptt-line = rts", "outbox = /run/greybeard/tx", "keyed-dir = /run/greybeard/tx/keyed",
+        for line in ("ptt-line = rts", f"ptt-port = {BY_ID}{PTT}", "outbox = /run/greybeard/tx", "keyed-dir = /run/greybeard/tx/keyed",
                      "station-dir = /home/member/greybeard-ale"):
             self.assertIn(line + "\n", conf)
         self.assertIn("uid=1000,gid=1000", self.at("/etc/systemd/system/run-greybeard-tx.mount"))

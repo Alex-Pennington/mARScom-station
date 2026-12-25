@@ -29,9 +29,9 @@ For an agent, a setup GUI or a person: no questions, flags in, an exit code and,
   --no-radio-check   do not ask the radio; the ports must then be given
   --build            also run scripts/install_rx_sched.sh to build the decoders into the rx-sched lib
   --core-port N      the message core's port on 127.0.0.1, written into gale-rx's unit
-  --table FILE       install this radio table (the operator's radios.json) in place of the generated one. Its
-                     transmitting row gets the found ports when it names no /dev/serial/by-id/ link. Its data files come from radios/
-                     beside FILE, else from plans/radios/
+  --table FILE       install this radio table (the operator's radios.json), byte for byte, in place of the
+                     generated one. A PTT port that it does not name goes into gale-key.conf. Its data files come
+                     from radios/ beside FILE, else from plans/radios/
   --outbox DIR       the outbox gale-key keys from (default /var/lib/gale-rx/outbox); keyed-dir is DIR/keyed
   --no-keying-start  install gale-key and its approver but enable neither, and give the port rule no
                      gale-key start: nothing opens the PTT port until a person enables gale-key
@@ -389,20 +389,20 @@ def match_key(props):
             ifn.lower() if re.fullmatch(r"[0-9a-fA-F]{2}", ifn) else None)
 
 
-def load_table(path, model, cat_port, ptt_port):
-    """(table, {data file name: bytes}) from an operator's radios.json: one transmitting gale-rx row of this
-    model, keyed by gale-key. A row with no by-id port of its own gets the found one."""
+def load_table(path, model):
+    """(table, its bytes, {data file name: bytes}) from an operator's radios.json: one transmitting gale-rx row
+    of this model, keyed by gale-key. A port that the row names is a /dev/serial/by-id/ link."""
     try:
-        with open(path, encoding="utf-8") as f:
-            table = json.load(f)
+        with open(path, "rb") as f:
+            raw = f.read()
+        table = json.loads(raw.decode("utf-8"))
         mine = [r for r in table["radios"] if r.get("transmit")]
         if len(mine) != 1 or mine[0].get("driver") != "gale-rx" or mine[0].get("ptt") != "gale-key" \
                 or mine[0].get("driver_file") != model["file"]:
             raise Refused("--table must hold one transmitting row, driver gale-rx, keyed by gale-key, with the "
                           "data file of --radio")
-        for key, port in (("cat_port", cat_port), ("ptt_port", ptt_port)):
-            if not str(mine[0].get(key, "")).startswith(BY_ID):
-                mine[0][key] = port
+        if any(k in mine[0] and not str(mine[0][k]).startswith(BY_ID) for k in ("cat_port", "ptt_port")):
+            raise Refused(f"--table names a port that is not a {BY_ID} link")
         names = sorted({r["driver_file"] for r in table["radios"] if r.get("driver_file")})
         if any(os.path.basename(n) != n for n in names):
             raise Refused("--table names a data file that is not a plain name")
@@ -416,7 +416,7 @@ def load_table(path, model, cat_port, ptt_port):
                 files[n] = f.read()
         except OSError:
             raise Refused("--table names a data file that is in neither radios/ beside it nor plans/radios/") from None
-    return table, files
+    return table, raw, files
 
 
 def render_rules(cat_props, ptt_props, user, start_keying=True):
@@ -438,7 +438,8 @@ def render_rules(cat_props, ptt_props, user, start_keying=True):
 def render_key_conf(a):
     return (f"# gale-key host file (tools/radio_install.py): host plumbing. The radio table names the PTT port.\n"
             f"# The kiosk's settings take the place of ptt-line once written. docs/gale-tx.md.\n"
-            f"ptt-line = {a['ptt_line']}\ncat-ptt = off\naudio-card = {a['card']}\n"
+            f"ptt-line = {a['ptt_line']}\n" + (f"ptt-port = {a['ptt_port']}\n" if a.get("ptt_port") else "")
+            + f"cat-ptt = off\naudio-card = {a['card']}\n"
             f"station-dir = {a['home']}/greybeard-ale\nstate-dir = {STATE}\nsocket = /run/gale-key/key.sock\n"
             f"unkey-socket = /run/gale-key/unkey.sock\nrx-socket = /run/gale-rx/control.sock\noutbox = {a.get('outbox') or SPOOL}\n"
             + (f"keyed-dir = {a['outbox']}/keyed\n" if a.get("outbox") else "")).encode()
@@ -812,15 +813,18 @@ def run(args, hooks, work):
     if args.table:
         if not transmit:
             raise Refused("--table is for a transmitting radio")
-        table, data_files = load_table(args.table, model, cat, ptt)
+        table, table_bytes, data_files = load_table(args.table, model)
+        key_port = None if any("ptt_port" in r for r in table["radios"] if r.get("transmit")) else ptt
     else:
         table = build_table(model, name, cat, ptt, transmit, bool(sdr), args.sdr_input, card)
+        table_bytes, key_port = jdump(table), None
         with open(os.path.join(radios_dir(), model["file"]), "rb") as f:
             data_files = {model["file"]: f.read()}
     validate_table(table, model, work, data_files)
     a = {"user": user, "group": group, "uid": uid, "home": home, "card": card, "audio_group": args.audio_group,
          "ptt_line": args.ptt_line, "terminal": args.terminal or socket.gethostname().split(".")[0].lower(),
-         "core_port": args.core_port, "outbox": args.outbox}
+         "core_port": args.core_port, "outbox": args.outbox,
+         "ptt_port": key_port}
     if not TERMINAL_RE.match(a["terminal"]):
         raise Refused("this host's name is not a store folder name: give --terminal")
     rules = render_rules(cat_props, ptt_props, user, not args.no_keying_start)
@@ -836,7 +840,7 @@ def run(args, hooks, work):
         plan.dir("/var/lib/gale-rx", 0o755, "root", "root")
         plan.dir(SPOOL, 0o700, user, group)
     plan.file(RULES, rules, 0o644)
-    plan.file(f"{ETC}/radios.json", jdump(table), 0o644)
+    plan.file(f"{ETC}/radios.json", table_bytes, 0o644)
     for n, data in data_files.items():
         plan.file(f"{ETC}/radios/{n}", data, 0o644)
     for m in RX_MODULES + tuple(x for x in RX_OPTIONAL if os.path.exists(os.path.join(HERE, x))):

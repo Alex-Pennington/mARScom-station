@@ -138,6 +138,16 @@ prove_values() {
     ! grep -rq 'invented' /etc/greybeard-ale "$HOME/greybeard-ale" || fail "a file that is not installed was installed"
     pass "first run with values"
 
+    echo "== values: a folder with only core.argv says that the station call is missing, and takes a core's settings"
+    mkdir -p "$work/argv-only" "$work/full-conf"
+    cp "$values/core.argv" "$work/argv-only/"
+    "$install" --station-files "$work/argv-only" | tee "$work/argv.txt" || fail "a folder with only core.argv was refused"
+    grep -q "station call is missing.*'station = CALL' in appliance.conf" "$work/argv.txt" || fail "no plain line"
+    printf '%s\n' 'station = TEST-A' 'help-unit = x' 'modem-rx = x' 'modem-rx-fallback = x' 'amateur-words = x' \
+        >"$work/full-conf/appliance.conf"
+    "$install" --station-files "$work/full-conf" >/dev/null || fail "a setting of the message core was refused"
+    pass "call missing, core settings"
+
     echo "== values: a second run changes nothing"
     local pid rx_pid
     pid=$(systemctl --user show appliance-core -p MainPID --value)
