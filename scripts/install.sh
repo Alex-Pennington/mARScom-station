@@ -8,6 +8,7 @@
 #   scripts/install.sh --dry-run    change nothing; print each command and file
 #   scripts/install.sh --stage N    run stage N only
 #   scripts/install.sh --to N       run the stages up to N
+#   scripts/install.sh --verify     compare the installed files and units with the record; change nothing
 #   scripts/install.sh --keep-desktop  stage 1 masks ModemManager only; the desktop and services stay
 #   scripts/install.sh --quiet      turn the desktop and services off again after one of these two
 #   scripts/install.sh --undo-quiet    put back what stage 1 turned off, then stop
@@ -81,8 +82,8 @@ SCREEN=''
 
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
-RESULT=([9]="not in this version")
-DRY=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
+RESULT=()
+DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 VALUES_PY=$OWN/scripts/station_values.py
 RADIO_PY=$OWN/scripts/station_radio.py
 TUNER_UNIT=$HOME/.config/systemd/user/ldg-tuner.service
@@ -91,6 +92,7 @@ usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
 while (($#)); do
     case $1 in
         --dry-run) DRY=1 ;;
+        --verify) VERIFY=1 ;;
         --keep-desktop) KEEP=1 AGAIN=0 ;;
         --quiet) AGAIN=1 KEEP=0 ;;
         --undo-quiet) UNDO=1 ;;
@@ -176,7 +178,7 @@ check_0() {
         [[ ! -e $CONF && ! -e $BIN/appliance-core && ! -e $UNIT ]] ||
             die "A message core that this script did not install is here. It is not changed."
     fi
-    [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. This script does not touch it."
+    [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. Nothing in it is changed or removed."
     # The values are checked here, before the first change.
     [[ -z $VALUES ]] || values check "$VALUES" || die "The station values are refused. Nothing was changed."
 }
@@ -774,6 +776,276 @@ work_8() {
     say "  See: journalctl -u gale-rx"
 }
 
+# ---- Stage 9: the records folder, the station health and the time source ----
+
+STORE=/srv/greybeard-store
+STORE_DISK=/var/lib/greybeard-store  # the folder on the internal disk, when there is no records disk
+STORE_UNIT=/etc/systemd/system/'srv-greybeard\x2dstore.mount'
+HEALTH_DIR=$HOME/.local/share/greybeard-ale/health
+GPS_OUT=$HOME/.local/share/greybeard-ale/gps
+USER_UNITS=$HOME/.config/systemd/user
+TIME_CONF=/etc/chrony/conf.d/greybeard-timesync.conf
+STORE_PACKAGES=(bindfs fuse3)
+declare -a NOTES=()
+note() { [[ " ${NOTES[*]} " == *"$1"* ]] || NOTES+=("$1"); }
+
+# bindfs, not a plain bind mount: gale-rx takes a store only when os.path.ismount says so, and that
+# is false for a bind mount of a folder of the same disk.
+store_unit() {
+    printf '%s\n' "[Unit]" "Description=mARScom records folder on the internal disk (scripts/install.sh)" "" \
+        "[Mount]" "What=$STORE_DISK" "Where=$STORE" "Type=fuse.bindfs" "Options=noexec,nosuid,nodev" "" \
+        "[Install]" "WantedBy=local-fs.target"
+}
+store_is_ours() { [[ -e $STATE/owns-store ]] && diff -q <(store_unit) "$STORE_UNIT" >/dev/null 2>&1; }
+# external: a records disk is mounted there. ours: the folder mount of this script. blocked: not to
+# be touched (the reason is printed after the colon). absent: nothing is there.
+store_kind() {
+    if store_is_ours; then echo ours
+    elif mountpoint -q "$STORE"; then echo external
+    elif [[ -e $STORE_UNIT ]] || [[ -n $(findmnt --fstab -n "$STORE" 2>/dev/null) ]]; then
+        echo "blocked: a records disk is set up for $STORE but is not mounted"
+    elif [[ -e $STORE && ! -d $STORE ]] || [[ -n $(ls -A "$STORE" 2>/dev/null) ]]; then
+        echo "blocked: $STORE holds files and is not a mounted disk"
+    else echo absent; fi
+}
+terminal_dir() { echo "$STORE/greybeard-ale/$(hostname -s)"; }
+store_ok() {
+    local kind
+    kind=$(store_kind)
+    case $kind in
+        blocked:*) note "${kind#blocked: }"; return 0 ;;
+        absent) return 1 ;;
+        ours) mountpoint -q "$STORE" && systemctl is-enabled -q "${STORE_UNIT##*/}" 2>/dev/null || return 1 ;;
+    esac
+    [[ -d $(terminal_dir) ]] || { [[ ,$(findmnt -n -o OPTIONS "$STORE"), == *,ro,* ]] &&
+        { note "$STORE is mounted read-only"; return 0; }; return 1; }
+    [[ -w $(terminal_dir) ]] || note "the station user cannot write $(terminal_dir | sed "s|$(hostname -s)\$|HOST|"); it is not changed"
+    [[ ,$(findmnt -n -o OPTIONS "$STORE"), == *,noexec,* ]] || note "the records disk is mounted without noexec"
+    return 0
+}
+work_store() {
+    local kind user group top
+    user=$(id -un) group=$(id -gn) top=$STORE/greybeard-ale
+    kind=$(store_kind)
+    [[ $kind != blocked:* ]] || return 0
+    if [[ $kind != external ]]; then
+        install_packages "${STORE_PACKAGES[@]}"
+        record "$STATE/owns-store" "The records folder mount on this computer was made by scripts/install.sh."
+        must sudo install -d -m 755 "$STORE_DISK" "$STORE"
+        if ((DRY)); then would "write $STORE_UNIT"; else store_unit >"$STATE/store.mount" || die "Cannot write $STATE/store.mount"; fi
+        must sudo install -m 644 "$STATE/store.mount" "$STORE_UNIT"
+        must sudo systemctl daemon-reload
+        must sudo systemctl enable --now "${STORE_UNIT##*/}"
+    fi
+    # Only the missing folders of this station. What is there keeps its owner and mode.
+    [[ -d $top ]] || must sudo mkdir -m 755 "$top"
+    if [[ ! -d $(terminal_dir) ]]; then
+        must sudo mkdir -m 750 "$(terminal_dir)"
+        must sudo chown "$user:$group" "$(terminal_dir)"
+    fi
+}
+
+install_packages() {
+    local p missing=()
+    for p in "$@"; do
+        [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]] || missing+=("$p")
+    done
+    ((${#missing[@]})) || return 0
+    must sudo apt-get -o DPkg::Lock::Timeout=600 update
+    must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
+}
+
+# A settings line of the core, added once. A value that the operator set is kept.
+core_setting() {  # KEY VALUE
+    [[ -f $CONF ]] || return 0
+    grep -qE "^$1 *=" "$CONF" && return 0
+    if ((DRY)); then would "add to $CONF: $1 = $2"; return 0; fi
+    log "add to $CONF: $1"
+    printf '%s = %s\n' "$1" "$2" >>"$CONF" || die "Cannot write $CONF"
+    record "$STATE/restart-needed" "A new core setting."
+}
+core_setting_there() { [[ ! -f $CONF ]] || grep -qE "^$1 *=" "$CONF"; }
+
+health_service() {
+    printf '%s\n' "[Unit]" "Description=mARScom station health, with the records store (scripts/install.sh)" "" \
+        "[Service]" "Type=oneshot" \
+        "ExecStart=/usr/bin/python3 -I $TREE/tools/station_health.py --dir $TREE --out $HEALTH_DIR --store $STORE --no-scanner" \
+        "SuccessExitStatus=3" "Nice=10"
+}
+health_timer() {
+    printf '%s\n' "[Unit]" "Description=mARScom station health every 5 min" "" \
+        "[Timer]" "OnActiveSec=10s" "OnCalendar=*:0/5" "AccuracySec=30s" "" "[Install]" "WantedBy=timers.target"
+}
+health_tools() { [[ -f $TREE/tools/ale_health.py && -f $TREE/tools/station_health.py ]]; }
+health_ok() {
+    if ! health_tools && ((!DRY)); then note "no station health: the controller's files are not there"; return 0; fi
+    diff -q <(health_service) "$USER_UNITS/marscom-health.service" >/dev/null 2>&1 &&
+        diff -q <(health_timer) "$USER_UNITS/marscom-health.timer" >/dev/null 2>&1 &&
+        systemctl --user is-enabled -q marscom-health.timer 2>/dev/null &&
+        systemctl --user is-active -q marscom-health.timer && core_setting_there health-file
+}
+user_unit() {  # NAME FUNCTION
+    if ((DRY)); then would "write $USER_UNITS/$1"; return 0; fi
+    log "write $USER_UNITS/$1"
+    "$2" >"$USER_UNITS/$1" || die "Cannot write $USER_UNITS/$1"
+}
+work_health() {
+    ((DRY)) || health_tools || return 0
+    must mkdir -p "$USER_UNITS" "$HEALTH_DIR"
+    user_unit marscom-health.service health_service
+    user_unit marscom-health.timer health_timer
+    core_setting health-file "$HEALTH_DIR/health.json"
+    must systemctl --user daemon-reload
+    must systemctl --user enable marscom-health.timer
+    must systemctl --user restart marscom-health.timer
+}
+
+# The operator's local time server: DIR/chrony/timesync.conf of the station values, checked by
+# station_values.py before the first change. Without it chrony keeps the internet pools of its own
+# settings, which stay as the fallback.
+time_values() { [[ -n $VALUES ]] && echo "$VALUES/chrony/timesync.conf"; }
+time_ok() {
+    local f
+    f=$(time_values)
+    [[ $(dpkg-query -W -f='${db:Status-Status}' chrony 2>/dev/null) == installed ]] &&
+        systemctl is-enabled -q chrony 2>/dev/null && systemctl is-active -q chrony || return 1
+    [[ -z $f || ! -f $f ]] || cmp -s "$f" "$TIME_CONF"
+}
+work_time() {
+    local f
+    f=$(time_values)
+    if [[ $(dpkg-query -W -f='${db:Status-Status}' systemd-timesyncd 2>/dev/null) == installed ]]; then
+        record "$STATE/undo-time" "Time was kept by systemd-timesyncd. Undo: sudo apt-get install -y systemd-timesyncd (removes chrony); sudo systemctl enable --now systemd-timesyncd; sudo rm -f $TIME_CONF"
+    fi
+    install_packages chrony  # removes systemd-timesyncd
+    if [[ -n $f && -f $f ]] && ! cmp -s "$f" "$TIME_CONF"; then
+        must sudo install -D -m 644 "$f" "$TIME_CONF"
+        must sudo systemctl restart chrony
+    fi
+    must sudo systemctl enable --now chrony
+}
+
+# The GPS PPS board: an Arduino UNO R4 Minima with firmware/gps_pps_r4. No firmware is uploaded.
+# MARSCOM_GPS_PORT names a port for tests; it must still answer as the firmware does.
+gps_port() {
+    local p
+    for p in ${MARSCOM_GPS_PORT:-/dev/serial/by-id/usb-Arduino_UNO_R4_Minima_*-if00}; do
+        [[ -e $p ]] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+gps_answers() {
+    sudo python3 -I -c 'import serial, sys, time
+s = serial.Serial(sys.argv[1], 115200, timeout=0.5, write_timeout=2)
+end = time.time() + 6
+while time.time() < end:
+    s.write(b"V\n")
+    for _ in range(20):
+        if s.readline().startswith(b"I gps_pps_r4"):
+            sys.exit(0)
+        if time.time() > end:
+            break
+sys.exit(1)' "$1" 2>/dev/null
+}
+gps_unit() {
+    local port=${MARSCOM_GPS_PORT:+ --port $MARSCOM_GPS_PORT}
+    printf '%s\n' "[Unit]" "Description=mARScom GPS PPS clock check (tools/gps_pps.py; scripts/install.sh)" "" \
+        "[Service]" "ExecStart=/usr/bin/python3 -I $TREE/tools/gps_pps.py --out-dir $GPS_OUT --quiet$port" \
+        "Nice=19" "Restart=on-failure" "RestartSec=30" "" "[Install]" "WantedBy=default.target"
+}
+# The unit is there and, when it is enabled, running or restarting. Without the board it stays off.
+GPS_STATE='' GPS_SILENT=0
+gps_ok() {
+    ((!GPS_SILENT)) || { GPS_STATE="GPS reader off"; return 0; }
+    if [[ ! -f $TREE/tools/gps_pps.py ]] && ((!DRY)); then GPS_STATE="no controller files"; return 0; fi
+    diff -q <(gps_unit) "$USER_UNITS/gps-pps.service" >/dev/null 2>&1 && core_setting_there gps-status || return 1
+    if systemctl --user is-enabled -q gps-pps 2>/dev/null; then GPS_STATE="GPS reader on"; return 0; fi
+    ! gps_port >/dev/null || return 1
+    GPS_STATE="no GPS board: reader installed and off"
+}
+work_gps() {
+    local port
+    if ((!DRY)); then [[ -f $TREE/tools/gps_pps.py ]] || return 0; fi
+    must mkdir -p "$USER_UNITS" "$GPS_OUT"
+    user_unit gps-pps.service gps_unit
+    core_setting gps-status "$GPS_OUT/status.json"
+    must systemctl --user daemon-reload
+    port=$(gps_port) || return 0
+    if ((DRY)); then would "ask the board on $port who it is"; return 0; fi
+    if ! gps_answers "$port"; then
+        note "a UNO R4 is there but does not answer as firmware/gps_pps_r4: flash it, then run again"
+        GPS_SILENT=1
+        return 0
+    fi
+    if [[ " $(id -nG "$(id -un)") " != *" dialout "* ]]; then
+        must sudo usermod -aG dialout "$(id -un)"
+        note "GPS: restart the computer, so that the reader may open the board"
+    fi
+    must systemctl --user enable gps-pps
+    must systemctl --user restart gps-pps
+}
+
+check_9() {
+    local ok=0
+    store_ok || ok=1
+    health_ok || ok=1
+    time_ok || ok=1
+    gps_ok || ok=1
+    [[ ! -e $STATE/restart-needed ]] || ok=1
+    return "$ok"
+}
+work_9() {
+    store_ok || work_store
+    health_ok || work_health
+    time_ok || work_time
+    gps_ok || work_gps
+    if [[ -e $STATE/restart-needed && -x $BIN/appliance-core ]]; then
+        quiet "$BIN/appliance-core" --config "$CONF" --check
+        must systemctl --user restart appliance-core
+        ((DRY)) || rm -f "$STATE/restart-needed"
+    fi
+}
+
+# ---- The record of the install (--verify) ----
+
+# Pins, checksums of installed files and units. No value of the operator: no settings file, table,
+# time server or station file.
+installed_record() {
+    local r u
+    for r in "${REPOS[@]}"; do printf 'pin %s %s\n' "$r" "$(git -C "$SRC/$r" rev-parse HEAD 2>/dev/null || echo none)"; done
+    { find "$TREE/tools" "$TREE/plans" "$TREE/scripts" "$WEB" -type f ! -path '*/__pycache__/*' -print0 2>/dev/null
+      for u in "$BIN/appliance-core" "$BIN/appliance-cli" "$UNIT" "$RX_UNIT" "$STORE_UNIT" \
+               "$USER_UNITS"/marscom-health.{service,timer} "$USER_UNITS/gps-pps.service" \
+               "$KIOSK_UNIT" "$KIOSK_FALLBACK" "$KIOSK_DIR"/* \
+               "$TUNER_UNIT" /etc/udev/rules.d/99-greybeard-*.rules /etc/systemd/system/run-greybeard-tx.mount \
+               /etc/systemd/system/gale-key*.service /etc/systemd/system/gale-{key,rx}.service.d/*.conf; do
+          [[ -f $u ]] && printf '%s\0' "$u"
+      done
+    } | LC_ALL=C sort -z | xargs -0 -r sha256sum | sed -E "s|  $HOME/|  ~/|" | sed 's/^/file /'
+    for u in gale-rx.service "${STORE_UNIT##*/}" chrony.service gale-kiosk.service gale-key.service gale-key-approver.service run-greybeard-tx.mount; do
+        printf 'unit %s %s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null || true)"
+    done
+    for u in appliance-core.service marscom-health.timer gps-pps.service ldg-tuner.service; do
+        printf 'unit-user %s %s\n' "$u" "$(systemctl --user is-enabled "$u" 2>/dev/null || true)"
+    done
+}
+save_record() {
+    local new
+    new=$(installed_record)
+    (umask 077; printf '%s\n' "$new" >"$STATE/installed.record") || say "  Cannot write the install record."
+    log "write $STATE/installed.record"
+}
+verify() {
+    [[ -f $STATE/installed.record ]] || { echo "No record of an install. Run scripts/install.sh first." >&2; return 2; }
+    if diff <(cat "$STATE/installed.record") <(installed_record) >"$STATE/verify.diff"; then
+        echo "Verify: the installed files and units match the record."
+        return 0
+    fi
+    echo "Verify: differences (< recorded, > now):"
+    grep '^[<>]' "$STATE/verify.diff"
+    return 1
+}
+
 # ---- Stage 10: lock check (reads only) ----
 
 running_units() { awk '$3 == "active" || $3 == "activating" || $3 == "reloading" {print $1}'; }
@@ -875,6 +1147,7 @@ stage() {
         "work_$n"
         RESULT[n]="would do"
     else
+        CHANGED=1
         "work_$n"
         "check_$n" || die "Stage $n (${NAMES[n]}) did not pass its check."
         RESULT[n]="done"
@@ -892,6 +1165,9 @@ stage() {
         else
             RESULT[8]="controller runs, no radio connected"
         fi
+    fi
+    if ((n == 9)) && [[ ${RESULT[9]} != "would do" ]]; then
+        RESULT[9]="records folder, health and time${GPS_STATE:+; $GPS_STATE} (${RESULT[9]})"
     fi
     CURRENT=''
 }
@@ -934,10 +1210,17 @@ finish() {
         say "This station cannot transmit: gale-key is installed and not enabled. When the radio is on a dummy load:"
         say "restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', then docs/gale-tx.md."
     fi
+    local m
+    for m in "${NOTES[@]}"; do say "      manual: $m"; done
+    # A run that did no work keeps the record, so that --verify still shows what changed since.
+    if ((!DRY && !rc)) && [[ -e $STATE/owns-core ]] && { ((CHANGED)) || [[ ! -e $STATE/installed.record ]]; }; then
+        save_record
+    fi
     [[ -z $LOG ]] || say "The log is $LOG"
     exit "$rc"
 }
 
+if ((VERIFY)); then verify; exit; fi
 if ((!DRY)); then
     mkdir -p "$STATE" || { echo "Cannot make $STATE" >&2; exit 1; }
     LOG=$STATE/run-$(date -u +%Y%m%dT%H%M%SZ)-$$.log
@@ -962,7 +1245,7 @@ fi
 # A dry run with --quiet reads no marker, so it shows what --quiet would turn off.
 ((!KEEP)) || say "The desktop is kept. To turn it off: scripts/install.sh --quiet"
 if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; fi
-for n in {1..8}; do
+for n in {1..9}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
     stage "$n"
 done
