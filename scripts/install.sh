@@ -8,6 +8,9 @@
 #   scripts/install.sh --dry-run    change nothing; print each command and file
 #   scripts/install.sh --stage N    run stage N only
 #   scripts/install.sh --to N       run the stages up to N
+#   scripts/install.sh --station-files DIR
+#                                   also set the operator's own values (stage 8): call, address
+#                                   book, channel plan, tables, identity and 5066 files
 #
 # Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
 # writes no step marker, grants no ALE answer and installs no keying service. With no radio the
@@ -53,7 +56,8 @@ URL=http://127.0.0.1:4101/
 NAMES=([0]="Preflight" [1]="Mask ModemManager" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Kiosk" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=([7]="not in this version" [9]="not in this version")
-DRY=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
+DRY=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES=''
+VALUES_PY=$OWN/scripts/station_values.py
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
 while (($#)); do
@@ -61,6 +65,7 @@ while (($#)); do
         --dry-run) DRY=1 ;;
         --stage) ONLY=${2-}; shift ;;
         --to) TO=${2-}; shift ;;
+        --station-files) VALUES=${2-}; [[ -n $VALUES ]] || { echo "A directory is missing after --station-files." >&2; exit 2; }; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1. Use --help." >&2; exit 2 ;;
     esac
@@ -139,6 +144,42 @@ check_0() {
             die "A message core that this script did not install is here. It is not changed."
     fi
     [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. This script does not touch it."
+    # The values are checked here, before the first change.
+    [[ -z $VALUES ]] || values check "$VALUES" || die "The station values are refused. Nothing was changed."
+}
+
+# ---- The operator's own values (--station-files) ----
+
+# Its output is kinds and counts only: no value, call or file content.
+values() {
+    local out rc
+    command -v python3 >/dev/null || { say "  --station-files needs python3: run the script once without it first."; return 2; }
+    [[ -f $VALUES_PY ]] || { say "  --station-files needs the whole mARScom-station checkout."; return 2; }
+    out=$(python3 -IB "$VALUES_PY" "$@" 2>&1)
+    rc=$?
+    [[ -z $out ]] || say "$out"
+    return "$rc"
+}
+restart_both() {
+    quiet "$BIN/appliance-core" --check-services "$TABLES/services"
+    must systemctl --user restart appliance-core
+    if no_radio_conf; then
+        ! systemctl is-enabled -q gale-rx 2>/dev/null || must sudo systemctl restart gale-rx
+    else
+        say "  New tables: the controller with a radio reads them at its next start. It is not restarted."
+    fi
+}
+apply_values() {
+    local rc i
+    say "Station values"
+    if ((DRY)); then would "set the values of the station values directory (tables, identity, book, channel plan, settings)"; return 0; fi
+    [[ -x $BIN/appliance-core ]] || die "The message core is not installed. Run stage 4 first."
+    values tables "$VALUES" "$STATE"
+    rc=$?
+    ((rc == 0 || rc == 10)) || die "The station tables were not installed."
+    if ((rc == 10)); then restart_both; fi
+    for ((i = 0; i < 60; i++)); do answers && break; sleep 1; done
+    values core "$VALUES" "$STATE" || die "The station values were not all set."
 }
 
 # ---- Stage 1: ModemManager ----
@@ -421,12 +462,28 @@ no_radio_controller() {
     [[ $(systemctl show gale-rx -p User --value) == "$(id -un)" ]] && no_radio_conf && controller_answers && holds_no_device
 }
 
+# A station with a radio: gale-key, its approver and the controller may run. Nothing may be able to
+# key: gale-key's own status must say locked (no step, no grant), and the markers are checked below.
+locked_radio() {
+    local unit
+    radio_configured || return 1
+    for unit in gale-rx gale-key gale-key-approver; do
+        ! systemctl is-active -q "$unit" || [[ $unit == gale-key-approver ]] ||
+            [[ $(systemctl show "$unit" -p User --value) == "$(id -un)" ]] || return 1
+    done
+    values locked
+}
+
 check_10() {
     local active found m bad=0 units
     units=$(systemctl list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
     if grep -qx gale-rx.service <<<"$units" && no_radio_controller; then
         say "  gale-rx.service: the controller with no radio. It holds no serial port and no sound device."
         units=$(grep -vx gale-rx.service <<<"$units")
+    fi
+    if grep -qxE 'gale-(rx|key|key-approver)\.service' <<<"$units" && locked_radio; then
+        say "  A radio is configured. Transmit is locked: no step, no grant, keying is refused."
+        units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
     fi
     active=$({ echo "$units"
                systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units; } |
@@ -473,6 +530,11 @@ stage() {
         fi
     fi
     CURRENT=''
+    if ((n == 8)) && [[ -n $VALUES ]]; then
+        CURRENT=8
+        apply_values
+        CURRENT=''
+    fi
 }
 
 finish() {
@@ -495,8 +557,11 @@ finish() {
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
     say "$(printf '      %-22s %s' "Radio and receiver" manual)"
-    say "$(printf '      %-22s %s' "Amateur own address" "manual (sends are refused without it)")"
-    say "$(printf '      %-22s %s' "Channels and licence" manual)"
+    local own="manual (sends are refused without it)" chans=manual
+    [[ -z $VALUES || ! -f $VALUES/identity/amateur/own_address.txt ]] || own="from the station values"
+    [[ -z $VALUES || ! -f $VALUES/core-channels.csv ]] || chans="plan from the station values; check your licence"
+    say "$(printf '      %-22s %s' "Amateur own address" "$own")"
+    say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
     [[ -z $LOG ]] || say "The log is $LOG"
     exit "$rc"

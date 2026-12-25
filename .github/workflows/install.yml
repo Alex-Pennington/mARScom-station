@@ -6,6 +6,7 @@ on:
     paths:
       - .github/workflows/install.yml
       - scripts/install.sh
+      - scripts/station_values.py
       - integration/scripts/test_install.sh
       - tools/gale_rx.py
       - tools/radio_install.py
@@ -67,7 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         name: [Ubuntu 24.04, Linux Mint 22.3]
-        start: [clean, version 1]
+        start: [clean, version 1, values]
         include:
           - name: Ubuntu 24.04
             image: ubuntu:24.04
@@ -99,9 +100,10 @@ jobs:
           docker exec pc chown -R op-7:op-7 /home/op-7/station
       - name: Install and check as user op-7
         run: |
-          v1=
-          [ "${{ matrix.start }}" = clean ] || v1=/home/op-7/station/v1-install.sh
-          docker exec pc runuser -l op-7 -c "MARSCOM_DISPOSABLE=1 MARSCOM_V1=$v1 station/integration/scripts/test_install.sh"
+          v1= first=
+          [ "${{ matrix.start }}" != 'version 1' ] || v1=/home/op-7/station/v1-install.sh
+          [ "${{ matrix.start }}" != values ] || first=1
+          docker exec pc runuser -l op-7 -c "MARSCOM_DISPOSABLE=1 MARSCOM_V1=$v1 MARSCOM_VALUES_FIRST=$first station/integration/scripts/test_install.sh"
   # The existing suites of gale_rx, radio_install and gale_key, on the whole station tree that the
   # index assembles from its pins and the two public base repositories: once as pinned, and once with
   # the station files of this change on it.
