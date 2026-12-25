@@ -296,6 +296,9 @@ class Values(unittest.TestCase):
 
 
 class AlePrecondition(unittest.TestCase):
+    def setUp(self):
+        isolate_station_files(self)  # main() reads the station maps; only the examples exist in a checkout
+
     def run_step(self, missing=None, station="har", still_missing=False, outcomes=None):
         import ale_leg as al
         sets = {st: {"channels/amateur.json": table(["C1"])} for st in rl.PAIR}
