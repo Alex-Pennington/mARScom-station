@@ -235,6 +235,10 @@ DAYS = ["MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"]  # Python weekday() ord
 WEEK_MIN = 7 * 1440
 HOUR_SPLIT_GRACE_S = 300  # no hour split when a slot boundary follows within this
 DEFAULTS = {
+    # radio = none: no radio is connected (docs/station-controller.md, "No radio"). The controller serves its
+    # control socket and opens no serial port and no sound card; every request that would key, tune or order a
+    # transmission is refused. Empty: the radio the other settings name. Any other value is refused.
+    "radio": "",
     "cat-port": "", "cat-baud": "4800", "scu17-serial": "", "audio-card": "CODEC",
     # The recorder's source (docs/station-controller.md, "The recorder on a stream"): empty records
     # audio-card by arecord; rtp:GROUP:PORT[:IFACE] records that RTP L16 stream (tools/rtp_send.py on
@@ -691,6 +695,21 @@ def _check_cat_tty(path, serial):
     if not stat.S_ISCHR(st.st_mode):
         raise Refused("the CAT port is not a character device")
     return path
+
+
+NO_RADIO_WHY = "no radio is connected (radio = none in gale-rx.conf)"
+# The only requests answered with no radio: none of them keys, tunes or orders a transmission, and none opens a
+# device. Every other request, a new one too, is refused.
+NO_RADIO_REQUESTS = ("status", "cpu_activity", "channels", "channels_reload", "scan_status", "services_on",
+                     "step_cancel")
+
+
+def no_radio(conf):
+    """True for radio = none. Refused for any value but empty and none: a mistyped value is never "none"."""
+    v = conf.get("radio", "")
+    if v not in ("", "none"):
+        raise Refused("radio must be none (no radio is connected) or left out")
+    return v == "none"
 
 
 def check_backend(conf):
@@ -3252,6 +3271,7 @@ class Runner:
 
     def __init__(self, pdir, conf, log, clock):
         self.pdir, self.conf, self.clock = pdir, conf, clock
+        self.no_radio = no_radio(conf)
         self.cpu_activity_instance = time.monotonic_ns()
         self.cpu_activity_counts = {}
         self.completed_mover_cpu_s = 0.0
@@ -3375,8 +3395,9 @@ class Runner:
         self.sis_why = "the station controller is starting"  # why there is no SIS server, for status
         self.sis_ask_at = None  # when systemd is next asked for core-unit's control group; None: not again
         self.done = []  # (tag, ident, sent, reply, why) from the gale-key and burst threads
-        self.ale = ale_ctl.Manager(self) if ale_ctl is not None else None  # ALE link control, or None
-        self.arq = arq_ctl.Manager(self) if arq_ctl is not None else None  # the 5066 node, or None
+        # ALE link control, or None; the 5066 node, or None. With no radio neither is made.
+        self.ale = ale_ctl.Manager(self) if ale_ctl is not None and not self.no_radio else None
+        self.arq = arq_ctl.Manager(self) if arq_ctl is not None and not self.no_radio else None
         self.ale_tokens = {}  # ALE ANSWER: gale-key's standing token -> its service, until the act
         self.later = []  # (conn, check, until, why): requests answered once check() gives the reply
         self.step = None  # the step on the screen this controller holds a claim for (req_step_prepare)
@@ -3409,13 +3430,15 @@ class Runner:
         self.load_tables()
         self.scan = scan_driver.ScanDriver(self) if scan_driver is not None else None
         self.audio = None
-        if audio_setup is not None:
+        if audio_setup is not None and not self.no_radio:
             self.audio = audio_setup.AudioSetup(
                 pdir, conf, radios=lambda: self.radios, cat_radio=self.cat_radio, unit=self.unit,
                 head=self.unit_driver, keyed=self.radio_keyed, proc=audio_proc(),
                 amixer=(os.environ.get("GALE_RX_AMIXER") if FAKES else None), log=self.log)
         if self.scan is not None:
             self.scan.load_on()
+            if self.no_radio:
+                self.scan.why = NO_RADIO_WHY
         self.reload(force=True)
 
     # -- private files
@@ -3517,7 +3540,9 @@ class Runner:
     def no_schedule_expected(self):
         """True on a station whose service tables are loaded and none names a schedule_source: no
         receive schedule is expected there (docs/station-controller.md, "A station with no
-        schedule"). Said once, plainly; no schedule copy is read or refreshed."""
+        schedule"). Said once, plainly; no schedule copy is read or refreshed. So with no radio."""
+        if self.no_radio:
+            return True
         if not self.tables or any(t["receive"].get("schedule_source") for t in self.tables.values()):
             return False
         if not self.no_sched_logged:
@@ -3607,7 +3632,7 @@ class Runner:
     def cat_open(self, mono):
         if self.cat is not None:
             return True
-        if self.cat_stopped or self.park_refused or mono < self.cat_next:
+        if self.no_radio or self.cat_stopped or self.park_refused or mono < self.cat_next:
             return False
         self.cat_next = mono + float(self.conf["cat-retry-s"])
         if self.unit():
@@ -3784,7 +3809,7 @@ class Runner:
 
     # -- recording
     def rec_start(self, mono):
-        if self.rec is not None or mono < self.rec_next or self.paused:
+        if self.no_radio or self.rec is not None or mono < self.rec_next or self.paused:
             return
         try:
             argv = recorder_argv(self.conf["audio-card"], self.channels, self.conf.get("audio-source", ""))
@@ -4306,6 +4331,9 @@ class Runner:
     def control_answer(self, req, conn=None):
         if not isinstance(req, dict):
             return {"ok": False, "reason": "a request is one JSON object on one line", "error": "unknown request"}
+        if self.no_radio and req.get("cmd") not in NO_RADIO_REQUESTS:
+            why = f"{NO_RADIO_WHY}: nothing keys, tunes or transmits"
+            return {"ok": False, "reason": why, "error": why}
         handlers = {"radio": self.req_radio, "rx_status": self.req_rx_status, "eeprom_read": self.req_eeprom_read,
                     "frontend": self.req_frontend, "tx_read": self.req_tx_read,
                     "status": self.req_status, "cpu_activity": self.req_cpu_activity, "claim": self.req_claim,
@@ -4388,7 +4416,10 @@ class Runner:
                 self.log("CHANNEL-TABLE-REFUSED", file=name, why=why)
             self.put_channel_record(tables, refused, "start")
         try:
-            self.radios, self.radios_why = load_radio_table(self.conf["radio-table"], self.owner_uid()), None
+            if self.no_radio:  # a radio table left on this computer is not read
+                self.radios, self.radios_why = {}, NO_RADIO_WHY
+            else:
+                self.radios, self.radios_why = load_radio_table(self.conf["radio-table"], self.owner_uid()), None
         except Refused as e:
             self.radios, self.radios_why = {}, f"the radio table is refused: {e}"
         global CAT_SPEC, CAT_UNIT
@@ -5155,6 +5186,10 @@ class Runner:
             out["unit_ssh"] = self.unit_ssh_view()
         if self.radios_why:
             out["why"] = self.radios_why
+        if self.no_radio:
+            out["no_radio"] = True
+            out["connected"] = {"radio": False, "sound_card": False, "receiver": False}
+            out["ale"]["why"] = out["arq"]["why"] = NO_RADIO_WHY
         return out
 
     def add_claim(self, radio, owner, svc, kind, priority, hold_s, caller, channel=None, to=None, send=None, sub=0):
@@ -6537,6 +6572,9 @@ class Runner:
         control socket, served to core-unit's control group alone. status.sis says why when no
         socket is open, and why when every client is refused."""
         ctl = self.conf.get("control-socket", "")
+        if self.no_radio:  # SIS carries the core's messages to be sent: none can be
+            self.sis_why = f"{NO_RADIO_WHY}: no SIS socket is opened"
+            return
         if not ctl:
             self.sis_why = "no control-socket is set: no SIS socket is opened"
             return
@@ -6563,7 +6601,7 @@ class Runner:
         """The live decoders' socket: SOCK_SEQPACKET, mode 0600, one message per burst. A stale
         socket file is replaced; anything else at the path is left and the socket is not opened."""
         path = self.conf.get("live-socket", "")
-        if not path:
+        if not path or self.no_radio:
             return
         try:
             if os.path.lexists(path):
@@ -7435,7 +7473,7 @@ class Runner:
         a cap), and no reply carries that to the controller: the steps' ALE ANSWER row and the status said
         granted for a grant gale-key had revoked, and the station refused its answer frames. A radio head holds
         its own grants, so it asks nothing."""
-        if mono < self.grants_due or self.unit():
+        if self.no_radio or mono < self.grants_due or self.unit():
             return
         self.grants_due = mono + GRANTS_POLL_S
         threading.Thread(target=self.ask_thread, args=("grants", None, {"cmd": "status"}, 5.0), daemon=True).start()
@@ -8518,10 +8556,11 @@ class Runner:
         self.open_live()
         if self.audio is not None:  # the held audio levels are set again (a thread: a radio head's card is read over ssh)
             threading.Thread(target=self.audio.restore, daemon=True).start()
-        if self.scan is not None and self.conf.get("control-socket"):
+        if self.scan is not None and self.conf.get("control-socket") and not self.no_radio:
             threading.Thread(target=self.scan.poll_thread, daemon=True).start()
             threading.Thread(target=self.scan.cue_thread, daemon=True).start()
-        threading.Thread(target=self.ask_thread, args=("grants", None, {"cmd": "status"}, 5.0), daemon=True).start()
+        if not self.no_radio:  # no gale-key is asked
+            threading.Thread(target=self.ask_thread, args=("grants", None, {"cmd": "status"}, 5.0), daemon=True).start()
         self.probe_now()
         self.adopt_decoder()
         self.queue_undecoded()
@@ -8542,9 +8581,11 @@ class Runner:
                 self.other_open(name, mono)
             self.poll_cues(mono)
             # Tuning follows the schedule whether or not recording is paused.
-            target = self.current_target(now)
+            target = None if self.no_radio else self.current_target(now)  # no radio: nothing is tuned
             split = False
-            if self.target is None or target["key"] != self.target["key"] or target.get("hz") != self.target.get("hz"):
+            if target is None:
+                pass
+            elif self.target is None or target["key"] != self.target["key"] or target.get("hz") != self.target.get("hz"):
                 self.following = None  # the slot ended as planned: not lost
                 self.target = target
                 self.tune_result = self.tune(target)
@@ -10604,7 +10645,13 @@ def preflight(conf):
       cat_port      the CAT port gale-rx would open passes check_cat_port: interface 00 by sysfs,
                     the pinned serial, never interface 01;
       pyserial      the native backend's pyserial imports.
-    For a radio head (the radio table's transmitter has driver draws-unit): unit_preflight."""
+    For a radio head (the radio table's transmitter has driver draws-unit): unit_preflight.
+    With radio = none there is nothing to check."""
+    try:
+        if no_radio(conf):
+            return True, {"radio": f"ok: {NO_RADIO_WHY}: nothing is opened"}
+    except Refused as e:
+        return False, {"radio": f"REFUSED: {e}"}
     if unit_row(conf) is not None:
         return unit_preflight(conf)
     res, ok = {}, True
@@ -10667,6 +10714,13 @@ def preflight(conf):
 def cmd_check(pdir, conf):
     """Opens nothing. Prints one JSON line with no frequency."""
     out = {"private": pdir}
+    try:
+        if no_radio(conf):
+            print(json.dumps(dict(out, radio=NO_RADIO_WHY)))
+            return EXIT_OK
+    except Refused as e:
+        print(json.dumps(dict(out, radio=f"REFUSED: {e}")))
+        return EXIT_REFUSED
     head = unit_row(conf)
     if head is not None:
         ok_u, res_u = unit_preflight(conf)
@@ -10961,6 +11015,7 @@ def main(argv=None):
             why = arq_ctl.tx_mode_error(conf["s5066-tx-mode"]) if arq_ctl is not None else "tools/arq_ctl.py is not installed"
             if why:
                 raise Refused(f"s5066-tx-mode: {why}")
+        none = no_radio(conf)
         if conf["preflight"] not in ("yes", "no"):
             raise Refused("preflight must be yes or no")
         if conf["tuner-via-core"] not in ("yes", "no"):
@@ -10971,15 +11026,16 @@ def main(argv=None):
                 raise Refused("preflight: " + "; ".join(f"{k} {v}" for k, v in res.items() if "REFUSED" in v))
         check_baud(conf)
         check_appc(conf)
-        head = unit_row(conf)
-        if head is None and not (FAKES and conf["cat-port"].startswith("/dev/pts/")):
+        head = None if none else unit_row(conf)
+        if not none and head is None and not (FAKES and conf["cat-port"].startswith("/dev/pts/")):
             check_serial(conf["scu17-serial"])
-        if head is None and conf["cat-port"]:
+        if not none and head is None and conf["cat-port"]:
             check_cat_port(conf["cat-port"], conf["scu17-serial"])
         if conf["draws-dry-run"] not in ("yes", "no"):
             raise Refused("draws-dry-run must be yes or no")
         check_ssh_hold(conf)
-        check_card(conf["audio-card"])
+        if not none:
+            check_card(conf["audio-card"])
         if conf["channels"] not in ("1", "2"):
             raise Refused("channels must be 1 or 2")
         if conf["decode-unit"] != "none" and not UNIT_RE.match(conf["decode-unit"]):
