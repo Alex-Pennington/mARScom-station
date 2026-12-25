@@ -395,6 +395,9 @@ grep -q 'Radio .*a radio is configured: not changed' "$work/radio.txt" || fail "
 sudo rm /etc/greybeard-ale/radios.json
 pass "lock check"
 
+# shellcheck source=/dev/null
+. "$here/integration/scripts/test_install_kiosk.sh"
+
 echo "== 7a. a station with a radio: gale-key may run, and only while it says that it is locked"
 # A stand-in for gale-key's status; the radio table and the controller setting are a radio's.
 cat >"$work/fake_key.py" <<'PY'

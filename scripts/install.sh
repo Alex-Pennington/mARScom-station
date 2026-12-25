@@ -15,6 +15,11 @@
 #                                   also set the operator's own values (stage 8): call, address
 #                                   book, channel plan, tables, identity and 5066 files
 #
+# Stage 7, the station screen on a monitor. With no option the script asks, or keeps what is there
+# when there is no terminal.
+#   --screen monitor   the monitor shows the station screen from the start of the computer
+#   --screen none      remove what this stage made and give tty1 its login again
+#
 # Stage 1 turns off the desktop at start and the services that a station does not use. After
 # --keep-desktop or --undo-quiet, later runs keep the desktop until a run with --quiet.
 # Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
@@ -62,10 +67,20 @@ QUIET_RECORD=$STATE/quiet.record    # what stage 1 turned off, for --undo-quiet
 KEEP_MARK=$STATE/keep-desktop      # the choice to keep the desktop, for later runs
 KEY_STATE=/var/lib/gale-key
 URL=http://127.0.0.1:4101/
+KIOSK_DIR=/opt/gale/kiosk
+KIOSK_UNIT=/etc/systemd/system/gale-kiosk.service
+KIOSK_FALLBACK=/etc/systemd/system/gale-kiosk-fallback.service
+KIOSK_DESCRIPTION="Station screen on the monitor (tty1)"
+# Files of mARScom-web kiosk/ at the pin: name, place, mode.
+KIOSK_FILES=("gale-kiosk-launch $KIOSK_DIR/gale-kiosk-launch 755" "wait.html $KIOSK_DIR/wait.html 644"
+             "wait.js $KIOSK_DIR/wait.js 644" "wait.css $KIOSK_DIR/wait.css 644"
+             "gale-kiosk.pam /etc/pam.d/gale-kiosk 644"
+             "gale-kiosk-policy.json /etc/chromium/policies/managed/gale-kiosk.json 644")
+SCREEN=''
 
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
-       [5]="Web screen" [6]="Settings and service" [7]="Kiosk" [8]="Radio" [9]="Receiver" [10]="Lock check")
-RESULT=([7]="not in this version" [9]="not in this version")
+       [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
+RESULT=([9]="not in this version")
 DRY=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 VALUES_PY=$OWN/scripts/station_values.py
 
@@ -79,11 +94,13 @@ while (($#)); do
         --stage) ONLY=${2-}; shift ;;
         --to) TO=${2-}; shift ;;
         --station-files) VALUES=${2-}; [[ -n $VALUES ]] || { echo "A directory is missing after --station-files." >&2; exit 2; }; shift ;;
+        --screen) SCREEN=${2:-?}; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1. Use --help." >&2; exit 2 ;;
     esac
-    shift || { echo "A stage number is missing." >&2; exit 2; }
+    shift || { echo "A value is missing after the last option." >&2; exit 2; }
 done
+[[ $SCREEN =~ ^(monitor|none)?$ ]] || { echo "--screen is monitor or none." >&2; exit 2; }
 for n in "$TO" "${ONLY:-0}"; do
     [[ $n =~ ^([0-9]|10)$ ]] || { echo "A stage is a number from 0 to 10." >&2; exit 2; }
 done
@@ -239,7 +256,8 @@ turn_off() {
         say "  This runs in the desktop, so the desktop is not stopped. It goes away at the next start."
     else
         must sudo systemctl stop display-manager.service
-        run sudo systemctl start getty@tty1.service
+        # An installed station screen has tty1: a login there would stop it (Conflicts=).
+        systemctl is-enabled -q gale-kiosk 2>/dev/null || run sudo systemctl start getty@tty1.service
     fi
 }
 undo_quiet() {
@@ -404,6 +422,191 @@ work_6() {
     rm -f "$STATE/restart-needed"
     for ((i = 0; i < 60; i++)); do answers && return 0; sleep 1; done
     say "  See: journalctl --user -u appliance-core"
+}
+
+# ---- Stage 7: the station screen on a monitor ----
+# cage shows chromium full screen on tty1, as the system user gale-kiosk. The core does not change.
+
+kiosk_unit() {
+    cat <<EOF
+# Made by scripts/install.sh, stage 7.
+[Unit]
+Description=$KIOSK_DESCRIPTION
+Wants=dbus.socket systemd-logind.service
+After=dbus.socket systemd-logind.service systemd-user-sessions.service getty@tty1.service plymouth-quit.service
+Conflicts=getty@tty1.service
+StartLimitIntervalSec=600
+StartLimitBurst=5
+OnFailure=gale-kiosk-fallback.service
+
+[Service]
+User=gale-kiosk
+PAMName=gale-kiosk
+StateDirectory=gale-kiosk
+StateDirectoryMode=0700
+Environment=LANG=C.UTF-8 HOME=/var/lib/gale-kiosk GALE_KIOSK_STATE=/var/lib/gale-kiosk
+Environment=GALE_KIOSK_URL=$URL GALE_KIOSK_STOP_S=5
+ExecStartPre=-+/usr/bin/chvt 1
+ExecStart=$KIOSK_DIR/gale-kiosk-launch
+KillMode=mixed
+TimeoutStopSec=25
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+UtmpIdentifier=tty1
+UtmpMode=user
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+kiosk_fallback() {
+    cat <<EOF
+# Made by scripts/install.sh, stage 7.
+[Unit]
+Description=A login on tty1 when the station screen gave up
+
+[Service]
+Type=oneshot
+# OnFailure= runs after each crash. Act only when systemd has stopped its tries.
+ExecStart=/bin/sh -c 'sleep 15; ! systemctl is-failed -q gale-kiosk || systemctl start --no-block getty@tty1'
+EOF
+}
+# The unit of this script, or of the same steps done by hand. Another kiosk is not ours.
+kiosk_ours() { grep -qsxF "Description=$KIOSK_DESCRIPTION" "$KIOSK_UNIT"; }
+# A Linux Mint computer, or an apt that offers Mint's chromium.
+mint_chromium() {
+    # shellcheck source=/dev/null
+    [[ $(. /etc/os-release && echo "${ID-}") == linuxmint ||
+       $(apt-cache policy chromium 2>/dev/null | awk '/Candidate:/ {print $2}') == *linuxmint* ]]
+}
+# All questions and refusals of stage 7 come before the other stages start.
+screen_plan() {
+    local answer
+    if [[ -z $SCREEN ]] && kiosk_ours; then SCREEN=monitor; fi
+    if [[ -z $SCREEN && -t 0 ]]; then
+        printf '%s\n' "A monitor shows the station screen only, from the start of the computer." \
+            "Ctrl+Alt+F2 gives a login."
+        read -rp "Does this station have a monitor? [y/n] " answer
+        [[ $answer != [yY]* ]] || SCREEN=monitor
+    fi
+    [[ $SCREEN == monitor ]] || return 0
+    mint_chromium ||
+        die "The monitor screen needs the chromium package of Linux Mint. Ubuntu's chromium is a snap stub."
+    [[ ! -e $KIOSK_UNIT ]] || kiosk_ours || die "A kiosk that this script did not install is here. It is not changed."
+}
+installed() { [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]; }
+kiosk_packages() {
+    local p missing=() plan
+    for p in cage chromium libpam-systemd; do installed "$p" || missing+=("$p"); done
+    command -v chvt >/dev/null || missing+=(kbd)
+    command -v ss >/dev/null || missing+=(iproute2)
+    command -v pgrep >/dev/null || missing+=(procps)
+    ((${#missing[@]})) || return 0
+    must sudo apt-get -o DPkg::Lock::Timeout=600 update
+    if ((!DRY)); then
+        [[ " ${missing[*]} " != *" chromium "* || $(apt-cache policy chromium | awk '/Candidate:/ {print $2}') == *linuxmint* ]] ||
+            die "apt has no chromium package of Linux Mint. The monitor screen needs it."
+        plan=$(apt-get -s install --no-upgrade "${missing[@]}") || die "apt cannot install: ${missing[*]}"
+        ! grep -q '^Remv ' <<<"$plan" ||
+            die "The install would remove packages: $(awk '/^Remv / {print $2}' <<<"$plan" | paste -sd ' ')"
+    fi
+    must sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 \
+        apt-get -o DPkg::Lock::Timeout=600 install -y --no-upgrade "${missing[@]}"
+}
+# The browser holds a connection to the core, and neither it nor cage listens on the network.
+kiosk_shows() {
+    local open listening
+    open=$(sudo ss -tnpH state established 'dport = :4101') && listening=$(sudo ss -ltnpH) &&
+        grep -q '"chromium' <<<"$open" && ! grep -qE '"(chromium|cage)' <<<"$listening"
+}
+put() {  # put FILE MODE: write standard input as root
+    if ((DRY)); then cat >/dev/null; would "write $1"; return 0; fi
+    log "write $1"
+    sudo install -D -m "$2" /dev/stdin "$1" || die "Cannot write $1"
+}
+check_7() {
+    local entry name place mode
+    if [[ $SCREEN == none ]]; then
+        ! kiosk_ours && [[ ! -e $KIOSK_DIR/record ]]
+        return
+    fi
+    for entry in "${KIOSK_FILES[@]}"; do
+        read -r name place mode <<<"$entry"
+        cmp -s "$SRC/mARScom-web/kiosk/$name" "$place" || return 1
+    done
+    diff -q <(kiosk_unit) "$KIOSK_UNIT" >/dev/null 2>&1 &&
+        diff -q <(kiosk_fallback) "$KIOSK_FALLBACK" >/dev/null 2>&1 &&
+        systemctl is-enabled -q gale-kiosk 2>/dev/null && systemctl is-active -q gale-kiosk && kiosk_shows
+}
+kiosk_remove() {
+    local entry name place mode record i
+    record=$(cat "$KIOSK_DIR/record" 2>/dev/null)
+    # With no record the steps were done by hand: a Mint computer had its login on tty1.
+    [[ -n $record ]] || record=$'getty enabled\nuser made'
+    if kiosk_ours; then
+        must sudo systemctl disable --now gale-kiosk
+        must sudo rm -f "$KIOSK_UNIT" "$KIOSK_FALLBACK"
+        must sudo systemctl daemon-reload
+    fi
+    for entry in "${KIOSK_FILES[@]}"; do
+        read -r name place mode <<<"$entry"
+        must sudo rm -f "$place"
+    done
+    must sudo rm -rf /var/lib/gale-kiosk
+    if grep -qx 'user made' <<<"$record" && getent passwd gale-kiosk >/dev/null; then
+        run sudo loginctl terminate-user gale-kiosk || true  # its session can still be there
+        for ((i = 0; i < 20; i++)); do run sudo userdel gale-kiosk && break; sleep 1; done
+        ((DRY)) || ! getent passwd gale-kiosk >/dev/null || die "Cannot remove the user gale-kiosk."
+    fi
+    if grep -qx 'getty enabled' <<<"$record"; then must sudo systemctl enable getty@tty1.service; fi
+    must sudo systemctl start getty@tty1.service
+    must sudo rm -f "$KIOSK_DIR/record"
+    run sudo rmdir --ignore-fail-on-non-empty "$KIOSK_DIR" /opt/gale
+}
+work_7() {
+    local entry name place mode record='' i
+    if [[ $SCREEN == none ]]; then
+        kiosk_remove
+        return
+    fi
+    if ((!DRY)); then
+        at_pin mARScom-web && [[ -d $SRC/mARScom-web/kiosk ]] || die "The sources are not there. Run stage 3 first."
+        answers || die "The screen does not answer on $URL. Run stages 4 to 6 first."
+    fi
+    kiosk_packages
+    # What was there before the first change, for --screen none.
+    if [[ ! -e $KIOSK_DIR/record ]]; then
+        if kiosk_ours; then
+            record=$'getty enabled\nuser made'
+        else
+            [[ $(systemctl is-enabled getty@tty1.service 2>/dev/null) != enabled ]] || record='getty enabled'
+            getent passwd gale-kiosk >/dev/null || record+=$'\nuser made'
+        fi
+        echo "$record" | put "$KIOSK_DIR/record" 644
+    fi
+    getent passwd gale-kiosk >/dev/null || must sudo useradd --system --user-group --no-create-home \
+        --home-dir /var/lib/gale-kiosk --shell /usr/sbin/nologin gale-kiosk
+    for entry in "${KIOSK_FILES[@]}"; do
+        read -r name place mode <<<"$entry"
+        must sudo install -D -m "$mode" "$SRC/mARScom-web/kiosk/$name" "$place"
+    done
+    kiosk_unit | put "$KIOSK_UNIT" 644
+    kiosk_fallback | put "$KIOSK_FALLBACK" 644
+    must sudo systemctl daemon-reload
+    must sudo systemctl disable getty@tty1.service
+    must sudo systemctl enable gale-kiosk
+    run sudo systemctl reset-failed gale-kiosk || true  # after it gave up
+    must sudo systemctl restart gale-kiosk
+    ((DRY)) && return 0
+    for ((i = 0; i < 90; i++)); do kiosk_shows && return 0; sleep 1; done
+    say "  See: sudo journalctl -u gale-kiosk"
 }
 
 # ---- Stage 8, first part: the station controller with no radio ----
@@ -587,6 +790,8 @@ stage() {
     if ((n == 0)); then
         check_0
         RESULT[0]="done"
+    elif ((n == 7)) && [[ -z $SCREEN ]]; then
+        RESULT[7]="not chosen"
     elif "check_$n"; then
         RESULT[n]="already there"
     elif ((DRY)); then
@@ -640,6 +845,12 @@ finish() {
     say "$(printf '      %-22s %s' "Amateur own address" "$own")"
     say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
+    if [[ $SCREEN == monitor && ${RESULT[7]-} =~ ^(done|already) ]]; then
+        say "The monitor shows the station screen. Ctrl+Alt+F2 gives a login."
+        say "Every chromium on this computer now opens the station screen only."
+        [[ $(systemctl get-default 2>/dev/null) != graphical.target ]] ||
+            say "The desktop still starts with the computer and can take the monitor."
+    fi
     [[ -z $LOG ]] || say "The log is $LOG"
     exit "$rc"
 }
@@ -667,7 +878,8 @@ elif [[ -e $KEEP_MARK ]]; then
 fi
 # A dry run with --quiet reads no marker, so it shows what --quiet would turn off.
 ((!KEEP)) || say "The desktop is kept. To turn it off: scripts/install.sh --quiet"
-for n in 1 2 3 4 5 6 8; do
+if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; fi
+for n in {1..8}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
     stage "$n"
 done
