@@ -36,6 +36,7 @@ CALL = re.compile(r"[A-Z0-9-]{1,16}")
 ADDRESS = re.compile(r"[A-Z0-9@]{1,15}")
 ADDR_5066 = re.compile(r"0x[0-9A-Fa-f]{1,7}")
 LABEL = re.compile(r"[A-Za-z0-9./_-]{1,16}")
+TIME_SERVER = re.compile(r"server [A-Za-z0-9.:-]+( iburst| prefer)*")
 BOOK_COLUMNS = ("name", "kind", "call", "ri", "ale", "members", "note", "service")
 CHANNEL_COLUMNS = ("name", "label", "service", "ant_rx", "ant_tx")
 # appliance.conf: only `station` is used. The rest is the old installation's plumbing: the script sets its own.
@@ -56,7 +57,8 @@ PLACES = {
     rf"services/{SVC}\.json": "service", rf"channels/{SVC}\.json": "channel",
     rf"identity/{SVC}/own_address\.txt": "identity", rf"identity/{SVC}/own_5066_address\.txt": "address5066",
     rf"peer/{SVC}/peer_5066_addresses\.txt": "peers",
-    # The radio side and the tuner: installed by station_radio.py. chrony: not installed.
+    r"chrony/timesync\.conf": "time",  # stage 9 installs it
+    # The radio side and the tuner: installed by station_radio.py. Other chrony files: not installed.
     r"radios\.json": "radio", r"radios/[A-Za-z0-9_.-]{1,64}\.json": "radio", r"gale-key\.conf": "radio",
     r"ram/[A-Za-z0-9_.-]{1,64}\.mount": "radio", r"chrony/[A-Za-z0-9_.-]{1,64}": "radio",
     r"health/[A-Za-z0-9_.-]{1,64}": "radio", r"ldg-tuner\.conf": "tuner",
@@ -257,6 +259,10 @@ def check(files):
                 w = ln.split()
                 if len(w) != 2 or not ADDRESS.fullmatch(w[0]) or not ADDR_5066.fullmatch(w[1]):
                     raise Refused(f"{rel} must hold one 'CALL 0xADDRESS' pair on each line")
+        elif kind == "time":
+            # chrony reads this file: a server line only, no other directive.
+            if any(not TIME_SERVER.fullmatch(ln) for ln in lines(text)):
+                raise Refused(f"{rel} may hold only 'server HOST [iburst] [prefer]' lines")
         elif kind == "radio" and rel.endswith(".json"):
             try:
                 json.loads(text)
@@ -484,7 +490,7 @@ def core(files, state_dir):
                         lambda: str((api({"cmd": "keying_settings"}).get("keying") or {}).get("ptt_line") or "").upper() or None,
                         lambda: api({"cmd": "settings_set", "key": "ptt-line", "value": want}), want)
     state.done()
-    chrony = sum(1 for r in files if r.startswith("chrony/"))
+    chrony = sum(1 for r in files if r.startswith("chrony/") and kind_of(r) != "time")
     if chrony:
         print(f"  not installed by this version (manual): chrony ({chrony})")
     return 0

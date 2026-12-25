@@ -74,6 +74,8 @@ t = json.load(open(sys.argv[1]))
 del t["channels"][0]
 json.dump(t, open(sys.argv[2], "w"))' "$here/plans/channels/amateur.json" "$values/channels/amateur.json"
     echo '{}' >"$values/radios.json"
+    mkdir -p "$values/chrony"
+    echo 'server 192.0.2.10 iburst prefer' >"$values/chrony/timesync.conf"
     # The other files of an existing station folder: checked for form, reported, never installed.
     mkdir -p "$values/network" "$values/plans" "$values/test" "$values/draws" "$values/pi"
     printf '/usr/bin/true --station TEST-C \\\n  --api-port 1\n' >"$values/core.argv"
@@ -95,7 +97,7 @@ prove_values() {
     echo "== values: bad values are refused before any change"
     local bad
     snapshot >"$work/before"
-    for bad in unknown call table link folder argv env hosts tuner ptt; do
+    for bad in unknown call table link time folder argv env hosts tuner ptt; do
         rm -rf "$work/bad"
         cp -r "$values" "$work/bad"
         case $bad in
@@ -103,6 +105,7 @@ prove_values() {
             call) echo 'station = not a call' >"$work/bad/appliance.conf" ;;
             table) echo '{}' >"$work/bad/channels/amateur.json" ;;
             link) ln -s /etc/passwd "$work/bad/book2.csv" ;;
+            time) echo 'allow all' >"$work/bad/chrony/timesync.conf" ;;
             folder) echo x >"$work/bad/network/other.conf" ;;
             argv) echo "/usr/bin/true 'no end" >"$work/bad/core.argv" ;;
             env) echo 'no equals sign' >"$work/bad/draws/upstream.env" ;;
@@ -128,6 +131,7 @@ prove_values() {
     cmp "$values/channels/amateur.json" /etc/greybeard-ale/channels/amateur.json || fail "the channel table"
     cmp "$values/identity/amateur/own_5066_address.txt" "$HOME/greybeard-ale/local/amateur/own_5066_address.txt" ||
         fail "the 5066 address"
+    cmp "$values/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the time server file"
     grep -q 'no transmitter on this computer keyed by gale-key' "$work/values.txt" ||
         fail "a radio table with no transmitter was not reported"
     systemctl --user is-enabled -q ldg-tuner || fail "the tuner daemon is not enabled"
@@ -241,6 +245,11 @@ if [[ -n ${MARSCOM_V1-} ]]; then
     pass "version 1 is installed"
 fi
 
+# Station values with a time server only (invented: a documentation address).
+export TIME_VALUES=$work/time-values
+mkdir -p "$TIME_VALUES/chrony"
+echo 'server 192.0.2.10 iburst prefer' >"$TIME_VALUES/chrony/timesync.conf"
+
 # Stand-ins, as on a desktop: a CI computer has no display manager and only some of the units.
 quiet_units=(cups.service cups.socket cups.path cups-browsed.service bluetooth.service kerneloops.service
              switcheroo-control.service accounts-daemon.service networkd-dispatcher.service anacron.timer
@@ -271,6 +280,10 @@ sudo systemctl enable --now kerneloops.service
 sudo systemctl start display-manager.service
 sudo systemctl set-default graphical.target
 desktop_state >"$work/desktop"
+
+# A CI computer may come with a chrony set up by its provider, which the script keeps.
+HAD_CHRONY=$(dpkg-query -W -f='${db:Status-Status}' chrony 2>/dev/null || true)
+export HAD_CHRONY
 
 echo "== 1. a dry run changes nothing"
 snapshot >"$work/before"
@@ -312,6 +325,7 @@ echo "== 2. full run"
 grep -q 'Radio .*controller runs, no radio connected' "$work/full.txt" || fail "stage 8 did not say that the controller runs"
 desktop_is_off
 ! systemctl is-active -q display-manager.service || fail "the display manager runs"
+grep -q 'Receiver .*no GPS board: reader installed and off (done)' "$work/full.txt" || fail "stage 9 did not say what it did"
 pass "full run"
 echo "node $(/usr/bin/node --version), npm $(/usr/bin/npm --version)"
 grep -h -A2 EBADENGINE "$state"/run-*.log | grep -E 'package|current' | head -n 12 || true
@@ -420,6 +434,7 @@ diff "$work/before" "$work/after" || fail "the second run changed something"
 [[ $(systemctl --user show appliance-core -p MainPID --value) == "$pid" ]] || fail "the core was restarted"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
 [[ $(stat -c '%s %Y' "$conf") == "$conf_mark" ]] || fail "gale-rx.conf changed"
+grep -q 'Receiver .*(already there)' "$work/second.txt" || fail "stage 9 did work again"
 [[ $(grep -c 'already there$' "$work/second.txt") == 7 ]] || fail "stages 1 to 6 and the call must be already there"
 grep -q 'Radio .*controller runs, no radio connected (already there)' "$work/second.txt" || fail "stage 8 did work again"
 [[ $(sha256sum "$state/quiet.record") == "$record_mark" ]] || fail "the second run changed the record"
@@ -435,6 +450,7 @@ kept
 desktop_is_off
 ! systemctl is-active -q display-manager.service || fail "the display manager runs"
 pass "undo and again"
+"$here/integration/scripts/test_receiver.sh" "$install" "$work" || fail "the receiver part"
 
 echo "== 6. a marked file in the data directory survives"
 echo marked >"$data/marked-file"
