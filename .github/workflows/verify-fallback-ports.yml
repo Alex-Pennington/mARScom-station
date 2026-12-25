@@ -11,7 +11,7 @@ jobs:
       matrix:
         side: [before, after]
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,8 +45,8 @@ jobs:
         if: matrix.side == 'before'
         working-directory: station
         run: |
-          git checkout -q d84d225d3e6c74f8810d75b4bc1774fb39df8cf3
-          git checkout -q ${{ github.sha }} -- tests/test_tuner_key.py tests/test_gale_rx.py
+          git checkout -q 62265c5
+          git checkout -q ${{ github.sha }} -- tests/test_gale_key.py
       - name: Assemble the station's tools
         working-directory: station
         run: |
@@ -67,7 +67,7 @@ jobs:
           status=0
           for t in test_tuner_key test_gale_rx test_channels test_gale_rx_controller test_gale_rx_ale_link \
               test_tuner_primitive test_ldg_tuner test_ldg_tuner_protocol test_ldg_tuner_walk \
-              test_ldg_tune_walk test_radio_head test_controller_layers test_gale_key; do
+              test_ldg_tune_walk test_radio_head test_controller_layers test_gale_key test_harness_services test_harness; do
             echo "::group::$t"
             rc=0; timeout 2400 python -I tests/$t.py -v > $t.log 2>&1 || rc=$?
             cat $t.log
