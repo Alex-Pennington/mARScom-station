@@ -540,7 +540,7 @@ no_radio_controller() {
 # key: gale-key's own status must say locked (no step, no grant), and the markers are checked below.
 locked_radio() {
     local unit
-    radio_configured || return 1
+    [[ -e $TABLES/radios.json ]] || return 1  # no radio table: only the no-radio controller may run
     for unit in gale-rx gale-key gale-key-approver; do
         ! systemctl is-active -q "$unit" || [[ $unit == gale-key-approver ]] ||
             [[ $(systemctl show "$unit" -p User --value) == "$(id -un)" ]] || return 1

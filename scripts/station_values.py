@@ -418,8 +418,6 @@ def locked():
             table = json.load(f)
         if any(r.get("transmit") and r.get("ptt") != "gale-key" for r in table["radios"]):
             return "a transmitter in the radio table is not keyed by gale-key"
-    except FileNotFoundError:
-        pass
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "the radio table cannot be read"
     active = subprocess.run(["systemctl", "is-active", "-q", "gale-key"]).returncode == 0
