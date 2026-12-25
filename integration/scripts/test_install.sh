@@ -111,21 +111,31 @@ grep -q 'would run: sudo systemctl set-default multi-user.target' "$work/dry.txt
 desktop_state | diff "$work/desktop" - || fail "the dry run changed the desktop"
 pass "dry run"
 
-echo "== 1a. --keep-desktop, a run in the desktop, the undo"
-"$install" --keep-desktop --stage 1
-[[ $(systemctl is-enabled ModemManager.service 2>/dev/null) == masked ]] || fail "ModemManager is not masked"
-desktop_state | diff "$work/desktop" - || fail "--keep-desktop changed the desktop"
+echo "== 1a. a run in the desktop, the undo, --keep-desktop, and that both are remembered"
+kept() {
+    "$install" --stage 1 | tee "$work/kept.txt"
+    grep -q 'The desktop is kept. To turn it off: .* --quiet' "$work/kept.txt" || fail "the script did not say so"
+    desktop_state | diff "$work/desktop" - || fail "a later run changed the desktop"
+}
 DISPLAY=:0 "$install" --stage 1 | tee "$work/indesktop.txt"
 desktop_is_off
+[[ $(systemctl is-enabled ModemManager.service 2>/dev/null) == masked ]] || fail "ModemManager is not masked"
 systemctl is-active -q display-manager.service || fail "the desktop that the script runs in was stopped"
 grep -q 'goes away at the next start' "$work/indesktop.txt" || fail "the script did not say when the desktop goes"
 "$install" --undo-quiet
 desktop_state | diff "$work/desktop" - || fail "the undo did not restore the desktop"
 [[ ! -e $state/quiet.record ]] || fail "the record is still there"
-pass "keep, run in the desktop, undo"
+kept
+"$install" --quiet --dry-run --stage 1 | grep -q 'would run: sudo systemctl set-default' || fail "--quiet did not show the change"
+[[ -e $state/keep-desktop ]] || fail "the dry run removed the choice"
+rm "$state/keep-desktop"
+"$install" --keep-desktop --stage 1
+desktop_state | diff "$work/desktop" - || fail "--keep-desktop changed the desktop"
+kept
+pass "run in the desktop, undo, keep, both remembered"
 
 echo "== 2. full run"
-"$install" | tee "$work/full.txt" || { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the full run failed"; }
+"$install" --quiet | tee "$work/full.txt" || { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the full run failed"; }
 grep -q 'Radio .*controller runs, no radio connected' "$work/full.txt" || fail "stage 8 did not say that the controller runs"
 desktop_is_off
 ! systemctl is-active -q display-manager.service || fail "the display manager runs"
@@ -246,7 +256,9 @@ pass "second run"
 echo "== 5a. the undo after a full run, then off again"
 "$install" --undo-quiet
 desktop_state | diff "$work/desktop" - || fail "the undo did not restore the desktop"
-"$install" --stage 1
+kept
+"$install" --quiet --stage 1
+[[ ! -e $state/keep-desktop ]] || fail "--quiet left the choice"
 desktop_is_off
 ! systemctl is-active -q display-manager.service || fail "the display manager runs"
 pass "undo and again"

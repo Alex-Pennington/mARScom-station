@@ -9,9 +9,11 @@
 #   scripts/install.sh --stage N    run stage N only
 #   scripts/install.sh --to N       run the stages up to N
 #   scripts/install.sh --keep-desktop  stage 1 masks ModemManager only; the desktop and services stay
+#   scripts/install.sh --quiet      turn the desktop and services off again after one of these two
 #   scripts/install.sh --undo-quiet    put back what stage 1 turned off, then stop
 #
-# Stage 1 turns off the desktop at start and the services that a station does not use.
+# Stage 1 turns off the desktop at start and the services that a station does not use. After
+# --keep-desktop or --undo-quiet, later runs keep the desktop until a run with --quiet.
 # Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
 # writes no step marker, grants no ALE answer and installs no keying service. With no radio the
 # controller refuses every request that would key, tune or order a transmission. Stage 8 does not
@@ -54,19 +56,21 @@ QUIET_UNITS=(cups.service cups.socket cups.path cups-browsed.service bluetooth.s
              switcheroo-control.service accounts-daemon.service networkd-dispatcher.service anacron.timer
              fwupd-refresh.timer man-db.timer motd-news.timer plocate-updatedb.timer)
 QUIET_RECORD=$STATE/quiet.record    # what stage 1 turned off, for --undo-quiet
+KEEP_MARK=$STATE/keep-desktop      # the choice to keep the desktop, for later runs
 KEY_STATE=/var/lib/gale-key
 URL=http://127.0.0.1:4101/
 
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Kiosk" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=([7]="not in this version" [9]="not in this version")
-DRY=0 KEEP=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
+DRY=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
 while (($#)); do
     case $1 in
         --dry-run) DRY=1 ;;
-        --keep-desktop) KEEP=1 ;;
+        --keep-desktop) KEEP=1 AGAIN=0 ;;
+        --quiet) AGAIN=1 KEEP=0 ;;
         --undo-quiet) UNDO=1 ;;
         --stage) ONLY=${2-}; shift ;;
         --to) TO=${2-}; shift ;;
@@ -579,10 +583,21 @@ fi
 if ((UNDO)); then
     ((EUID != 0)) || die "Do not run this script as root. Run it as the station user."
     undo_quiet
+    record "$KEEP_MARK" "--undo-quiet"
+    say "Later runs keep the desktop. To turn it off again: scripts/install.sh --quiet"
     exit 0
 fi
 trap finish EXIT
 stage 0
+if ((AGAIN)); then
+    if ((DRY)); then would "remove $KEEP_MARK"; else rm -f "$KEEP_MARK"; fi
+elif ((KEEP)); then
+    record "$KEEP_MARK" "--keep-desktop"
+elif [[ -e $KEEP_MARK ]]; then
+    KEEP=1
+fi
+# A dry run with --quiet reads no marker, so it shows what --quiet would turn off.
+((!KEEP)) || say "The desktop is kept. To turn it off: scripts/install.sh --quiet"
 for n in 1 2 3 4 5 6 8; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
     stage "$n"

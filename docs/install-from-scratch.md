@@ -432,8 +432,10 @@ login.
 | `cron` | Scheduled jobs. |
 | `apt-daily` timers, unattended upgrades | Security updates. |
 
-- `--keep-desktop` masks ModemManager only. Use it on each run on a computer that is also a desktop:
-  a run without it turns the desktop off.
+- `--keep-desktop` masks ModemManager only. Use it on a computer that is also a desktop.
+- After `--keep-desktop` or `--undo-quiet`, later runs keep the desktop and say so. The choice is in
+  `~/.local/state/marscom-install/keep-desktop`. `scripts/install.sh --quiet` removes it and turns
+  the desktop and the units off again.
 - Run in a terminal of the desktop, the script does not stop the desktop. The desktop goes away at
   the next start.
 - The script records the old default target and the units that it turned off in
