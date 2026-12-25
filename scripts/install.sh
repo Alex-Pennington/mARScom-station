@@ -812,8 +812,23 @@ locked_radio() {
     values locked
 }
 
+# The controller's recordings mover: a transient user unit (docs/rx-scheduler.md, section 7a). It moves
+# files and cannot key. Its whole command, as systemd shows it:
+mover_command() {
+    local re='^\{ path=[^ ;]*/python3[0-9.]* ; argv\[\]=[^ ;]*/python3[0-9.]* -I [^ ;]*/gale_rx\.py --private [^ ;]+ flush-buffer( --keep [^ ;]+)* ; ignore_errors=[^}]*\}$'
+    [[ $1 =~ $re ]]
+}
+# True when the user unit gale-rx-mover runs that command, or has ended since it was listed.
+mover_only() {
+    local cmd state
+    cmd=$(systemctl --user show gale-rx-mover.service -p ExecStart --value 2>/dev/null)
+    ! mover_command "$cmd" || return 0
+    state=$(systemctl --user show gale-rx-mover.service -p ActiveState --value 2>/dev/null)
+    [[ $state == inactive || $state == failed || $state == deactivating ]]
+}
+
 check_10() {
-    local active found m bad=0 units
+    local active found m bad=0 units user_units
     units=$(systemctl list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
     if grep -qx gale-rx.service <<<"$units" && no_radio_controller; then
         say "  gale-rx.service: the controller with no radio. It holds no serial port and no sound device."
@@ -823,9 +838,13 @@ check_10() {
         say "  A radio is configured. Transmit is locked: no step, no grant, keying is refused."
         units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
     fi
-    active=$({ echo "$units"
-               systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units; } |
-             sed '/^$/d')
+    user_units=$(systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
+    if grep -qx gale-rx-mover.service <<<"$user_units" && { [[ -e $TABLES/radios.json ]] || no_radio_controller; } &&
+        mover_only; then
+        say "  gale-rx-mover.service (user): the controller's recordings mover. It only moves files."
+        user_units=$(grep -vx gale-rx-mover.service <<<"$user_units")
+    fi
+    active=$(printf '%s\n' "$units" "$user_units" | sed '/^$/d')
     if [[ -n $active ]]; then
         say "  A keying unit is active: ${active//$'\n'/ }" >&2
         bad=1

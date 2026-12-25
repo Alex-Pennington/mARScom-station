@@ -464,6 +464,8 @@ Stage 8, first part:
   only on its own answer, and a unit that does not answer fails.
 - On a computer with no radio, stage 10 lets `gale-rx.service` run only when it is this user's, is set to `radio = none`, says so
   on its socket, and holds no serial port and no sound device open.
+- Stage 10 also lets the controller's recordings mover run: the user unit `gale-rx-mover.service`,
+  only while its command is `gale_rx.py ... flush-buffer`, and only on one of the two computers above.
 
 To add a radio, run `radio_install.py` from `~/.local/share/marscom-install/station/tools/`. It
 replaces the unit and the setting. Its `--build` needs the decoder sources, which this tree does not

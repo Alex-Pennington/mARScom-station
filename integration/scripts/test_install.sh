@@ -444,6 +444,24 @@ mark=$(stat -c '%s %Y' "$data/marked-file")
     fail "the marked file changed"
 pass "marked file"
 
+# A stand-in for the controller's recordings mover, and units that are not it.
+prove_mover() {
+    local args=(--private "$work" flush-buffer --keep "$work/invented.flac")
+    mkdir -p "$work/mover"
+    echo 'import time; time.sleep(300)' >"$work/mover/gale_rx.py"
+    systemd-run --user --quiet --unit=gale-rx-mover --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" "${args[@]}"
+    "$install" --stage 10 | tee "$work/mover.txt" || fail "the lock check failed on the recordings mover"
+    grep -q 'recordings mover' "$work/mover.txt" || fail "the mover is not reported"
+    systemctl --user stop gale-rx-mover
+    systemd-run --user --quiet --unit=gale-rx-mover --collect sleep 300
+    if "$install" --stage 10; then fail "the lock check passed another command under the mover's name"; fi
+    systemctl --user stop gale-rx-mover
+    sudo systemd-run --quiet --unit=gale-rx-mover --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" "${args[@]}"
+    if "$install" --stage 10; then fail "the lock check passed a system unit of the mover's name"; fi
+    sudo systemctl stop gale-rx-mover
+    "$install" --stage 10 || fail "the lock check failed after the mover ended"
+}
+
 echo "== 7. the lock check fails when a marker is present"
 sudo mkdir -p /var/lib/gale-key
 sudo touch /var/lib/gale-key/DUMMY_LOAD_CONFIRMED
@@ -460,6 +478,7 @@ cp "$conf" "$work/gale-rx.conf"
 if "$install" --stage 10; then fail "the lock check passed a controller that is not set to no radio"; fi
 cp "$work/gale-rx.conf" "$conf"
 "$install" --stage 10 || fail "the lock check failed with the controller restored"
+prove_mover
 # A computer with a radio configured is not changed.
 sudo sh -c 'echo "{}" >/etc/greybeard-ale/radios.json'
 "$install" --stage 8 | tee "$work/radio.txt"
@@ -496,6 +515,7 @@ sudo systemd-run --quiet --unit=gale-key --uid="$(id -un)" --collect /usr/bin/py
 for _ in {1..30}; do [[ -S /run/gale-key/key.sock ]] && break; sleep 1; done
 "$install" --stage 10 | tee "$work/locked.txt" || fail "the lock check failed on a locked radio station"
 grep -q 'Transmit is locked' "$work/locked.txt" || fail "the lock is not reported"
+prove_mover
 for bad in "true [] false" 'false [{"mode":"ale"}] false' "false [] true"; do
     read -r ready grants air <<<"$bad"
     key_reply "$ready" "$grants" "$air"
