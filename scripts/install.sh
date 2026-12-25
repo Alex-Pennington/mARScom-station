@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Install the mARScom message core and web screen on this computer. No radio hardware is needed.
+# Run it on the station computer as the station user (not as root). sudo can ask for a password.
+#
+#   scripts/install.sh              all stages
+#   scripts/install.sh --dry-run    change nothing; print each command and file
+#   scripts/install.sh --stage N    run stage N only
+#   scripts/install.sh --to N       run the stages up to N
+#
+# Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
+# writes no step marker, grants no ALE answer and installs no keying service and no service table.
+# MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
+# Design: docs/install-from-scratch.md.
+set -uo pipefail
+
+PATH=/usr/sbin:/usr/bin:/sbin:/bin  # the system's tools only, never a private toolchain
+export PATH LC_ALL=C.UTF-8
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+umask 022
+
+BASE=$HOME/.local/share/marscom-install
+STATE=$HOME/.local/state/marscom-install
+SRC=$BASE/src CORE=$BASE/core WEB=$BASE/web CAPTURES=$BASE/captures
+DATA=$HOME/.local/share/phoenix-nest-mars
+CONF=$HOME/.config/phoenix-nest-mars/appliance.conf
+UNIT=$HOME/.config/systemd/user/appliance-core.service
+BIN=$HOME/.local/bin
+EXAMPLE=$HOME/.local/share/appliance-core/appliance.conf.example
+GIT_BASE=https://github.com/Alex-Pennington
+REPOS=(mARScom-apps mARScom-network mARScom-contracts mARScom-web)
+PACKAGES=(ca-certificates git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev
+          zlib1g-dev libexpat1-dev python3-numpy python3-scipy python3-serial alsa-utils acl codec2
+          nodejs npm)
+KEYING_UNITS=('gale-key*' 'gale-rx*' 'gale-live*' 'gale-appa*' 'gale-rtp*')
+MARKERS=(DUMMY_LOAD_CONFIRMED PTT_CONFIRMED ON_AIR_ENABLED)
+KEY_STATE=/var/lib/gale-key
+URL=http://127.0.0.1:4101/
+
+NAMES=([0]="Preflight" [1]="Mask ModemManager" [2]="Packages" [3]="Sources" [4]="Message core"
+       [5]="Web screen" [6]="Settings and service" [7]="Kiosk" [8]="Radio" [9]="Receiver" [10]="Lock check")
+RESULT=([7]="not in this version" [8]="not in this version" [9]="not in this version")
+DRY=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
+
+usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
+while (($#)); do
+    case $1 in
+        --dry-run) DRY=1 ;;
+        --stage) ONLY=${2-}; shift ;;
+        --to) TO=${2-}; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) echo "Unknown option: $1. Use --help." >&2; exit 2 ;;
+    esac
+    shift || { echo "A stage number is missing." >&2; exit 2; }
+done
+for n in "$TO" "${ONLY:-0}"; do
+    [[ $n =~ ^([0-9]|10)$ ]] || { echo "A stage is a number from 0 to 10." >&2; exit 2; }
+done
+
+# ---- Output and log ----
+
+# The log holds no address and no home path (the user name can be a call).
+mask() {
+    sed -u -E -e "s|${HOME}|~|g" -e 's/127\.0\.0\.1/LOOPBACK/g' \
+        -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/x.x.x.x/g' -e 's/LOOPBACK/127.0.0.1/g'
+}
+log() { [[ -z $LOG ]] || printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | mask >>"$LOG"; }
+say() { printf '%s\n' "$*"; log "$*"; }
+die() {
+    say "STOP: $*" >&2
+    [[ -z $LOG ]] || say "The log is $LOG" >&2
+    exit 1
+}
+would() { printf '  would %s\n' "$*"; }
+# Run a command. Its output goes to the log. A dry run only prints it.
+run() {
+    if ((DRY)); then would "run: $*"; return 0; fi
+    log "+ $*"
+    "$@" 2>&1 | mask >>"$LOG"
+    local rc=${PIPESTATUS[0]}
+    log "= exit $rc"
+    return "$rc"
+}
+must() {
+    run "$@" && return 0
+    tail -n 30 "$LOG" >&2
+    die "This command failed: $*"
+}
+# As must, for a command whose output can hold the station call: log the result only.
+quiet() {
+    if ((DRY)); then would "run: $*"; return 0; fi
+    log "+ $*"
+    "$@" >/dev/null 2>&1
+    local rc=$?
+    log "= exit $rc"
+    ((rc == 0)) || die "This command failed: $*"
+}
+record() {  # record FILE TEXT
+    if ((DRY)); then would "write $1"; return 0; fi
+    log "write $1"
+    printf '%s\n' "$2" >"$1" || die "Cannot write $1"
+}
+
+# ---- Stage 0: preflight ----
+
+check_0() {
+    local id version
+    ((EUID != 0)) || die "Do not run this script as root. Run it as the station user."
+    [[ $HOME =~ ^[A-Za-z0-9_./-]+$ ]] || die "The home folder path has a space or a special character. Use an account without one."
+    # shellcheck source=/dev/null
+    id=$(. /etc/os-release && echo "${ID-}") version=$(. /etc/os-release && echo "${VERSION_ID-}")
+    case $id:$version in
+        linuxmint:22.3|ubuntu:24.04) ;;
+        *) die "This computer runs $id $version. The script accepts Linux Mint 22.3 and Ubuntu 24.04 only." ;;
+    esac
+    [[ $(uname -m) == x86_64 ]] || die "This computer is $(uname -m). The script accepts x86_64 only."
+    [[ -d /run/systemd/system ]] || die "systemd does not run on this computer."
+    command -v sudo >/dev/null || die "sudo is not installed."
+    (($(df -Pk "$HOME" | awk 'NR==2 {print $4}') >= 3145728)) || die "Less than 3 GB is free in the home folder."
+    ! systemctl cat appliance-core.service >/dev/null 2>&1 ||
+        die "A system service appliance-core is on this computer. This script does not change it."
+    if [[ ! -e $STATE/owns-core ]]; then
+        [[ -z $(ls -A "$DATA" 2>/dev/null) ]] ||
+            die "$DATA holds data that this script did not make. It is not changed. Move it away first."
+        [[ ! -e $CONF && ! -e $BIN/appliance-core && ! -e $UNIT ]] ||
+            die "A message core that this script did not install is here. It is not changed."
+    fi
+    [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. This script does not touch it."
+}
+
+# ---- Stage 1: ModemManager ----
+
+check_1() { [[ $(systemctl is-enabled ModemManager.service 2>/dev/null) == masked ]]; }
+work_1() {
+    must sudo systemctl mask ModemManager.service
+    ! systemctl is-active -q ModemManager.service || must sudo systemctl stop ModemManager.service
+}
+
+# ---- Stage 2: packages ----
+
+missing_packages() {
+    local p
+    for p in "${PACKAGES[@]}"; do
+        [[ $p == npm && -x /usr/bin/npm ]] && continue  # a NodeSource nodejs brings its own npm
+        [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]] || echo "$p"
+    done
+}
+check_2() { [[ -z $(missing_packages) ]] && python3 -I -c 'import numpy, scipy, serial' 2>/dev/null; }
+work_2() {
+    local missing
+    mapfile -t missing < <(missing_packages)
+    ((${#missing[@]})) || die "The packages are installed, but python3 cannot import numpy, scipy and serial."
+    must sudo apt-get -o DPkg::Lock::Timeout=600 update
+    must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
+}
+
+# ---- Stage 3: sources at the index's pins ----
+
+pin() {
+    local sha
+    sha=$(awk -v r="$1" '$1 == r {print $2}' "$SRC/mARScom/station-pins.txt" 2>/dev/null)
+    [[ $sha =~ ^[0-9a-f]{40}$ ]] && echo "$sha" || echo "PIN-OF-$1"
+}
+at_pin() { [[ $(git -C "$SRC/$1" rev-parse HEAD 2>/dev/null) == "$(pin "$1")" ]]; }
+clean() {
+    [[ ! -d $SRC/$1/.git ]] || [[ -z $(git -C "$SRC/$1" status --porcelain -uno 2>/dev/null) ]] ||
+        die "$SRC/$1 has local changes. This script does not change them."
+}
+fetch() {  # fetch REPO REF [download_source]
+    clean "$1"
+    [[ -d $SRC/$1/.git ]] || must git init -q "$SRC/$1"
+    must "${3:-git}" -C "$SRC/$1" fetch -q --depth=1 "$GIT_BASE/$1.git" "$2"
+    must git -C "$SRC/$1" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+}
+check_3() {
+    local r
+    [[ -z ${MARSCOM_INDEX_REF-} || -n $FETCHED ]] || return 1
+    for r in "${REPOS[@]}"; do at_pin "$r" || return 1; done
+}
+work_3() {
+    local r
+    must mkdir -p "$SRC"
+    if [[ -n ${MARSCOM_INDEX_REF-} || ! -f $SRC/mARScom/station-pins.txt ]]; then
+        fetch mARScom "${MARSCOM_INDEX_REF:-main}"
+    fi
+    FETCHED=1
+    # shellcheck source=/dev/null  # the index's Git retry helper
+    ((DRY)) || . "$SRC/mARScom/download-source.sh" || die "The index has no download-source.sh."
+    for r in "${REPOS[@]}"; do
+        at_pin "$r" || fetch "$r" "$(pin "$r")" download_source
+    done
+    ((DRY)) || log "index $(git -C "$SRC/mARScom" rev-parse HEAD)"
+}
+
+# ---- Stage 4: message core ----
+
+core_pins() { echo "$(pin mARScom-apps) $(pin mARScom-network) $(pin mARScom-contracts)"; }
+check_4() {
+    [[ $(cat "$STATE/core.pins" 2>/dev/null) == "$(core_pins)" && -x $BIN/appliance-core && -x $BIN/appliance-cli && -f $UNIT ]]
+}
+work_4() {
+    ((DRY)) || at_pin mARScom-apps || die "The sources are not there. Run stage 3 first."
+    record "$STATE/owns-core" "The message core and its data on this account were made by scripts/install.sh."
+    must rm -rf "$CORE"
+    must python3 -IB "$SRC/mARScom-apps/assemble.py" "$SRC/mARScom-network" "$SRC/mARScom-contracts" "$CORE"
+    ((DRY)) || say "  The build and its tests can take some minutes."
+    # Builds, runs ctest, installs into ~/.local and writes the settings file and the user unit.
+    must sh "$CORE/packaging/install.sh"
+    record "$STATE/core.pins" "$(core_pins)"
+    record "$STATE/restart-needed" "A new core is installed."
+}
+
+# ---- Stage 5: web screen ----
+
+check_5() { [[ $(cat "$STATE/web.pin" 2>/dev/null) == "$(pin mARScom-web)" && -f $WEB/index.html ]]; }
+work_5() {
+    ((DRY)) || at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
+    must npm --prefix "$SRC/mARScom-web" ci --no-audit --no-fund
+    must npm --prefix "$SRC/mARScom-web" run build  # ends with scripts/check-offline.mjs
+    must rm -rf "$WEB"
+    must cp -r "$SRC/mARScom-web/dist" "$WEB"
+    record "$STATE/web.pin" "$(pin mARScom-web)"
+}
+
+# ---- Stage 6: settings, linger, start ----
+
+settings() { printf '%s\n' "link = controller" "captures = $CAPTURES" "web-port = 4101" "web-root = $WEB"; }
+settings_ok() {
+    local line
+    [[ -d $CAPTURES ]] || return 1
+    while read -r line; do grep -qxF -- "$line" "$CONF" 2>/dev/null || return 1; done < <(settings)
+}
+lingering() { [[ $(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null) == yes ]]; }
+core_status() { "$BIN/appliance-cli" status 2>/dev/null; }
+http_ok() {
+    python3 -I -c 'import sys, urllib.request
+sys.exit(urllib.request.urlopen(sys.argv[1], timeout=5).status != 200)' "$URL" 2>/dev/null
+}
+answers() { systemctl --user is-active -q appliance-core && core_status >/dev/null && http_ok; }
+check_6() {
+    settings_ok && lingering && systemctl --user is-enabled -q appliance-core 2>/dev/null &&
+        [[ ! -e $STATE/restart-needed ]] && answers
+}
+write_settings() {
+    if ((DRY)); then
+        would "write $CONF with these lines:"
+        settings | sed 's/^/      /'
+        return 0
+    fi
+    [[ -f $CONF && -f $EXAMPLE ]] || die "The message core is not installed. Run stage 4 first."
+    # Change the file only while it is still the installer's example.
+    diff -q <(grep -v '^tx-cmd' "$CONF") <(grep -v '^tx-cmd' "$EXAMPLE") >/dev/null ||
+        die "$CONF was changed by hand. Set these lines in it, then run again: $(settings | paste -sd ';')"
+    log "write $CONF: $(settings | paste -sd ';')"
+    sed -E -e "s|^link *=.*|link = controller|" -e "s|^captures *=.*|captures = $CAPTURES|" \
+        -e "s|^#? *web-port *=.*|web-port = 4101|" -e "s|^#? *web-root *=.*|web-root = $WEB|" \
+        "$CONF" >"$CONF.new" || die "Cannot write $CONF.new"
+    { chmod 600 "$CONF.new" && mv "$CONF.new" "$CONF"; } || die "Cannot write $CONF"
+}
+work_6() {
+    local i
+    must mkdir -p "$CAPTURES"
+    settings_ok || write_settings
+    lingering || must sudo loginctl enable-linger "$(id -un)"
+    if ((!DRY)); then
+        for ((i = 0; i < 30; i++)); do systemctl --user show-environment >/dev/null 2>&1 && break; sleep 1; done
+    fi
+    quiet "$BIN/appliance-core" --config "$CONF" --check
+    must systemctl --user daemon-reload
+    must systemctl --user enable appliance-core
+    must systemctl --user restart appliance-core
+    ((DRY)) && return 0
+    rm -f "$STATE/restart-needed"
+    for ((i = 0; i < 60; i++)); do answers && return 0; sleep 1; done
+    say "  See: journalctl --user -u appliance-core"
+}
+
+# ---- Stage 10: lock check (reads only) ----
+
+check_10() {
+    local active found m bad=0
+    active=$({ systemctl list-units --all --plain --no-legend "${KEYING_UNITS[@]}"
+               systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}"; } 2>/dev/null |
+             awk '$3 == "active" || $3 == "activating" || $3 == "reloading" {print $1}')
+    if [[ -n $active ]]; then
+        say "  A keying unit is active: ${active//$'\n'/ }" >&2
+        bad=1
+    fi
+    if [[ -e $KEY_STATE ]]; then
+        found=$(sudo ls -A "$KEY_STATE") || { say "  Cannot read $KEY_STATE." >&2; return 1; }
+        for m in "${MARKERS[@]}"; do
+            grep -qxF "$m" <<<"$found" && { say "  A transmit step marker is there: $KEY_STATE/$m" >&2; bad=1; }
+        done
+    fi
+    return "$bad"
+}
+
+# ---- Run ----
+
+stage() {
+    local n=$1
+    CURRENT=$n
+    say "Stage $n: ${NAMES[n]}"
+    if ((n == 0)); then
+        check_0
+        RESULT[0]="done"
+    elif "check_$n"; then
+        RESULT[n]="already there"
+    elif ((DRY)); then
+        "work_$n"
+        RESULT[n]="would do"
+    else
+        "work_$n"
+        "check_$n" || die "Stage $n (${NAMES[n]}) did not pass its check."
+        RESULT[n]="done"
+    fi
+    CURRENT=''
+}
+
+finish() {
+    local rc=$? n call="manual"
+    trap - EXIT
+    [[ -z $CURRENT ]] || RESULT[CURRENT]=failed
+    if [[ -z ${RESULT[10]-} ]]; then  # the lock check runs also when a stage stopped the run
+        say "Stage 10: ${NAMES[10]}"
+        if check_10; then RESULT[10]="done"; else RESULT[10]=failed; fi
+    fi
+    if [[ ${RESULT[10]} == failed ]]; then
+        say "STOP: TRANSMIT IS NOT LOCKED. Look at this computer before a radio is connected." >&2
+        rc=1
+    fi
+    say ""
+    say "$( ((DRY)) && echo 'Dry run: nothing was changed.' || echo 'Result:')"
+    for n in {0..10}; do
+        say "$(printf '  %2d  %-22s %s' "$n" "${NAMES[n]}" "${RESULT[n]:-not run}")"
+    done
+    "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
+    say "$(printf '      %-22s %s' "Station call" "$call")"
+    say "$(printf '      %-22s %s' "Radio and receiver" manual)"
+    [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
+    [[ -z $LOG ]] || say "The log is $LOG"
+    exit "$rc"
+}
+
+if ((!DRY)); then
+    mkdir -p "$STATE" || { echo "Cannot make $STATE" >&2; exit 1; }
+    LOG=$STATE/run-$(date -u +%Y%m%dT%H%M%SZ)-$$.log
+    : >"$LOG"
+fi
+trap finish EXIT
+stage 0
+for n in {1..6}; do
+    if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
+    stage "$n"
+done

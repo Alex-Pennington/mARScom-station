@@ -1,9 +1,11 @@
 # Install a station from a stock Linux Mint 22.3 computer
 
 This page records each step the code needs between a stock Linux Mint 22.3 computer and a working
-station. It is the base for one install script. It does not contain the script.
+station. It is the base for one install script. The first version of the script is
+`S:scripts/install.sh` (section 7). It installs the message core and the web screen, with no radio.
 
-Everything here comes from reading the code. Nothing was built, run or tried on a host.
+The first version is proven on disposable computers in GitHub Actions. Everything outside its
+stages comes from reading the code only.
 
 ## How to read the references
 
@@ -21,8 +23,9 @@ A reference is `repository:file:line`.
 
 ## Summary
 
-- No installer starts from an empty computer.
-- The message core and the web screen can run today with no radio hardware.
+- `S:scripts/install.sh` installs the message core and the web screen on a new computer.
+- No installer starts from an empty computer for the radio side.
+- The message core and the web screen run with no radio hardware.
 - The station controller cannot run today with no radio.
 - Parts that a station needs exist only as private files on one build machine.
 
@@ -106,12 +109,12 @@ Radio column: **none** = works without radio hardware. **R** = radio. **SDR** = 
 | --- | --- | --- | --- | --- | --- |
 | 1 | Linux Mint 22.3 x86_64, network, an account with sudo | M | OS install. `S:examples/scripts/station_build_voror.sh` expects this. | `/etc/os-release` | none |
 | 2 | `sudo -n` for the station user | M | `radio_install.py`, core and kiosk installers refuse without it (`B:scripts/install_core.sh:147`). | `sudo -n true` | none |
-| 3 | Mask ModemManager before a radio is plugged in. Its probe can key a transmitter. | M | Only `S:examples/scripts/become_alpha.sh` does it. The udev rules ignore radio ports only (`S:tools/udev/99-greybeard-scu17.rules`). | `systemctl is-enabled ModemManager` says `masked` | R |
-| 4 | Build packages: `git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev zlib1g-dev libexpat1-dev` | M | `A:appliance/CMakeLists.txt:21-25`; `S:tools/remote_t1_host.sh:8-9`. | `dpkg-query -W` | none |
-| 5 | Runtime packages: `python3-numpy python3-scipy python3-serial alsa-utils acl codec2` | M | numpy and scipy build every burst (`S:scripts/install_rx_sched.sh:302`). serial drives CAT (`S:tools/radio_install.py:624`). `arecord` records (`S:tools/gale_rx.py:2822`). `setfacl` is in the udev rule (`S:tools/udev/99-greybeard-scu17-ports.rules`). `c2enc` and `c2dec` are for voice. | `dpkg-query -W`, `python3 -I -c 'import numpy, scipy, serial'` | none |
-| 6 | Web build tools: `nodejs npm` | M | `W:package.json` build line. Mint's base ships Node 18. `B:docs/deploy-station.md` says the build works on 18. `W:README.md` asks for Node 24 and npm 11. The browser tests need Node 20 or later. Not verified on Mint. | `node --version` | none |
+| 3 | Mask ModemManager before a radio is plugged in. Its probe can key a transmitter. | A | `S:scripts/install.sh` does it, as does `S:examples/scripts/become_alpha.sh`. The udev rules ignore radio ports only (`S:tools/udev/99-greybeard-scu17.rules`). | `systemctl is-enabled ModemManager` says `masked` | R |
+| 4 | Build packages: `git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev zlib1g-dev libexpat1-dev` | A | `S:scripts/install.sh` does it. `A:appliance/CMakeLists.txt:21-25`; `S:tools/remote_t1_host.sh:8-9`. | `dpkg-query -W` | none |
+| 5 | Runtime packages: `python3-numpy python3-scipy python3-serial alsa-utils acl codec2` | A | `S:scripts/install.sh` does it. numpy and scipy build every burst (`S:scripts/install_rx_sched.sh:302`). serial drives CAT (`S:tools/radio_install.py:624`). `arecord` records (`S:tools/gale_rx.py:2822`). `setfacl` is in the udev rule (`S:tools/udev/99-greybeard-scu17-ports.rules`). `c2enc` and `c2dec` are for voice. | `dpkg-query -W`, `python3 -I -c 'import numpy, scipy, serial'` | none |
+| 6 | Web build tools: `nodejs npm` | A | `S:scripts/install.sh` does it. `W:package.json` build line. Mint's base ships Node 18. `B:docs/deploy-station.md` says the build works on 18. `W:README.md` asks for Node 24 and npm 11. The browser tests need Node 20 or later. On the Mint 22.3 image, Node 18.19 and npm 9.2 build the web screen. npm warns that the browser test packages want a newer Node. | `node --version` | none |
 | 7 | Add the station user to `dialout` | M | `B:scripts/install_gps_unit.sh:62-66`. A new login is needed. | `id -nG` | R, GPS |
-| 8 | Turn on linger for the station user | M | User units must run with nobody logged in (`A:appliance/docs/quick-start.md`, "Start it"). | `loginctl show-user` shows `Linger=yes` | none |
+| 8 | Turn on linger for the station user | A | `S:scripts/install.sh` does it. User units must run with nobody logged in (`A:appliance/docs/quick-start.md`, "Start it"). | `loginctl show-user` shows `Linger=yes` | none |
 | 9 | Group `gale-ptt`, with no members | A | `S:tools/radio_install.py:765`; `S:scripts/install_gale_key.sh:44`. | `getent group gale-ptt` | R |
 | 10 | Group for the radio sound card, and keep desktop audio off the card | M | Rules exist for one interface only (`S:tools/udev/71-greybeard-scu17-audio.rules`, `S:tools/wireplumber/`). `radio_install.py` uses `audio` by default. | No session holds the card | R |
 
@@ -148,7 +151,7 @@ current source file uses it.
 | # | Step | Status | How, and where the code needs it | Check | Radio |
 | --- | --- | --- | --- | --- | --- |
 | 21 | Build the message core | A | `A:appliance/packaging/install.sh` (`cmake`, `ctest`, `cmake --install`). Core sources: `A:assemble.py` or the assembled tree. The script is `packaging/install.sh` in that output. | `ctest` passes, `appliance-core --check` | none |
-| 22 | Build the web screen: `npm ci && npm run build` | M | `W:package.json`. The kiosk installer also does it, but only after the core runs. | `dist/index.html` exists | none |
+| 22 | Build the web screen: `npm ci && npm run build` | A | `S:scripts/install.sh` does it. `W:package.json`. The kiosk installer also does it, but only after the core runs. | `dist/index.html` exists | none |
 | 23 | Build the decoders and the 110A writer | A | `S:scripts/install_rx_sched.sh`, or `radio_install.py --build`. | Binaries in the `bin/` directory | none |
 | 24 | Build the other station programs (scanner, engine, ALE link, 5066 node, recorder) | M | `cmake` in the assembled tree. Only the private maps list the targets. Set `GALE_REPLAY_ONLY=OFF` for SDR support: this repository's own `CMakeLists.txt:25` defaults to `ON`. | Targets exist | none |
 
@@ -158,8 +161,8 @@ current source file uses it.
 | --- | --- | --- | --- | --- | --- |
 | 25 | Core settings file and user unit | A | `A:appliance/packaging/install.sh`. It keeps an existing settings file. | `appliance-core --config FILE --check` | none |
 | 26 | Core as a hardened system unit | A | `B:scripts/install_core.sh` over SSH to the same host. Needs a station identity first. Use this or step 25, not both (`:154`). | `systemctl is-active appliance-core` | none |
-| 27 | Add `web-port`, `web-root`, `link = controller` and a captures directory to the settings | M | `A:appliance/src/main.cpp:1007-1012`. | `--check` says ready | none |
-| 28 | Put the web files in the web root | M | Default `/opt/gale/web` (`A:appliance/src/main.cpp:272`). Another directory works. | HTTP 200 on port 4101 | none |
+| 27 | Add `web-port`, `web-root`, `link = controller` and a captures directory to the settings | A | `S:scripts/install.sh` does it. `A:appliance/src/main.cpp:1007-1012`. | `--check` says ready | none |
+| 28 | Put the web files in the web root | A | `S:scripts/install.sh` does it. Default `/opt/gale/web` (`A:appliance/src/main.cpp:272`). Another directory works. | HTTP 200 on port 4101 | none |
 | 29 | Give the station call | M | The first start shows a setup form on the web screen (`A:appliance/src/main.cpp:933-965`). Or `appliance-cli setup CALL`. | `appliance-cli status` | none |
 | 30 | Service tables in `/etc/greybeard-ale/services`, root-owned | M | Source `S:plans/services/`. Only the private maps copy them. With none, every send is refused (`A:appliance/src/main.cpp:736`). | `appliance-core --check-services DIR` | R |
 | 31 | Channel tables in `/etc/greybeard-ale/channels`, root-owned | M | Source `S:plans/channels/`. The operator must check the channels against the licence. | gale-rx start log | R, SDR |
@@ -209,8 +212,8 @@ current source file uses it.
 
 | Status | Steps | Numbers |
 | --- | --- | --- |
-| A, automatic | 11 | 9, 13, 15, 21, 23, 25, 26, 35, 37, 38, 48 |
-| M, manual | 32 | 1-8, 10, 12, 14, 16, 17, 19, 20, 22, 24, 27-34, 36, 42, 45, 47, 49-51 |
+| A, automatic | 19 | 3-6, 8, 9, 13, 15, 21-23, 25-28, 35, 37, 38, 48 |
+| M, manual | 24 | 1, 2, 7, 10, 12, 14, 16, 17, 19, 20, 24, 29-34, 36, 42, 45, 47, 49-51 |
 | X, missing | 9 | 11, 18, 39, 40, 41, 43, 44, 46, 52 |
 
 "A" means a script does the step. It does not mean one command does the steps in order.
@@ -290,7 +293,7 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 - Stages in a fixed order. Each stage ends with one check. A failed check stops the script.
 - Safe to run again. A stage first tests its check, and skips work that is done.
 - `--dry-run` changes nothing. It prints each command and each file it would write. It does not clone, download or build.
-- One log for each run, under `~/.local/state/marscom-install/`. It holds each step, command and result. It holds no call, address, key or frequency.
+- One log for each run that is not a dry run, under `~/.local/state/marscom-install/`. It holds each step, command and result. It holds no call, address, key or frequency.
 - It never overwrites station records: the core data directory, `/srv/greybeard-store`, `/var/lib/gale-key`. It stops when it finds data that it does not expect.
 - It never downloads or accepts a licence for the SDRplay API.
 - Transmission stays locked at the end. It writes no step marker, calls no `step_confirm`, grants no ALE answer and starts no keying service.
@@ -300,9 +303,9 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 
 | Stage | Work | Check to pass | Reuse |
 | --- | --- | --- | --- |
-| 0 Preflight | Mint 22.3, x86_64, `sudo -n`, free disk space, existing station data | All true, or stop with the reason | New |
+| 0 Preflight | Mint 22.3 or Ubuntu 24.04, x86_64, sudo (it can ask for a password), free disk space, existing station data | All true, or stop with the reason | New |
 | 1 Safety | Mask ModemManager | `masked` | The step in `become_alpha.sh` |
-| 2 Packages | apt, the lists in steps 4-6 | Each package installed | New, with `apt-get -s` for dry run |
+| 2 Packages | apt, the lists in steps 4-6 | Each package installed | New |
 | 3 Sources | Fetch the index pins | Each HEAD equals its pin | `prepare-suite.sh` logic |
 | 4 Core | Assemble and install | `ctest` passes | `A:assemble.py`, `A:appliance/packaging/install.sh` |
 | 5 Web | Build | `check-offline.mjs` passes | `npm run build` |
@@ -316,7 +319,7 @@ Stage 10 runs at the end of every run, also when an option is skipped.
 
 ### Smallest first version: no radio hardware
 
-It runs stages 0, 2, 3, 4, 5, 6 and 10.
+It runs stages 0 to 6 and 10.
 
 - It needs only four public repositories: apps, network, contracts and web.
 - `python3 A:assemble.py <network> <contracts> <new directory>` makes the core source. It needs no base repository.
@@ -329,7 +332,7 @@ The screen then has no controller, so it has no radio and no receiver to report.
 
 ### Can the software run that way today?
 
-**Core and web screen: yes, by the code and by earlier tests. Not tried here.**
+**Core and web screen: yes. The workflow `S:.github/workflows/install.yml` runs them.**
 
 - `--link controller` needs a captures directory and a socket path only. It does not need the socket to answer when it starts (`A:appliance/src/main.cpp:1007-1040`). `--check` says frames stay written until the controller serves them (`:827`).
 - The screen starts before the call is set (`A:appliance/src/main.cpp:933-965`).
@@ -337,7 +340,7 @@ The screen then has no controller, so it has no radio and no receiver to report.
 - `W:verification/RESULTS.md` records browser tests on a real core with "synthetic stations and no radio", with refusal of protected actions without a controller.
 - The index workflows build the core on `ubuntu-24.04` (`I:.github/workflows/`).
 
-Not verified: the exact screen text for "not connected" on each page, and this set of settings as one install.
+Not verified: the exact screen text for "not connected" on each page.
 
 **Station controller: no.** `gale_rx.py run` stops without an interface serial number and a named sound card
 (`S:tools/gale_rx.py:10976`, `:10982`). A controller that starts with no radio and reports
@@ -371,10 +374,52 @@ A container proves less. It has no systemd and no udev by default. Use it for pa
 
 For Mint itself, a virtual machine made from the official Mint 22.3 image is the closest test. It still has no radio.
 
+## 7. The install script, first version
+
+```sh
+scripts/install.sh --dry-run    # print each command and file; change nothing
+scripts/install.sh
+```
+
+Run it on the station computer as the station user. Then open `http://127.0.0.1:4101/` on that
+computer and give the station call in the form. `--stage N` runs one stage and `--to N` runs up to
+a stage. Stages 0 and 10 always run. Stages 7, 8 and 9 are not in this version.
+
+| Stage | Steps of section 2 |
+| --- | --- |
+| 0 Preflight | Checks only. Refuses root, another system, a home path with a space, and core data that the script did not make. |
+| 1 ModemManager | 3 |
+| 2 Packages | 4, 5, 6 |
+| 3 Sources | 13, for apps, network, contracts and web only. Step 14 is not needed. |
+| 4 Core | 15 (core tree only), 21, 25 |
+| 5 Web screen | 22, 28 |
+| 6 Settings and service | 8, 27 |
+| 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
+
+The call (step 29) stays with the operator.
+
+- The first run takes the pins of the index's `main`. A later run keeps them.
+  `MARSCOM_INDEX_REF=main scripts/install.sh` takes newer pins.
+- Sources, the built web files and the empty captures directory are in
+  `~/.local/share/marscom-install/`. The settings file is changed only while it is still the
+  installer's example.
+
+### What the run showed
+
+- The step 4-6 package names are correct on the Linux Mint 22.3 and Ubuntu 24.04 images.
+- The Node 18 and npm 9 of the distribution build the web screen. Node 24 is not necessary for the
+  build (step 6).
+- A send before any service table is installed is refused, with and without a named service.
+- `sudo -n` (step 2) is not necessary for these stages.
+- A privileged container with systemd runs the full install. The workflow uses one for a clean
+  Ubuntu 24.04 and a clean Mint 22.3, and uses the runner for the headless browser.
+
 ## Not verified
 
-- No command on this page was run.
-- Package names were taken from the code and the old scripts. They were not checked against a live Mint 22.3.
-- Whether the assembly still passes on a new computer.
+- Stages 7, 8 and 9, and every step of section 2 that the script does not do.
+- A real Mint 22.3 desktop. The Mint test is a container image: no display manager, no audio
+  session, no udev.
+- A restart of the computer with linger on.
+- A sudo password prompt. The test account needs no password.
 - Whether the two base repositories hold every file that the private maps name.
 - The DRAWS Pi steps were read from the checklist only.
