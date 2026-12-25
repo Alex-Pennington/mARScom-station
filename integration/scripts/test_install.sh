@@ -126,7 +126,8 @@ grep -q 'goes away at the next start' "$work/indesktop.txt" || fail "the script 
 desktop_state | diff "$work/desktop" - || fail "the undo did not restore the desktop"
 [[ ! -e $state/quiet.record ]] || fail "the record is still there"
 kept
-"$install" --quiet --dry-run --stage 1 | grep -q 'would run: sudo systemctl set-default' || fail "--quiet did not show the change"
+"$install" --quiet --dry-run --stage 1 >"$work/quietdry.txt"
+grep -q 'would run: sudo systemctl set-default' "$work/quietdry.txt" || fail "--quiet did not show the change"
 [[ -e $state/keep-desktop ]] || fail "the dry run removed the choice"
 rm "$state/keep-desktop"
 "$install" --keep-desktop --stage 1
