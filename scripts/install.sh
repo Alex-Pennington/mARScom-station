@@ -66,7 +66,7 @@ URL=http://127.0.0.1:4101/
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Kiosk" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=([7]="not in this version" [9]="not in this version")
-DRY=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES=''
+DRY=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 VALUES_PY=$OWN/scripts/station_values.py
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
@@ -193,6 +193,7 @@ apply_values() {
     if ((rc == 10)); then restart_both; fi
     for ((i = 0; i < 60; i++)); do answers && break; sleep 1; done
     values core "$VALUES" "$STATE" || die "The station values were not all set."
+    APPLIED=1
 }
 
 # ---- Stage 1: ModemManager, then no desktop and no unused services ----
@@ -631,8 +632,8 @@ finish() {
     say "$(printf '      %-22s %s' "Station call" "$call")"
     say "$(printf '      %-22s %s' "Radio and receiver" manual)"
     local own="manual (sends are refused without it)" chans=manual
-    [[ -z $VALUES || ! -f $VALUES/identity/amateur/own_address.txt ]] || own="from the station values"
-    [[ -z $VALUES || ! -f $VALUES/core-channels.csv ]] || chans="plan from the station values; check your licence"
+    ((!APPLIED)) || [[ ! -f $VALUES/identity/amateur/own_address.txt ]] || own="from the station values"
+    ((!APPLIED)) || [[ ! -f $VALUES/core-channels.csv ]] || chans="plan from the station values; check your licence"
     say "$(printf '      %-22s %s' "Amateur own address" "$own")"
     say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."

@@ -91,7 +91,7 @@ prove_values() {
             table) echo '{}' >"$work/bad/channels/amateur.json" ;;
             link) ln -s /etc/passwd "$work/bad/book2.csv" ;;
         esac
-        if "$install" --station-files "$work/bad" >"$work/bad.txt"; then fail "accepted: $bad"; fi
+        if "$install" --station-files "$work/bad" >"$work/bad.txt" 2>&1; then fail "accepted: $bad"; fi
         grep -q 'Nothing was changed' "$work/bad.txt" || { cat "$work/bad.txt"; fail "no plain refusal: $bad"; }
     done
     snapshot >"$work/after"
