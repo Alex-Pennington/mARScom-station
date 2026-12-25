@@ -172,11 +172,10 @@ def main():
         quiet = np.zeros(3 * 48000)
         np.clip(np.concatenate([quiet, y, quiet]), -32768, 32767).astype("<i2").tofile(sys.argv[3])
         return
-    first = modem(work, "110a", "600S", "m110a")
-    if first["result"] != "real":
-        fail(f"the content check did not verify the 110A burst: {first}")
-    modem(work, "110b-appc", "C3200S", "appc")
-    modem(work, "110d", "D6S", "m110d")
+    for waveform, mode, name in (("110a", "600S", "m110a"), ("110b-appc", "C3200S", "appc"), ("110d", "D6S", "m110d")):
+        v = modem(work, waveform, mode, name)
+        if v["result"] != "real":
+            fail(f"the content check did not verify the {name} burst: {v}")
     burst(work, "110a", "600H", "harris")
     print("PASS: gale-tx 600H (m110a_tx)")
     ale(work)

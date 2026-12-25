@@ -31,7 +31,8 @@
 # writes no step marker, grants no ALE answer and enables no keying service. With no radio the
 # controller refuses every request that would key, tune or order a transmission. Stage 8 does not
 # change a radio that someone else configured. With --station-files it installs the radio side of a
-# transmitter on this computer by USB (gale-key installed, not enabled) and the LDG tuner daemon.
+# transmitter on this computer by USB (gale-key installed, not enabled) and the LDG tuner daemon. For a
+# transmitter on a Raspberry Pi it installs this computer's side only and never changes the Pi.
 # MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
 # Design: docs/install-from-scratch.md.
 set -uo pipefail
@@ -63,7 +64,10 @@ RX_UNIT=/etc/systemd/system/gale-rx.service
 CTL=/run/gale-rx/control.sock
 PACKAGES=(ca-certificates git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev
           zlib1g-dev libexpat1-dev python3-numpy python3-scipy python3-serial alsa-utils acl codec2
-          nodejs npm)
+          openssh-client nodejs npm)
+# The DRAWS helpers (phoenix_nest_mars stations/draws-pi) for a transmitter on a Pi, at the index's pin of that
+# repository (I:station-tree.py).
+DRAWS_PIN=f1e2d4024907cf46389875acc77d6846b5e70cc2
 KEYING_UNITS=('gale-key*' 'gale-rx*' 'gale-live*' 'gale-appa*' 'gale-rtp*')
 MARKERS=(DUMMY_LOAD_CONFIRMED PTT_CONFIRMED ON_AIR_ENABLED)
 QUIET_UNITS=(cups.service cups.socket cups.path cups-browsed.service bluetooth.service kerneloops.service
@@ -84,13 +88,15 @@ KIOSK_FILES=("gale-kiosk-launch $KIOSK_DIR/gale-kiosk-launch 755" "wait.html $KI
              "gale-kiosk-policy.json /etc/chromium/policies/managed/gale-kiosk.json 644")
 SCREEN=''
 SDR_RUN='' SDR_ACCEPT=0
+# SDRplay_RSP_API-Linux-3.15.2.run. The MARSCOM_ name is for tests with a stand-in.
+SDR_SHA=${MARSCOM_SDRPLAY_SHA:-3a97ca764263bbe76fb0f2220e6408942357e8864c19e1408a6d6987af382fe3}
 
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=()
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
-VALUES_PY=$OWN/scripts/station_values.py
-RADIO_PY=$OWN/scripts/station_radio.py
+VALUES_PY=$STATION_SRC/scripts/station_values.py
+RADIO_PY=$STATION_SRC/scripts/station_radio.py
 TUNER_UNIT=$HOME/.config/systemd/user/ldg-tuner.service
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
@@ -162,6 +168,16 @@ record() {  # record FILE TEXT
 }
 
 # ---- Stage 0: preflight ----
+
+# Here, not with the receiver's file: it runs before stage 3 can have fetched that file.
+receiver_preflight() {
+    [[ -n $SDR_RUN || $SDR_ACCEPT == 1 ]] || return 0
+    [[ -n $SDR_RUN ]] || die "--accept-sdrplay-licence needs --sdrplay-run FILE."
+    ((SDR_ACCEPT)) || die "--sdrplay-run needs --accept-sdrplay-licence. Read the vendor's licence first."
+    [[ -f $SDR_RUN ]] || die "The SDRplay installer file is not there."
+    [[ $(sha256sum <"$SDR_RUN" | cut -d' ' -f1) == "$SDR_SHA" ]] ||
+        die "The SDRplay installer file is not the pinned API 3.15.2 for Linux. Nothing was changed."
+}
 
 check_0() {
     local id version
@@ -266,7 +282,11 @@ radio_side() {
     # A radio that someone else configured is not changed.
     [[ -e $STATE/radio-side.started ]] || ! radio_configured || return 0
     ! station_py "$RADIO_PY" transmitter "$VALUES" "$STATE" "$TREE" || need_sudo "The radio side needs sudo."
-    station_py "$RADIO_PY" radio "$VALUES" "$STATE" "$TREE"
+    if station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE"; then
+        [[ $(git -C "$SRC/phoenix_nest_mars" rev-parse HEAD 2>/dev/null) == "$DRAWS_PIN" ]] ||
+            fetch phoenix_nest_mars "$DRAWS_PIN"
+    fi
+    DRAWS_SRC=$SRC/phoenix_nest_mars/stations/draws-pi station_py "$RADIO_PY" radio "$VALUES" "$STATE" "$TREE"
     rc=$?
     case $rc in
         0 | 11) return 0 ;;
@@ -1051,6 +1071,7 @@ work_gps() {
 
 check_9() {
     local ok=0
+    receiver_possible
     store_ok || ok=1
     receiver_ok || ok=1
     health_ok || ok=1
@@ -1074,12 +1095,36 @@ work_9() {
     fi
 }
 
-# The receiver (scripts/install_receiver.sh).
-# shellcheck source=scripts/install_receiver.sh
-. "$OWN/scripts/install_receiver.sh"
-# The modem programs (scripts/install_modems.sh).
-# shellcheck source=scripts/install_modems.sh
-. "$OWN/scripts/install_modems.sh"
+# ---- Stage 9's other files ----
+# The receiver and the modem programs are two files of the Station checkout: the one that holds this script, or,
+# for a script that was downloaded alone, the one that stage 3 fetches (STATION_SRC). Before stage 3, and where
+# the pin has no such file, the part is manual: these stand-ins are replaced when the file is read.
+
+RECV=$HOME/greybeard-ale SDR_UNIT=/etc/systemd/system/sdrplay.service
+no_part() { note "$1: not installed. The mARScom-station sources here have no scripts/$2"; }
+receiver_ok() { no_part "SDR receiver" install_receiver.sh; }
+modems_ok() { no_part "modem programs" install_modems.sh; }
+modem_files() { :; }
+receive_only_unit() { return 1; }
+health_args() { echo "--dir $TREE --out $HEALTH_DIR --store $STORE --no-scanner"; }
+
+RECEIVER_PART=0
+load_parts() {
+    if [[ -f $STATION_SRC/scripts/install_receiver.sh ]]; then
+        # shellcheck source=scripts/install_receiver.sh
+        . "$STATION_SRC/scripts/install_receiver.sh"
+        RECEIVER_PART=1
+    fi
+    if [[ -f $STATION_SRC/scripts/install_modems.sh ]]; then
+        # shellcheck source=scripts/install_modems.sh
+        . "$STATION_SRC/scripts/install_modems.sh"
+    fi
+}
+receiver_possible() {
+    [[ -z $SDR_RUN ]] || ((RECEIVER_PART || DRY)) ||
+        die "--sdrplay-run cannot be honoured: the mARScom-station sources here have no scripts/install_receiver.sh. The SDRplay driver was not installed. Run without the option, or run this script from a current mARScom-station checkout."
+}
+load_parts
 
 # ---- The record of the install (--verify) ----
 
@@ -1158,6 +1203,14 @@ no_radio_controller() {
     [[ $(systemctl show gale-rx -p User --value) == "$(id -un)" ]] && no_radio_conf && controller_answers && holds_no_device
 }
 
+# A transmitter on a Raspberry Pi keys without gale-key: its own rule, read only, whatever runs here
+# (station_values.py locked). No grant, no draws-send, and the Pi's tx-enabled file absent where it answers.
+head_table() { [[ -e $TABLES/radios.json ]] && values head-table; }
+locked_head() {
+    ! systemctl is-active -q gale-rx || [[ $(systemctl show gale-rx -p User --value) == "$(id -un)" ]] || return 1
+    values locked
+}
+
 # A station with a radio: gale-key, its approver and the controller may run. Nothing may be able to
 # key: gale-key's own status must say locked (no step, no grant), and the markers are checked below.
 locked_radio() {
@@ -1196,8 +1249,10 @@ check_10() {
         say "  gale-rx.service: the controller with no radio. It holds no serial port and no sound device."
         units=$(grep -vx gale-rx.service <<<"$units")
     fi
+    if head_table; then
+        if locked_head; then units=$(grep -vx gale-rx.service <<<"$units"); else bad=1; fi
+    fi
     if grep -qxE 'gale-(rx|key|key-approver)\.service' <<<"$units" && locked_radio; then
-        say "  A radio is configured. Transmit is locked: no step, no grant, keying is refused."
         units=$(grep -vxE 'gale-(rx|key|key-approver)\.service' <<<"$units")
     fi
     local r
@@ -1249,6 +1304,10 @@ stage() {
         "work_$n"
         "check_$n" || die "Stage $n (${NAMES[n]}) did not pass its check."
         RESULT[n]="done"
+    fi
+    if ((n == 3)); then  # the sources are there now, at this run's pins
+        load_parts
+        receiver_possible
     fi
     local had=0
     [[ ! -e $STATE/radio-side.done ]] || had=1
@@ -1305,7 +1364,11 @@ finish() {
         [[ $(systemctl get-default 2>/dev/null) != graphical.target ]] ||
             say "The desktop still starts with the computer and can take the monitor."
     fi
-    if [[ -e $STATE/radio-side.done ]] && ! systemctl is-enabled -q gale-key 2>/dev/null; then
+    if [[ -e $STATE/radio-head ]] && ((!DRY)); then
+        say "The transmitter is on a Pi. Transmit needs the Pi's tx-enabled file; this script does not make it."
+        station_py "$RADIO_PY" pi - "$STATE" "$TREE"
+    fi
+    if [[ -e $STATE/radio-side.done && ! -e $STATE/radio-head ]] && ! systemctl is-enabled -q gale-key 2>/dev/null; then
         say "This station cannot transmit: gale-key is installed and not enabled. Until gale-key is started, the radio"
         say "stays on the frequency set by hand: the controller defers every tune."
         say "The first start of gale-key can raise the PTT line for a moment: switch the radio off or connect it to a"

@@ -30,12 +30,14 @@ echo "== m1. the programs"
 for f in m110a_rx m110d_rx m110d_tx m110a_tx_file modem_tx_wav m110_lan appc_rx appc_tx ale-rx ale-link s5066-node; do
     [[ -x $bin/$f ]] || fail "$bin/$f is not there"
 done
-for f in m110a_rx m110d_rx appc_rx modem_tx_wav; do
+for f in m110a_rx m110d_rx appc_rx modem_tx_wav m110d_tx appc_tx; do
     [[ -x $HOME/greybeard-ale/bin/$f ]] || fail "greybeard-ale/bin/$f is not there"
 done
 [[ -x $lib/m110a_tx_file && -x $lib/m110a-build/bin/m110a_tx ]] || fail "gale-tx's own places"
-[[ -f $bin/reencode_check.py && -f $HOME/greybeard-ale/bin/reencode_check.py && -f $lib/rx-sched/BUILD.json ]] ||
-    fail "the content check"
+for f in reencode_check.py reencode_serial.py; do
+    [[ -f $bin/$f && -f $HOME/greybeard-ale/bin/$f ]] || fail "the content check: $f"
+done
+[[ -f $lib/rx-sched/BUILD.json ]] || fail "BUILD.json"
 [[ ! -e $HOME/.local/share/marscom-install/modems-build ]] || fail "the build folder stayed"
 pass "programs at their places"
 

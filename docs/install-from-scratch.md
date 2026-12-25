@@ -458,6 +458,10 @@ Stage 8, first part:
   the script), with the `modem` and `link` files that `I:station-files.txt` names, at their pins. They
   are in `~/.local/share/marscom-install/station/`. No base repository is needed. A script copied
   alone takes `station` at the index's pin, and stops if that controller has no no-radio mode.
+- `install.sh` alone, downloaded into any folder, is enough. It takes `install_receiver.sh` and
+  `install_modems.sh` from the `station` sources that stage 3 fetches. Where the pin has no such file,
+  that part is not installed and the result says so. `--sdrplay-run` is then refused. On its first run,
+  `--station-files` needs a whole checkout.
 - It writes `radio = none`, installs `gale-rx.service`, and enables and starts it. The unit uses the
   core's default controller socket, `/run/gale-rx/control.sock`. It installs no gale-key and no
   approver, and writes no step marker.
@@ -502,12 +506,13 @@ Stage 9, modem programs (`scripts/install_modems.sh`), on every station:
 - Built at the pins of `mARScom-modem` and `mARScom-link`, and built again only when a pin changes.
   A build takes some minutes and runs at nice 19. The build folder is removed after it.
 - In `~/.local/lib/greybeard-ale/rx-sched/bin`: `m110a_rx`, `m110d_rx`, `m110d_tx`, `m110a_tx_file`,
-  `modem_tx_wav`, `m110_lan`, `appc_rx`, `appc_tx`, `ale-rx`, `ale-link`, `s5066-node` and
-  `reencode_check.py`. `BUILD.json` beside `bin/` names the pins.
+  `modem_tx_wav`, `m110_lan`, `appc_rx`, `appc_tx`, `ale-rx`, `ale-link`, `s5066-node`,
+  `reencode_check.py` and `reencode_serial.py`. `BUILD.json` beside `bin/` names the pins.
 - `m110a_tx` (600H, 1200H) is in `~/.local/lib/greybeard-ale/m110a-build/bin`, and a copy of
   `m110a_tx_file` in `~/.local/lib/greybeard-ale`, where `gale-tx` looks when you run it by hand.
 - `~/greybeard-ale/bin` holds what the receiver's engine needs for the verdict of each recording:
-  `m110a_rx`, `m110d_rx`, `appc_rx`, `modem_tx_wav` and `reencode_check.py`.
+  `m110a_rx`, `m110d_rx`, `appc_rx`, `modem_tx_wav`, `m110d_tx`, `appc_tx`, `reencode_check.py`
+  (110A content check) and `reencode_serial.py` (110D and App. C content check).
 - All of it works without the MELPe source. Digital voice without MELPe stays manual.
 
 On a station with its radio side, stage 9 also adds lines to `gale-rx.conf`, each only where the key
@@ -675,7 +680,7 @@ The other files of these rows must be text only. The station call is not read fr
 ### The radio side and the tuner
 
 Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gale-rx` and `ptt`
-`gale-key`. A radio on a separate computer (`draws-unit`) is manual.
+`gale-key`. A transmitter on a Raspberry Pi (`draws-unit`) is in the next part.
 
 - `S:tools/radio_install.py` installs `gale-rx`, `gale-key` and its approver. The radio table is
   file is installed as it is, the receive-only SDR row too. A PTT port that its transmitting row does
@@ -707,6 +712,34 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
 Check your channels against your licence. A new service or channel table on a computer with a radio
 is read at the controller's next start.
 
+### A transmitter on a Raspberry Pi
+
+When the one transmitting row has `driver` `draws-unit` and `ptt` `draws-send`, stage 8 installs this
+computer's side. **It never changes the Pi.** The values need `draws/upstream.env` (with
+`DRAWS_PI_HOST`, `PI_TX_SPOOL` and `PI_TXWAV`) and `draws/pi_known_hosts`; without them the run is
+refused before any change.
+
+- The helpers come from `C:stations/draws-pi` at the index's pin: `draws-send`, `draws-pull` and
+  `draws-chanload` in `~/.local/bin`, `/usr/local/bin/draws-rtp` and `draws-rtprecv.service`.
+- `~/.config/draws-station/upstream.env` is your file with one more line: the ssh options that pin the
+  Pi's host key to `pi_known_hosts`, refuse an unknown key and name this station's key.
+- This station's key is `~/.ssh/id_ed25519`, made when there is none. The script prints the public line
+  to add on the Pi, until the Pi takes the key.
+- `/etc/draws-station/rtp.env` with the wired port, the `snd-aloop` module files, the network buffer
+  setting, the RAM outbox mount, the radio table, `gale-rx.conf` and `gale-rx.service`. No `gale-key`.
+- A Pi that is off or not reachable does not stop the install. After refused logins, a Pi with OpenSSH
+  9.8 or later drops this computer for some minutes. The script says that the Pi answers and refuses the
+  connection.
+- Stage 9 then builds the modem programs and names `ale-link` in `gale-rx.conf`. It installs no sender
+  and no live decoder: those are for a transmitter by USB.
+- The channel list on the Pi is manual: `tools/channels.py draws-list` into `draws-chanload`.
+- Stage 10 reads only. It fails when `gale-key` runs, `draws-send` runs, the controller holds a grant,
+  or the Pi has a `tx-enabled` file or cannot say. When the Pi does not answer, it says that the Pi's
+  lock was not checked.
+- This side is installed once. A later run does not change it.
+
+On the Pi, set up by `C:stations/draws-pi/CHECKLIST.md`: see its steps 2 to 19, 23 and 25.
+
 ## Not verified
 
 - The SDRplay driver itself, a real receiver, and the build of ale-scan against the vendor's header. CI
@@ -729,3 +762,5 @@ is read at the controller's next start.
 - A sudo password prompt. The test account needs no password.
 - Whether the two base repositories hold every file that the private maps name.
 - The DRAWS Pi steps were read from the checklist only.
+- The computer side of a transmitter on a Pi: tested against a stand-in sshd only. No real Pi, no RTP
+  stream, no loopback sound card, no order to transmit.

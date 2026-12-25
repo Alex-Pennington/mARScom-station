@@ -10,11 +10,13 @@
 MODEM_LIB=$HOME/.local/lib/greybeard-ale         # tools/gale_tx.py: LIB
 RXLIB=$MODEM_LIB/rx-sched                        # tools/gale_rx.py: LIB; bin-dir is RXLIB/bin
 MODEM_BUILD=$BASE/modems-build
-MODEM_RECIPE=1                                   # raise it when this file builds or places differently
+MODEM_RECIPE=2                                   # raise it when this file builds or places differently
 M110_BINS=(m110a_rx m110d_rx m110d_tx m110a_tx modem_tx_wav m110_lan)
 APPC_BINS=(appc_rx appc_tx)
 LINK_BINS=(ale-rx ale-link s5066-node)
-ENGINE_FILES=(m110a_rx m110d_rx appc_rx modem_tx_wav)  # scripts/ale_engine_station.sh: ~/greybeard-ale/bin
+# The content check: reencode_check.py (110A), reencode_serial.py (110D and App. C), and their transmitters.
+CHECK_SCRIPTS=(reencode_check.py reencode_serial.py)
+ENGINE_FILES=(m110a_rx m110d_rx appc_rx modem_tx_wav m110d_tx appc_tx)  # scripts/ale_engine_station.sh: ~/greybeard-ale/bin
 RTP_SOURCE=rtp:239.192.85.9:5008:lo              # docs/station-controller.md, "The recorder on a stream"
 LIVE_SOCKET=/run/gale-rx/live.sock
 LIVE_UNITS=(gale-rtp-send gale-live-110a gale-live-110d)
@@ -26,8 +28,9 @@ modem_files() {
     for f in "${M110_BINS[@]}" "${APPC_BINS[@]}" "${LINK_BINS[@]}" m110a_tx_file; do
         [[ $f == m110a_tx ]] || echo "$RXLIB/bin/$f"
     done
-    printf '%s\n' "$RXLIB/bin/reencode_check.py" "$MODEM_LIB/m110a_tx_file" "$MODEM_LIB/m110a-build/bin/m110a_tx"
-    for f in "${ENGINE_FILES[@]}" reencode_check.py; do echo "$RECV/bin/$f"; done
+    for f in "${CHECK_SCRIPTS[@]}"; do echo "$RXLIB/bin/$f"; done
+    printf '%s\n' "$MODEM_LIB/m110a_tx_file" "$MODEM_LIB/m110a-build/bin/m110a_tx"
+    for f in "${ENGINE_FILES[@]}" "${CHECK_SCRIPTS[@]}"; do echo "$RECV/bin/$f"; done
 }
 modem_stamp() { echo "$MODEM_RECIPE $(pin mARScom-modem) $(pin mARScom-link)"; }
 programs_ok() {
@@ -62,9 +65,9 @@ build_programs() {
     must install -m 755 "$MODEM_BUILD/tx/m110a_tx_file" "$MODEM_LIB/m110a_tx_file"
     for f in "${APPC_BINS[@]}"; do must install -m 755 "$MODEM_BUILD/appc/$f" "$RXLIB/bin/$f"; done
     for f in "${LINK_BINS[@]}"; do must install -m 755 "$MODEM_BUILD/link/$f" "$RXLIB/bin/$f"; done
-    must install -m 644 "$modem/third_party/m110-modem/test/rx/reencode_check.py" "$RXLIB/bin/reencode_check.py"
+    for f in "${CHECK_SCRIPTS[@]}"; do must install -m 644 "$modem/third_party/m110-modem/test/rx/$f" "$RXLIB/bin/$f"; done
     for f in "${ENGINE_FILES[@]}"; do must install -m 755 "$RXLIB/bin/$f" "$RECV/bin/$f"; done
-    must install -m 644 "$RXLIB/bin/reencode_check.py" "$RECV/bin/reencode_check.py"
+    for f in "${CHECK_SCRIPTS[@]}"; do must install -m 644 "$RXLIB/bin/$f" "$RECV/bin/$f"; done
     # gale-rx names the programs' versions from this file.
     record "$RXLIB/BUILD.json" "{\"repo_commit\": \"$(pin mARScom-modem)\", \"repo_source\": \"pin\", \"modem_commit\": \"$(pin mARScom-modem)\", \"modem_source\": \"pin\", \"link_commit\": \"$(pin mARScom-link)\"}"
     must rm -rf "$MODEM_BUILD"

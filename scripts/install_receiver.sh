@@ -9,18 +9,7 @@ RECV=$HOME/greybeard-ale
 SDR_UNIT=/etc/systemd/system/sdrplay.service
 SDR_RULES=/etc/udev/rules.d/66-sdrplay.rules
 SDR_PREFIX=${MARSCOM_SDR_PREFIX:-/usr/local}
-# SDRplay_RSP_API-Linux-3.15.2.run. The two MARSCOM_ names are for tests with a stand-in.
-SDR_SHA=${MARSCOM_SDRPLAY_SHA:-3a97ca764263bbe76fb0f2220e6408942357e8864c19e1408a6d6987af382fe3}
 SDR_CMAKE=${MARSCOM_RECEIVER_CMAKE-}
-
-receiver_preflight() {
-    [[ -n $SDR_RUN || $SDR_ACCEPT == 1 ]] || return 0
-    [[ -n $SDR_RUN ]] || die "--accept-sdrplay-licence needs --sdrplay-run FILE."
-    ((SDR_ACCEPT)) || die "--sdrplay-run needs --accept-sdrplay-licence. Read the vendor's licence first."
-    [[ -f $SDR_RUN ]] || die "The SDRplay installer file is not there."
-    [[ $(sha256sum <"$SDR_RUN" | cut -d' ' -f1) == "$SDR_SHA" ]] ||
-        die "The SDRplay installer file is not the pinned API 3.15.2 for Linux. Nothing was changed."
-}
 
 driver_there() {
     [[ -e $SDR_PREFIX/lib/libsdrplay_api.so ]] && systemctl cat sdrplay.service >/dev/null 2>&1

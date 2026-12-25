@@ -9,6 +9,11 @@ scripts/install.sh (stage 8; docs/install-from-scratch.md, section 8).
   station_radio.py core-unit - STATE TREE core-unit in gale-rx.conf, so that the controller serves the message core
   station_radio.py code - STATE TREE      the program files of an installed USB radio side, from TREE; no setting
   station_radio.py transmitter DIR STATE TREE   exit 0 when the values name a transmitter this script installs
+  station_radio.py head DIR STATE TREE    exit 0 when the values' transmitter is on a Raspberry Pi, else 3
+  station_radio.py pi - STATE TREE        read only: does the Pi take this station's key
+
+A transmitter on a Raspberry Pi (driver draws-unit): `radio` installs this computer's side only and never
+changes the Pi. DRAWS_SRC names the checkout of the helpers (phoenix_nest_mars stations/draws-pi).
 
 TREE holds the controller's files (tools/, plans/). Output is kinds and counts only, never a value.
 Exit: 0 nothing to restart; 10 restart the units; 11 (radio) the radio's USB ports or sound card are not there,
@@ -16,11 +21,13 @@ nothing of the radio side was installed; 1 failed; 2 refused."""
 import contextlib
 import fcntl
 import getpass
+import grp
 import io
 import json
 import os
 import pwd
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -40,6 +47,16 @@ SCU17 = ("10c4", "ea70")
 CORE_UNIT = "appliance-core.service"  # the user unit of the message core
 CONF_LOCK_WAIT_S = 10.0  # docs/station-controller.md, "The lock on gale-rx.conf"
 DONE, RESTART, ABSENT, FAILED, REFUSED = 0, 10, 11, 1, 2
+UPSTREAM = ".config/draws-station/upstream.env"
+KNOWN_HOSTS = ".config/draws-station/pi_known_hosts"
+SSH_KEY = ".ssh/id_ed25519"
+KEY_COMMENT = "marscom-station"
+RTP_ENV = "/etc/draws-station/rtp.env"
+UNIT_SPOOL = f"{TX_DIR}/unit-tx"
+HEAD_HELPERS = ("draws-send", "draws-pull", "draws-chanload")
+HEAD_SOURCES = (*(f"bin/{n}" for n in (*HEAD_HELPERS, "draws-rtp")), "config/rtp.env",
+                "config/draws-rtp-sysctl.conf", "config/snd-aloop.conf", "config/snd-aloop.modules-load",
+                "systemd/draws-rtprecv.service")
 
 
 class Host:
@@ -142,11 +159,274 @@ def run_radio_install(host, argv):
     return code, json.loads(out.getvalue())
 
 
+# ---- a transmitter on a Raspberry Pi: this computer's side ----------------------------------------------------
+
+def pinned_env(text, home):
+    """The operator's settings, then the options that come first on ssh's command line: the pinned host key file,
+    no trust on first use, this station's key. The operator's own options follow."""
+    return (text.rstrip("\n") + "\n\n# scripts/install.sh: ssh takes the first value of an option.\n"
+            f'DRAWS_PI_SSH_OPTS="-o UserKnownHostsFile={home}/{KNOWN_HOSTS} -o GlobalKnownHostsFile=/dev/null '
+            f'-o StrictHostKeyChecking=yes -o UpdateHostKeys=no -i {home}/{SSH_KEY} ${{DRAWS_PI_SSH_OPTS:-}}"\n')
+
+
+def pi_address(upstream):
+    """DRAWS_PI_HOST's host part as an address, or None (not written out, or the name does not resolve now)."""
+    found = re.findall(r"""(?m)^\s*(?:export\s+)?DRAWS_PI_HOST=["']?([^"'\s#]+)""", upstream)
+    if not found:
+        return None
+    try:
+        return socket.getaddrinfo(found[-1].rsplit("@", 1)[-1], None, socket.AF_INET)[0][4][0]
+    except (OSError, UnicodeError):
+        return None
+
+
+def route_dev(host, address):
+    """The interface the route to the address leaves by."""
+    if "route_dev" in host.hooks:
+        return host.hooks["route_dev"](address)
+    if host.root or not address:
+        return None
+    try:
+        out = host.runner(["ip", "-o", "route", "get", address])[1]
+    except (OSError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"\bdev (\S+)", out)
+    return found.group(1) if found else None
+
+
+def wired_port(host, address):
+    """This station's wired port to the Pi: the route's, when it is a wired Ethernet port; else the only one, or
+    the only one with a link. "" when it cannot be told."""
+    top = host.path("/sys/class/net")
+
+    def attr(name, rel):
+        try:
+            return (sv.read_text(os.path.join(top, name, rel)) or "").strip()
+        except OSError:  # the kernel refuses some reads while a port is down
+            return ""
+    wired = [n for n in (sorted(os.listdir(top)) if os.path.isdir(top) else [])
+             if os.path.exists(os.path.join(top, n, "device")) and attr(n, "type") == "1"
+             and not any(os.path.exists(os.path.join(top, n, w)) for w in ("wireless", "phy80211"))]
+    dev = route_dev(host, address)
+    if dev in wired:
+        return dev
+    if len(wired) == 1:
+        return wired[0]
+    up = [n for n in wired if attr(n, "carrier") == "1"]
+    return up[0] if len(up) == 1 else ""
+
+
+def root_file(host, kind, key, dest, text):
+    """A root-owned file from the values: kept when the operator changed it later."""
+    state = sv.State(host.state_dir)
+
+    def write():
+        plan = host.plan()
+        plan.file(dest, text.encode(), 0o644)
+        host.apply(plan)
+    state.apply(kind, key, lambda: sv.read_text(host.path(dest)), write, text)
+    state.done()
+
+
+def station_key(host):
+    """This station's SSH key pair, made when there is none. The private key is never read here."""
+    key = host.path(os.path.join(host.home, SSH_KEY))
+    if os.path.exists(key):
+        return False
+    os.makedirs(os.path.dirname(key), mode=0o700, exist_ok=True)
+    made = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", KEY_COMMENT, "-f", key],
+                          capture_output=True, stdin=subprocess.DEVNULL)
+    if made.returncode != 0:
+        raise sv.Refused("the station's SSH key could not be made")
+    return True
+
+
+def public_line(host):
+    """The public key line, its comment replaced (it can name a user and a host)."""
+    words = (sv.read_text(host.path(os.path.join(host.home, SSH_KEY + ".pub"))) or "").split()
+    return f"{words[0]} {words[1]} {KEY_COMMENT}" if len(words) >= 2 else None
+
+
+def head_conf(old):
+    """gale-rx.conf for a radio head: radio = none goes, the three settings are added where there is none."""
+    kept = [ln for ln in old.splitlines() if ln.split("#", 1)[0].partition("=")[0].strip().lower() != "radio"]
+    have = {ln.split("#", 1)[0].partition("=")[0].strip().lower() for ln in kept if "=" in ln.split("#", 1)[0]}
+    for k, v in (("draws-ssh-hold", "yes"), ("unit-spool", UNIT_SPOOL), ("audio-card", "Draws857")):
+        if k not in have:
+            kept.append(f"{k} = {v}")
+    return "".join(f"{ln}\n" for ln in kept)
+
+
+def head_unit(host, group, uid):
+    return f"""[Unit]
+Description=gale-rx: the station controller (scripts/install.sh; the transmitter is on a Raspberry Pi)
+After=local-fs.target sound.target network-online.target draws-rtprecv.service
+Wants=network-online.target draws-rtprecv.service
+RequiresMountsFor={TX_DIR}
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+User={host.user}
+Group={group}
+SupplementaryGroups=audio
+RuntimeDirectory=gale-rx
+RuntimeDirectoryMode=0700
+Environment=HOME={host.home} LANG=C.UTF-8
+Environment=GALE_RX_CONTROL_SOCKET={sv.CONTROL_SOCKET}
+Environment=XDG_RUNTIME_DIR=/run/user/{uid}
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus
+ExecStart=/usr/bin/python3 -I {host.tree}/tools/gale_rx.py run
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+TimeoutStopSec=20
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def default_mount(uid, gid):
+    return ("[Unit]\nDescription=RAM outbox for the station's bursts (scripts/install.sh)\n\n[Mount]\nWhat=tmpfs\n"
+            f"Where={TX_DIR}\nType=tmpfs\nOptions=size=256M,mode=0700,uid={uid},gid={gid},nosuid,nodev,noexec\n\n"
+            "[Install]\nWantedBy=multi-user.target\n")
+
+
+def radio_data(host, files, table):
+    """{name: bytes} of the data files the table's other radios name."""
+    out = {}
+    for n in sorted({r["driver_file"] for r in table["radios"] if r.get("driver_file")}):
+        if os.path.basename(n) != n:
+            raise sv.Refused("radios.json names a data file that is not a plain name")
+        text = files.get(f"radios/{n}")
+        if text is None:
+            text = sv.read_text(os.path.join(host.tree, "plans", "radios", n))
+        if text is None:
+            raise sv.Refused("radios.json names a data file that is in neither radios/ beside it nor plans/radios/")
+        out[n] = text.encode()
+    return out
+
+
+def try_root(host, argv):
+    """A root command whose failure does not stop the install. False when it failed."""
+    if host.root:
+        return True
+    try:
+        return host.runner(["sudo", "-n", *argv])[0] == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def radio_head_side(files, host, src):
+    sv.check_head(files)
+    missing = [p for p in HEAD_SOURCES if not os.path.isfile(os.path.join(src, p))]
+    if missing:
+        raise sv.Refused(f"the DRAWS helpers' sources are not complete ({len(missing)} missing)")
+
+    def source(rel):
+        with open(os.path.join(src, rel), "rb") as f:
+            return f.read()
+    if host.root:
+        uid, gid, group = 1000, 1000, host.user
+    else:
+        pw = pwd.getpwnam(host.user)
+        uid, gid, group = pw.pw_uid, pw.pw_gid, grp.getgrgid(pw.pw_gid).gr_name
+    table = json.loads(files["radios.json"])
+    data = radio_data(host, files, table)
+    work = os.path.join(host.state_dir, "radio.work")
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    host.ri.validate_table(table, None, work, data)
+    mount = tx_mount(host, files) or default_mount(uid, gid)
+    sv.write_private(os.path.join(host.state_dir, "radio-side.started"),
+                     "scripts/install.sh installs the radio side of this station.\n")
+    sv.write_private(os.path.join(host.state_dir, "radio-head"),
+                     "The transmitter of this station is on a Raspberry Pi (scripts/install.sh).\n")
+
+    made = station_key(host)
+    host.owned("Pi host keys", "known", KNOWN_HOSTS, files["draws/pi_known_hosts"])
+    host.owned("Pi login settings", "upstream", UPSTREAM, pinned_env(files["draws/upstream.env"], host.home))
+    port = wired_port(host, pi_address(files["draws/upstream.env"]))
+    rtp = source("config/rtp.env").decode()
+    rtp, found = re.subn(r"(?m)^RTP_IFACE=.*$", f"RTP_IFACE={port}", rtp)
+    if not found:
+        rtp += f"RTP_IFACE={port}\n"
+
+    plan = host.plan()
+    for n in HEAD_HELPERS:
+        plan.file(f"{host.home}/.local/bin/{n}", source(f"bin/{n}"), 0o755, root_owned=False)
+    plan.file("/usr/local/bin/draws-rtp", source("bin/draws-rtp"), 0o755)
+    plan.file("/etc/modprobe.d/draws-snd-aloop.conf", source("config/snd-aloop.conf"), 0o644)
+    plan.file("/etc/modules-load.d/draws-snd-aloop.conf", source("config/snd-aloop.modules-load"), 0o644)
+    plan.file("/etc/sysctl.d/60-draws-rtp.conf", source("config/draws-rtp-sysctl.conf"), 0o644)
+    plan.file(f"{host.ri.UNITS}/draws-rtprecv.service", source("systemd/draws-rtprecv.service"), 0o644)
+    plan.file(f"{host.ri.UNITS}/{MOUNT_UNIT}", mount.encode(), 0o644)
+    for n, text in data.items():
+        plan.file(f"{host.ri.ETC}/radios/{n}", text, 0o644)
+    host.apply(plan)
+    root_file(host, "stream settings", "rtp", RTP_ENV, rtp)
+    root_file(host, "radio table", "radios", f"{host.ri.ETC}/radios.json", files["radios.json"])
+
+    conf = sv.read_text(host.path(os.path.join(host.home, host.ri.RX_CONF))) or ""
+    plan = host.plan()
+    plan.file(f"{host.home}/{host.ri.RX_CONF}", head_conf(conf).encode(), 0o600, root_owned=False)
+    plan.file(f"{host.ri.UNITS}/gale-rx.service", head_unit(host, group, uid).encode(), 0o644)
+    plan.cmd(["systemctl", "daemon-reload"])
+    plan.cmd(["systemctl", "enable", "--now", MOUNT_UNIT])
+    plan.cmd(["systemctl", "enable", "gale-rx.service"])
+    plan.cmd(["systemctl", "enable", "draws-rtprecv.service"])
+    host.apply(plan)
+    loop = try_root(host, ["modprobe", "snd-aloop"])
+    buffer = try_root(host, ["sysctl", "-q", "-p", "/etc/sysctl.d/60-draws-rtp.conf"])
+    try_root(host, ["systemctl", "restart", "draws-rtprecv.service"])
+
+    print(f"  radio: the transmitter is on a Pi. This computer's side is installed; radio table rows: "
+          f"{len(table['radios'])}; station SSH key: {'made' if made else 'already there'}")
+    if not port:
+        print(f"  the wired port could not be told: set RTP_IFACE in {RTP_ENV}, then restart draws-rtprecv and gale-rx")
+    if not loop:
+        print("  the loopback sound card did not load: restart the computer")
+    if not buffer:
+        print("  the network buffer setting did not load: restart the computer")
+    print("  no gale-key: the Pi keys. The live decoders of this radio are manual")
+    return RESTART
+
+
+def pi(host, env=None):
+    """Read only: one `true` on the Pi, over the settings the controller uses."""
+    code, _out, err = sv.ssh_unit(host.path(os.path.join(host.home, UPSTREAM)), "true", env)
+    if code == 0:
+        print("  Pi: it answers and takes this station's key")
+        return DONE
+    if code is not None and "Host key verification failed" in err:
+        print("  Pi: its host key is not the one in draws/pi_known_hosts. No login. Check that file against the Pi.")
+        return DONE
+    if code is not None and "Permission denied" in err:
+        print("  Pi: it answers, and does not take this station's key yet. Add this line to ~/.ssh/authorized_keys "
+              "of the\n  login user on the Pi:")
+    elif code is not None and any(s in err for s in ("kex_exchange_identification", "Connection reset by",
+                                                     "Not allowed at this time")):
+        # OpenSSH 9.8 or later: PerSourcePenalties drops this computer for a while after refused logins.
+        print("  Pi: it answers, and refuses the connection for the moment (a Pi does that for some minutes after "
+              "refused\n  logins). Its lock was not checked. Run the script again later. When this station's key is "
+              "not on the\n  Pi yet, add this line to ~/.ssh/authorized_keys of the login user on the Pi:")
+    else:
+        print("  Pi: it does not answer (switched off, or not on the network). The install is complete: switch it "
+              "on.\n  Its lock was not checked. When this station's key is not on the Pi yet, add this line to\n"
+              "  ~/.ssh/authorized_keys of the login user on the Pi:")
+    line = public_line(host)
+    print(f"  {line}" if line else "  (the public key file of this station is not there)")
+    return DONE
+
+
 def radio(files, values_dir, host):
     if "health/idle-cpu.json" in files:
         json.loads(files["health/idle-cpu.json"])
         host.owned("health settings", "idle-cpu", IDLE_CPU, files["health/idle-cpu.json"])
         print("  health settings: installed (no sampler of this version reads them)")
+    if sv.head_row(files.get("radios.json", "{}")):
+        return radio_head_side(files, host, os.environ.get("DRAWS_SRC", ""))
     row = transmit_row(files)
     if row is None:
         print("  radio: the values name no transmitter on this computer keyed by gale-key: not installed")
@@ -211,7 +491,6 @@ def radio(files, values_dir, host):
           f"receive only: {sum(1 for r in rows if not r.get('transmit'))}; RAM outbox: {'yes' if mount else 'no'}")
     if silent:
         print("  THE RADIO DOES NOT ANSWER (switched off?). The radio side is installed: switch the radio on.")
-    print("  the decoders are not built: manual")
     return RESTART
 
 
@@ -340,17 +619,21 @@ def code(host):
 
 
 def main(argv):
-    if len(argv) != 4 or argv[0] not in ("radio", "tuner", "core-unit", "code", "transmitter"):
-        print("usage: station_radio.py radio|tuner|core-unit|code|transmitter DIR STATE TREE", file=sys.stderr)
+    if len(argv) != 4 or argv[0] not in ("radio", "tuner", "core-unit", "code", "transmitter", "head", "pi"):
+        print("usage: station_radio.py radio|tuner|core-unit|code|transmitter|head|pi DIR STATE TREE", file=sys.stderr)
         return REFUSED
     try:
         if argv[0] == "core-unit":
             return core_unit(Host(argv[2], argv[3]))
         if argv[0] == "code":
             return code(Host(argv[2], argv[3]))
+        if argv[0] == "pi":
+            return pi(Host(argv[2], argv[3]))
         files = sv.read_values(argv[1])
+        if argv[0] == "head":
+            return 0 if sv.head_row(files.get("radios.json", "{}")) else 3
         if argv[0] == "transmitter":
-            return 0 if transmit_row(files) else 3
+            return 0 if transmit_row(files) or sv.head_row(files.get("radios.json", "{}")) else 3
         sv.check(files)
         host = Host(argv[2], argv[3])
         return radio(files, argv[1], host) if argv[0] == "radio" else tuner(files, host)
