@@ -259,6 +259,22 @@ radio_side() {
     radio_controller_answers || die "The controller with the radio does not answer. See: journalctl -u gale-rx"
     record "$STATE/radio-side.done" "The radio side of this station was installed by scripts/install.sh."
 }
+# The controller serves SIS only to the message core's unit (docs/station-controller.md, "core-unit").
+# Only on the radio side that this script installed, and only while the core runs.
+core_unit_side() {
+    local rc i
+    [[ -e $STATE/radio-side.done ]] || return 0
+    if ! systemctl --user is-active -q appliance-core; then
+        say "  The message core does not run: core-unit is not set in gale-rx.conf. Run again when it does."
+        return 0
+    fi
+    station_py "$RADIO_PY" core-unit - "$STATE" "$TREE"
+    rc=$?
+    ((rc == 10)) || { ((rc == 0)) || die "core-unit was not set."; return 0; }
+    must sudo systemctl restart gale-rx
+    for ((i = 0; i < 60; i++)); do radio_controller_answers && return 0; sleep 1; done
+    die "The controller with the radio does not answer. See: journalctl -u gale-rx"
+}
 tuner_side() {
     local rc
     station_py "$RADIO_PY" tuner "$VALUES" "$STATE" "$TREE"
@@ -882,6 +898,7 @@ stage() {
     local had=0
     [[ ! -e $STATE/radio-side.done ]] || had=1
     if ((n == 8)) && [[ -n $VALUES ]]; then apply_values; fi
+    if ((n == 8 && !DRY)); then core_unit_side; fi
     if ((n == 8)) && [[ ${RESULT[8]} != "would do" ]]; then
         if [[ -e $STATE/radio-side.done ]]; then
             RESULT[8]="controller with the radio$( ((had)) && echo ' (already there)')"
@@ -931,8 +948,11 @@ finish() {
             say "The desktop still starts with the computer and can take the monitor."
     fi
     if [[ -e $STATE/radio-side.done ]] && ! systemctl is-enabled -q gale-key 2>/dev/null; then
-        say "This station cannot transmit: gale-key is installed and not enabled. When the radio is on a dummy load:"
-        say "restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', then docs/gale-tx.md."
+        say "This station cannot transmit: gale-key is installed and not enabled. Until gale-key is started, the radio"
+        say "stays on the frequency set by hand: the controller defers every tune."
+        say "The first start of gale-key can raise the PTT line for a moment: switch the radio off or connect it to a"
+        say "dummy load. Then restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', and"
+        say "follow docs/gale-tx.md."
     fi
     [[ -z $LOG ]] || say "The log is $LOG"
     exit "$rc"

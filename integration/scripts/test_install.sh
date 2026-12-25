@@ -531,6 +531,34 @@ sudo systemctl stop gale-key
 sudo rm -rf /run/gale-key /etc/greybeard-ale/radios.json
 pass "lock check with a radio"
 
+echo "== 7b. a controller with a radio serves the message core once core-unit is set"
+# The radio table of a transmitter with no hardware behind it: the ports are not there.
+cp "$conf" "$work/gale-rx.conf"
+sudo install -D -m 644 "$here/examples/plans/radios.json" /etc/greybeard-ale/radios.json
+sudo install -D -m 644 "$here/plans/radios/ft897d.json" /etc/greybeard-ale/radios/ft897d.json
+echo 'scu17-serial = TEST0000' >"$conf"
+touch "$state/radio-side.done"
+sis_log() { sudo journalctl -u gale-rx --since "$1" -o cat | grep -c "$2" || true; }
+mark=$(date '+%Y-%m-%d %H:%M:%S')
+sudo systemctl restart gale-rx
+sleep 8
+(($(sis_log "$mark" sis-refused) > 0)) || fail "with no core-unit the core was not refused: this test proves nothing"
+"$install" --stage 8 | tee "$work/coreunit.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
+grep -q 'core-unit is set' "$work/coreunit.txt" || fail "core-unit was not set"
+grep -qx 'core-unit = appliance-core.service' "$conf" || fail "the line is not there"
+mark=$(date '+%Y-%m-%d %H:%M:%S')
+for _ in {1..30}; do (($(sis_log "$mark" sis-connected) == 0)) || break; sleep 1; done
+(($(sis_log "$mark" sis-connected) > 0)) || { sudo journalctl -u gale-rx -n 60; fail "the core was not accepted"; }
+(($(sis_log "$mark" sis-refused) == 0)) || fail "the core is still refused"
+rx_pid=$(systemctl show gale-rx -p MainPID --value)
+"$install" --stage 8 >/dev/null || fail "the second run failed"
+[[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "a second run restarted the controller"
+sudo rm -rf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios
+rm "$state/radio-side.done"
+cp "$work/gale-rx.conf" "$conf"
+sudo systemctl restart gale-rx
+pass "core-unit"
+
 make_values
 prove_values
 

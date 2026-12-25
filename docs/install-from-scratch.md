@@ -599,8 +599,13 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
   not name goes into `gale-key.conf` as a `/dev/serial/by-id/` link.
 - **The station cannot transmit after the install.** `gale-key` and its approver are not enabled and
   not started, and the port rule does not start `gale-key` at a plug-in. The first open of the PTT
-  port raises both lines for a moment. When the radio is on a dummy load: restart the computer, run
+  port raises both lines for a moment. With the radio off or on a dummy load: restart the computer, run
   `sudo systemctl enable --now gale-key gale-key-approver`, then follow `docs/gale-tx.md`.
+- Until `gale-key` is started, the controller defers every tune (the keyed guard), so the radio stays on
+  the frequency set by hand.
+- While the message core runs, `gale-rx.conf` gets `core-unit = appliance-core.service`, under the lock
+  on the file's directory, and the controller is restarted. Another `core-unit`, or a `core-cgroup`, is
+  left as it is. Without the line the controller refuses every SIS client.
 - The controller opens the CAT port. The kernel raises RTS and DTR on it for a moment
   (`S:tools/radio_drivers.py`, `open_serial`). On the SCU-17 the radio keys from the other port. A
   radio that takes transmit from a line of its CAT port must have that menu off.

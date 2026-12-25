@@ -8,6 +8,7 @@ STATION_TREE holds the controller's files (tools/, plans/), as scripts/install.s
 sudo, no systemd and no real port is reached: a fake root, a fake CAT port and a table for udevadm. Ports,
 serials and values are made up."""
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -158,8 +159,10 @@ class Radio(Base):
         self.assertNotIn("DOES NOT ANSWER", out)
         self.check_installed(out)
         lib = self.root + "/home/member/.local/lib/greybeard-ale/rx-sched"
-        subprocess.run([sys.executable, "-IBc", "import sys; sys.path.insert(0, sys.argv[1]); import gale_rx", lib],
-                       check=True)
+        need = "gale_rx.sis and gale_rx.ale_ctl and gale_rx.arq_ctl and gale_rx.radio_head"
+        subprocess.run([sys.executable, "-IBc",
+                        f"import sys; sys.path.insert(0, sys.argv[1]); import gale_rx; assert {need}", lib], check=True)
+        self.assertTrue(os.access(os.path.join(lib, "draws_ssh_held"), os.X_OK))
 
     def test_radio_off(self):
         code, out = self.run_step("radio", Silent)
@@ -179,6 +182,43 @@ class Radio(Base):
         with self.assertRaises(sv.Refused):
             self.run_step("radio")
         self.assertFalse(os.path.exists(self.root + "/etc"))
+
+
+class CoreUnit(Base):
+    CONF = "/home/member/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf"
+
+    def conf(self, text=None):
+        path = self.root + self.CONF
+        if text is not None:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        return read(path)
+
+    def run_core_unit(self):
+        host = sr.Host(self.state, TREE, self.root, "/home/member", "member")
+        with contextlib.redirect_stdout(io.StringIO()):
+            return sr.core_unit(host, wait_s=0.2)
+
+    def test_added_once(self):
+        self.conf("# mine\nscu17-serial = TEST0000")
+        self.assertEqual(self.run_core_unit(), sr.RESTART)
+        self.assertEqual(self.conf(), "# mine\nscu17-serial = TEST0000\ncore-unit = appliance-core.service\n")
+        self.assertEqual(self.run_core_unit(), sr.DONE)
+
+    def test_another_value_is_kept(self):
+        for text in ("core-unit = other.service\n", "core-cgroup = /user.slice/x\n"):
+            self.conf(text)
+            self.assertEqual(self.run_core_unit(), sr.DONE)
+            self.assertEqual(self.conf(), text)
+
+    def test_nothing_is_written_under_another_lock(self):
+        self.conf("decode = no\n")
+        fd = os.open(os.path.dirname(self.root + self.CONF), os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertEqual(self.run_core_unit(), sr.FAILED)
+        self.assertEqual(self.conf(), "decode = no\n")
 
 
 class Tuner(Base):
