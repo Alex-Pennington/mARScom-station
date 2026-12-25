@@ -191,3 +191,14 @@ systemctl --user stop ale-scan ale-engine
 systemctl --user start marscom-health.service
 grep -q 'recording program is not running' "$health/health.json" || fail "no message about the recorder"
 pass "plug in, recorder message"
+
+# The later parts of test_install.sh run a copy of the scripts with no receiver sources.
+systemctl --user disable -q ale-scan ale-engine
+rm "$HOME/.config/systemd/user/ale-scan.service" "$HOME/.config/systemd/user/ale-engine.service"
+systemctl --user daemon-reload
+sudo systemctl disable -q --now sdrplay.service
+sudo rm /etc/systemd/system/sdrplay.service /usr/local/lib/libsdrplay_api.so*
+sudo systemctl daemon-reload
+sudo ldconfig
+rm "$HOME/.local/state/marscom-install/"{owns-receiver,receiver.stamp,sdr-table.sha}
+"$install" --stage 9 >/dev/null

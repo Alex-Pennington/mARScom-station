@@ -54,8 +54,9 @@ install_driver() {
     if [[ ! -e $SDR_RULES ]]; then
         echo 'SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1df7", MODE="0666"' |
             put "$SDR_RULES" 644
-        must sudo udevadm control --reload
-        must sudo udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=1df7
+        # With no udev daemon the rule takes effect at the next start.
+        run sudo udevadm control --reload &&
+            run sudo udevadm trigger --action=add --subsystem-match=usb --attr-match=idVendor=1df7 || true
     fi
     must sudo systemctl daemon-reload
 }
