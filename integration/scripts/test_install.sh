@@ -568,7 +568,7 @@ prove_mover() {
     echo 'import time; time.sleep(300)' >"$work/mover/gale_rx.py"
     systemd-run --user --quiet --unit=gale-rx-mover --collect /usr/bin/python3 -I "$work/mover/gale_rx.py" "${args[@]}"
     "$install" --stage 10 | tee "$work/mover.txt" || fail "the lock check failed on the recordings mover"
-    grep -q 'recordings mover' "$work/mover.txt" || fail "the mover is not reported"
+    grep -q 'gale-rx-mover.service (user)' "$work/mover.txt" || fail "the mover is not reported"
     systemctl --user stop gale-rx-mover
     systemd-run --user --quiet --unit=gale-rx-mover --collect sleep 300
     if "$install" --stage 10; then fail "the lock check passed another command under the mover's name"; fi
