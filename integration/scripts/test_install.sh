@@ -248,7 +248,7 @@ kept
 pass "run in the desktop, undo, keep, both remembered"
 
 echo "== 2. full run"
-"$install" --quiet --station-files "$TIME_VALUES" | tee "$work/full.txt" || { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the full run failed"; }
+"$install" --quiet | tee "$work/full.txt" || { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the full run failed"; }
 grep -q 'Radio .*controller runs, no radio connected' "$work/full.txt" || fail "stage 8 did not say that the controller runs"
 desktop_is_off
 ! systemctl is-active -q display-manager.service || fail "the display manager runs"

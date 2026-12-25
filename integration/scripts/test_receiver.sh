@@ -51,6 +51,8 @@ systemctl --user start marscom-health.service
 pass "health"
 
 echo "== r3. time"
+# Python is there by now: a computer without it takes --station-files from its second run.
+"$install" --stage 9 --station-files "$TIME_VALUES"
 systemctl is-active chrony || fail "chrony is not active"
 systemctl is-enabled chrony
 cmp "$TIME_VALUES/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the server file"
