@@ -51,7 +51,7 @@ controller_fds() {
 no_device_open() {
     local links
     links=$(controller_fds)
-    grep -q 'gale-rx.log' <<<"$links" || fail "the controller's open files were not read"
+    grep -q '^socket:' <<<"$links" || fail "the controller's open files were not read"
     if grep -E '^/dev/(tty|serial|snd|scu17|rfcomm)' <<<"$links"; then fail "the controller opened a device"; fi
     if grep -x arecord /proc/[0-9]*/comm 2>/dev/null; then fail "a recorder runs"; fi
 }
