@@ -7,6 +7,7 @@ on:
       - .github/workflows/install.yml
       - scripts/install.sh
       - integration/scripts/test_install.sh
+      - integration/scripts/test_install_screen.sh
       - tools/gale_rx.py
       - tools/radio_install.py
       - tools/gale_key.py
@@ -26,7 +27,7 @@ jobs:
           persist-credentials: false
       - name: Install and check
         run: |
-          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh
+          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_install_screen.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
   clean:
     name: ${{ matrix.start }} ${{ matrix.name }}

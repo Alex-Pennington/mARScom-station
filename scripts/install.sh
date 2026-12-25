@@ -9,6 +9,14 @@
 #   scripts/install.sh --stage N    run stage N only
 #   scripts/install.sh --to N       run the stages up to N
 #
+# Stage 7, the station screen. With no option the script asks, or does nothing when there is no terminal.
+#   --screen remote    your other computers open the screen in a browser, over your VPN, with a login
+#   --screen monitor   a monitor at the station: not in this version
+#   --screen both      remote now; the monitor is not in this version
+#   --screen none      remove what this stage made
+#   --vpn NAME         the VPN interface (needed when there is not exactly one WireGuard interface)
+#   --screen-password-file FILE   the screen password, first line of FILE (else the script asks)
+#
 # Stage 0 (preflight) and stage 10 (lock check) always run. Transmit stays locked: this script
 # writes no step marker, grants no ALE answer and installs no keying service. With no radio the
 # controller refuses every request that would key, tune or order a transmission. Stage 8 does not
@@ -49,10 +57,14 @@ KEYING_UNITS=('gale-key*' 'gale-rx*' 'gale-live*' 'gale-appa*' 'gale-rtp*')
 MARKERS=(DUMMY_LOAD_CONFIRMED PTT_CONFIRMED ON_AIR_ENABLED)
 KEY_STATE=/var/lib/gale-key
 URL=http://127.0.0.1:4101/
+SCREEN_DIR=/etc/marscom-screen
+SCREEN_UNIT=/etc/systemd/system/marscom-screen.service
+SCREEN_PORT=8101
+SCREEN='' VPN='' ADDR='' PWFILE='' PASSWORD='' SCREEN_NOTE="not chosen"
 
 NAMES=([0]="Preflight" [1]="Mask ModemManager" [2]="Packages" [3]="Sources" [4]="Message core"
-       [5]="Web screen" [6]="Settings and service" [7]="Kiosk" [8]="Radio" [9]="Receiver" [10]="Lock check")
-RESULT=([7]="not in this version" [9]="not in this version")
+       [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
+RESULT=([9]="not in this version")
 DRY=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED=''
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
@@ -61,11 +73,15 @@ while (($#)); do
         --dry-run) DRY=1 ;;
         --stage) ONLY=${2-}; shift ;;
         --to) TO=${2-}; shift ;;
+        --screen) SCREEN=${2:-?}; shift ;;
+        --vpn) VPN=${2-}; shift ;;
+        --screen-password-file) PWFILE=${2-}; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1. Use --help." >&2; exit 2 ;;
     esac
-    shift || { echo "A stage number is missing." >&2; exit 2; }
+    shift || { echo "A value is missing after the last option." >&2; exit 2; }
 done
+[[ $SCREEN =~ ^(remote|monitor|both|none)?$ ]] || { echo "--screen is remote, monitor, both or none." >&2; exit 2; }
 for n in "$TO" "${ONLY:-0}"; do
     [[ $n =~ ^([0-9]|10)$ ]] || { echo "A stage is a number from 0 to 10." >&2; exit 2; }
 done
@@ -288,6 +304,288 @@ work_6() {
     say "  See: journalctl --user -u appliance-core"
 }
 
+# ---- Stage 7: station screen ----
+# "remote": nginx, as a unit of its own, gives the core's screen port to the VPN with a login.
+# The core does not change: it serves this computer only.
+
+screen_conf() {
+    local own=$ADDR:$SCREEN_PORT
+    cat <<EOF
+# Made by scripts/install.sh, stage 7.
+daemon off;
+pid /run/marscom-screen/nginx.pid;
+error_log stderr warn;
+events { worker_connections 64; }
+http {
+    access_log off;
+    server_tokens off;
+    client_body_temp_path /run/marscom-screen/body;
+    proxy_temp_path /run/marscom-screen/proxy;
+    fastcgi_temp_path /run/marscom-screen/fastcgi;
+    uwsgi_temp_path /run/marscom-screen/uwsgi;
+    scgi_temp_path /run/marscom-screen/scgi;
+    # A page of another site gets nothing: only this screen's own Origin, or none.
+    map \$http_origin \$screen_origin { default other; "" none; "http://$own" own; }
+    limit_req_zone \$binary_remote_addr zone=tries:1m rate=2r/s;
+    limit_conn_zone \$binary_remote_addr zone=conns:1m;
+    server {
+        listen $own default_server;
+        if (\$http_host != "$own") { return 403; }
+        if (\$screen_origin = other) { return 403; }
+        if (\$request_method != GET) { return 405; }
+        # Each request counts, so password guesses are slow. A wrong login also waits.
+        limit_req zone=tries burst=20 nodelay;
+        limit_req_status 429;
+        limit_conn conns 16;
+        limit_conn_status 429;
+        auth_basic "mARScom station";
+        auth_basic_user_file /run/marscom-screen/htpasswd;
+        auth_delay 1s;
+        client_max_body_size 1k;
+        client_header_timeout 10s;
+        client_body_timeout 10s;
+        send_timeout 30s;
+        keepalive_timeout 30s;
+        proxy_connect_timeout 5s;
+        location / {
+            # The core knows its loopback names only.
+            proxy_set_header Host 127.0.0.1:4101;
+            proxy_set_header Authorization "";
+            proxy_set_header Accept-Encoding "";
+            proxy_set_header Origin "";
+            proxy_pass http://127.0.0.1:4101;
+            proxy_read_timeout 30s;
+            proxy_max_temp_file_size 0;
+            proxy_hide_header Cache-Control;
+            add_header Cache-Control no-store always;
+            # The web build names the loopback for its WebSocket (and in its content policy).
+            sub_filter "ws://127.0.0.1:4101" "ws://$own";
+            sub_filter_once off;
+            sub_filter_types application/javascript text/javascript;
+        }
+        location = /ws {
+            if (\$screen_origin != own) { return 403; }
+            proxy_pass http://127.0.0.1:4101;
+            proxy_http_version 1.1;
+            proxy_set_header Host 127.0.0.1:4101;
+            proxy_set_header Authorization "";
+            proxy_set_header Origin http://127.0.0.1:4101;
+            proxy_set_header Upgrade \$http_upgrade;
+            proxy_set_header Connection upgrade;
+            proxy_buffering off;
+            proxy_read_timeout 10m;
+            proxy_send_timeout 30s;
+        }
+    }
+}
+EOF
+}
+# Closed without the VPN: run only while the interface is a tunnel that has the address.
+screen_run() {
+    cat <<EOF
+# Made by scripts/install.sh, stage 7.
+index=\$(cat /sys/class/net/$VPN/ifindex 2>/dev/null)
+there() {
+    [ "\$(cat /sys/class/net/$VPN/type 2>/dev/null)" = 65534 ] &&
+        [ "\$(cat /sys/class/net/$VPN/ifindex 2>/dev/null)" = "\$index" ] &&
+        ip -4 -o addr show dev $VPN | grep -qF " inet $ADDR"
+}
+there || { echo "Closed: the VPN interface $VPN is not there with its address." >&2; exit 1; }
+/usr/sbin/nginx -e stderr -p /run/marscom-screen/ -c $SCREEN_DIR/nginx.conf &
+proxy=\$!
+trap 'kill \$proxy; wait \$proxy; exit 0' TERM INT
+while kill -0 \$proxy 2>/dev/null && there; do sleep 3; done
+kill \$proxy 2>/dev/null
+wait \$proxy
+exit 1
+EOF
+}
+# Linux accepts a packet for the VPN address on any interface. This rule drops the others.
+screen_guard() {
+    cat <<EOF
+# Made by scripts/install.sh, stage 7.
+table inet marscom_screen
+delete table inet marscom_screen
+table inet marscom_screen {
+    chain input {
+        type filter hook input priority filter; policy accept;
+        tcp dport $SCREEN_PORT iifname != "lo" iifname != "$VPN" drop
+    }
+}
+EOF
+}
+screen_unit() {
+    cat <<EOF
+# Made by scripts/install.sh, stage 7.
+[Unit]
+Description=mARScom station screen for the VPN
+After=network.target nftables.service wg-quick@$VPN.service
+PartOf=nftables.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/bin/sh $SCREEN_DIR/run
+DynamicUser=yes
+RuntimeDirectory=marscom-screen
+# The guard comes first: without it the screen stays closed.
+ExecStartPre=+/usr/sbin/nft -f $SCREEN_DIR/guard.nft
+ExecStopPost=+-/usr/sbin/nft delete table inet marscom_screen
+# Root keeps the password hash. The service gets a copy that only it can read.
+ExecStartPre=+/usr/bin/install -m 400 $SCREEN_DIR/htpasswd /run/marscom-screen/htpasswd
+ExecStartPre=+/bin/chown --reference=/run/marscom-screen /run/marscom-screen/htpasswd
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+vpn_address() { ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{sub("/.*", "", $4); print $4; exit}'; }
+screen_password() {
+    local again
+    if [[ -n $PWFILE ]]; then
+        [[ -r $PWFILE ]] || die "Cannot read the password file."
+        IFS= read -r PASSWORD <"$PWFILE" || [[ -n $PASSWORD ]] || die "The password file is empty."
+    elif [[ -s $SCREEN_DIR/htpasswd ]]; then
+        return 0
+    elif ((DRY)); then
+        would "ask for the screen password, two times"
+        return 0
+    elif [[ -t 0 ]]; then
+        read -rsp "Password for the screen (8 characters or more): " PASSWORD; echo
+        read -rsp "The same password again: " again; echo
+        [[ $PASSWORD == "$again" ]] || die "The two passwords are not the same."
+    else
+        die "Give --screen-password-file FILE. There is no default password."
+    fi
+    ((${#PASSWORD} >= 8)) || die "The password has less than 8 characters."
+}
+# All questions and refusals of stage 7 come before the other stages start.
+screen_plan() {
+    local answer found kept=0
+    if [[ -z $SCREEN && -f $SCREEN_DIR/interface ]]; then SCREEN=remote kept=1; fi
+    if [[ -z $SCREEN && -t 0 ]]; then
+        printf '%s\n' "Station screen: how do you see it?" \
+            "  1  in a browser on your other computers, over your VPN, with a login" \
+            "  2  not now" "(A monitor at the station is not in this version.)"
+        read -rp "Choose 1 or 2: " answer
+        [[ $answer != 1 ]] || SCREEN=remote
+    fi
+    [[ $SCREEN != monitor ]] ||
+        die "The monitor screen is not in this version. See docs/install-from-scratch.md, section 7."
+    [[ $SCREEN == remote || $SCREEN == both ]] || return 0
+    command -v ip >/dev/null || die "The ip command is not there (package iproute2)."
+    [[ -n $VPN || ! -f $SCREEN_DIR/interface ]] || VPN=$(<"$SCREEN_DIR/interface")
+    if [[ -z $VPN ]]; then
+        found=$(ip -o link show type wireguard 2>/dev/null | awk -F': ' '{print $2}' | paste -sd ' ')
+        [[ -n $found && $found != *' '* ]] ||
+            die "Give --vpn NAME. The WireGuard interfaces here are: ${found:-none}"
+        VPN=$found
+    fi
+    [[ $VPN =~ ^[A-Za-z0-9_.-]{1,15}$ ]] || die "That is not an interface name."
+    ADDR=$(vpn_address "$VPN")
+    if ((kept)) && [[ -z $ADDR ]]; then
+        say "  The VPN interface $VPN is not there. The remote screen stays as it is, closed."
+        SCREEN='' SCREEN_NOTE="kept, VPN not there"
+        return 0
+    fi
+    [[ $(cat "/sys/class/net/$VPN/type" 2>/dev/null) == 65534 ]] ||
+        die "$VPN is not a VPN tunnel interface. The screen is not given to a LAN."
+    [[ -n $ADDR ]] || die "$VPN has no IPv4 address."
+    python3 -I -c 'import ipaddress, sys; sys.exit(ipaddress.ip_address(sys.argv[1]).is_global)' "$ADDR" ||
+        die "$VPN has a public address. The screen is not given to it."
+    screen_password
+}
+password_current() {
+    local stored salt
+    [[ -s $SCREEN_DIR/htpasswd ]] || return 1
+    [[ -n $PASSWORD ]] || return 0
+    stored=$(sudo cat "$SCREEN_DIR/htpasswd") || return 1
+    salt=${stored#*\$6\$}
+    [[ $stored == "operator:$(printf '%s\n' "$PASSWORD" | openssl passwd -6 -salt "${salt%%\$*}" -stdin)" ]]
+}
+screen_answers() {
+    systemctl is-active -q marscom-screen && python3 -I -c 'import sys, urllib.error, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1], timeout=5)
+except urllib.error.HTTPError as e:
+    sys.exit(e.code != 401)
+sys.exit(1)' "http://$ADDR:$SCREEN_PORT/" 2>/dev/null
+}
+same() { diff -q <("$1") "$2" >/dev/null 2>&1; }  # same FUNCTION FILE
+check_7() {
+    if [[ $SCREEN == none ]]; then
+        [[ ! -e $SCREEN_UNIT && ! -e $SCREEN_DIR ]]
+        return
+    fi
+    [[ -x /usr/sbin/nginx && -x /usr/sbin/nft && $(cat "$SCREEN_DIR/interface" 2>/dev/null) == "$VPN" ]] &&
+        same screen_conf "$SCREEN_DIR/nginx.conf" && same screen_run "$SCREEN_DIR/run" &&
+        same screen_guard "$SCREEN_DIR/guard.nft" && same screen_unit "$SCREEN_UNIT" && password_current &&
+        systemctl is-enabled -q marscom-screen 2>/dev/null && screen_answers
+}
+put() {  # put FILE MODE: write standard input as root
+    if ((DRY)); then cat >/dev/null; would "write $1"; return 0; fi
+    log "write $1"
+    sudo install -m "$2" /dev/stdin "$1" || die "Cannot write $1"
+}
+screen_remove() {
+    if [[ -e $SCREEN_UNIT ]]; then
+        must sudo systemctl disable --now marscom-screen
+        must sudo rm -f "$SCREEN_UNIT"
+        must sudo systemctl daemon-reload
+    fi
+    # Remove nginx only if this stage installed it and nobody has since taken it into use.
+    if [[ -e $SCREEN_DIR/made-nginx && $(systemctl is-enabled nginx.service 2>/dev/null) == masked ]]; then
+        must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 purge -y nginx nginx-common
+        must sudo systemctl unmask nginx.service
+    fi
+    must sudo rm -rf "$SCREEN_DIR"
+}
+work_7() {
+    local i hash missing=()
+    if [[ $SCREEN == none ]]; then
+        screen_remove
+        return
+    fi
+    must sudo mkdir -p "$SCREEN_DIR"
+    [[ -x /usr/sbin/nft ]] || missing+=(nftables)  # its own service stays off
+    if [[ ! -x /usr/sbin/nginx ]]; then
+        # The package starts a web site on every address. Its own service stays masked.
+        echo "This stage installed nginx." | put "$SCREEN_DIR/made-nginx" 644
+        must sudo systemctl mask nginx.service
+        missing+=(nginx)
+    fi
+    if ((${#missing[@]})); then
+        must sudo apt-get -o DPkg::Lock::Timeout=600 update
+        must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
+    fi
+    echo "$VPN" | put "$SCREEN_DIR/interface" 644
+    screen_conf | put "$SCREEN_DIR/nginx.conf" 644
+    screen_run | put "$SCREEN_DIR/run" 644
+    screen_guard | put "$SCREEN_DIR/guard.nft" 644
+    screen_unit | put "$SCREEN_UNIT" 644
+    if ! password_current; then
+        if ((DRY)); then
+            would "write $SCREEN_DIR/htpasswd (the hash of the password, for root only)"
+        else
+            # The password goes through a pipe only: not in an argument and not in the log.
+            hash=$(printf '%s\n' "$PASSWORD" | openssl passwd -6 -stdin) || die "Cannot hash the password."
+            printf 'operator:%s\n' "$hash" | put "$SCREEN_DIR/htpasswd" 600
+        fi
+    fi
+    must sudo systemctl daemon-reload
+    must sudo systemctl enable marscom-screen
+    must sudo systemctl restart marscom-screen
+    ((DRY)) && return 0
+    for ((i = 0; i < 30; i++)); do screen_answers && return 0; sleep 1; done
+    say "  See: journalctl -u marscom-screen"
+}
+
 # ---- Stage 8, first part: the station controller with no radio ----
 
 # True when gale-rx.conf says radio = none, read as gale-rx reads it (the last line wins).
@@ -453,6 +751,8 @@ stage() {
     if ((n == 0)); then
         check_0
         RESULT[0]="done"
+    elif ((n == 7)) && [[ -z $SCREEN ]]; then
+        RESULT[7]=$SCREEN_NOTE
     elif "check_$n"; then
         RESULT[n]="already there"
     elif ((DRY)); then
@@ -463,6 +763,7 @@ stage() {
         "check_$n" || die "Stage $n (${NAMES[n]}) did not pass its check."
         RESULT[n]="done"
     fi
+    [[ $n:$SCREEN != 7:both ]] || RESULT[7]+=", monitor not built"
     if ((n == 8)) && [[ ${RESULT[8]} != "would do" ]]; then
         if radio_configured; then
             RESULT[8]="a radio is configured: not changed"
@@ -498,6 +799,8 @@ finish() {
     say "$(printf '      %-22s %s' "Amateur own address" "manual (sends are refused without it)")"
     say "$(printf '      %-22s %s' "Channels and licence" manual)"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
+    [[ -z $ADDR || ! ${RESULT[7]-} =~ ^(done|already) ]] ||
+        say "On your other computers, over the VPN: open http://$ADDR:$SCREEN_PORT/ and log in as operator."
     [[ -z $LOG ]] || say "The log is $LOG"
     exit "$rc"
 }
@@ -509,7 +812,8 @@ if ((!DRY)); then
 fi
 trap finish EXIT
 stage 0
-for n in 1 2 3 4 5 6 8; do
+if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; fi
+for n in {1..8}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
     stage "$n"
 done
