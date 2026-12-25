@@ -6,6 +6,7 @@
   station_values.py tables DIR STATE    install the service and channel tables, the 5066 files and gale-dir
   station_values.py core   DIR STATE    call, identity, book, channel plan and settings, through the core's calls
   station_values.py locked              read only: is a station with a radio still locked
+  station_values.py head-table          exit 0 when the installed radio table's transmitter is on a Pi, else 3
 
 It prints kinds and counts only, never a value, a call or a file's content. Exit 2: refused, nothing changed.
 tables exits 10 when the core and the controller must restart."""
@@ -30,6 +31,10 @@ CONF = os.path.join(HOME, ".config/phoenix-nest-mars/appliance.conf")
 GALE_DIR = os.path.join(HOME, "greybeard-ale/local")  # where gale-rx and gale-key read identity files
 API_PORT = 4100
 KEY_SOCKET = "/run/gale-key/key.sock"
+CONTROL_SOCKET = "/run/gale-rx/control.sock"
+RX_CONF = os.path.join(HOME, ".local/share/greybeard-ale/private/rx-sched/gale-rx.conf")
+UPSTREAM_ENV = os.path.join(HOME, ".config/draws-station/upstream.env")
+UPSTREAM_NAMES = ("DRAWS_PI_HOST", "PI_TX_SPOOL", "PI_TXWAV")  # draws-send stops without one of these
 MAX_BYTES, MAX_FILES = 256 * 1024, 200
 SVC = r"[a-z0-9_-]{1,32}"
 CALL = re.compile(r"[A-Z0-9-]{1,16}")
@@ -63,7 +68,8 @@ PLACES = {
     r"radios\.json": "radio", r"radios/[A-Za-z0-9_.-]{1,64}\.json": "radio", r"gale-key\.conf": "radio",
     r"ram/[A-Za-z0-9_.-]{1,64}\.mount": "radio", r"chrony/[A-Za-z0-9_.-]{1,64}": "radio",
     r"health/[A-Za-z0-9_.-]{1,64}": "radio", r"ldg-tuner\.conf": "tuner",
-    # Files of an existing station folder that this script never installs: checked for form, then reported.
+    # Files of an existing station folder that this script does not install: checked for form, then reported.
+    # draws/ is installed by station_radio.py when the radio table's transmitter is on a Pi.
     r"core\.argv": "unused", r"test/[A-Za-z0-9_.-]{1,64}\.env": "unused",
     r"network/lan\.conf": "manual", r"plans/[A-Za-z0-9_.-]{1,64}\.plan": "manual",
     r"draws/upstream\.env": "manual", r"draws/pi_known_hosts": "manual", r"pi/chrony-allow\.conf": "manual",
@@ -199,6 +205,27 @@ TUNER_KEYS = set("""port usb-vendor usb-product usb-serial cat-port rx-argv tx-u
 gale-key-socket""".split())
 
 
+def head_row(table_text):
+    """The radio table's one transmitter when it is on a Raspberry Pi (driver draws-unit, ptt draws-send), or
+    None."""
+    try:
+        rows = [r for r in json.loads(table_text)["radios"] if r.get("transmit")]
+        if len(rows) == 1 and rows[0]["driver"] == "draws-unit" and rows[0]["ptt"] == "draws-send":
+            return rows[0]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def check_head(files):
+    """A transmitter on a Pi needs the login settings and the Pi's host key: never trust on first use."""
+    names = {s.split("=", 1)[0].removeprefix("export ").strip() for s in lines(files.get("draws/upstream.env", ""))}
+    if not set(UPSTREAM_NAMES) <= names:
+        raise Refused(f"a transmitter on a Pi needs draws/upstream.env with {', '.join(UPSTREAM_NAMES)}")
+    if not lines(files.get("draws/pi_known_hosts", "")):
+        raise Refused("a transmitter on a Pi needs draws/pi_known_hosts with the Pi's host key")
+
+
 def check_radio(files):
     """What stage 8 reads of the radio side and the tuner, so that a wrong value is refused before any change."""
     if "gale-key.conf" in files:
@@ -218,6 +245,8 @@ def check_radio(files):
             raise Refused("ldg-tuner.conf is not a tuner configuration (docs/ldg-tuner.md section 6)")
         if (kv["usb-vendor"], kv["usb-product"]) == ("10c4", "ea70"):
             raise Refused("ldg-tuner.conf: the tuner's port is the SCU-17, which keys the radio on RTS")
+    if head_row(files.get("radios.json", "{}")):
+        check_head(files)
     try:
         rows = json.loads(files.get("radios.json", "{}")).get("radios") or []
         keyed = any(r.get("transmit") and r.get("driver") == "gale-rx" and r.get("ptt") == "gale-key" for r in rows)
@@ -440,6 +469,8 @@ def wait_station():
 
 def report_not_installed(files):
     """Folder names and counts only: a file name can be the operator's own."""
+    if head_row(files.get("radios.json", "{}")):
+        files = [r for r in files if not r.startswith("draws/")]
     for kind, what in (("manual", "not installed by this version (manual)"), ("unused", "not used")):
         found = [r.split("/")[0] for r in files if kind_of(r) == kind]
         if found:
@@ -499,8 +530,109 @@ def core(files, state_dir):
 
 # ---- the lock on a station with a radio (read only) ---------------------------------------------------------
 
+def installed_table():
+    return read_text(os.path.join(ETC, "radios.json")) or ""
+
+
+def unit_active(unit):
+    return subprocess.run(["systemctl", "is-active", "-q", unit]).returncode == 0
+
+
+def controller_status(path):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(30)  # an order to a Pi that is off holds the controller for up to 9 s
+        s.connect(path)
+        s.sendall(b'{"cmd":"status"}\n')
+        return json.loads(s.makefile("r", encoding="utf-8").readline())
+
+
+def draws_send_runs(proc="/proc"):
+    """True when any process runs draws-send, the order that makes the Pi key."""
+    for pid in filter(str.isdigit, os.listdir(proc)):
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                argv = f.read(4096).split(b"\0")
+        except OSError:
+            continue
+        if any(os.path.basename(a) == b"draws-send" for a in argv[:3]):
+            return True
+    return False
+
+
+def upstream_env():
+    """The Pi's settings file as the running controller names it."""
+    try:
+        named = key_values(read_text(RX_CONF) or "", "gale-rx.conf").get("draws-upstream-env")
+    except Refused:
+        named = None
+    return os.path.expanduser(named) if named else UPSTREAM_ENV
+
+
+def ssh_unit(upstream, command, env=None):
+    """One order to the Pi over ssh, as the controller reaches it: (exit code, stdout, stderr). Exit 255: ssh
+    did not get there. None: no answer in time, or no settings file."""
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import radio_head
+    if env is None:  # tests give a stand-in as DRAWS_SSH; a run takes the real ssh
+        env = {k: v for k, v in os.environ.items() if k not in ("DRAWS_SSH", "DRAWS_DRY_RUN")}
+    if not os.access(upstream, os.R_OK):
+        return None, "", ""
+    try:
+        p = subprocess.run(["bash", "-c", radio_head.SSH_SCRIPT, "draws-unit", upstream, command], input="",
+                           capture_output=True, text=True, errors="replace", timeout=radio_head.GATE_TIMEOUT_S, env=env)
+    except subprocess.TimeoutExpired:
+        return None, "", ""
+    return p.returncode, p.stdout, p.stderr
+
+
+GALE_KEY_LOCKED = "  A radio is configured. Transmit is locked: no step, no grant, keying is refused."
+
+
+def locked_head(upstream=None, env=None, active=unit_active, ask=controller_status, proc="/proc"):
+    """(why, note) for a station whose transmitter is on a Pi. why is None when this computer holds no grant and
+    runs no send, and the Pi's tx-enabled file is absent or could not be asked; note says which. Reads only."""
+    if active("gale-key"):
+        return "gale-key runs, and the transmitter is on a Pi", None
+    if draws_send_runs(proc):
+        return "draws-send is running", None
+    if active("gale-rx"):
+        try:
+            r = ask(CONTROL_SOCKET)
+            if r["ok"] is not True:
+                return "the controller does not answer its status", None
+            if r["grants"] != []:
+                return "the controller holds a standing grant", None
+        except (OSError, ValueError, KeyError, TypeError):
+            return "the controller does not answer its status", None
+    code, out, _err = ssh_unit(upstream or upstream_env(), gate_script(), env)
+    if code is None or code == 255:
+        return None, "The Pi does not answer this computer: its lock was NOT CHECKED."
+    if code != 0:
+        return "the Pi answers, but its tx-enabled file cannot be read", None
+    import radio_head
+    try:
+        gate = radio_head.parse_gate(out)
+    except radio_head.GateError:
+        return "the Pi answers, but its tx-enabled file cannot be read", None
+    if gate.kind != "absent":
+        return "the Pi has a tx-enabled file: it takes an order to transmit", None
+    return None, "The Pi's tx-enabled file is absent."
+
+
+def gate_script():
+    sys.path.insert(0, os.path.join(REPO, "tools"))
+    import radio_head
+    return radio_head.GATE_SCRIPTS["read"]
+
+
 def locked():
-    """None when nothing on this computer can key: else why. A radio head (draws-send) keys without gale-key."""
+    """None when nothing on this computer can key: else why. A transmitter on a Pi has its own rule."""
+    if head_row(installed_table()):
+        why, note = locked_head()
+        if not why:
+            print("  The transmitter is on a Pi. Transmit is locked here: no grant, no send is running.")
+            print(f"  {note}")
+        return why
     try:
         with open(os.path.join(ETC, "radios.json"), encoding="utf-8") as f:
             table = json.load(f)
@@ -508,8 +640,8 @@ def locked():
             return "a transmitter in the radio table is not keyed by gale-key"
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return "the radio table cannot be read"
-    active = subprocess.run(["systemctl", "is-active", "-q", "gale-key"]).returncode == 0
-    if not active:
+    if not unit_active("gale-key"):
+        print(GALE_KEY_LOCKED)
         return None  # nothing keys without it, and it holds standing grants in memory only
     try:
         with socket.socket(socket.AF_UNIX) as s:
@@ -527,6 +659,7 @@ def locked():
             return "a gale-key step is confirmed"
     except (OSError, ValueError, KeyError, TypeError):
         return "gale-key does not answer its status"
+    print(GALE_KEY_LOCKED)
     return None
 
 
@@ -537,6 +670,8 @@ def main(argv):
             if why:
                 print(f"  {why}")
             return 1 if why else 0
+        if argv == ["head-table"]:
+            return 0 if head_row(installed_table()) else 3
         if len(argv) == 2 and argv[0] == "check":
             check(read_values(argv[1]))
             return 0

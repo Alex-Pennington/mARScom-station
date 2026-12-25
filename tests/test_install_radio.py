@@ -260,6 +260,148 @@ class TimeServer(unittest.TestCase):
                 self.check(line)
 
 
+# A stand-in for ssh to the Pi: FAKE_PI names how the Pi behaves. It writes down the options it was given.
+FAKE_SSH = """#!/bin/bash
+printf '%s\\n' "$@" >"$FAKE_ARGS"
+case $FAKE_PI in
+    off) echo 'ssh: connect to host pi.invalid: No route to host' >&2; exit 255 ;;
+    nokey) echo 'member@pi.invalid: Permission denied (publickey).' >&2; exit 255 ;;
+    wrongkey) echo 'Host key verification failed.' >&2; exit 255 ;;
+    absent) echo 'GATE absent' ;;
+    present) printf 'GATE present 0 644\\nmarker = invented\\n' ;;
+    link) echo 'GATE link' ;;
+    broken) exit 1 ;;
+esac
+"""
+HOST_KEY = "pi.invalid ssh-ed25519 AAAAinvented"
+
+
+class Head(Base):
+    """A transmitter on a Raspberry Pi: this computer's side, on a fake root, with invented values."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(REPO, "examples", "plans", "radios-bravo.json"), encoding="utf-8") as f:
+            self.put("radios.json", f.read())
+        os.remove(os.path.join(self.values, "ram", "run-greybeard-tx.mount"))
+        self.put("draws/upstream.env", 'DRAWS_PI_HOST="member@pi.invalid"\nDRAWS_PI_SSH_OPTS="-p 2222"\n'
+                 "PI_TX_SPOOL=/var/spool/invented\nPI_TXWAV=/usr/local/bin/draws-txwav\n")
+        self.put("draws/pi_known_hosts", HOST_KEY + "\n")
+        top = os.path.dirname(self.values)
+        self.src = os.path.join(top, "src")
+        for rel in sr.HEAD_SOURCES:
+            path = os.path.join(self.src, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("RTP_DEST=239.0.0.1\nRTP_PORT=5004\nRTP_IFACE=\n" if rel == "config/rtp.env" else f"# {rel}\n")
+        for name, kind in (("wired0", "1"), ("wifi0", "1"), ("virtual0", "1")):
+            d = self.root + "/sys/class/net/" + name
+            os.makedirs(d)
+            with open(d + "/type", "w") as f:
+                f.write(kind + "\n")
+            if name != "virtual0":
+                os.mkdir(d + "/device")
+            if name == "wifi0":
+                os.mkdir(d + "/wireless")
+        self.ssh, self.args = os.path.join(top, "ssh"), os.path.join(top, "args")
+        with open(self.ssh, "w") as f:
+            f.write(FAKE_SSH)
+        os.chmod(self.ssh, 0o755)
+        self.upstream = self.root + "/home/member/" + sr.UPSTREAM
+
+    def install(self):
+        files = sv.read_values(self.values)
+        sv.check(files)
+        host = sr.Host(self.state, TREE, self.root, "/home/member", "member")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sr.radio_head_side(files, host, self.src)
+        return code, out.getvalue()
+
+    def env(self, pi):
+        return dict(os.environ, DRAWS_SSH=self.ssh, FAKE_PI=pi, FAKE_ARGS=self.args)
+
+    def test_installed_with_no_value_shown(self):
+        code, out = self.install()
+        self.assertEqual(code, sr.RESTART, out)
+        for value in ("pi.invalid", "invented", "wired0"):
+            self.assertNotIn(value, out)
+        for name in sr.HEAD_HELPERS:
+            self.assertTrue(os.access(self.root + "/home/member/.local/bin/" + name, os.X_OK))
+        self.assertIn("RTP_IFACE=wired0\n", self.at(sr.RTP_ENV))
+        self.assertEqual(self.at("/etc/greybeard-ale/radios.json"), read(os.path.join(self.values, "radios.json")))
+        conf = self.at("/home/member/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf")
+        for line in ("draws-ssh-hold = yes", "unit-spool = /run/greybeard/tx/unit-tx", "audio-card = Draws857"):
+            self.assertIn(line + "\n", conf)
+        self.assertIn("mode=0700", self.at("/etc/systemd/system/run-greybeard-tx.mount"))
+        unit = self.at("/etc/systemd/system/gale-rx.service")
+        self.assertIn("RequiresMountsFor=/run/greybeard/tx", unit)
+        self.assertNotIn("gale-key", unit)
+        self.assertFalse(any("gale-key" in p or "gale_key" in p for p in self.installed()))
+        self.assertEqual(self.at("/home/member/" + sr.KNOWN_HOSTS), HOST_KEY + "\n")
+        self.assertEqual(os.stat(self.root + "/home/member/" + sr.SSH_KEY).st_mode & 0o077, 0)
+        self.assertNotIn("PRIVATE KEY", out)
+
+    def test_again_keeps_what_the_operator_changed(self):
+        self.install()
+        key = read(self.root + "/home/member/" + sr.SSH_KEY + ".pub")
+        with open(self.upstream, "a") as f:
+            f.write("# mine\n")
+        _code, out = self.install()
+        self.assertIn("kept as you changed it 1", out)
+        self.assertIn("station SSH key: already there", out)
+        self.assertTrue(read(self.upstream).endswith("# mine\n"))
+        self.assertEqual(read(self.root + "/home/member/" + sr.SSH_KEY + ".pub"), key)
+
+    def test_no_host_key_is_refused_before_any_change(self):
+        os.remove(os.path.join(self.values, "draws", "pi_known_hosts"))
+        with self.assertRaises(sv.Refused):
+            self.install()
+        self.assertEqual(self.installed(), [])
+
+    def test_the_lock(self):
+        self.install()
+
+        def lock(pi, grants=(), active=("gale-rx",)):
+            return sv.locked_head(self.upstream, self.env(pi), lambda u: u in active,
+                                  lambda _path: {"ok": True, "grants": list(grants)}, self.proc)
+        self.proc = os.path.join(os.path.dirname(self.values), "proc")
+        os.makedirs(self.proc + "/10")
+        with open(self.proc + "/10/cmdline", "wb") as f:
+            f.write(b"/bin/sleep\x009\x00")
+        why, note = lock("absent")
+        self.assertIsNone(why)
+        self.assertIn("absent", note)
+        with open(self.args) as f:
+            args = f.read()
+        # ssh takes the first value: the pinned options stand before the operator's own.
+        self.assertIn("StrictHostKeyChecking=yes", args)
+        self.assertLess(args.index("UserKnownHostsFile=/home/member/" + sr.KNOWN_HOSTS), args.index("2222"))
+        why, note = lock("off")
+        self.assertIsNone(why)
+        self.assertIn("NOT CHECKED", note)
+        for pi in ("present", "link", "broken"):
+            self.assertIsNotNone(lock(pi)[0], pi)
+        self.assertIsNotNone(lock("absent", grants=[{"mode": "ale"}])[0])
+        self.assertIsNotNone(lock("absent", active=("gale-key",))[0])
+        with open(self.proc + "/10/cmdline", "wb") as f:
+            f.write(b"/bin/bash\x00/home/member/.local/bin/draws-send\x00burst.wav\x00")
+        self.assertIsNotNone(lock("off")[0])
+
+    def test_what_is_said_of_the_pi(self):
+        self.install()
+        host = sr.Host(self.state, TREE, self.root, "/home/member", "member")
+        for pi, words, key_line in (("absent", "takes this station's key", False), ("off", "does not answer", True),
+                                    ("nokey", "does not take", True), ("wrongkey", "host key is not", False)):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sr.pi(host, self.env(pi))
+            text = out.getvalue()
+            self.assertIn(words, text, pi)
+            self.assertEqual("ssh-ed25519 " in text and sr.KEY_COMMENT in text, key_line, pi)
+            self.assertNotIn("pi.invalid", text)
+
+
 class Tuner(Base):
     def setUp(self):
         super().setUp()
