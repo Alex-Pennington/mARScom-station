@@ -65,9 +65,9 @@ make_values() {
     printf 'name,service\nTEST-B,amateur\n' >"$values/book.csv"
     printf 'name,service\n14BALE,amateur\n' >"$values/core-channels.csv"
     printf 'ptt-line = RTS\n' >"$values/core-settings.conf"
-    printf 'TEST-A\n' >"$values/identity/amateur/own_address.txt"
+    printf 'TESTA\n' >"$values/identity/amateur/own_address.txt"
     printf '0x0000101\n' >"$values/identity/amateur/own_5066_address.txt"
-    printf 'TEST-B 0x0000102\n' >"$values/peer/amateur/peer_5066_addresses.txt"
+    printf 'TESTB 0x0000102\n' >"$values/peer/amateur/peer_5066_addresses.txt"
     python3 -I -c 'import json, sys
 t = json.load(open(sys.argv[1]))
 del t["channels"][0]
@@ -76,7 +76,7 @@ json.dump(t, open(sys.argv[2], "w"))' "$here/plans/channels/amateur.json" "$valu
 }
 cli() { "$bin/appliance-cli" api "$@"; }
 no_values_in_log() {
-    if grep -hE 'TEST-[A-Z]|0x000010[12]' "$state"/run-*.log; then fail "the log holds a value"; fi
+    if grep -hE 'TEST-?[ABC]|0x000010[12]' "$state"/run-*.log; then fail "the log holds a value"; fi
 }
 prove_values() {
     echo "== values: bad values are refused before any change"
@@ -100,8 +100,8 @@ prove_values() {
 
     echo "== values: first run"
     "$install" --station-files "$values" | tee "$work/values.txt" || { tail -n 60 "$state"/run-*.log; fail "the values run failed"; }
-    ! grep -E 'TEST-[A-Z]|0x000010[12]' "$work/values.txt" || fail "a value is on the screen"
-    grep -q '"TEST-A"' <<<"$(cli identity_get service=amateur)" || fail "the own address is not set"
+    ! grep -E 'TEST-?[ABC]|0x000010[12]' "$work/values.txt" || fail "a value is on the screen"
+    grep -q '"TESTA"' <<<"$(cli identity_get service=amateur)" || fail "the own address is not set"
     grep -q 'TEST-B' <<<"$(cli book_list)" || fail "the book entry is not there"
     grep -q '14BALE' <<<"$(cli channels_list)" || fail "the channel is not there"
     grep -q 'RTS' <<<"$(cli keying_settings)" || fail "the PTT line setting is not there"
@@ -125,10 +125,10 @@ prove_values() {
     pass "second run with values"
 
     echo "== values: a value that the operator changed is kept"
-    cli identity_set service=amateur addresses=TEST-C >/dev/null
+    cli identity_set service=amateur addresses=TESTC >/dev/null
     "$install" --station-files "$values" | tee "$work/values3.txt"
     grep -q 'own address: set 0, already there 0, kept as you changed it 1' "$work/values3.txt" || fail "not reported as kept"
-    grep -q '"TEST-C"' <<<"$(cli identity_get service=amateur)" || fail "the operator's address was replaced"
+    grep -q '"TESTC"' <<<"$(cli identity_get service=amateur)" || fail "the operator's address was replaced"
     pass "operator value kept"
 
     echo "== values: tune, key and send are still refused"
