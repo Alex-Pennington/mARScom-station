@@ -14,6 +14,7 @@ work=$(mktemp -d "$HOME/install-test.XXXXXX")
 mkdir "$work/a folder with a space"
 cp -r "$here/scripts" "$here/tools" "$here/plans" "$work/a folder with a space/"
 values=$work/values
+conf=$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
 install="$work/a folder with a space/scripts/install.sh"
 bin=$HOME/.local/bin data=$HOME/.local/share/phoenix-nest-mars state=$HOME/.local/state/marscom-install
 
@@ -58,6 +59,57 @@ no_device_open() {
     if grep -E '^/dev/(tty|serial|snd|scu17|rfcomm)' <<<"$links"; then fail "the controller opened a device"; fi
     if grep -x arecord /proc/[0-9]*/comm 2>/dev/null; then fail "a recorder runs"; fi
 }
+
+# The CI computers have no sound support, and a controller with a radio does not start without its card.
+# A drop-in starts the installed controller with only its card folder moved to an invented one.
+CARD_DROPIN=/etc/systemd/system/gale-rx.service.d/test-card.conf
+stand_in_card() {  # CARD
+    mkdir -p "$work/asound/$1"
+    echo "$1" >"$work/asound/$1/id"
+    printf '%s\n' 'import sys' "sys.path.insert(0, '$HOME/.local/share/marscom-install/station/tools')" 'import gale_rx' \
+        "gale_rx.asound_dir = lambda: '$work/asound'" 'sys.exit(gale_rx.main(sys.argv[1:]))' >"$work/card.py"
+    sudo mkdir -p "${CARD_DROPIN%/*}"
+    printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=/usr/bin/python3 -I $work/card.py run" | sudo tee "$CARD_DROPIN" >/dev/null
+    sudo systemctl daemon-reload
+}
+no_stand_in_card() {
+    sudo rm "$CARD_DROPIN"
+    sudo systemctl daemon-reload
+}
+
+echo "== 7a. the device check, while the listed process opens and closes files"
+mkfifo "$work/idle"
+bash -c 'exec 9<>"$1"; while :; do exec 7</dev/null; exec 7<&-; read -rt 0.001 <&9; done' _ "$work/idle" \
+    </dev/null >/dev/null 2>&1 &
+churn=$!
+(
+    eval "$(sed -n '/^family() {/,/^}/p;/^holds_no_device() {/,/^}/p' "$install")"
+    eval 'systemctl() { echo "$churn"; }'  # eval: the stand-in is for this subshell alone
+    for _ in {1..300}; do holds_no_device || fail "a descriptor that closed during the listing failed the check"; done
+    listed() {  # listed TIMES MESSAGE: find says MESSAGE that many times, then lists nothing
+        times=$1 message=$2
+        echo 0 >"$work/finds"
+        sudo() {
+            local n
+            n=$(($(cat "$work/finds") + 1))
+            echo "$n" >"$work/finds"
+            ((n > times)) || { echo "$message" >&2; return 1; }
+        }
+        holds_no_device
+    }
+    gone="find: '/proc/$churn/fd/7': No such file or directory"
+    listed 2 "$gone" || fail "two vanished entries, then a complete listing, did not pass"
+    ! listed 9 "$gone" || fail "a listing that is never complete passed"
+    (($(cat "$work/finds") == 3)) || fail "not three reads"
+    for bad in "find: '/proc/$churn/fd': Permission denied" "$gone"$'\n'"find: '/proc/$churn/fd/8': Permission denied" \
+               'sudo: a password is required'; do
+        ! listed 1 "$bad" || fail "a listing with another error passed: $bad"
+    done
+    sudo() { echo /dev/snd/invented; }
+    ! holds_no_device || fail "an open sound device passed"
+)
+kill "$churn"
+pass "device check"
 
 # Invented values only.
 make_values() {
@@ -249,6 +301,82 @@ prove_radio() {
     no_device_open
     no_values_in_log
     pass "radio not there"
+    prove_head
+}
+# A stand-in Pi: an sshd of its own on loopback, invented keys and files.
+prove_head() {
+    local pi=$work/pi port=2222 reply
+    echo "== radio head: a transmitter on a Raspberry Pi that is switched off"
+    command -v /usr/sbin/sshd >/dev/null || sudo apt-get install -y --no-install-recommends openssh-server >/dev/null
+    mkdir -p "$pi" "$values/draws"
+    ssh-keygen -q -t ed25519 -N '' -f "$pi/host_key"
+    echo "[127.0.0.1]:$port $(cut -d' ' -f1,2 "$pi/host_key.pub")" >"$values/draws/pi_known_hosts"
+    printf '%s\n' "DRAWS_PI_HOST=\"$(id -un)@127.0.0.1\"" "DRAWS_PI_SSH_OPTS=\"-p $port\"" \
+        'PI_TX_SPOOL=/var/spool/invented' 'PI_TXWAV=/usr/local/bin/draws-txwav' >"$values/draws/upstream.env"
+    cp "$here/examples/plans/radios-bravo.json" "$values/radios.json"
+    rm -f "$state/radio-side.started"
+    stand_in_card Draws857
+    "$install" --station-files "$values" | tee "$work/head.txt" ||
+        { tail -n 60 "$state"/run-*.log; sudo journalctl -u gale-rx -n 40; fail "the run with the Pi off failed"; }
+    grep -q 'it does not answer' "$work/head.txt" || fail "the Pi that is off was not reported"
+    grep -q 'its lock was NOT CHECKED' "$work/head.txt" || fail "the lock was reported as checked"
+    grep -q '^  ssh-ed25519 .* marscom-station$' "$work/head.txt" || fail "no public key line"
+    ! grep -q 'PRIVATE KEY' "$work/head.txt" || fail "a private key is on the screen"
+    ! grep -q 'TRANSMIT IS NOT LOCKED' "$work/head.txt" || fail "not locked"
+    grep -q 'Radio .*controller with the radio' "$work/head.txt" || fail "stage 8 result"
+    systemctl is-active -q gale-rx && systemctl is-enabled -q draws-rtprecv || fail "the units"
+    ! systemctl cat gale-key >/dev/null 2>&1 || fail "gale-key was installed"
+    ! grep -q '^radio *=' "$conf" || fail "gale-rx.conf still says that there is no radio"
+    grep -qx 'core-unit = appliance-core.service' "$conf" || fail "no core-unit"
+    reply=$(controller '{"cmd":"status"}')
+    python3 -I -c 'import json, sys
+r = json.loads(sys.argv[1])
+assert r["ok"] and not r.get("no_radio") and r["grants"] == [] and "arq_ctl" not in r["arq"].get("why", ""), r' "$reply" ||
+        fail "the status is not that of a station with its radio on a Pi"
+
+    echo "== radio head: a second run changes nothing"
+    local rx_pid
+    rx_pid=$(systemctl show gale-rx -p MainPID --value)
+    snapshot >"$work/before"
+    "$install" --station-files "$values" >"$work/head2.txt" || { cat "$work/head2.txt"; fail "the second run failed"; }
+    snapshot >"$work/after"
+    diff "$work/before" "$work/after" || fail "the second run changed something"
+    [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
+
+    echo "== radio head: the Pi is switched on, and takes the key after the key step"
+    printf '%s\n' "Port $port" "ListenAddress 127.0.0.1" "HostKey $pi/host_key" "PidFile $pi/sshd.pid" \
+        "AuthorizedKeysFile $pi/authorized_keys" "StrictModes no" "UsePAM yes" "PasswordAuthentication no" >"$pi/sshd_config"
+    sudo install -d -m 755 /run/sshd
+    sudo /usr/sbin/sshd -f "$pi/sshd_config"
+    "$install" --stage 10 >"$work/nokey.txt" || { cat "$work/nokey.txt"; fail "the lock check failed"; }
+    grep -q 'does not take this station' "$work/nokey.txt" || { cat "$work/nokey.txt"; fail "the missing key was not said"; }
+    grep '^  ssh-ed25519 ' "$work/nokey.txt" | sed 's/^  //' >"$pi/authorized_keys"
+    echo 'TX_ENABLE_FILE=/etc/draws-station/tx-enabled' | sudo tee /etc/draws-station/station.env >/dev/null
+    "$install" --stage 10 | tee "$work/pion.txt" || fail "the lock check failed with the Pi on"
+    grep -q "takes this station's key" "$work/pion.txt" || fail "the login is not reported"
+    grep -q 'tx-enabled file is absent' "$work/pion.txt" || fail "the Pi's lock was not read"
+    [[ ! -e /etc/draws-station/tx-enabled ]] || fail "the install made the transmit-enable file"
+
+    echo "== radio head: the lock check fails when an order could transmit"
+    echo invented | sudo tee /etc/draws-station/tx-enabled >/dev/null
+    if "$install" --stage 10; then fail "the lock check passed with the Pi's tx-enabled file"; fi
+    sudo rm /etc/draws-station/tx-enabled
+    printf 'sleep 300\n' >"$pi/draws-send"
+    bash "$pi/draws-send" &
+    local sender=$!
+    if "$install" --stage 10; then fail "the lock check passed while draws-send runs"; fi
+    kill "$sender"
+    "$install" --stage 10 || fail "the lock check failed again"
+    if grep -hE '127\.0\.0\.1:2222|AAAA' "$state"/run-*.log | grep -v 'ssh-ed25519 .* marscom-station'; then
+        fail "the log holds a value"
+    fi
+
+    sudo kill "$(sudo cat "$pi/sshd.pid")"
+    sudo systemctl disable --now gale-rx draws-rtprecv
+    sudo rm -rf /etc/greybeard-ale/radios.json /etc/draws-station
+    no_stand_in_card
+    rm -f "$state/radio-head" "$state/radio-side.done" "$state/radio-side.started"
+    pass "radio head"
 }
 
 if [[ -n ${MARSCOM_VALUES_FIRST-} ]]; then
@@ -451,7 +579,6 @@ pass "the core and the web screen"
 echo "== 5. a second run changes nothing"
 pid=$(systemctl --user show appliance-core -p MainPID --value)
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
-conf=$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
 conf_mark=$(stat -c '%s %Y' "$conf")
 record_mark=$(sha256sum "$state/quiet.record")
 snapshot >"$work/before"
@@ -585,57 +712,6 @@ sudo systemctl stop gale-key
 sudo rm -rf /run/gale-key /etc/greybeard-ale/radios.json
 pass "lock check with a radio"
 
-# The CI computers have no sound support, and a controller with a radio does not start without its card.
-# A drop-in starts the installed controller with only its card folder moved to an invented one.
-CARD_DROPIN=/etc/systemd/system/gale-rx.service.d/test-card.conf
-stand_in_card() {  # CARD
-    mkdir -p "$work/asound/$1"
-    echo "$1" >"$work/asound/$1/id"
-    printf '%s\n' 'import sys' "sys.path.insert(0, '$HOME/.local/share/marscom-install/station/tools')" 'import gale_rx' \
-        "gale_rx.asound_dir = lambda: '$work/asound'" 'sys.exit(gale_rx.main(sys.argv[1:]))' >"$work/card.py"
-    sudo mkdir -p "${CARD_DROPIN%/*}"
-    printf '%s\n' '[Service]' 'ExecStart=' "ExecStart=/usr/bin/python3 -I $work/card.py run" | sudo tee "$CARD_DROPIN" >/dev/null
-    sudo systemctl daemon-reload
-}
-no_stand_in_card() {
-    sudo rm "$CARD_DROPIN"
-    sudo systemctl daemon-reload
-}
-
-echo "== 7a. the device check, while the listed process opens and closes files"
-mkfifo "$work/idle"
-bash -c 'exec 9<>"$1"; while :; do exec 7</dev/null; exec 7<&-; read -rt 0.001 <&9; done' _ "$work/idle" \
-    </dev/null >/dev/null 2>&1 &
-churn=$!
-(
-    eval "$(sed -n '/^family() {/,/^}/p;/^holds_no_device() {/,/^}/p' "$install")"
-    eval 'systemctl() { echo "$churn"; }'  # eval: the stand-in is for this subshell alone
-    for _ in {1..300}; do holds_no_device || fail "a descriptor that closed during the listing failed the check"; done
-    listed() {  # listed TIMES MESSAGE: find says MESSAGE that many times, then lists nothing
-        times=$1 message=$2
-        echo 0 >"$work/finds"
-        sudo() {
-            local n
-            n=$(($(cat "$work/finds") + 1))
-            echo "$n" >"$work/finds"
-            ((n > times)) || { echo "$message" >&2; return 1; }
-        }
-        holds_no_device
-    }
-    gone="find: '/proc/$churn/fd/7': No such file or directory"
-    listed 2 "$gone" || fail "two vanished entries, then a complete listing, did not pass"
-    ! listed 9 "$gone" || fail "a listing that is never complete passed"
-    (($(cat "$work/finds") == 3)) || fail "not three reads"
-    for bad in "find: '/proc/$churn/fd': Permission denied" "$gone"$'\n'"find: '/proc/$churn/fd/8': Permission denied" \
-               'sudo: a password is required'; do
-        ! listed 1 "$bad" || fail "a listing with another error passed: $bad"
-    done
-    sudo() { echo /dev/snd/invented; }
-    ! holds_no_device || fail "an open sound device passed"
-)
-kill "$churn"
-pass "device check"
-
 echo "== 7b. a controller with a radio serves the message core once core-unit is set"
 # The radio table of a transmitter with no hardware behind it: the ports are not there.
 cp "$conf" "$work/gale-rx.conf"
@@ -656,25 +732,38 @@ for _ in {1..5}; do sudo systemctl restart gale-rx || fail "the start limit is l
 "$install" --stage 8 | tee "$work/coreunit.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
 grep -q 'core-unit is set' "$work/coreunit.txt" || fail "core-unit was not set"
 grep -qx 'core-unit = appliance-core.service' "$conf" || fail "the line is not there"
-mark=$(date '+%Y-%m-%d %H:%M:%S')
-for _ in {1..30}; do (($(sis_log "$mark" sis-connected) == 0)) || break; sleep 1; done
-(($(sis_log "$mark" sis-connected) > 0)) || { sudo journalctl -u gale-rx -n 60; fail "the core was not accepted"; }
-(($(sis_log "$mark" sis-refused) == 0)) || fail "the core is still refused"
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
+new_log() { sudo journalctl -u gale-rx _PID="$rx_pid" -o cat | grep -c "$1" || true; }
+for _ in {1..30}; do (($(new_log sis-connected) == 0)) || break; sleep 1; done
+(($(new_log sis-connected) > 0)) || { sudo journalctl -u gale-rx -n 60; fail "the core was not accepted"; }
+(($(new_log sis-refused) == 0)) || fail "the core is still refused"
 "$install" --stage 8 >/dev/null || fail "the second run failed"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "a second run restarted the controller"
 
 echo "== 7c. a later run brings the program files of the radio side to this version"
 tree=$HOME/.local/share/marscom-install/station
 lib=$HOME/.local/lib/greybeard-ale/rx-sched
-rm "$tree/tools/station_health.py"
+# As on a station whose stage 8 ran with an earlier version: a health check that does not know
+# --recorder, and a health unit without it. One full run, as the operator does it.
+health_unit=$HOME/.config/systemd/user/marscom-health.service
+echo 'raise SystemExit("an earlier version")' >"$tree/tools/station_health.py"
+# A stand-in for the scanner's unit: where it is, the health unit names the recorder.
+scan_unit=$HOME/.config/systemd/user/ale-scan.service
+mkdir -p "${scan_unit%/*}" "$HOME/greybeard-ale/local"
+[[ ! -e $scan_unit ]] || fail "a scanner unit is there: this test would replace it"
+printf '%s\n' '[Service]' 'ExecStart=/bin/true' >"$scan_unit"
+[[ ! -f $health_unit ]] || sed -i 's/ --recorder [^ ]*//' "$health_unit"
+systemctl --user daemon-reload
 echo 'an earlier version' >"$state/radio.stamp"
 mkdir -p "$lib"
 echo '# an earlier version' >"$lib/gale_rx.py"
 sudo install -D -m 755 /dev/null /usr/local/lib/greybeard-ale/gale_key.py
 cp "$conf" "$work/conf.kept"
-"$install" --stage 8 | tee "$work/refresh.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
-[[ -f $tree/tools/station_health.py ]] || fail "the tree was not updated"
+"$install" | tee "$work/refresh.txt" || { sudo journalctl -u gale-rx -n 60; fail "the run failed"; }
+cmp "$here/tools/station_health.py" "$tree/tools/station_health.py" || fail "the tree was not updated"
+grep -q -- '--recorder ale-engine.service' "$health_unit" ||
+    fail "the health unit does not name the recorder"
+systemctl --user start marscom-health.service || { journalctl --user -u marscom-health -n 30; fail "the health check failed"; }
 cmp "$tree/tools/gale_rx.py" "$lib/gale_rx.py" || fail "the controller's copy was not updated"
 cmp "$tree/tools/gale_key.py" /usr/local/lib/greybeard-ale/gale_key.py || fail "gale-key's copy was not updated"
 grep -q 'gale-key: .* NOT restarted' "$work/refresh.txt" || fail "the restart of gale-key was not said"
@@ -688,6 +777,9 @@ snapshot >"$work/after"
 diff "$work/before" "$work/after" || fail "the run after it changed something"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the run after it restarted the controller"
 sudo rm -rf /usr/local/lib/greybeard-ale "$lib"
+rm "$scan_unit"
+systemctl --user daemon-reload
+"$install" --stage 9 >/dev/null || fail "stage 9 failed without the stand-in scanner"
 sudo rm -rf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios
 rm "$state/radio-side.done"
 cp "$work/gale-rx.conf" "$conf"
