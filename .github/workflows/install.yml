@@ -107,7 +107,7 @@ jobs:
       - name: Take the scripts from before the modem programs
         if: matrix.start == 'before modems'
         run: |
-          git fetch -q --depth=1 origin 973a0d1
+          git fetch -q --depth=1 origin 973a0d1ea9942a5a32aa810c2de9d5c120d1259f
           mkdir before-modems
           git archive FETCH_HEAD scripts tools plans examples CMakeLists.txt src | tar -x -C before-modems
       # The kiosk in the container takes tty1, and chromium needs its sandbox.

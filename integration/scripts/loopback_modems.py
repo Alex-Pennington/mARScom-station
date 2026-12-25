@@ -149,7 +149,9 @@ def ale(work):
             fail(f"no ALE link: {said}")
         if not any(x.startswith("CALLED TSA ") for x in b.said):
             fail(f"the call was not reported: {said}")
-        p = subprocess.run([str(BIN / "ale-rx"), str(calls[0])], capture_output=True, text=True, timeout=120)
+        # A frame file ends at its last tone: the decoder gives the last word on the audio after it.
+        p = subprocess.run([str(BIN / "ale-rx"), str(capture(work, calls[0], "ale-call"))], capture_output=True,
+                           text=True, timeout=120)
         words = [json.loads(x) for x in p.stdout.splitlines() if x.startswith("{")]
         chars = [w.get("chars") for w in words]
         if "TSA" not in chars or "TSB" not in chars:
