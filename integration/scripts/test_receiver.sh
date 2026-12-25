@@ -125,3 +125,80 @@ grep -q 'set up for .* but is not mounted' "$work/absent.txt" || fail "no word a
 sudo sed -i '/^UUID=00000000-/d' /etc/fstab
 sudo systemctl daemon-reload
 pass "records disk"
+
+echo "== r7. the SDRplay receiver with a stand-in driver and no receiver plugged in"
+# The whole checkout: the receiver is built from its sources. Invented values only.
+full=$here/scripts/install.sh
+recv=$HOME/greybeard-ale
+mkdir -p "$work/stand-in" "$work/sdr-values" "$work/usb/1-1"
+echo 'int sdrplay_api_stand_in;' >"$work/stand-in/lib.c"
+cat >"$work/stand-in/driver.run" <<'RUN'
+#!/bin/sh
+# A stand-in for the vendor's installer: only its --noexec --target DIR.
+[ "$1" = --noexec ] && [ "$2" = --target ] || exit 1
+mkdir -p "$3/amd64" "$3/inc"
+cc -shared -fPIC -o "$3/amd64/libsdrplay_api.so.3.15" "$(dirname "$0")/lib.c"
+printf '#!/bin/sh\nexec sleep infinity\n' >"$3/amd64/sdrplay_apiService"
+RUN
+echo '{"radios": [{"driver": "ale-scan", "receive": true, "transmit": false, "sdrInput": "C"}]}' >"$work/sdr-values/radios.json"
+export MARSCOM_RECEIVER_CMAKE=-DGALE_SDRPLAY=OFF
+MARSCOM_SDRPLAY_SHA=$(sha256sum <"$work/stand-in/driver.run" | cut -d' ' -f1)
+sha=$MARSCOM_SDRPLAY_SHA
+unset MARSCOM_SDRPLAY_SHA
+"$full" --stage 9 | tee "$work/nosdr.txt"
+grep -q 'SDR receiver: not installed' "$work/nosdr.txt" || fail "no manual line"
+[[ ! -e $recv/build ]] || fail "a receiver was installed with no option"
+if "$full" --stage 9 --sdrplay-run "$work/stand-in/driver.run" --accept-sdrplay-licence; then fail "a wrong file was taken"; fi
+export MARSCOM_SDRPLAY_SHA=$sha
+if "$full" --stage 9 --sdrplay-run "$work/stand-in/driver.run"; then fail "installed without the acceptance"; fi
+[[ ! -e /usr/local/lib/libsdrplay_api.so ]] || fail "a refused run installed the driver"
+"$full" --stage 9 --station-files "$work/sdr-values" --sdrplay-run "$work/stand-in/driver.run" --accept-sdrplay-licence
+systemctl is-enabled -q sdrplay.service && systemctl is-active -q sdrplay.service || fail "sdrplay.service"
+systemctl --user is-active -q ale-engine || fail "the engine is not running"
+systemctl --user is-active -q ale-scan || fail "the scanner unit is not running"
+journalctl --user -u ale-scan --no-pager | grep -q 'waiting for one' || fail "the scanner does not wait for a receiver"
+grep -q 'GREYBEARD_RADIO_TABLE=' "$HOME/.config/systemd/user/ale-scan.service" || fail "the input is not set"
+[[ $(python3 -I "$tree/tools/sdr_input.py" --table "$recv/local/sdr-table.json") == C ]] || fail "not input C"
+! grep -q -- --no-scanner "$HOME/.config/systemd/user/marscom-health.service" || fail "health has no scanner"
+pass "installed, waiting"
+
+echo "== r8. a second run changes nothing, and a rebuild keeps recordings and the operator's value"
+pid=$(systemctl --user show ale-scan -p MainPID --value)
+stamp=$(stat -c %Y "$recv/build/ale-scan")
+"$full" --stage 9
+[[ $(systemctl --user show ale-scan -p MainPID --value) == "$pid" ]] || fail "the scanner was restarted"
+[[ $(stat -c %Y "$recv/build/ale-scan") == "$stamp" ]] || fail "built again"
+mkdir -p "$recv/local/amateur/fallback/captures"
+echo recording >"$recv/local/amateur/fallback/captures/kept.wav"
+echo recording >"$store/greybeard-ale/$(hostname -s)/kept.wav"
+echo '{"radios": [{"driver": "ale-scan", "receive": true, "transmit": false, "sdrInput": "H"}]}' >"$recv/local/sdr-table.json"
+rm "$HOME/.local/state/marscom-install/receiver.stamp"
+"$full" --stage 9 --station-files "$work/sdr-values"
+[[ $(cat "$store/greybeard-ale/$(hostname -s)/kept.wav") == recording ]] || fail "a record changed"
+[[ -n $(find "$recv/local" "$store" -name kept.wav -path '*captures*') ]] || fail "the fallback recording is gone"
+grep -q '"H"' "$recv/local/sdr-table.json" || fail "the operator's input was replaced"
+pass "kept"
+
+echo "== r9. a receiver plugged in is taken up, and a stopped recorder is reported"
+systemctl --user set-environment MARSCOM_SYSFS_USB="$work/usb"
+systemctl --user restart ale-scan
+echo 1df7 >"$work/usb/1-1/idVendor"
+for _ in {1..60}; do grep -q 'scan set' "$recv/local/ale-scan.log" 2>/dev/null && break; sleep 1; done
+journalctl --user -u ale-scan --no-pager | tail -n 30
+grep -q 'scan set' "$recv/local/ale-scan.log" || fail "the launcher did not take up the receiver"
+systemctl --user unset-environment MARSCOM_SYSFS_USB
+systemctl --user stop ale-scan ale-engine
+systemctl --user start marscom-health.service
+grep -q 'recording program is not running' "$health/health.json" || fail "no message about the recorder"
+pass "plug in, recorder message"
+
+# The later parts of test_install.sh run a copy of the scripts with no receiver sources.
+systemctl --user disable -q ale-scan ale-engine
+rm "$HOME/.config/systemd/user/ale-scan.service" "$HOME/.config/systemd/user/ale-engine.service"
+systemctl --user daemon-reload
+sudo systemctl disable -q --now sdrplay.service
+sudo rm /etc/systemd/system/sdrplay.service /usr/local/lib/libsdrplay_api.so*
+sudo systemctl daemon-reload
+sudo ldconfig
+rm "$HOME/.local/state/marscom-install/"{owns-receiver,receiver.stamp,sdr-table.sha}
+"$install" --stage 9 >/dev/null
