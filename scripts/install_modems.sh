@@ -3,8 +3,8 @@
 # Stage 9 of scripts/install.sh, the modem programs (docs/install-from-scratch.md): 110A, 110B
 # Appendix C, 110D, ALE and the content check of recordings, built from the pins of mARScom-modem
 # and mARScom-link that stage 3 fetches. On a station with its radio side it also names ale-link in
-# gale-rx.conf, and on a transmitter on this computer by USB it installs the RTP sender and the live
-# decoders. Sourced by install.sh. Nothing here keys: no unit of this file talks CAT or PTT, and
+# gale-rx.conf, on a transmitter on this computer by USB it installs the RTP sender and the live
+# decoders, and on a transmitter on a Raspberry Pi the live decoders only. Sourced by install.sh. Nothing here keys: no unit of this file talks CAT or PTT, and
 # gale-key is never started, stopped or restarted. The MELPe source is not used.
 
 MODEM_LIB=$HOME/.local/lib/greybeard-ale         # tools/gale_tx.py: LIB
@@ -20,6 +20,7 @@ ENGINE_FILES=(m110a_rx m110d_rx appc_rx modem_tx_wav m110d_tx appc_tx)  # script
 RTP_SOURCE=rtp:239.192.85.9:5008:lo              # docs/station-controller.md, "The recorder on a stream"
 LIVE_SOCKET=/run/gale-rx/live.sock
 LIVE_UNITS=(gale-rtp-send gale-live-110a gale-live-110d)
+RTP_ENV=/etc/draws-station/rtp.env               # the Pi's receive stream (scripts/station_radio.py)
 SYSTEM_UNITS=/etc/systemd/system
 
 # Every program file, as installed.
@@ -86,13 +87,28 @@ rx_value() {
         END { print last }' "$RX_CONF" 2>/dev/null
 }
 
-# The name of the one transmitter on this computer that gale-key keys; nothing when there is none.
-usb_radio() {
+# The name of the one transmitter of this driver and ptt; nothing when there is none.
+radio_row() {  # DRIVER PTT
     python3 -I -c 'import json, re, sys
 rows = [r for r in json.load(open(sys.argv[1]))["radios"]
-        if r.get("driver") == "gale-rx" and r.get("ptt") == "gale-key" and r.get("transmit")]
+        if r.get("driver") == sys.argv[2] and r.get("ptt") == sys.argv[3] and r.get("transmit")]
 if len(rows) == 1 and re.fullmatch(r"[A-Za-z0-9_-]{1,32}", str(rows[0].get("radio"))):
-    print(rows[0]["radio"])' "$TABLES/radios.json" 2>/dev/null
+    print(rows[0]["radio"])' "$TABLES/radios.json" "$@" 2>/dev/null
+}
+usb_radio() { radio_row gale-rx gale-key; }    # on this computer by USB
+pi_radio() { radio_row draws-unit draws-send; }  # on a Raspberry Pi, the radio head
+on_pi() { [[ -z $(usb_radio) && -n $(pi_radio) ]]; }
+# The radio head's stream as the live decoders' options, from draws-rtp's file, read by gale-rx's own rules
+# (tools/gale_rx.py rtp_env_source). With no RTP_IFACE the kernel picks the interface, as for draws-rtp recv.
+pi_stream() {
+    local source group port iface
+    source=$(python3 -IB -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import gale_rx
+print(gale_rx.rtp_env_source(sys.argv[2]))' "$TREE/tools" "$RTP_ENV" 2>/dev/null)
+    [[ $source == rtp:* ]] || return 1
+    IFS=: read -r _ group port iface <<<"$source"
+    echo "--group $group --port $port${iface:+ --iface $iface}"
 }
 # A sender or a live decoder that was installed by hand under another name: two would be two receivers.
 other_live_units() {
@@ -114,13 +130,21 @@ stream_wanted() {
     [[ (-z $source || $source == "$RTP_SOURCE") && (-z $channels || $channels == 1) ]]
 }
 
+# The live decoders of a radio on a Pi join its stream beside draws-rtp recv: no sender here, and the
+# recorder keeps its own source.
+pi_wanted() { radio_station && on_pi && ! other_live_units; }
+live_wanted() { stream_wanted || pi_wanted; }
+# The units of this file that this station runs.
+live_units() {
+    if on_pi; then printf '%s\n' gale-live-110a gale-live-110d; else printf '%s\n' "${LIVE_UNITS[@]}"; fi
+}
+
 # KEY VALUE lines that this station needs in gale-rx.conf.
 rx_wanted() {
     radio_station || return 0
     echo "ale-link $RXLIB/bin/ale-link"
-    stream_wanted || return 0
-    echo "audio-source $RTP_SOURCE"
-    echo "live-socket $LIVE_SOCKET"
+    ! stream_wanted || echo "audio-source $RTP_SOURCE"
+    ! live_wanted || echo "live-socket $LIVE_SOCKET"
 }
 rx_missing() {
     local key value
@@ -148,29 +172,35 @@ add_rx_settings() {
     exec 8<&-
 }
 
-# ---- The sender and the live decoders (examples/scripts/units/*ft897d*) ----
+# ---- The sender and the live decoders (examples/scripts/units/gale-rtp-send*, gale-live-*) ----
 
 # Card and group as the controller's unit has them (tools/radio_install.py writes both).
 rx_unit_value() { sed -n "s/^$1=//p" "$RX_UNIT" 2>/dev/null | tail -n 1; }
 live_unit() {  # NAME
-    local radio card group out stream run feed
-    radio=$(usb_radio)
+    local radio card group out stream run feed after="gale-rtp-send.service gale-rx.service" wants=''
+    if on_pi; then
+        [[ $1 != gale-rtp-send ]] || return 1
+        radio=$(pi_radio)
+        stream=$(pi_stream) || return 1
+        after="network-online.target gale-rx.service draws-rtprecv.service" wants=network-online.target
+    else
+        radio=$(usb_radio)
+        stream="--group 239.192.85.9 --port 5008 --iface lo"
+    fi
     feed=$(rx_value live-socket)
     feed=${feed:-$LIVE_SOCKET}
     card=$(rx_unit_value 'Environment=GALE_RX_AUDIO_CARD')
     [[ -n $card ]] || card=$(rx_value audio-card)
     group=$(rx_unit_value SupplementaryGroups)
     out=$HOME/.local/share/greybeard-ale/private/live-110a/$radio
-    stream="--group 239.192.85.9 --port 5008 --iface lo"
     printf '%s\n' "# Made by scripts/install.sh, stage 9." "[Unit]"
     case $1 in
         gale-rtp-send) printf '%s\n' "Description=mARScom radio receive audio as RTP, capture only" \
             "After=sound.target" "Before=gale-rx.service" ;;
-        gale-live-110a) printf '%s\n' "Description=mARScom live 110A and 110B App. C decoder" \
-            "After=gale-rtp-send.service gale-rx.service" ;;
-        gale-live-110d) printf '%s\n' "Description=mARScom live 110D decoder" \
-            "After=gale-rtp-send.service gale-rx.service" ;;
+        gale-live-110a) printf '%s\n' "Description=mARScom live 110A and 110B App. C decoder" "After=$after" ;;
+        gale-live-110d) printf '%s\n' "Description=mARScom live 110D decoder" "After=$after" ;;
     esac
+    [[ -z $wants ]] || echo "Wants=$wants"
     printf '%s\n' "StartLimitIntervalSec=0" "" "[Service]" "User=$(id -un)" "Group=$(id -gn)" "UMask=0077" \
         "RuntimeDirectory=$1" "RuntimeDirectoryMode=0700" "NoNewPrivileges=yes"
     case $1 in
@@ -192,9 +222,9 @@ live_stamp() {
 }
 live_units_ok() {
     local u
-    stream_wanted || return 0
+    live_wanted || return 0
     [[ $(cat "$STATE/live.stamp" 2>/dev/null) == "$(live_stamp)" ]] || return 1
-    for u in "${LIVE_UNITS[@]}"; do
+    for u in $(live_units); do
         diff -q <(live_unit "$u") "$SYSTEM_UNITS/$u.service" >/dev/null 2>&1 && systemctl is-enabled -q "$u" || return 1
     done
 }
@@ -202,7 +232,7 @@ live_units_ok() {
 # or decodes; it has no CAT, no PTT and no path to gale-key's orders.
 receive_only_unit() {  # NAME.service
     local u=${1%.service}
-    [[ " ${LIVE_UNITS[*]} " == *" $u "* ]] && diff -q <(live_unit "$u") "$SYSTEM_UNITS/$u.service" >/dev/null 2>&1 &&
+    grep -qxF "$u" <(live_units) && diff -q <(live_unit "$u") "$SYSTEM_UNITS/$u.service" >/dev/null 2>&1 &&
         [[ -z $(systemctl show "$u" -p DropInPaths --value) ]]
 }
 
@@ -217,7 +247,7 @@ modems_ok() {
     [[ $(cat "$STATE/modems.radio" 2>/dev/null) == "$(modem_stamp)" && -z $(rx_missing) ]] && live_units_ok
 }
 work_modems() {
-    local u built=0 changed=0 fresh
+    local u built=0 changed=0 fresh radio
     if ! programs_ok; then
         build_programs
         built=1
@@ -226,6 +256,9 @@ work_modems() {
     fi
     radio_station || return 0
     need_sudo "The receive programs of the radio side need sudo."
+    if ((!DRY)) && pi_wanted && ! pi_stream >/dev/null; then
+        die "$RTP_ENV gives no receive stream for the live decoders: RTP_DEST must be a multicast group, RTP_PORT a port and RTP_IFACE an interface name or empty."
+    fi
     fresh=$(modem_stamp)
     if [[ -n $(rx_missing) ]]; then
         add_rx_settings
@@ -238,10 +271,11 @@ work_modems() {
     fi
     record "$STATE/modems.radio" "$fresh"
     if ! live_units_ok; then
-        for u in "${LIVE_UNITS[@]}"; do live_unit "$u" | put "$SYSTEM_UNITS/$u.service" 644; done
-        must install -d -m 700 "$HOME/.local/share/greybeard-ale/private/live-110a/$(usb_radio)"
+        for u in $(live_units); do live_unit "$u" | put "$SYSTEM_UNITS/$u.service" 644; done
+        if on_pi; then radio=$(pi_radio); else radio=$(usb_radio); fi
+        must install -d -m 700 "$HOME/.local/share/greybeard-ale/private/live-110a/$radio"
         must sudo systemctl daemon-reload
-        for u in "${LIVE_UNITS[@]}"; do
+        for u in $(live_units); do
             must sudo systemctl enable "$u"
             must sudo systemctl restart "$u"
         done

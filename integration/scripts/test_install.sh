@@ -303,6 +303,26 @@ prove_radio() {
     pass "radio not there"
     prove_head
 }
+# A value of the Pi's stream file, as installed.
+rtp_value() { sed -n "s/^$1=//p" /etc/draws-station/rtp.env | tail -n 1 | tr -d "\"'"; }
+# The two live decoders of a radio on a Pi: enabled, running, and on the stream that rtp.env names.
+live_on_pi() {
+    local u unit group port iface
+    group=$(rtp_value RTP_DEST) port=$(rtp_value RTP_PORT) iface=$(rtp_value RTP_IFACE)
+    [[ -n $group && -n $port ]] || fail "rtp.env names no stream"
+    for u in gale-live-110a gale-live-110d; do
+        unit=/etc/systemd/system/$u.service
+        systemctl is-enabled -q "$u" || fail "$u is not enabled"
+        grep -q -- "--group $group --port $port ${iface:+--iface $iface }--status " "$unit" || fail "$u: not rtp.env's stream"
+        grep -q -- '--radio draws857' "$unit" || fail "$u: not the radio"
+        grep -qx 'After=network-online.target gale-rx.service draws-rtprecv.service' "$unit" || fail "$u: its order"
+    done
+    sleep 3
+    for u in gale-live-110a gale-live-110d; do
+        [[ $(systemctl show "$u" -p NRestarts --value) == 0 ]] && systemctl is-active -q "$u" ||
+            { sudo journalctl -u "$u" -n 40; fail "$u does not run"; }
+    done
+}
 # A stand-in Pi: an sshd of its own on loopback, invented keys and files.
 prove_head() {
     local pi=$work/pi port=2222 reply
@@ -328,14 +348,15 @@ prove_head() {
     ! systemctl cat gale-key >/dev/null 2>&1 || fail "gale-key was installed"
     ! grep -q '^radio *=' "$conf" || fail "gale-rx.conf still says that there is no radio"
     grep -qx 'core-unit = appliance-core.service' "$conf" || fail "no core-unit"
-    # Stage 9 on this station: the programs and ale-link, and nothing of a transmitter by USB.
+    # Stage 9 on this station: the programs, ale-link and the live decoders on the Pi's stream, with no sender.
     local bins=$HOME/.local/lib/greybeard-ale/rx-sched/bin u
     [[ -x $bins/ale-link && -x $HOME/greybeard-ale/bin/m110a_rx ]] || fail "the modem programs"
     grep -qxF "ale-link = $bins/ale-link" "$conf" || fail "no ale-link in gale-rx.conf"
-    ! grep -qE '^(audio-source|live-socket) *=' "$conf" || fail "the stream settings of a USB transmitter"
-    for u in gale-rtp-send gale-live-110a gale-live-110d; do
-        [[ ! -e /etc/systemd/system/$u.service ]] || fail "$u was installed"
-    done
+    grep -qx 'live-socket = /run/gale-rx/live.sock' "$conf" || fail "no live-socket"
+    ! grep -qE '^(ale-)?audio-source *=' "$conf" || fail "the recorder's source was set"
+    [[ ! -e /etc/systemd/system/gale-rtp-send.service ]] || fail "a sender was installed"
+    live_on_pi
+
     reply=$(controller '{"cmd":"status"}')
     python3 -I -c 'import json, sys
 r = json.loads(sys.argv[1])
@@ -350,6 +371,31 @@ assert r["ok"] and not r.get("no_radio") and r["grants"] == [] and "arq_ctl" not
     snapshot >"$work/after"
     diff "$work/before" "$work/after" || fail "the second run changed something"
     [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
+
+    echo "== radio head: a station installed before its live decoders gets them"
+    for u in gale-live-110a gale-live-110d; do
+        sudo systemctl disable --now -q "$u"
+        sudo rm "/etc/systemd/system/$u.service"
+    done
+    sudo systemctl daemon-reload
+    rm "$state/live.stamp"
+    sed -i '/^live-socket *=/d' "$conf"
+    "$install" --stage 9 >"$work/head3.txt" || { cat "$work/head3.txt"; fail "the upgrade failed"; }
+    grep -qx 'live-socket = /run/gale-rx/live.sock' "$conf" || fail "no live-socket after the upgrade"
+    live_on_pi
+
+    echo "== radio head: the stream file, with no interface and with no multicast group"
+    sudo cp -p /etc/draws-station/rtp.env "$pi/rtp.env"
+    sudo sed -i 's/^RTP_IFACE=.*/RTP_IFACE=/' /etc/draws-station/rtp.env
+    "$install" --stage 9 >"$work/noiface.txt" || { cat "$work/noiface.txt"; fail "an empty RTP_IFACE failed"; }
+    ! grep -q -- '--iface' /etc/systemd/system/gale-live-110[ad].service || fail "an interface that rtp.env does not name"
+    live_on_pi
+    sudo sed -i 's/^RTP_DEST=.*/RTP_DEST=192.0.2.1/' /etc/draws-station/rtp.env
+    if "$install" --stage 9 >"$work/baddest.txt" 2>&1; then fail "a destination that is no multicast group passed"; fi
+    grep -q 'gives no receive stream' "$work/baddest.txt" || { cat "$work/baddest.txt"; fail "the bad stream was not said"; }
+    sudo cp -p "$pi/rtp.env" /etc/draws-station/rtp.env
+    "$install" --stage 9 >"$work/head4.txt" || { cat "$work/head4.txt"; fail "the restored stream file failed"; }
+    live_on_pi
 
     echo "== radio head: the Pi is switched on, and takes the key after the key step"
     printf '%s\n' "Port $port" "ListenAddress 127.0.0.1" "HostKey $pi/host_key" "PidFile $pi/sshd.pid" \
@@ -383,7 +429,10 @@ assert r["ok"] and not r.get("no_radio") and r["grants"] == [] and "arq_ctl" not
     fi
 
     sudo kill "$(sudo cat "$pi/sshd.pid")"
-    sudo systemctl disable --now gale-rx draws-rtprecv
+    sudo systemctl disable --now gale-rx draws-rtprecv gale-live-110a gale-live-110d
+    sudo rm /etc/systemd/system/gale-live-110[ad].service
+    sudo systemctl daemon-reload
+    rm -f "$state/live.stamp"
     sudo rm -rf /etc/greybeard-ale/radios.json /etc/draws-station
     no_stand_in_card
     rm -f "$state/radio-head" "$state/radio-side.done" "$state/radio-side.started" "$state/modems.radio"
