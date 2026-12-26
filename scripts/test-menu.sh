@@ -28,9 +28,9 @@
 # Stations installed by scripts/install.sh (~/.local/state/marscom-install/installed.record) take choices 2, 3, 4,
 # steps fresh-* and the first two steps of choice 6 and mode-matrix by their own route: tools/fresh_station.py run sets
 # each up by scripts/install.sh --fresh from the operator's station files, and the old deploy is never sent to them.
-# Choice 6 and mode-matrix judge them by install.sh --verify and the index's pins (tools/station_read.py), take T0 and
-# T1 from the index's hosted suite (NOT PROVEN: stop before any station is touched) and walk T3 from saga
-# (agent_walk.py t3 --from-saga). docs/test-procedure.md, "Installed stations".
+# Choice 6 and mode-matrix judge them by install.sh --verify and the index's pins (tools/station_read.py) and walk T3
+# from saga (agent_walk.py t3 --from-saga). T0 and T1 are the same for every station: run here, or
+# reused. docs/test-procedure.md, "Installed stations".
 #
 # Before anything runs, the menu brings its own checkout to saga's main: it fetches saga, then fast-forwards
 # main, or moves a detached checkout to saga/main, and sets .ai-rules to the commit main records. A tracked
@@ -626,24 +626,14 @@ c_t0_t1() {  # reuse proven tiers on this checkout or run them, stopping at the 
     echo "== T0 and T1 not run (T6_NO_T0_T1): the station part only"
     return 0
   fi
-  if [ -n "$INSTALLED" ]; then   # installed stations: saga runs no bench tier; the index's hosted suite is the proof
-    local line
-    line=$(python3 -I "$REPO/tools/station_read.py" --hosted-suite); rc=$?
-    T0_T1="not run on saga; ${line:-NOT PROVEN: the hosted suite could not be asked}"
-    echo "== T0 and T1 $T0_T1"
-    [ $rc = 0 ] && return 0
-    echo "stopped: T0 and T1 are not proven on the published pins; no station was touched"
-    return 2
-  fi
   for t in t0 t1; do
-    if [[ -f "$REPO/tools/suite_release.py" ]]; then
-      python3 -IB "$REPO/tools/harness.py" run "$t" --no-table --no-reuse --slot choice6 || { rc=$?; T0_T1="$t exit $rc"; return "$rc"; }
-      continue
-    fi
     if python3 -I "$REPO/tools/test_slot.py" reuse "$REPO" "${t^^}"; then
       continue
     fi
-    if [ "$t" = t0 ]; then
+    if [[ -f "$REPO/tools/suite_release.py" ]]; then   # the suite: both tiers here, on the core beside this checkout
+      echo "== $t on this computer"
+      python3 -IB "$REPO/tools/harness.py" run "$t" --no-table --no-reuse --slot choice6
+    elif [ "$t" = t0 ]; then
       echo "== t0 on saga"
       env -u GALE_MENU_RUN -u GALE_MODE_LABEL -u GALE_MODE_KEYS python3 -I "$REPO/tools/agent_walk.py" t0 --slot gate
     else
@@ -1772,10 +1762,9 @@ menu_preflight() {
   if [[ $n = 6 || $n = mode-matrix ]] && [ -z "${T6_NO_T0_T1:-}" ]; then
     detect_layout quiet || return 2
   fi
-  if [[ $n = 6 || $n = mode-matrix ]] && [ -z "${T6_NO_T0_T1:-}" ] && [ -z "$INSTALLED" ]; then
+  if [[ $n = 6 || $n = mode-matrix ]] && [ -z "${T6_NO_T0_T1:-}" ]; then
     local t
     for t in t0 t1; do
-      if [[ -f "$REPO/tools/suite_release.py" ]]; then pending+=("$t"); continue; fi
       python3 -I "$REPO/tools/test_slot.py" reuse "$REPO" "${t^^}" >/dev/null || pending+=("$t")
     done
     if (( ${#pending[@]} )); then
@@ -1970,7 +1959,7 @@ if [[ ${GALE_MENU_PARENT:-} != "$PPID" ]]; then
   esac
 fi
 if [[ -f "$REPO/tools/suite_release.py" ]]; then
-  [[ ! -v GALE_CORE_BIN && ! -v GALE_CORE_SERVICES && ! -v T6_NO_T0_T1 ]] || exit 2
+  [[ ! -v GALE_CORE_BIN && ! -v GALE_CORE_SERVICES ]] || exit 2
   [[ ! -v GALE_DEPLOY_COMMIT && ${2:-} != --dev-branch ]] || exit 2
   python3 -IB "$REPO/tools/suite_release.py" || exit 2
   export GALE_NO_TABLE=1

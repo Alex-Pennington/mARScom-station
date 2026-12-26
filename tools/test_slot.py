@@ -481,6 +481,16 @@ def commit_tree(repo, commit):
         return None
 
 
+def suite_core(repo):
+    """The tree of the core a suite's tiers build, station-core/P beside the checkout. None: no such core (the older
+    layout). False: it is there and is not a clean checkout, so no pass can name it."""
+    core = Path(repo).resolve().parent / 'station-core/P'
+    if not core.exists():
+        return None
+    commit = clean_commit(core)
+    return commit and commit_tree(core, commit) or False
+
+
 def publish_pass(repo, tier, doc):
     """Call after verifying the same clean commit at both ends of the run."""
     result = tier_pass(doc, tier)
@@ -491,6 +501,11 @@ def publish_pass(repo, tier, doc):
     if not tree:
         return
     record = dict(source, tested_tree=tree, tier=tier.upper(), checkout=str(repo), result='pass')
+    core = suite_core(repo)
+    if core is False:
+        return
+    if core:
+        record['core_tree'] = core
     directory = pass_dir(tier)
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -505,7 +520,9 @@ def publish_pass(repo, tier, doc):
         print(f'warning: could not share {tier} pass: {exc}', file=sys.stderr)
 
 
-def shared_pass(tier, tree):
+def shared_pass(tier, tree, core=None):
+    """The recorded pass of this station tree. core: suite_core of the checkout that asks; a pass counts only for the
+    same core, so a caller that names none never gets the pass of a suite."""
     if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', tree):
         return None
     try:
@@ -515,7 +532,7 @@ def shared_pass(tier, tree):
     result = tier_pass(doc, tier)
     if not result or 'targets' in doc or doc.get('tested_tree') != tree:
         return None
-    if not isinstance(doc.get('checkout'), str) or not doc['checkout']:
+    if not isinstance(doc.get('checkout'), str) or not doc['checkout'] or doc.get('core_tree') != core:
         return None
     stamp, source = result
     return stamp, dict(source, tested_tree=tree, checkout=doc['checkout'])
@@ -532,9 +549,14 @@ def reusable_result(repo, tier, gate_dir):
     if not commit:
         return None
     tree = commit_tree(repo, commit)
-    shared = shared_pass(tier.lower(), tree) if tree else None
+    core = suite_core(repo)
+    if core is False:
+        return None
+    shared = shared_pass(tier.lower(), tree, core) if tree else None
     if shared:
         return f"{tier} PASS {tree_reuse_note(commit, *shared)}"
+    if core:   # the results below do not name their core
+        return None
     roots = [Path(repo) / 'local/test-results']
     if gate_dir:
         roots.append(Path(gate_dir))
