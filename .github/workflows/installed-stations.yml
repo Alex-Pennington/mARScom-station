@@ -69,12 +69,16 @@ jobs:
       - name: Put the Web change's walk on it
         if: matrix.tree == 'web'
         run: |
-          git init -q web
-          git -C web fetch -q --depth=1 https://github.com/Alex-Pennington/mARScom-web.git 2d9063799269bfef6eb4f03367db904da9da75d2
-          git -C web checkout -q FETCH_HEAD
-          for f in tools/agent_walk.py tests/test_agent_walk_tiers.py tests/test_kiosk_walk.py; do
-            cp "web/operator/$f" "suite/station/$f"
+          git clone -q https://github.com/Alex-Pennington/mARScom-web.git web
+          git -C web checkout -q 3d0f20addb060aa1aa3e753417888bea1b8bb8cb
+          # every file the change touches, at its place in the assembled tree
+          git -C web diff --name-only origin/main...HEAD | while read -r f; do
+            to=$(awk -v f="$f" '$1 == "web" && $2 == f { print $3; exit }' index/station-files.txt)
+            to=${to:-apps/gale-web/$f}
+            mkdir -p "suite/station/$(dirname "$to")"
+            cp "web/$f" "suite/station/$to"
           done
+          git -C suite/station add -u
           git -C suite/station add tools tests
           git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit -qm 'scratch: the Web change'
       # The harness refuses scratch under /tmp.
