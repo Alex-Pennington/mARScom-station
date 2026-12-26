@@ -9710,6 +9710,111 @@ class ArqRadio(unittest.TestCase):
         self.assertEqual(x.lines, ["LOCAL-TX ON", "TXFAIL 8 the radio is keyed under the claim"])
         self.assertEqual(x.ale_orders, [(7, "C1")])
 
+    # ---- the key window of the station's own link frames (issue #90) ----
+    # ale_ctl.Manager.key marks them through the controller's key_on and key_off, so these use the real Manager.
+    def link_rig(self, unit):
+        x = self.ale_first_rig()
+        x.r.unit = lambda: unit
+        return x
+
+    def window_drops(self, x, start, end):
+        """Whether a burst from start to its last data at end is taken as our own transmission."""
+        return x.r.own_transmission("r1", {"carrier_sample_utc": start, "last_data_sample_utc": end},
+                                    bool(x.c["keyed"]))
+
+    def while_keyed(self, x):
+        self.assertTrue(x.c["keyed"])
+        at = x.r.key_state()["now"]["r1"]
+        self.assertTrue(self.window_drops(x, at + 0.001, at + 0.002), "our own frame, on the air")
+        self.assertFalse(self.window_drops(x, at - 2.0, at - 1.0), "a far burst that ended before our order")
+        time.sleep(0.02)  # the key's length
+        return at
+
+    def after_key(self, x, at):
+        """The window is closed at the key's end: our own frame decoded late is dropped, the far reply is kept."""
+        self.assertFalse(x.c["keyed"])
+        self.assertNotIn("r1", x.r.key_state()["now"], "no open window")
+        began, end = x.r.key_state()["last"]["r1"]
+        self.assertEqual(began, at)
+        self.assertTrue(self.window_drops(x, at + 0.001, end - 0.001), "our own frame, decoded after the key")
+        self.assertFalse(self.window_drops(x, end + 0.001, end + 1.0), "the far reply right after it")
+
+    def ale_frame(self, x, n):
+        x.m.on_tx(n, "acknowledging", "TEST2", os.path.join(x.root, f"ale-{n}.wav"), 500, time.time())
+        self.assertIn(n, x.m.frames, "ordered")
+
+    def ale_answer(self, x, n, keyed):
+        x.m.order_done(n, True, {"exit": 0 if keyed else 1, "keyed": keyed}, None)
+
+    def test_an_ale_frame_on_gale_key_marks_the_key_window(self):
+        x = self.link_rig(unit=False)
+        x.r.ask_thread = lambda tag, n, order, t: None
+        for n, keyed in ((7, True), (8, False)):  # keyed, then refused by gale-key
+            with self.subTest(keyed=keyed):
+                self.ale_frame(x, n)
+                self.after_key_of(x, n, keyed)
+
+    def after_key_of(self, x, n, keyed):
+        at = self.while_keyed(x)
+        self.ale_answer(x, n, keyed)
+        self.after_key(x, at)
+
+    def test_an_ale_frame_on_a_radio_head_marks_the_key_window(self):
+        x = self.link_rig(unit=True)
+        self.ale_frame(x, 7)
+        self.after_key_of(x, 7, True)
+        # the next frame is refused by the radio head's own gates, inside the order: its window closes at once
+        del x.r.unit_ale_order
+        x.r.unit_call_gate = lambda svc, seconds: "refused by the test"
+        x.m.on_tx(8, "calling", "TEST2", os.path.join(x.root, "ale-8.wav"), 500, time.time())
+        self.assertIn("ale-frame-refused", [e for e, _ in x.r.events])
+        self.assertFalse(x.c["keyed"])
+        self.assertNotIn("r1", x.r.key_state()["now"], "no open window")
+        end = x.r.key_state()["last"]["r1"][1]
+        self.assertFalse(self.window_drops(x, end + 0.001, end + 1.0))
+
+    def test_back_to_back_link_frames_each_have_a_key_window(self):
+        x = self.link_rig(unit=False)
+        x.r.ask_thread = lambda tag, n, order, t: None
+        self.ale_frame(x, 7)
+        self.after_key_of(x, 7, True)
+        first_at, first_end = x.r.key_state()["last"]["r1"]
+        time.sleep(0.02)
+        self.ale_frame(x, 8)
+        self.assertTrue(self.window_drops(x, first_at + 0.001, first_end - 0.001), "frame 7, decoded while 8 keys")
+        self.assertFalse(self.window_drops(x, first_end + 0.001, first_end + 0.002), "a far burst between the two")
+        self.after_key_of(x, 8, True)
+
+    def test_an_arq_frame_on_gale_key_marks_the_key_window(self):
+        x = self.link_rig(unit=False)
+        x.r.ask_thread = lambda tag, n, order, t: None
+        for n, sent, rep in ((5, True, {"exit": 0, "keyed": True}), (6, True, {"exit": 1, "keyed": False}),
+                             (7, False, None)):  # keyed, refused, and an order gale-key did not take
+            with self.subTest(n=n):
+                x.order_arq(n)
+                at = self.while_keyed(x)
+                x.r.arq_key_done("arq", n, sent, rep, None if sent else "no socket")
+                self.after_key(x, at)
+
+    def test_an_arq_frame_on_a_radio_head_marks_the_key_window(self):
+        x = self.link_rig(unit=True)
+        x.order_arq(5)
+        at = self.while_keyed(x)
+        x.asked.set()
+        x.arq_answer()
+        self.assertEqual(x.air_done, [(5, True)])
+        self.after_key(x, at)
+
+    def test_a_failed_arq_order_on_a_radio_head_leaves_no_open_window(self):
+        x = self.link_rig(unit=True)
+        x.order_arq(5)
+        at = self.while_keyed(x)
+        x.r.arq_cancel(5)  # its go file goes: draws-send answers the Pi's go? with stop
+        x.asked.set()
+        x.arq_answer()
+        self.assertEqual(x.air_done, [(5, False)])
+        self.after_key(x, at)
+
     def test_d_pdus_heard_go_to_the_node_never_the_core(self):
         r = object.__new__(gale_rx.Runner)
         r.radios = {"r1": {"driver": "gale-rx", "transmit": True}}
