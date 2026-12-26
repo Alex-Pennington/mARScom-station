@@ -2994,7 +2994,11 @@ class InstalledStation(Station):
                 self.say(text)
                 if BREACH in text:
                     breaches.append(text.strip())
-            return proc.wait(), breaches
+            try:
+                return proc.wait(timeout=60), breaches
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise Failed("scripts/install.sh did not exit within 60 s after its last output") from None
         finally:
             if proc is not None and proc.poll() is None:
                 proc.terminate()

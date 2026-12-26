@@ -33,6 +33,44 @@ import deploy_station as ds  # noqa: E402
 import fresh_station as fs  # noqa: E402
 
 
+# No unit test reaches a real station: from some computers Gangleri and Har answer ssh. A stand-in ssh and scp are
+# first on PATH for this whole file, and a test that reaches one with no stand-in of its own fails, on each computer.
+NO_STATION = tempfile.TemporaryDirectory(prefix="no-station-", dir=os.environ.get("TMPDIR") or None)
+for _tool in ("ssh", "scp"):
+    with open(os.path.join(NO_STATION.name, _tool), "w") as _fh:
+        _fh.write('#!/bin/sh\nprintf "%.120s\\n" "$*" >>"${0%/*}/calls"\nexit 255\n')
+    os.chmod(os.path.join(NO_STATION.name, _tool), 0o755)
+os.environ["PATH"] = NO_STATION.name + os.pathsep + os.environ.get("PATH", "")
+_run_test = unittest.TestCase.run
+
+
+def _no_station(test):
+    calls = os.path.join(NO_STATION.name, "calls")
+    if os.path.exists(calls):
+        with open(calls) as fh:
+            got = fh.read()
+        os.remove(calls)
+        test.fail("this test called ssh or scp with no stand-in of its own:\n" + got)
+
+
+def _run_guarded(test, result=None):
+    test.addCleanup(_no_station, test)  # registered first, so it runs after the test's own cleanups
+    return _run_test(test, result)
+
+
+unittest.TestCase.run = _run_guarded
+
+
+class NoStationGuard(unittest.TestCase):
+    def test_ssh_and_scp_are_the_stand_ins(self):
+        for tool in ("ssh", "scp"):
+            self.assertEqual(shutil.which(tool), os.path.join(NO_STATION.name, tool))
+
+    def test_a_call_fails_the_test_that_made_it(self):
+        subprocess.run(["ssh", "gangleri", "true"])
+        with self.assertRaisesRegex(AssertionError, "gangleri"):
+            _no_station(self)
+
 class Guard(unittest.TestCase):
     def test_scan_waits_for_first_controller_poll(self):
         sx = mock.Mock()

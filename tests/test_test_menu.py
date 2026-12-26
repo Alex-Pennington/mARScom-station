@@ -325,6 +325,44 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t.invalid", "GIT_COMMI
            "GIT_COMMITTER_EMAIL": "t@t.invalid", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
+# No unit test reaches a real station: from some computers Gangleri and Har answer ssh. A stand-in ssh and scp are
+# first on PATH for this whole file, and a test that reaches one with no stand-in of its own fails, on each computer.
+NO_STATION = tempfile.TemporaryDirectory(prefix="no-station-", dir=os.environ.get("TMPDIR") or None)
+for _tool in ("ssh", "scp"):
+    with open(os.path.join(NO_STATION.name, _tool), "w") as _fh:
+        _fh.write('#!/bin/sh\nprintf "%.120s\\n" "$*" >>"${0%/*}/calls"\nexit 255\n')
+    os.chmod(os.path.join(NO_STATION.name, _tool), 0o755)
+os.environ["PATH"] = NO_STATION.name + os.pathsep + os.environ.get("PATH", "")
+_run_test = unittest.TestCase.run
+
+
+def _no_station(test):
+    calls = os.path.join(NO_STATION.name, "calls")
+    if os.path.exists(calls):
+        with open(calls) as fh:
+            got = fh.read()
+        os.remove(calls)
+        test.fail("this test called ssh or scp with no stand-in of its own:\n" + got)
+
+
+def _run_guarded(test, result=None):
+    test.addCleanup(_no_station, test)  # registered first, so it runs after the test's own cleanups
+    return _run_test(test, result)
+
+
+unittest.TestCase.run = _run_guarded
+
+
+class NoStationGuard(unittest.TestCase):
+    def test_ssh_and_scp_are_the_stand_ins(self):
+        for tool in ("ssh", "scp"):
+            self.assertEqual(shutil.which(tool), os.path.join(NO_STATION.name, tool))
+
+    def test_a_call_fails_the_test_that_made_it(self):
+        subprocess.run(["ssh", "gangleri", "true"])
+        with self.assertRaisesRegex(AssertionError, "gangleri"):
+            _no_station(self)
+
 def _write(path, text, exe=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
@@ -2845,7 +2883,8 @@ class InstalledStations(Menu):
             self.assertIn(f"ssh {st} cd ~/greybeard-ale && python3 -I tools/wwv_hold.py hold", self.every)
         self.assertIn("--fresh gangleri (deploy, T2 on gangleri): exit 0", r.stdout)
         self.assertIn("--fresh har (deploy, T2 on har): exit 0", r.stdout)
-        self.assertNotIn("not run", r.stdout.split("== steps")[-1].split("LQA")[0])
+        self.assertNotIn("cannot pass", r.stdout)
+        self.assertNotRegex(r.stdout, r"(?m)^--fresh \w+[^\n]*not run")
         self.assertIn("not run on saga; PROVEN by hosted suite run 7, commit 0123456789ab", r.stdout)
         self.assert_ended()
 
