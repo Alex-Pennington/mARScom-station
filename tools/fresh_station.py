@@ -3695,7 +3695,8 @@ def main(argv=None):
     import station_read   # before anything is written, on saga or on the station
     installed = station_read.record_state(a.ssh or a.host)
     if installed is None:
-        print(f"REFUSED: {station_read.fresh_refusal(a.ssh or a.host)}", file=sys.stderr)
+        print(f"REFUSED: {a.ssh or a.host}: cannot be asked whether it was installed by scripts/install.sh; nothing "
+              "was changed", file=sys.stderr)
         return 2
     if installed:  # never the old deploy payload: install.sh sets it up
         root = a.station_files or os.environ.get(INSTALL_FILES_ENV) or os.path.expanduser(DEFAULT_INSTALL_FILES)
