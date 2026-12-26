@@ -28,7 +28,7 @@
 # Stations installed by scripts/install.sh (~/.local/state/marscom-install/installed.record) are never given --fresh:
 # choices 2, 3, 4 and steps fresh-* refuse them (exit 2), and choice 6 and mode-matrix judge them by install.sh
 # --verify and the index's pins (tools/station_read.py), take T0 and T1 from the index's hosted suite (NOT PROVEN:
-# exit not 0), and walk T3 from saga (agent_walk.py t3 --from-saga). docs/test-procedure.md, "Installed stations".
+# stop before any station is touched), cannot pass while no fresh setup of an installed station exists, and walk T3 from saga (agent_walk.py t3 --from-saga). docs/test-procedure.md, "Installed stations".
 #
 # Before anything runs, the menu brings its own checkout to saga's main: it fetches saga, then fast-forwards
 # main, or moves a detached checkout to saga/main, and sets .ai-rules to the commit main records. A tracked
@@ -207,7 +207,7 @@ eng_after_reboot() {
 # Stations set up by scripts/install.sh. INSTALLED is set by detect_layout when both are.
 INSTALLED=
 INSTALL_REASONS=
-INSTALL_NOTE="not run: installed by scripts/install.sh, and --fresh is never run on an installed station"
+INSTALL_NOTE="not run: installed by scripts/install.sh, and no fresh setup of an installed station exists yet: this run cannot pass"
 
 # find_chrome: the Chromium that drives an installed station's screen here (agent_walk.py): GALE_CHROME, else the
 # newest headless shell under ~/greybeard-ale/.t/pw; exported; 2 when neither is an executable file
@@ -580,7 +580,7 @@ go_on() {  # RC STEP [OUTCOME]: 0 when the run goes on after STEP's exit RC; els
 # both stations at the end whatever happened. It asks nothing. The last lines list each step and its exit.
 T0_T1_STEP="T0 and T1, before any station is touched (ROADMAP 4.1 rule 9)"
 T0_T1=         # the step's outcome for the steps list
-T0_T1_UNPROVEN=   # set when installed stations' T0 and T1 are not proven: the run's exit is not 0
+RUN_UNPROVEN=  # set when a step of choice 6 or the matrix is not run or not proven: the run's exit is not 0
 RUN_T0=        # the epoch second choice 6 began touching stations: the word label step reads rows since then
 # GALE_GATE_SUMMARY_DIR can point to a gate's parent directory containing T0/last.json and T1/last.json.
 station_lock() {
@@ -612,6 +612,7 @@ c_t0_t1() {  # reuse proven tiers on this checkout or run them, stopping at the 
   local t rc
   if [ -n "${T6_NO_T0_T1:-}" ]; then  # T6_NO_T0_T1=1: the station part only (Alex, 2026-12-11: "just run the t6 part not t0 and t1")
     T0_T1="not run (T6_NO_T0_T1)"
+    RUN_UNPROVEN=1
     echo "== T0 and T1 not run (T6_NO_T0_T1): the station part only"
     return 0
   fi
@@ -619,9 +620,10 @@ c_t0_t1() {  # reuse proven tiers on this checkout or run them, stopping at the 
     local line
     line=$(python3 -I "$REPO/tools/station_read.py" --hosted-suite); rc=$?
     T0_T1="not run on saga; ${line:-NOT PROVEN: the hosted suite could not be asked}"
-    [ $rc = 0 ] || T0_T1_UNPROVEN=1
     echo "== T0 and T1 $T0_T1"
-    return 0
+    [ $rc = 0 ] && return 0
+    echo "stopped: T0 and T1 are not proven on the published pins; no station was touched"
+    return 2
   fi
   for t in t0 t1; do
     if [[ -f "$REPO/tools/suite_release.py" ]]; then
@@ -697,7 +699,7 @@ c_t6_setup() {  # shared by choice 6 and the matrix; writes setup outcomes into 
     for st in gangleri har; do
       if [ -n "$INSTALLED" ]; then
         echo "== $st: --fresh $INSTALL_NOTE"
-        rc=0; got[$n]=$INSTALL_NOTE
+        rc=0; got[$n]=$INSTALL_NOTE; RUN_UNPROVEN=1
       else
         chain_fresh "$st"; rc=$?
         got[$n]="exit $rc"
@@ -865,7 +867,7 @@ c_update_t3() {
     fi
   fi
   record_result "$rc"
-  [ -z "$T0_T1_UNPROVEN" ] || record_result 2
+  [ -z "$RUN_UNPROVEN" ] || record_result 2
   rc=$run_rc
   ale_off_all || rc=1
   wwv_release_all || rc=1
@@ -946,7 +948,7 @@ c_mode_matrix() (  # same lock as the station runs, held through cleanup
       done
     done
   fi
-  [ -z "$T0_T1_UNPROVEN" ] || [ "$rc" != 0 ] || rc=2
+  [ -z "$RUN_UNPROVEN" ] || [ "$rc" != 0 ] || rc=2
   ale_off_all || { [ "$rc" != 0 ] || rc=1; }
   wwv_release_all || { [ "$rc" != 0 ] || rc=1; }
   ale_untrap
@@ -1156,7 +1158,7 @@ c_lqa_service() { leg_step LQA_SERVICE lqa_service_leg.py; }
 LQA_POLL_STEP="LQA polling across the scan channels, and the call on the channel its LQA ranks best (rx=/tx= read; into the dummy loads)"
 LQA_POLL=
 
-c_lqa_poll() {  # exit 4 from the leg (no ALE link control there) is "not run", and not a failure
+c_lqa_poll() {  # exit 4 from the leg (no ALE link control there) is "not run": the run goes on and cannot pass
   local b dl rc out
   b=$(busy) || { echo "refused: ${b:-a station cannot be asked}"; LQA_POLL="refused (exit 2): a station is busy or cannot be asked"; return 2; }
   dl=$(har_dummy)
@@ -1169,6 +1171,7 @@ c_lqa_poll() {  # exit 4 from the leg (no ALE link control there) is "not run", 
   lq_collect "$out"
   if [ $rc = 4 ]; then
     LQA_POLL=$(printf '%s\n' "$out" | grep -m1 '^not run: ' || echo "not run")
+    RUN_UNPROVEN=1
     return 0
   fi
   if [ $rc = 5 ]; then LQA_POLL=$(harness_line "$out"); return 5; fi
@@ -1351,7 +1354,7 @@ ale_untrap() {
   if [[ -n $PIN_HEADER ]]; then trap remove_pin EXIT; fi
 }
 
-c_ale_leg() {  # the step; exit 4 from the leg (an ALE ANSWER row does not apply) is "not run", and not a failure
+c_ale_leg() {  # the step; exit 4 from the leg (an ALE ANSWER row does not apply) is "not run": choice 6 cannot pass
   local b dl rc out
   b=$(busy) || { echo "refused: ${b:-a station cannot be asked}"; ALE_LEG="exit 2"; return 2; }
   dl=$(har_dummy)
@@ -1365,6 +1368,7 @@ c_ale_leg() {  # the step; exit 4 from the leg (an ALE ANSWER row does not apply
   lq_collect "$out"
   if [ $rc = 4 ] && [ "$#" = 0 ]; then
     ALE_LEG=$(printf '%s\n' "$out" | grep -m1 '^not run: ' || echo "not run")
+    RUN_UNPROVEN=1
     echo "the ALE leg: $ALE_LEG"
     return 0
   fi
