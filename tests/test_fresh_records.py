@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import time
@@ -94,6 +95,176 @@ class Records(Base):
         os.unlink(self.marked)
         quiet(fr.take, self.home, self.note)
         self.assertEqual(self.compare()[0], 1)
+
+
+class LiveDatabase(Base):
+    """An SQLite database of the store is held by its rows."""
+    SCHEMA = """
+        CREATE TABLE meta (k TEXT PRIMARY KEY, v TEXT);
+        CREATE TABLE words (unix REAL, word TEXT, world TEXT);
+        CREATE TABLE transmissions (id INTEGER PRIMARY KEY, caller TEXT, world TEXT);
+        CREATE TABLE lqa_reports (tx INT, sender TEXT, world TEXT);
+        INSERT INTO meta VALUES ('offset', '1'), ('offset:w', '2'), ('inode:w', '3'), ('days_done', 'w'),
+                                ('other', 'kept');
+        INSERT INTO words VALUES (1.0, 'twice', NULL), (1.0, 'twice', NULL), (2.0, 'tagged', 'svc');
+        INSERT INTO transmissions VALUES (1, 'a', NULL);
+        INSERT INTO lqa_reports VALUES (1, 'a', 'svc');
+    """
+
+    def make(self, name="lqa.sqlite", pragma=""):
+        self.db = self.path(f"store/s/lqa/{name}")
+        os.makedirs(os.path.dirname(self.db), exist_ok=True)
+        self.run_sql(pragma + self.SCHEMA)
+        self.note = self.path("baseline")
+        if os.path.exists(self.note):
+            os.unlink(self.note)  # a note that is there counts too (a killed run)
+
+    def run_sql(self, script):
+        with contextlib.closing(sqlite3.connect(self.db)) as db:
+            db.executescript(script)
+            db.commit()
+
+    def take(self):
+        rc, out = quiet(fr.take, self.home, self.note)
+        self.assertEqual(rc, 0, out)
+
+    def compare(self):
+        return quiet(fr.compare, self.home, self.note, self.path("values"))
+
+    def held(self):
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+
+    def breach(self, word):
+        rc, out = self.compare()
+        self.assertEqual(rc, 1, word)
+        self.assertEqual(out.splitlines()[0], f"RECORDS BREACH: store: 1 file(s) {word}")
+
+    def beside(self):
+        return sorted(os.listdir(os.path.dirname(self.db)))
+
+    def restored(self, change, word=None):
+        data = read(self.db)
+        change()
+        self.breach(word) if word else self.held()
+        with open(self.db, "wb") as f:
+            f.write(data)
+
+    def test_a_growing_database_is_held(self):
+        for name, pragma in (("lqa.sqlite", ""), ("other.db", "PRAGMA page_size = 1024;"),
+                             ("wal.db", "PRAGMA journal_mode = WAL;")):
+            self.make(name, pragma)
+            self.take()
+            self.run_sql("INSERT INTO words VALUES (3.0, 'new', NULL); CREATE TABLE more (x);"
+                         "ALTER TABLE transmissions ADD COLUMN message TEXT;")
+            self.held()
+            self.assertEqual(self.beside(), [name])
+            os.unlink(self.db)
+
+    def test_each_loss_has_its_word(self):
+        self.make()
+        self.take()
+        for sql, word in (("DELETE FROM words WHERE word = 'tagged'", "lost a row"),
+                          ("DELETE FROM words WHERE rowid = 1", "lost a row"),  # one of two identical rows
+                          ("UPDATE words SET word = 'other' WHERE rowid = 3", "lost a row"),
+                          ("DROP TABLE lqa_reports", "lost a table"),
+                          ("ALTER TABLE lqa_reports DROP COLUMN sender", "lost a column")):
+            self.restored(lambda: self.run_sql(sql), word)
+        self.held()
+
+    def test_a_damaged_truncated_or_replaced_file(self):
+        self.make()
+        self.run_sql("CREATE TABLE big (x); WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n "
+                     "WHERE i < 2000) INSERT INTO big SELECT printf('row %d', i) FROM n;")
+        self.take()
+        size = os.path.getsize(self.db)
+
+        def overwrite(at, data):
+            with open(self.db, "r+b") as f:
+                f.seek(at)
+                f.write(data)
+
+        def cut(n):
+            os.truncate(self.db, n)
+
+        def other():
+            os.unlink(self.db)
+            self.run_sql(self.SCHEMA)
+
+        self.restored(lambda: overwrite(size - 4096, b"\xff" * 4096), "damaged")
+        self.restored(lambda: cut(size // 2), "damaged")
+        self.restored(lambda: cut(8), "not a database")
+        self.restored(lambda: write(self.db, "text in its place\n" * 1000), "not a database")
+        self.restored(other, "lost a table")
+        os.unlink(self.db)
+        self.breach("gone")
+
+    def test_the_lqa_exception_and_nothing_beyond_it(self):
+        self.make()
+        self.take()
+        self.restored(lambda: self.run_sql(
+            "INSERT OR REPLACE INTO meta VALUES ('offset', '9'), ('offset:w', '9'), ('inode:w', '9'),"
+            "('days_done', 'z'); UPDATE words SET world = 'svc' WHERE world IS NULL;"
+            "UPDATE transmissions SET world = 'svc'"))
+        for sql in ("UPDATE meta SET v = 'changed' WHERE k = 'other'",
+                    "DELETE FROM meta WHERE k = 'offset'",
+                    "UPDATE meta SET k = 'offset:x' WHERE k = 'offset:w'",
+                    "UPDATE words SET world = 'else' WHERE word = 'tagged'",
+                    "UPDATE words SET world = NULL WHERE word = 'tagged'",
+                    "UPDATE lqa_reports SET world = 'else'",
+                    "UPDATE words SET world = 'svc', word = 'other' WHERE rowid = 1",
+                    "DELETE FROM words WHERE rowid = 1; UPDATE words SET world = 'svc'"):
+            self.restored(lambda: self.run_sql(sql), "lost a row")
+
+    def test_another_database_has_no_exception(self):
+        self.make("other.sqlite")
+        self.take()
+        for sql in ("UPDATE meta SET v = '9' WHERE k = 'offset'", "UPDATE words SET world = 'svc'"):
+            self.restored(lambda: self.run_sql(sql), "lost a row")
+
+    def test_an_open_writer_is_not_disturbed(self):
+        for name, pragma in (("lqa.sqlite", ""), ("wal.db", "PRAGMA journal_mode = WAL;")):
+            self.make(name, pragma)
+            with contextlib.closing(sqlite3.connect(self.db, timeout=0)) as writer:
+                writer.execute("INSERT INTO words VALUES (3.0, 'committed', NULL)")
+                writer.commit()
+                writer.execute("INSERT INTO words VALUES (4.0, 'open', NULL)")  # a transaction stays open
+                before = self.beside()
+                self.take()
+                self.assertEqual(self.beside(), before)
+                writer.commit()
+                writer.execute("INSERT INTO words VALUES (5.0, 'later', NULL)")
+                self.held()
+                writer.commit()
+                writer.execute("DELETE FROM words WHERE word = 'committed'")
+                writer.commit()
+                self.breach("lost a row")
+                with contextlib.closing(sqlite3.connect(self.db)) as db:
+                    self.assertEqual(db.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
+            os.unlink(self.db)
+
+    def test_a_database_that_cannot_be_read_fails_the_take(self):
+        self.make()
+        os.truncate(self.db, 100)
+        note = self.path("baseline")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(fr.main(["take", self.home, note]), 1)
+        self.assertIn("the take step of --fresh failed", out.getvalue())
+        self.assertFalse(os.path.exists(note))
+
+    def test_a_plain_file_keeps_the_old_rule(self):
+        path = write(self.path("store/plain.sqlite"), "record\n")
+        side = write(self.path("store/plain.sqlite-journal"), "record\n")
+        self.note = self.path("baseline")
+        self.take()
+        write(path, "record\nmore\n")
+        self.held()
+        write(path, "RECORD\n")
+        self.breach("rewritten")
+        write(path, "record\n")
+        os.unlink(side)
+        self.breach("gone")
 
 
 class Database(Base):
