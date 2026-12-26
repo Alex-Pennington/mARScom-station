@@ -77,8 +77,12 @@ one deployed is refused.
 **T0 and T1.** saga runs neither. The index's hosted suite (`station pin suite`) on the published
 `station-pins.txt` and `station-files.txt` is the proof. The run's conclusion proves nothing, so every T0
 and T1 case in its job list must be in its logs with `rc=0`. The menu reads the logs with `gh`. It names
-the run and the commit, or prints `NOT PROVEN` with the cases. After `NOT PROVEN` the station steps run and
-the run's exit is not 0.
+the run and the commit, or prints `NOT PROVEN` with the cases. After `NOT PROVEN` choice 6 and `mode-matrix`
+stop with exit 2 before any station is touched. `steps NAME...` and `harness.py` single targets test one piece.
+
+**A step not run.** Choice 6 and `mode-matrix` cannot exit 0 when a step is not run or not proven. There is no
+fresh setup of an installed station yet, so on installed stations they cannot pass. `T6_NO_T0_T1=1` and a leg
+that says `not run` also give an exit that is not 0.
 
 **The screens.** An installed station has no walk relay. saga drives its screen with a headless Chromium
 through ssh (`agent_walk.py`, `InstalledScreen`); the legs open a station the same way
