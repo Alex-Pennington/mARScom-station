@@ -2970,7 +2970,7 @@ class InstalledStation(Station):
         for this run alone: (exit code, its RECORDS BREACH lines)."""
         runtime = os.environ.get("XDG_RUNTIME_DIR")
         private = tempfile.mkdtemp(prefix="marscom-station-files-",
-                                   dir=runtime if runtime and os.path.isdir(runtime) else self.home)
+                                   dir=self.w(runtime if runtime and os.path.isdir(runtime) else self.home))
         # removes the directory also when this process is killed: it sees the pipe close
         keeper = subprocess.Popen(["sh", "-c", 'cat >/dev/null; rm -rf -- "$1"', "sh", private],
                                   stdin=subprocess.PIPE, start_new_session=True)
@@ -2980,8 +2980,8 @@ class InstalledStation(Station):
                 if os.path.isabs(rel) or ".." in rel.split("/"):
                     raise Refused("an unsafe station file name")
                 path = os.path.join(private, rel)
-                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+                os.makedirs(self.w(os.path.dirname(path)), mode=0o700, exist_ok=True)
+                with os.fdopen(os.open(self.w(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
                     fh.write(data)
             argv = ["bash", os.path.join(self.checkout, "scripts", "install.sh"), "--fresh", "--station-files", private]
             if screen:
@@ -3003,7 +3003,7 @@ class InstalledStation(Station):
         finally:
             if proc is not None and proc.poll() is None:
                 proc.terminate()
-            shutil.rmtree(private, ignore_errors=True)
+            shutil.rmtree(self.w(private), ignore_errors=True)
             keeper.stdin.close()
             keeper.wait(10)
             if os.path.lexists(private):
