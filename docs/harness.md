@@ -524,3 +524,36 @@ Match the short JSON line to both stations by its random `burst` ID. The two pri
 * **RX** records the opposite radio's E7 status, S-meter bars and squelch only when its dial matches the SDR channel. The driver never retunes it. S-meter bars are not dBm. The SDR independently supplies gain reduction, LNA, antenna, AGC, sample rate, loss, gaps, overloads and clipping. The recorder stops deliberately after the tail. A false complete flag can reflect this stop. The analysis rejects lost samples or clipping. Audio floor (first second), window RMS, peak, and where UTC permits, keyed-window level and estimated SNR use the signal before normalization. UTC association depends on clock alignment. Retain both clock offsets.
 * **Decoder** records available quality, SNR, acquisition, offset, clock drift, equalization, EVM, probe, block and re-encode measurements alongside sync, termination, length, errors on comparable bytes, and elapsed analysis time. Re-encode error counts differ from payload BER. For 110A it also records, even when the decode is rejected, what `m110a_rx` printed: preambles found and decoded, the reported message's mode, success, EOM, bytes, start and end, SNR, quality and error text, so a missed preamble (`preambles` 0) reads differently from a detected, rejected decode. No raw message or absolute tuning is required in the result line.
 * **Missing data** stays missing. Check cat.status, reason, failures and sample timestamps. A short burst may yield no keyed reading. The Pi TX meter requires an enabled, usable held connection and supported model. No raw CAT fallback, power-setting guess, EEPROM dump or replacement for a missing sensor is used. CAT is sampled on a separate observer with a half-second pause between reads. It cannot issue PTT or heartbeat. Only the bench can confirm live meter availability and calibration.
+
+## Pull requests
+
+Every pull request and push to main of a suite repository starts its `suite` workflow. The workflow is
+`.github/workflows/suite.yml` in the index repository [mARScom](https://github.com/Alex-Pennington/mARScom).
+It assembles the suite from `station-pins.txt` with the changed commit in place of that repository's pin,
+translates the changed paths to the assembled tree and runs what `harness.py select` picks. `ci/repos.json`
+in the index adds what runs for a repository whatever the paths. A change of Markdown files and licences only
+runs the document checks.
+
+A case that fails runs again on the base commit. A failure that the base does not have runs once more on the
+changed commit, and turns the run red when it happens again. The run summary lists each NEW FAILURE, KNOWN
+failure and FLAKY failure (failed once only) by name. A case that cannot run is red.
+A whole `t1` leaves out `t1:aqc`, which runs in its own job when a changed path selects it.
+Station legs, `t1:station-tables`, `t1:110d-full` and `bare-plans` do not run on hosted runners. A change
+that selects one of the last three directly turns the run red: run it on Saga.
+
+A change that needs a commit of a second repository names it in the pull request body, one line for each
+repository: `Suite-With: mARScom-contracts@pull/12`, or a branch or a full commit SHA. Re-run the workflow
+after you edit the body. Without a line, the index pin is used. A push to main has no body, so it stays red
+until the pin of the second repository moves.
+
+To run one part by hand, assemble the tree with the same code and run the target or the command:
+
+    python3 -IB ci/assemble.py . SCRATCH web=FULL_SHA          # in the index checkout
+    cd SCRATCH/s/station
+    python3 -I tools/harness.py run t0:types t0:unit-tests --no-reuse --no-table
+    GALE_CORE_DIR=SCRATCH/s/station-core/P python3 -I tools/harness.py run t0:core-api-json --no-reuse --no-table
+    cd apps/gale-web && node scripts/core-guide.mjs check SCRATCH/s/station-core/P
+
+SCRATCH is an empty directory outside the index checkout and outside `/tmp`. The other cases
+(`contracts-gate`, `ctest-station`, `ctest-core`, the browser runs, `real-decoders`) are the commands in
+`ci/run.py`.

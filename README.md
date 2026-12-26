@@ -27,3 +27,7 @@ GALE_REPLAY_ONLY defaults to ON. It omits direct SDRplay and RTL-SDR device supp
 * Extracted from [Greybeard 9e790b61](https://github.com/Alex-Pennington/greybeard-ale-public/tree/9e790b613d5d88330b50681082e6b70f83ca57d8). The implementation files retain their original paths and bytes. The two status privacy tests validate the known ARQ timeout separately from frequency checks. The build adds isolated routing scratch space and schedule boundary tests. See [GPLv3](LICENSE).
 
 See the [hardware-line unkey and watchdog correction](docs/m8-dummy-load.md) before bench work.
+
+## Checks on a pull request
+
+Every pull request and push to main starts the `suite` workflow. It assembles the suite from the index pins with your commit in place of this repository's pin, and runs what `tools/harness.py select` picks for the changed paths. Station changes always run the station ctest, the path map check and the harness tests. A check that fails runs again on the base commit: only a failure the base does not have turns the run red, and the others are listed by name as KNOWN. A change that needs a second repository names it in the pull request body, for example `Suite-With: mARScom-contracts@pull/12`. To run one part by hand, see [Pull requests in the harness guide](https://github.com/Alex-Pennington/mARScom-station/blob/main/docs/harness.md#pull-requests).
