@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline #236 checks, including the legs' actual report paths."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -728,14 +729,80 @@ class ModeTable(unittest.TestCase):
                 self.assertEqual(data["results"]["FAIL"], [["75S", "A>B"]])
             self.assertEqual(rows["75S", "B>A"]["result"], "NOT RUN")
 
+    def station_versions(self, home):
+        # The station script on a scratch HOME, with the deploy manifest path pointed inside it.
+        script = link_quality.STATION_PY.replace("/var/lib/greybeard-ale/deploy-manifest.json",
+                                                 str(home / "deploy.json"))
+        return subprocess.run([sys.executable, "-I", "-", "versions"], input=script, text=True, capture_output=True,
+                              env=dict(mt.os.environ, HOME=str(home)))
+
+    def deploy_manifest(self, home):
+        (home / "deploy.json").write_text(json.dumps({"checkouts": {
+            "greybeard-ale": {"commit": "a"*40}, "phoenix_nest_mars": {"commit": "b"*40}}}))
+
+    def installed_station(self):
+        home = self.directory / "home"
+        record = home / ".local/state/marscom-install/installed.record"
+        index = home / ".local/share/marscom-install/src/mARScom"
+        record.parent.mkdir(parents=True)
+        index.mkdir(parents=True)
+        pins = f"mARScom-station {'1'*40}\nmARScom-link {'2'*40}\n"
+        (index / "station-pins.txt").write_text(pins)
+        (index / "station-candidate.json").write_text(json.dumps({
+            "station-pins.txt": hashlib.sha256(pins.encode()).hexdigest(),
+            "commit": "c"*40, "core_commit": "d"*40}))
+        record.write_text(f"pin mARScom-link {'2'*40}\nfile {'3'*64}  ~/x\nunit gale-rx.service enabled\n")
+        return home, record, index
+
     def test_deployed_versions(self):
-        path = self.directory / "deploy.json"
-        path.write_text(json.dumps({"checkouts": {"greybeard-ale": {"commit": "a"*40},
-                                                 "phoenix_nest_mars": {"commit": "b"*40}}}))
-        script = link_quality.STATION_PY.replace("/var/lib/greybeard-ale/deploy-manifest.json", str(path))
-        got = subprocess.run([sys.executable, "-I", "-", "versions"], input=script, check=True,
-                             text=True, capture_output=True)
+        self.deploy_manifest(self.directory)
+        got = self.station_versions(self.directory)
         self.assertEqual(json.loads(got.stdout), {"ale": "a"*40, "core": "b"*40})
+
+    def test_installed_versions(self):
+        home = self.installed_station()[0]
+        got = self.station_versions(home)
+        self.assertEqual(json.loads(got.stdout), {"ale": "c"*40, "core": "d"*40})
+
+    def test_installed_versions_ignore_a_leftover_manifest(self):
+        home = self.installed_station()[0]
+        self.deploy_manifest(home)
+        got = self.station_versions(home)
+        self.assertEqual(json.loads(got.stdout), {"ale": "c"*40, "core": "d"*40})
+
+    def check_no_versions(self, home):
+        self.deploy_manifest(home)  # never the fallback on an installed station
+        got = self.station_versions(home)
+        self.assertNotEqual(got.returncode, 0)
+        self.assertEqual(got.stdout, "")
+        self.assertIn("installed.record", got.stderr)
+
+    def test_installed_record_disagrees_with_the_pins(self):
+        home, record, _ = self.installed_station()
+        record.write_text(f"pin mARScom-link {'9'*40}\n")
+        self.check_no_versions(home)
+
+    def test_installed_record_names_no_pin(self):
+        home, record, _ = self.installed_station()
+        record.write_text("unit gale-rx.service enabled\n")
+        self.check_no_versions(home)
+
+    def test_installed_pins_changed(self):
+        home, _, index = self.installed_station()
+        with (index / "station-pins.txt").open("a") as f:
+            f.write(f"mARScom-web {'4'*40}\n")
+        self.check_no_versions(home)
+
+    def test_installed_without_receipt(self):
+        home, _, index = self.installed_station()
+        (index / "station-candidate.json").unlink()
+        self.check_no_versions(home)
+
+    def test_no_versions_is_a_harness_fault(self):
+        with mock.patch.object(link_quality, "run_on", return_value=None):
+            with self.assertRaisesRegex(ValueError, "missing commit.*installed.record"):
+                with mt.recording(str, table=self.table, directory=self.directory / "modes"):
+                    mt.record("75S", "a", True)
 
     @mock.patch.object(link_quality, "run_on", return_value={"ale": "abcdeff", "core": "1234567"})
     def test_t3_reverse_miss(self, _):
