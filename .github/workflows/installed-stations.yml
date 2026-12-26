@@ -58,7 +58,13 @@ jobs:
           bash index/prepare-suite.sh "$PWD/suite" "$PWD/g" "$PWD/p"
           if [ "${{ matrix.tree }}" = change ]; then
             cp -r change/tools change/tests change/scripts change/plans suite/station/
+            # The harness tests judge a clean tree, as the assembled one is.
+            git -C suite/station add tools tests scripts plans
+            git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit -qm 'scratch: the change'
           fi
+      # The harness refuses scratch under /tmp.
       - name: Run the suite
         working-directory: suite/station
-        run: python3 -I tests/${{ matrix.suite }}.py
+        run: |
+          mkdir -p .t/tmp
+          TMPDIR=$PWD/.t/tmp python3 -I tests/${{ matrix.suite }}.py
