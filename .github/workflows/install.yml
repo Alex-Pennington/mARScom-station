@@ -9,6 +9,10 @@ on:
       - scripts/station_values.py
       - scripts/station_radio.py
       - scripts/install_receiver.sh
+      - scripts/install_modems.sh
+      - integration/scripts/test_modems.sh
+      - integration/scripts/loopback_modems.py
+      - tests/test_station_health.py
       - scripts/station_scan.sh
       - scripts/ale_engine_station.sh
       - scripts/lib_store.sh
@@ -42,7 +46,8 @@ jobs:
           persist-credentials: false
       - name: Install and check
         run: |
-          shellcheck -S warning scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh scripts/install_receiver.sh scripts/station_scan.sh
+          python3 -I tests/test_station_health.py
+          shellcheck -S warning scripts/install_modems.sh integration/scripts/test_modems.sh scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh scripts/install_receiver.sh scripts/station_scan.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
       # The other computer is a network namespace, so its own port 4101 is free.
       - name: The screen through an SSH tunnel with a key
@@ -83,7 +88,7 @@ jobs:
       fail-fast: false
       matrix:
         name: [Ubuntu 24.04, Linux Mint 22.3]
-        start: [clean, version 1, values]
+        start: [clean, version 1, values, before modems]
         include:
           - name: Ubuntu 24.04
             image: ubuntu:24.04
@@ -99,6 +104,12 @@ jobs:
         run: |
           git fetch -q --depth=1 origin 28d9c4c20ba8e231f96b62f59d45f571f5bc2177
           git show FETCH_HEAD:scripts/install.sh >v1-install.sh
+      - name: Take the scripts from before the modem programs
+        if: matrix.start == 'before modems'
+        run: |
+          git fetch -q --depth=1 origin 973a0d1ea9942a5a32aa810c2de9d5c120d1259f
+          mkdir before-modems
+          git archive FETCH_HEAD scripts tools plans examples CMakeLists.txt src | tar -x -C before-modems
       # The kiosk in the container takes tty1, and chromium needs its sandbox.
       - name: Free the first terminal
         run: |
@@ -124,7 +135,75 @@ jobs:
           [ "${{ matrix.start }}" != 'version 1' ] || v1=/home/op-7/station/v1-install.sh
           [ "${{ matrix.start }}" != values ] || first=1
           kiosk=${{ matrix.name == 'Linux Mint 22.3' && matrix.start != 'values' && '1' || '0' }}
+          if [ "${{ matrix.start }}" = 'before modems' ]; then
+            docker exec pc runuser -l op-7 -c "mkdir modems-work && MARSCOM_DISPOSABLE=1 station/integration/scripts/test_modems.sh station/scripts/install.sh modems-work station/before-modems"
+            exit 0
+          fi
           docker exec pc runuser -l op-7 -c "MARSCOM_DISPOSABLE=1 MARSCOM_KIOSK=$kiosk MARSCOM_V1=$v1 MARSCOM_VALUES_FIRST=$first station/integration/scripts/test_install.sh"
+  # A new user downloads install.sh only, into an otherwise empty folder. Its other files come from the Station
+  # commit that the index pins: "index" is the index's main as it is, "change" is that with this commit as the pin.
+  alone:
+    name: the script alone (${{ matrix.pins }} pin)
+    strategy:
+      fail-fast: false
+      matrix:
+        pins: [index, change]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start the computer
+        run: |
+          sudo systemctl stop getty@tty1 || true
+          docker build -t station - <<'DOCKERFILE'
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends systemd systemd-sysv dbus dbus-user-session libpam-systemd sudo
+          DOCKERFILE
+          docker run -d --name pc --hostname field-box --privileged --cgroupns=host \
+            -v /sys/fs/cgroup:/sys/fs/cgroup:rw --tmpfs /run --tmpfs /run/lock station /sbin/init
+          docker exec pc sh -c 'for i in $(seq 60); do systemctl show-environment >/dev/null 2>&1 && exit 0; sleep 1; done; exit 1'
+          docker exec pc sh -c 'useradd -m -s /bin/bash op-7 && echo "op-7 ALL=(ALL) NOPASSWD: ALL" >/etc/sudoers.d/op-7'
+          docker exec pc runuser -l op-7 -c 'mkdir Downloads'
+          docker cp scripts/install.sh pc:/home/op-7/Downloads/install.sh
+          docker exec pc chown op-7:op-7 /home/op-7/Downloads/install.sh
+      - name: The SDRplay option is refused where there is no receiver file
+        run: |
+          docker exec pc runuser -l op-7 -c 'cd Downloads && echo stand-in >../sdr.run &&
+            ! MARSCOM_SDRPLAY_SHA=$(sha256sum <../sdr.run | cut -c1-64) bash install.sh --stage 9 \
+              --sdrplay-run ../sdr.run --accept-sdrplay-licence >../refused.txt 2>&1 &&
+            cat ../refused.txt && grep -q "cannot be honoured" ../refused.txt'
+      - name: Put this commit in place of the Station pin
+        if: matrix.pins == 'change'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git clone -q --depth=1 https://github.com/Alex-Pennington/mARScom.git index
+          sed -i "s/^mARScom-station .*/mARScom-station $HEAD_SHA/" index/station-pins.txt
+          grep -qx "mARScom-station $HEAD_SHA" index/station-pins.txt
+          src=/home/op-7/.local/share/marscom-install/src
+          docker exec pc runuser -l op-7 -c "mkdir -p $src"
+          docker cp index "pc:$src/mARScom"
+          docker exec pc chown -R op-7:op-7 "$src/mARScom"
+      - name: Run it as user op-7, then again
+        run: |
+          set -o pipefail
+          docker exec pc runuser -l op-7 -c 'cd Downloads && bash install.sh' 2>&1 | tee out.txt
+          docker exec pc runuser -l op-7 -c 'cd Downloads && bash install.sh && bash install.sh --verify' 2>&1 | tee again.txt
+          if grep -E 'No such file or directory|command not found' out.txt again.txt; then exit 1; fi
+          [ "$(docker exec pc runuser -l op-7 -c 'ls Downloads')" = install.sh ]
+      - name: The programs of the sources that stage 3 fetched
+        if: matrix.pins == 'change'
+        run: |
+          docker exec pc runuser -l op-7 -c '
+            for f in .local/lib/greybeard-ale/rx-sched/bin/ale-link greybeard-ale/bin/m110a_rx greybeard-ale/bin/reencode_serial.py; do
+              test -f "$f" || { echo "missing: $f"; exit 1; }
+            done'
+      - name: Log
+        if: always()
+        run: docker exec pc sh -c 'tail -n 60 /home/op-7/.local/state/marscom-install/run-*.log' || true
   # The existing suites of gale_rx, radio_install and gale_key, on the whole station tree that the
   # index assembles from its pins and the two public base repositories: once as pinned, and once with
   # the station files of this change on it.

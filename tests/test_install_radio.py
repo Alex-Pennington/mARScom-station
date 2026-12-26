@@ -267,6 +267,9 @@ case $FAKE_PI in
     off) echo 'ssh: connect to host pi.invalid: No route to host' >&2; exit 255 ;;
     nokey) echo 'member@pi.invalid: Permission denied (publickey).' >&2; exit 255 ;;
     wrongkey) echo 'Host key verification failed.' >&2; exit 255 ;;
+    penalty) printf '%s\\n' 'kex_exchange_identification: read: Connection reset by peer' \
+        'Connection reset by 192.0.2.7 port 22' >&2; exit 255 ;;
+    banner) printf '%s\\n' 'kex_exchange_identification: banner line 0: Not allowed at this time' >&2; exit 255 ;;
     absent) echo 'GATE absent' ;;
     present) printf 'GATE present 0 644\\nmarker = invented\\n' ;;
     link) echo 'GATE link' ;;
@@ -392,7 +395,9 @@ class Head(Base):
         self.install()
         host = sr.Host(self.state, TREE, self.root, "/home/member", "member")
         for pi, words, key_line in (("absent", "takes this station's key", False), ("off", "does not answer", True),
-                                    ("nokey", "does not take", True), ("wrongkey", "host key is not", False)):
+                                    ("nokey", "does not take", True), ("wrongkey", "host key is not", False),
+                                    ("penalty", "refuses the connection for the moment", True),
+                                    ("banner", "refuses the connection for the moment", True)):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 sr.pi(host, self.env(pi))
@@ -400,6 +405,10 @@ class Head(Base):
             self.assertIn(words, text, pi)
             self.assertEqual("ssh-ed25519 " in text and sr.KEY_COMMENT in text, key_line, pi)
             self.assertNotIn("pi.invalid", text)
+            self.assertNotIn("192.0.2.7", text)
+            if pi in ("penalty", "banner"):
+                self.assertNotIn("does not answer", text)
+                self.assertIn("lock was not checked", text)
 
 
 class Tuner(Base):

@@ -389,7 +389,7 @@ def radio_head_side(files, host, src):
         print("  the loopback sound card did not load: restart the computer")
     if not buffer:
         print("  the network buffer setting did not load: restart the computer")
-    print("  no gale-key: the Pi keys. The decoders are not built: manual")
+    print("  no gale-key: the Pi keys. The live decoders of this radio are manual")
     return RESTART
 
 
@@ -405,6 +405,12 @@ def pi(host, env=None):
     if code is not None and "Permission denied" in err:
         print("  Pi: it answers, and does not take this station's key yet. Add this line to ~/.ssh/authorized_keys "
               "of the\n  login user on the Pi:")
+    elif code is not None and any(s in err for s in ("kex_exchange_identification", "Connection reset by",
+                                                     "Not allowed at this time")):
+        # OpenSSH 9.8 or later: PerSourcePenalties drops this computer for a while after refused logins.
+        print("  Pi: it answers, and refuses the connection for the moment (a Pi does that for some minutes after "
+              "refused\n  logins). Its lock was not checked. Run the script again later. When this station's key is "
+              "not on the\n  Pi yet, add this line to ~/.ssh/authorized_keys of the login user on the Pi:")
     else:
         print("  Pi: it does not answer (switched off, or not on the network). The install is complete: switch it "
               "on.\n  Its lock was not checked. When this station's key is not on the Pi yet, add this line to\n"
@@ -485,7 +491,6 @@ def radio(files, values_dir, host):
           f"receive only: {sum(1 for r in rows if not r.get('transmit'))}; RAM outbox: {'yes' if mount else 'no'}")
     if silent:
         print("  THE RADIO DOES NOT ANSWER (switched off?). The radio side is installed: switch the radio on.")
-    print("  the decoders are not built: manual")
     return RESTART
 
 

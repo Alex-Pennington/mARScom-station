@@ -6,6 +6,10 @@ recording. gale-rx pauses recording below min-free-gb (10 GB); this warns long b
 
   station_health.py --dir DIR --out DIR [--store PATH] [--warn-gb N] [ale_health options]
 
+ale_health.py warns when the scanner has no WWV clock fix. A station with no WWV program has none
+ever, so there the host's clock is judged from chrony, and the warning is given only when that
+clock is not good. No standard governs the limit below.
+
 Writes OUT/health.json (the file the core shows on the screen) and appends OUT/health.log when
 the state or the problems change. ale_health.py's own files go to OUT/raw. Exit 3 on a warning.
 """
@@ -16,6 +20,37 @@ import subprocess
 import sys
 
 WARN_EXIT = 3
+WWV_LIVE = "~/wwv-live/mbfcf6fa/build/wwv_live"  # as examples/scripts/ale_scan_alpha.sh looks for it
+NO_WWV = "no WWV clock fix"  # the start of ale_health.py's warning
+CLOCK_MAX_ERROR_S = 0.5      # offset + root dispersion + half the root delay: chrony.conf's error bound
+
+
+def clock_trouble(run=subprocess.run):
+    """Why the host's clock is not good by chrony, or None when it is."""
+    try:
+        p = run(["chronyc", "-c", "tracking"], capture_output=True, text=True, timeout=20)
+        f = p.stdout.strip().split(",")
+        if p.returncode != 0 or len(f) < 14:
+            return "chrony does not answer"
+        stratum, offset, delay, dispersion = int(f[2]), float(f[4]), float(f[10]), float(f[11])
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "chrony does not answer"
+    if f[13] == "Not synchronised" or not 1 <= stratum <= 15:
+        return "chrony is not synchronised"
+    bound = abs(offset) + dispersion + delay / 2
+    return f"chrony's error bound is {bound:.1f} s" if bound > CLOCK_MAX_ERROR_S else None
+
+
+def host_clock(problems, run=subprocess.run, wwv=None):
+    """problems, with the WWV warning replaced on a station with no WWV program."""
+    wwv = wwv or os.path.expanduser(os.environ.get("WWV_LIVE") or WWV_LIVE)
+    if os.access(wwv, os.X_OK) or not any(p.startswith(NO_WWV) for p in problems):
+        return problems
+    why = clock_trouble(run)
+    out = [p for p in problems if not p.startswith(NO_WWV)]
+    if why:
+        out.append(f"the host's clock is not good: {why}. Word times are from it")
+    return out
 
 
 def store_problems(store, warn_gb):
@@ -52,7 +87,7 @@ def main(argv=None):
     if a.recorder and subprocess.run(["systemctl", "--user", "is-active", "-q", a.recorder]).returncode != 0:
         problems.insert(0, "the recording program is not running: nothing is recorded. See: journalctl --user -u "
                         + a.recorder)
-    health["problems"] = problems + health["problems"]
+    health["problems"] = problems + host_clock(health["problems"])
     health["state"] = "warn" if health["problems"] else "ok"
     path = os.path.join(a.out, "health.json")
     try:

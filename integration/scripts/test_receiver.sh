@@ -157,6 +157,7 @@ systemctl is-enabled -q sdrplay.service && systemctl is-active -q sdrplay.servic
 systemctl --user is-active -q ale-engine || fail "the engine is not running"
 systemctl --user is-active -q ale-scan || fail "the scanner unit is not running"
 journalctl --user -u ale-scan --no-pager | grep -q 'waiting for one' || fail "the scanner does not wait for a receiver"
+! journalctl --user -u ale-engine --no-pager | grep -q 'no modem programs' || fail "the engine finds no modem programs"
 grep -q 'GREYBEARD_RADIO_TABLE=' "$HOME/.config/systemd/user/ale-scan.service" || fail "the input is not set"
 [[ $(python3 -I "$tree/tools/sdr_input.py" --table "$recv/local/sdr-table.json") == C ]] || fail "not input C"
 ! grep -q -- --no-scanner "$HOME/.config/systemd/user/marscom-health.service" || fail "health has no scanner"

@@ -328,6 +328,14 @@ prove_head() {
     ! systemctl cat gale-key >/dev/null 2>&1 || fail "gale-key was installed"
     ! grep -q '^radio *=' "$conf" || fail "gale-rx.conf still says that there is no radio"
     grep -qx 'core-unit = appliance-core.service' "$conf" || fail "no core-unit"
+    # Stage 9 on this station: the programs and ale-link, and nothing of a transmitter by USB.
+    local bins=$HOME/.local/lib/greybeard-ale/rx-sched/bin u
+    [[ -x $bins/ale-link && -x $HOME/greybeard-ale/bin/m110a_rx ]] || fail "the modem programs"
+    grep -qxF "ale-link = $bins/ale-link" "$conf" || fail "no ale-link in gale-rx.conf"
+    ! grep -qE '^(audio-source|live-socket) *=' "$conf" || fail "the stream settings of a USB transmitter"
+    for u in gale-rtp-send gale-live-110a gale-live-110d; do
+        [[ ! -e /etc/systemd/system/$u.service ]] || fail "$u was installed"
+    done
     reply=$(controller '{"cmd":"status"}')
     python3 -I -c 'import json, sys
 r = json.loads(sys.argv[1])
@@ -358,8 +366,11 @@ assert r["ok"] and not r.get("no_radio") and r["grants"] == [] and "arq_ctl" not
     [[ ! -e /etc/draws-station/tx-enabled ]] || fail "the install made the transmit-enable file"
 
     echo "== radio head: the lock check fails when an order could transmit"
-    echo invented | sudo tee /etc/draws-station/tx-enabled >/dev/null
-    if "$install" --stage 10; then fail "the lock check passed with the Pi's tx-enabled file"; fi
+    if MARSCOM_TEST_AFTER_START='echo invented | sudo tee /etc/draws-station/tx-enabled >/dev/null' \
+        "$install" --stage 10; then fail "the lock check passed a tx-enabled file that appeared on the Pi"; fi
+    "$install" --stage 10 | tee "$work/piset.txt" || fail "the lock check failed a Pi that was set up before the run"
+    grep -q "set up to transmit before this run (steps confirmed: the Pi's tx-enabled file)" "$work/piset.txt" ||
+        fail "the Pi's tx-enabled file was not said"
     sudo rm /etc/draws-station/tx-enabled
     printf 'sleep 300\n' >"$pi/draws-send"
     bash "$pi/draws-send" &
@@ -375,7 +386,7 @@ assert r["ok"] and not r.get("no_radio") and r["grants"] == [] and "arq_ctl" not
     sudo systemctl disable --now gale-rx draws-rtprecv
     sudo rm -rf /etc/greybeard-ale/radios.json /etc/draws-station
     no_stand_in_card
-    rm -f "$state/radio-head" "$state/radio-side.done" "$state/radio-side.started"
+    rm -f "$state/radio-head" "$state/radio-side.done" "$state/radio-side.started" "$state/modems.radio"
     pass "radio head"
 }
 
@@ -509,6 +520,8 @@ JS
 else
     pass "unit, status, HTTP 200 (no browser on this target)"
 fi
+
+"$here/integration/scripts/test_modems.sh" "$install" "$work" || fail "the modem programs"
 
 echo "== 3a. the controller runs with no radio and opens no device"
 systemctl is-active gale-rx || fail "the controller is not active"
@@ -645,9 +658,22 @@ prove_mover() {
 
 echo "== 7. the lock check fails when a marker is present"
 sudo mkdir -p /var/lib/gale-key
-sudo touch /var/lib/gale-key/DUMMY_LOAD_CONFIRMED
-if "$install" --stage 10; then fail "the lock check passed with a marker"; fi
-sudo rm /var/lib/gale-key/DUMMY_LOAD_CONFIRMED
+# Nothing was set up at the start: a marker that appears during the run fails it.
+during() {  # during COMMAND: stage 10 with COMMAND run after the state at the start was read
+    MARSCOM_TEST_AFTER_START=$1 "$install" --stage 10
+}
+marker=/var/lib/gale-key/DUMMY_LOAD_CONFIRMED
+if during "sudo touch $marker"; then fail "the lock check passed a marker that appeared"; fi
+# A station that was set up before the run passes it, a whole run too, and is not called locked.
+"$install" | tee "$work/prepared.txt" || fail "a run on a prepared station failed"
+grep -q 'set up to transmit before this run (steps confirmed: DUMMY_LOAD_CONFIRMED)' "$work/prepared.txt" ||
+    fail "the prepared station was not said"
+grep -q '10  Lock check .*transmit as before this run' "$work/prepared.txt" || fail "the result of stage 10"
+! grep -qi 'is locked' "$work/prepared.txt" || fail "a prepared station was called locked"
+if during "echo changed | sudo tee $marker >/dev/null"; then fail "the lock check passed a changed marker"; fi
+if during "sudo touch /var/lib/gale-key/ON_AIR_ENABLED"; then fail "the lock check passed a second marker"; fi
+sudo rm /var/lib/gale-key/ON_AIR_ENABLED
+during "sudo rm $marker" || fail "the lock check failed a state that became tighter"
 sudo rmdir /var/lib/gale-key
 "$install" --stage 10 || fail "the lock check failed without a marker"
 # Another keying unit, and a controller whose setting no longer says that it has no radio.
@@ -700,8 +726,19 @@ prove_mover
 for bad in "true [] false" 'false [{"mode":"ale"}] false' "false [] true"; do
     read -r ready grants air <<<"$bad"
     key_reply "$ready" "$grants" "$air"
-    if "$install" --stage 10; then fail "the lock check passed: $bad"; fi
+    cp "$work/key.json" "$work/bad.json"
+    "$install" --stage 10 | tee "$work/set.txt" || fail "the lock check failed a station set up before the run: $bad"
+    grep -q 'set up to transmit before this run' "$work/set.txt" || fail "not said: $bad"
+    ! grep -q 'Transmit is locked' "$work/set.txt" || fail "called locked: $bad"
+    key_reply false '[]' false
+    cp "$work/key.json" "$work/good.json"
+    if during "cp $work/bad.json $work/key.json"; then fail "the lock check passed what appeared during the run: $bad"; fi
+    cp "$work/bad.json" "$work/key.json"
+    during "cp $work/good.json $work/key.json" || fail "the lock check failed a state that became tighter: $bad"
 done
+key_reply false '[{"mode":"ale"}]' false
+sed -i 's/"keyed": false/"keyed": true/' "$work/key.json"
+if "$install" --stage 10; then fail "the lock check passed while gale-key keys"; fi
 key_reply false '[]' false
 sudo sh -c "echo '${row/PTT/draws-send}' >/etc/greybeard-ale/radios.json"
 if "$install" --stage 10; then fail "the lock check passed a transmitter that gale-key does not key"; fi
@@ -768,20 +805,69 @@ cmp "$tree/tools/gale_rx.py" "$lib/gale_rx.py" || fail "the controller's copy wa
 cmp "$tree/tools/gale_key.py" /usr/local/lib/greybeard-ale/gale_key.py || fail "gale-key's copy was not updated"
 grep -q 'gale-key: .* NOT restarted' "$work/refresh.txt" || fail "the restart of gale-key was not said"
 ! systemctl is-active -q gale-key || fail "gale-key was started"
-cmp "$work/conf.kept" "$conf" || fail "gale-rx.conf changed"
+# Stage 9 adds its lines for this USB transmitter; what was there stays as it was.
+diff "$work/conf.kept" <(grep -vE '^(ale-link|audio-source|live-socket) = ' "$conf") || fail "gale-rx.conf changed"
 [[ $(systemctl show gale-rx -p MainPID --value) != "$rx_pid" ]] || fail "the controller was not restarted"
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
-snapshot >"$work/before"
+snapshot | grep -v '^/srv/' >"$work/before"  # the store: the live stream records from here on
 "$install" --stage 8 >/dev/null || fail "the run after it failed"
-snapshot >"$work/after"
+snapshot | grep -v '^/srv/' >"$work/after"
 diff "$work/before" "$work/after" || fail "the run after it changed something"
 [[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the run after it restarted the controller"
-sudo rm -rf /usr/local/lib/greybeard-ale "$lib"
+echo "== 7d. a transmitter on this computer by USB: ale-link, the RTP sender and the live decoders"
+"$install" --stage 9 | tee "$work/live.txt" || { tail -n 60 "$state"/run-*.log; fail "the run failed"; }
+for line in "ale-link = $lib/bin/ale-link" 'audio-source = rtp:239.192.85.9:5008:lo' 'live-socket = /run/gale-rx/live.sock'; do
+    grep -qxF "$line" "$conf" || fail "not in gale-rx.conf: $line"
+done
+grep -qx 'core-unit = appliance-core.service' "$conf" || fail "a setting that was there is lost"
+[[ $(stat -c %a "$conf") == 600 ]] || fail "gale-rx.conf's mode"
+for u in gale-rtp-send gale-live-110a gale-live-110d; do
+    systemctl is-enabled -q "$u" || fail "$u is not enabled"
+done
+sleep 10
+systemctl is-active -q gale-live-110a || { sudo journalctl -u gale-live-110a -n 40; fail "the live 110A decoder"; }
+systemctl is-active -q gale-live-110d || { sudo journalctl -u gale-live-110d -n 40; fail "the live 110D decoder"; }
+"$install" --stage 10 || fail "the lock check failed with the receive units"
+sudo install -d /etc/systemd/system/gale-live-110d.service.d
+printf '[Service]\nNice=0\n' | sudo tee /etc/systemd/system/gale-live-110d.service.d/x.conf >/dev/null
+sudo systemctl daemon-reload
+if "$install" --stage 10; then fail "the lock check passed a changed receive unit"; fi
+sudo rm -rf /etc/systemd/system/gale-live-110d.service.d
+sudo systemctl daemon-reload
+# A burst as the radio's audio, sent by the sender's own program from a file in place of a card.
+sudo systemctl stop gale-rtp-send
+python3 -I "$here/integration/scripts/loopback_modems.py" "$work/live-burst" raw48 "$work/live.raw"
+mark=$(date '+%Y-%m-%d %H:%M:%S')
+python3 -I "$tree/tools/rtp_send.py" --group 239.192.85.9 --port 5008 --iface lo --input "$work/live.raw" --run-s 30 || true
+for _ in {1..60}; do (($(sis_log "$mark" live-burst) == 0)) || break; sleep 1; done
+(($(sis_log "$mark" live-burst) > 0)) ||
+    { sudo journalctl -u gale-live-110a -u gale-rx -n 60; fail "the live decoder gave the controller no burst"; }
+sudo journalctl -u gale-rx --since "$mark" -o cat | grep live-burst
+pass "live decoder to the controller"
+sleep 30  # the recording of that burst ends and is decoded
+snapshot | grep -v '^/srv/' >"$work/before"
+sudo systemctl start gale-rtp-send
+rx_pid=$(systemctl show gale-rx -p MainPID --value)
+live_pid=$(systemctl show gale-live-110a -p MainPID --value)
+"$install" --stage 9 >/dev/null || fail "the run after it failed"
+snapshot | grep -v '^/srv/' >"$work/after"
+diff "$work/before" "$work/after" || fail "the run after it changed something"
+[[ $(systemctl show gale-rx -p MainPID --value) == "$rx_pid" ]] || fail "the controller was restarted"
+[[ $(systemctl show gale-live-110a -p MainPID --value) == "$live_pid" ]] || fail "the live decoder was restarted"
+! systemctl is-active -q gale-key || fail "gale-key was started"
+sudo systemctl disable --now gale-rtp-send gale-live-110a gale-live-110d
+sudo rm /etc/systemd/system/gale-{rtp-send,live-110a,live-110d}.service
+sudo systemctl daemon-reload
+rm "$state/modems.radio" "$state/live.stamp"
+pass "receive chain of a USB transmitter"
+
+sudo rm -rf /usr/local/lib/greybeard-ale
+find "$lib" -maxdepth 1 -type f ! -name BUILD.json -delete  # the programs stay: stage 9 does not build them again
 rm "$scan_unit"
 systemctl --user daemon-reload
+rm "$state/radio-side.done"  # stage 9 must not add the live units again
 "$install" --stage 9 >/dev/null || fail "stage 9 failed without the stand-in scanner"
 sudo rm -rf /etc/greybeard-ale/radios.json /etc/greybeard-ale/radios
-rm "$state/radio-side.done"
 cp "$work/gale-rx.conf" "$conf"
 no_stand_in_card
 sudo systemctl restart gale-rx
