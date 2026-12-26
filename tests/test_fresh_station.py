@@ -2950,6 +2950,26 @@ class InstalledSide(unittest.TestCase):
         marks = {"before": before, "t0": time.time() if t0 is None else t0}
         return self.go(self.payload("post", files=files, marks=marks))
 
+    def test_the_installed_peer_map_is_checked(self):
+        with open(os.path.join(os.path.dirname(HERE), "plans", "services", "amateur.json"), "rb") as fh:
+            files = {"services/amateur.json": fh.read()}
+        path = os.path.join(self.home, "greybeard-ale", "local", "amateur", "peer_5066_addresses.txt")
+        rc, out = self.post(files=files)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("service amateur: no 5066 peer map is installed", out)
+        self.assertEqual(self.host.steps_taken, [])
+        os.makedirs(os.path.dirname(path))
+        for empty in ("", "# built by --fresh\n"):
+            put(path, "w", empty)
+            rc, out = self.post(files=files)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("service amateur: the installed 5066 peer map holds no peer", out)
+        put(path, "w", "# built by --fresh\nQQ9PEER 0x0000101\n")
+        rc, out = self.post(files=files)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS 5066 peer map amateur", out)
+        self.assertNotIn("QQ9PEER", out)
+
     def test_after_the_install_dummy_load_ale_answer_and_the_scanner(self):
         rc, out = self.post(**{"ale-scan.service": "active", "sdrplay.service": "active"})
         self.assertEqual(rc, 0, out)
@@ -3000,8 +3020,11 @@ class InstalledSaga(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="installed-saga.", dir=os.environ.get("TMPDIR") or None)
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.values = os.path.join(self.tmp, "values")
-        os.makedirs(os.path.join(self.values, "har", "identity", "amateur"))
-        put(os.path.join(self.values, "har", "identity", "amateur", "own_address.txt"), "w", "QQ9SECRET\n")
+        for station, call, node in (("har", "QQ9SECRET", "0x0000102"), ("gangleri", "QQ9OTHER", "0x0000101")):
+            folder = os.path.join(self.values, station, "identity", "amateur")
+            os.makedirs(folder)
+            put(os.path.join(folder, "own_address.txt"), "w", call + "\n")
+            put(os.path.join(folder, "own_5066_address.txt"), "w", node + "\n")
         put(os.path.join(self.values, "har", "book.csv"), "w", "name,service\nQQ9PEER,amateur\n")
         self.calls, self.sent, self.ok, self.rc = [], [], True, {"install": 0, "post": 0}
         self.busy = "inactive\ninactive\n"
@@ -3024,7 +3047,7 @@ class InstalledSaga(unittest.TestCase):
                 (station_read, "index_release", lambda ref="main": ({}, {"mARScom-station": "c" * 40})),
                 (station_read, "install_state", state), (fs, "send_station", send), (fs, "run_t2", t2),
                 (fs, "ssh_out", lambda host, cmd: (0, self.busy)), (fs, "read_bare", lambda source: {}),
-                (fs, "add_peer_files", lambda sets: sets), (fs, "t2_env", lambda sets: {}),
+                (fs, "t2_env", lambda sets: {}),
                 (fs, "mask_pairs", lambda sets, station: [])):
             patch = mock.patch.object(target, name, value)
             patch.start()
@@ -3040,9 +3063,78 @@ class InstalledSaga(unittest.TestCase):
         self.assertEqual(rc, 0, log)
         self.assertEqual(self.calls, ["install", "state", "post", ("t2", "har")])
         self.assertEqual(self.sent[0]["pin"], "c" * 40)
-        self.assertEqual(sorted(self.sent[0]["files"]), ["book.csv", "identity/amateur/own_address.txt"])
+        self.assertEqual(sorted(self.sent[0]["files"]),
+                         ["book.csv", "identity/amateur/own_5066_address.txt", "identity/amateur/own_address.txt",
+                          "peer/amateur/peer_5066_addresses.txt"])
         self.assertNotIn("QQ9", log)
         self.assertIn("fresh har: PASS; T2 on har exit 0", log)
+
+    def peer_map(self, payload):
+        data = base64.b64decode(payload["files"]["peer/amateur/peer_5066_addresses.txt"])
+        return data.decode().splitlines()[1:]
+
+    def shipped_amateur(self):
+        with open(os.path.join(os.path.dirname(HERE), "plans", "services", "amateur.json"), "rb") as fh:
+            return json.loads(fh.read())
+
+    def test_each_station_gets_the_peer_map_of_the_other(self):
+        for station, want in (("har", "QQ9OTHER 0x0000101"), ("gangleri", "QQ9SECRET 0x0000102")):
+            with self.subTest(station=station):
+                self.sent.clear()
+                rc, log = self.fresh(station=station)
+                self.assertEqual(rc, 0, log)
+                self.assertEqual(self.peer_map(self.sent[0]), [want])
+                self.assertEqual(self.peer_map(self.sent[1]), [want])
+
+    def test_the_peer_map_values_are_masked(self):
+        send = fs.send_station
+
+        def echo(log, station, p, repo, ssh_host=None):
+            log(base64.b64decode(p["files"]["peer/amateur/peer_5066_addresses.txt"]).decode())
+            log("node 0x101")
+            return send(log, station, p, repo, ssh_host)
+        with mock.patch.object(fs, "send_station", echo):
+            rc, log = self.fresh()
+        self.assertEqual(rc, 0, log)
+        for value in ("QQ9OTHER", "0x0000101", "0x101"):
+            self.assertNotIn(value, log)
+        self.assertIn("<har 5066 address>", log)
+        self.assertIn(("0x101", "<har 5066 address>"), [tuple(x) for x in self.sent[0]["mask"]])
+
+    def refused_before_sending(self, *words):
+        rc, log = self.fresh()
+        self.assertEqual(rc, 2, log)
+        self.assertEqual(self.calls, [])
+        for word in ("REFUSED",) + words:
+            self.assertIn(word, log)
+        for value in ("QQ9", "0x0000101", "0x0000102"):
+            self.assertNotIn(value, log)
+
+    def test_a_peer_file_in_a_station_folder_is_refused(self):
+        for station in ("har", "gangleri"):
+            with self.subTest(station=station):
+                folder = os.path.join(self.values, station, "peer", "amateur")
+                os.makedirs(folder)
+                put(os.path.join(folder, "peer_5066_addresses.txt"), "w", "QQ9TYPED 0x0000103\n")
+                self.refused_before_sending(f"{station}'s station-files folder holds a peer/ file")
+                shutil.rmtree(os.path.join(self.values, station, "peer"))
+
+    def test_no_folder_for_the_other_station_is_refused(self):
+        shutil.rmtree(os.path.join(self.values, "gangleri"))
+        self.refused_before_sending("har amateur", "there is no station-files folder for gangleri")
+
+    def test_no_5066_address_for_the_other_station_is_refused(self):
+        os.remove(os.path.join(self.values, "gangleri", "identity", "amateur", "own_5066_address.txt"))
+        self.refused_before_sending("gangleri: identity/amateur/own_5066_address.txt is missing")
+
+    def test_a_station_that_runs_no_arq_needs_no_other_folder(self):
+        shutil.rmtree(os.path.join(self.values, "gangleri"))
+        os.makedirs(os.path.join(self.values, "har", "services"))
+        put(os.path.join(self.values, "har", "services", "amateur.json"), "w",
+            json.dumps(dict(self.shipped_amateur(), transmit=False)))
+        rc, log = self.fresh()
+        self.assertEqual(rc, 0, log)
+        self.assertFalse([r for r in self.sent[0]["files"] if r.startswith("peer/")])
 
     def test_each_failure_stops_there(self):
         for change, want, calls in ((("install", 1), 1, ["install"]), (("install", 2), 2, ["install"]),
