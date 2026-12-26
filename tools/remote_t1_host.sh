@@ -10,7 +10,7 @@ if [ "${1:-}" = stay ]; then
     cd "$root"
     umask 022
     export TMPDIR=$root/tmp
-    rm -rf ale station-core tmp walks results home/phoenix_nest_mars
+    rm -rf ale station-core tmp walks results
     mkdir -p tmp walks results/units home bin "$tools"
     git init -q ale
     git -C ale fetch -q "$root/in/station.bundle" HEAD
@@ -19,8 +19,9 @@ if [ "${1:-}" = stay ]; then
     git -C station-core/P fetch -q "$root/in/core.bundle" HEAD
     git -C station-core/P checkout -q -b marscom-release FETCH_HEAD
     git -C station-core/P rev-parse HEAD >core.head
-    # The UI audits read their pinned core commit from this path under HOME.
-    ln -s "$root/station-core/P" home/phoenix_nest_mars
+    # The UI audits read their pinned core commit from a checkout under HOME.
+    core=$(cd ale/tools/ui_audit && HOME=$root/home python3 -B -c 'import coreref; print(coreref.DEFAULT_REPO)')
+    ln -sfn "$root/station-core/P" "$core"
     # The hosted job's Node, and flac, unpacked here: nothing is installed on the computer.
     if [ ! -x "$tools/node/bin/node" ]; then
         nice -n 19 npm install --global --prefix "$tools/node" node@22 --no-audit --no-fund >node.log 2>&1
