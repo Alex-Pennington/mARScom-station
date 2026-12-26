@@ -163,6 +163,40 @@ grep -q 'GREYBEARD_RADIO_TABLE=' "$HOME/.config/systemd/user/ale-scan.service" |
 ! grep -q -- --no-scanner "$HOME/.config/systemd/user/marscom-health.service" || fail "health has no scanner"
 pass "installed, waiting"
 
+echo "== r7a. the LQA database writer, the catch-up and the scanner's lag file"
+systemctl --user is-enabled -q ale-lqa ale-catchup.timer || fail "ale-lqa or the catch-up timer is not enabled"
+sleep 5
+systemctl --user is-active -q ale-lqa || { journalctl --user -u ale-lqa --no-pager | tail -n 20; fail "ale-lqa does not run"; }
+[[ -f $store/greybeard-ale/$(hostname -s)/amateur/lqa/lqa.sqlite ]] || fail "no LQA database where the core reads it"
+grep -qxF "terminal-dir = $store/greybeard-ale/$(hostname -s)" "$conf" || fail "the core is not told where the records are"
+grep -q 'GALE_SCAN_LAG_FILE=%t/ale-scan.lag.json' "$HOME/.config/systemd/user/ale-scan.service" || fail "no lag file"
+# A word log that went to the fallback while the store was down is moved by the catch-up.
+mkdir -p "$recv/local/amateur/fallback/words"
+echo '{"unix": 1800000000, "text": "stand-in"}' >"$recv/local/amateur/fallback/words/words-20260101.jsonl"
+systemctl --user start ale-catchup.service || { journalctl --user -u ale-catchup --no-pager; fail "the catch-up"; }
+grep -q stand-in "$store/greybeard-ale/$(hostname -s)/amateur/words/words-20260101.jsonl" || fail "the words were not moved"
+pass "records"
+
+echo "== r7b. MELPe voice from the operator's own source (a stand-in library)"
+rxlib=$HOME/.local/lib/greybeard-ale/rx-sched
+grep -q 'MELPe voice profiles are absent' "$work/nosdr.txt" || fail "the absent voice profiles were not said"
+if "$full" --stage 9 --melpe-source "$work/no-such"; then fail "a folder with no source was accepted"; fi
+mkdir -p "$work/melpe"
+printf '%s\n' 'cmake_minimum_required(VERSION 3.16)' 'project(standin C)' 'add_library(gale_melpe_stream SHARED s.c)' \
+    >"$work/melpe/CMakeLists.txt"
+echo 'int melpe_stand_in;' >"$work/melpe/s.c"
+"$full" --stage 9 --melpe-source "$work/melpe"
+for f in "$rxlib/libgale_melpe_stream.so" "$tree/tools/libgale_melpe_stream.so"; do
+    [[ -x $f ]] || fail "not installed: ${f##*/}"
+done
+[[ $(ls -A "$work/melpe" | paste -sd ' ') == 'CMakeLists.txt s.c' ]] || fail "the build wrote into the source"
+mark=$(stat -c %Y "$rxlib/libgale_melpe_stream.so")
+"$full" --stage 9 | tee "$work/melpe-again.txt"
+[[ $(stat -c %Y "$rxlib/libgale_melpe_stream.so") == "$mark" ]] || fail "built again with no option"
+! grep -q 'MELPe voice profiles are absent' "$work/melpe-again.txt" || fail "called absent"
+rm "$rxlib/libgale_melpe_stream.so" "$tree/tools/libgale_melpe_stream.so" "$HOME/.local/state/marscom-install/melpe.stamp"
+pass "MELPe"
+
 echo "== r8. a second run changes nothing, and a rebuild keeps recordings and the operator's value"
 pid=$(systemctl --user show ale-scan -p MainPID --value)
 stamp=$(stat -c %Y "$recv/build/ale-scan")
@@ -194,8 +228,8 @@ grep -q 'recording program is not running' "$health/health.json" || fail "no mes
 pass "plug in, recorder message"
 
 # The later parts of test_install.sh run a copy of the scripts with no receiver sources.
-systemctl --user disable -q ale-scan ale-engine
-rm "$HOME/.config/systemd/user/ale-scan.service" "$HOME/.config/systemd/user/ale-engine.service"
+systemctl --user disable -q --now ale-scan ale-engine ale-lqa ale-catchup.timer
+rm "$HOME/.config/systemd/user/"{ale-scan.service,ale-engine.service,ale-lqa.service,ale-catchup.service,ale-catchup.timer}
 systemctl --user daemon-reload
 sudo systemctl disable -q --now sdrplay.service
 sudo rm /etc/systemd/system/sdrplay.service /usr/local/lib/libsdrplay_api.so*
