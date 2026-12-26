@@ -8,6 +8,9 @@
   station_values.py locked              read only: is a station with a radio still locked
   station_values.py head-table          exit 0 when the installed radio table's transmitter is on a Pi, else 3
 
+A setup tool calls read_values(DIR), then check(files): check returns the notes to show and raises Refused.
+A folder that passes is taken by the later steps; the loaders that read it at run time do the checking.
+
 It prints kinds and counts only, never a value, a call or a file's content. Exit 2: refused, nothing changed.
 tables exits 10 when the core and the controller must restart."""
 import csv
@@ -22,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -36,7 +40,9 @@ RX_CONF = os.path.join(HOME, ".local/share/greybeard-ale/private/rx-sched/gale-r
 UPSTREAM_ENV = os.path.join(HOME, ".config/draws-station/upstream.env")
 UPSTREAM_NAMES = ("DRAWS_PI_HOST", "PI_TX_SPOOL", "PI_TXWAV")  # draws-send stops without one of these
 MAX_BYTES, MAX_FILES = 256 * 1024, 200
-SVC = r"[a-z0-9_-]{1,32}"
+SVC = r"[a-z][a-z0-9-]{0,15}"  # tools/services.py NAME_RE, for appliance.conf's SERVICE-words
+DIR = r"[^/]{1,64}"  # a service's file or folder name in the values: check() holds it to tools/services.py
+TX_MOUNT = "ram/run-greybeard-tx.mount"
 CALL = re.compile(r"[A-Z0-9-]{1,16}")
 ADDRESS = re.compile(r"[A-Z0-9@]{1,15}")
 ADDR_5066 = re.compile(r"0x[0-9A-Fa-f]{1,7}")
@@ -60,9 +66,9 @@ help-timeout-s""".split())
 SERVICE_KEY = re.compile(rf"{SVC}-(words|own-address)")
 PLACES = {
     "appliance.conf": "conf", "book.csv": "book", "core-channels.csv": "plan", "core-settings.conf": "settings",
-    rf"services/{SVC}\.json": "service", rf"channels/{SVC}\.json": "channel",
-    rf"identity/{SVC}/own_address\.txt": "identity", rf"identity/{SVC}/own_5066_address\.txt": "address5066",
-    rf"peer/{SVC}/peer_5066_addresses\.txt": "peers",
+    rf"services/{DIR}\.json": "service", rf"channels/{DIR}\.json": "channel",
+    rf"identity/{DIR}/own_address\.txt": "identity", rf"identity/{DIR}/own_5066_address\.txt": "address5066",
+    rf"peer/{DIR}/peer_5066_addresses\.txt": "peers",
     r"chrony/timesync\.conf": "time",  # stage 9 installs it
     # The radio side and the tuner: installed by station_radio.py. Other chrony files: not installed.
     r"radios\.json": "radio", r"radios/[A-Za-z0-9_.-]{1,64}\.json": "radio", r"gale-key\.conf": "radio",
@@ -160,13 +166,26 @@ def station_of(files):
     return call or None
 
 
+def tools(name):
+    """A module of this checkout's tools/: the loader that reads the file at run time."""
+    path = os.path.join(REPO, "tools")
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    return __import__(name)
+
+
 def check_services(files):
-    """The service tables, read by the controller's own loader from a private copy."""
+    """The service tables, read by the controller's own loader from a private copy. {name: table}: those of the
+    values over those shipped in plans/services."""
+    out, shipped = {}, os.path.join(REPO, "plans", "services")
+    for fn in sorted(os.listdir(shipped)):
+        if fn.endswith(".json"):
+            with open(os.path.join(shipped, fn), encoding="utf-8") as f:
+                out[fn[:-5]] = json.load(f)
     tables = {r: t for r, t in files.items() if kind_of(r) == "service"}
     if not tables:
-        return
-    sys.path.insert(0, os.path.join(REPO, "tools"))
-    import services
+        return out
+    services = tools("services")
     with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
         for rel, text in tables.items():
             with open(os.path.join(d, os.path.basename(rel)), "w", encoding="utf-8") as f:
@@ -180,6 +199,31 @@ def check_services(files):
         idf = loaded[name]["keying"]["identity_file"]
         if idf is not None and idf != f"{name}/own_address.txt":
             raise Refused(f"services/{name}.json: identity_file must be {name}/own_address.txt or null")
+        out[name] = loaded[name]
+    return out
+
+
+def service_name(name, where):
+    services = tools("services")
+    if not services.NAME_RE.fullmatch(name) or name in services.NOT_NAMES:
+        raise Refused(f"{where}: not a service name (a-z, then a-z, 0-9 or -, at most 16; not 'both')")
+
+
+def need_table(name, tables, where):
+    service_name(name, where)
+    if name not in tables:
+        raise Refused(f"{where}: its service has no table, in services/ here or in plans/services")
+
+
+def check_channel_table(rel, text):
+    channels = tools("channels")
+    try:
+        channels.check_bytes(text.encode(), os.path.basename(rel)[:-5])
+    except channels.Refused as e:
+        why = re.sub(r"(channel \d+) \([^)]*\)", r"\1", str(e))  # a label is the operator's
+        why = re.sub(r"^label .* is in the file twice$", "a label is in the file twice", why)
+        why = re.sub(r"^unknown key .*", "unknown key", why)
+        raise Refused(f"{rel}: {why}") from None
 
 
 def check_form(rel, text):
@@ -228,8 +272,15 @@ def check_head(files):
 
 def check_radio(files):
     """What stage 8 reads of the radio side and the tuner, so that a wrong value is refused before any change."""
+    key_line = settings_line = ""
     if "gale-key.conf" in files:
-        key_values(files["gale-key.conf"], "gale-key.conf")
+        key_line = key_values(files["gale-key.conf"], "gale-key.conf").get("ptt-line", "").lower()
+        if key_line not in ("", "rts", "dtr"):
+            raise Refused("gale-key.conf: ptt-line is rts or dtr")
+    if "core-settings.conf" in files:
+        settings_line = key_values(files["core-settings.conf"], "core-settings.conf").get("ptt-line", "").lower()
+    if key_line and settings_line and key_line != settings_line:
+        raise Refused("ptt-line in gale-key.conf and in core-settings.conf disagree")
     if "health/idle-cpu.json" in files:
         try:
             json.loads(files["health/idle-cpu.json"])
@@ -245,6 +296,10 @@ def check_radio(files):
             raise Refused("ldg-tuner.conf is not a tuner configuration (docs/ldg-tuner.md section 6)")
         if (kv["usb-vendor"], kv["usb-product"]) == ("10c4", "ea70"):
             raise Refused("ldg-tuner.conf: the tuner's port is the SCU-17, which keys the radio on RTS")
+        if "/by-id/" in kv["port"] and not kv.get("usb-serial"):
+            # station_radio.tuner_rule matches such a port by its serial number: without one the rule matches nothing.
+            raise Refused("ldg-tuner.conf: a /dev/serial/by-id/ port needs usb-serial (or name the by-path port)")
+    run_loaders(files)
     if head_row(files.get("radios.json", "{}")):
         check_head(files)
     try:
@@ -259,27 +314,165 @@ def check_radio(files):
             raise Refused("a transmitter needs ptt-line = rts or dtr in gale-key.conf or core-settings.conf")
 
 
+def data_files(files):
+    """{name: text or None} of the radio data files that radios.json names, from radios/ beside it, else
+    plans/radios; and the number of the first row that names each."""
+    try:
+        rows = list(json.loads(files["radios.json"])["radios"])
+    except (ValueError, KeyError, TypeError):
+        return {}
+    out = {}
+    for i, r in enumerate(rows, 1):
+        n = r.get("driver_file") if isinstance(r, dict) else None
+        if isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", n) and n not in (".", ".."):
+            text = files.get(f"radios/{n}")
+            if text is None:
+                text = read_text(os.path.join(REPO, "plans", "radios", n))
+            out.setdefault(n, (text, i))
+    return out
+
+
+def no_table(files):
+    """Why radios.json is no radio table and nothing installs it as one, or None when it is to be one.
+    {}: there is no table. The receiver's row alone, under "radios": stage 9 takes sdrInput from it
+    (scripts/install_receiver.sh); its value is checked by that reader, tools/sdr_input.py."""
+    try:
+        table = json.loads(files.get("radios.json", "null"))
+    except ValueError:
+        return None
+    if table == {}:
+        return "radios.json is empty: there is no radio table"
+    if not isinstance(table, dict) or set(table) != {"radios"} or not isinstance(table["radios"], list):
+        return None
+    sdr = tools("sdr_input")
+    if len(table["radios"]) != 1 or sdr.sdr_rows(table) != table["radios"]:
+        return None
+    if table["radios"][0].get(sdr.COLUMN) not in sdr.LETTERS:
+        raise Refused(f"radios.json: radio row 1: {sdr.COLUMN} is not one of {', '.join(sdr.LETTERS)}")
+    return "radios.json names only the receiver's input: no radio table is installed from it"
+
+
+def run_loaders(files):
+    """radios.json by the controller's and the installer's loaders, and gale-key.conf's setting names by
+    gale-key's. In a child process: those modules stay out of this one, which station_radio.py also uses."""
+    if no_table(files):
+        files = {r: t for r, t in files.items() if r != "radios.json"}
+    if "radios.json" not in files and "gale-key.conf" not in files:
+        return
+    with tempfile.TemporaryDirectory(dir=os.path.expanduser("~")) as d:
+        os.mkdir(os.path.join(d, "radios"))
+        staged = {r: files[r] for r in ("radios.json", "gale-key.conf") if r in files}
+        for n, (text, row) in (data_files(files) if "radios.json" in files else {}).items():
+            if text is None:
+                raise Refused(f"radios.json: radio row {row}: its data file is in neither radios/ nor plans/radios/")
+            staged[f"radios/{n}"] = text
+        for rel, text in staged.items():
+            with open(os.path.join(d, rel), "w", encoding="utf-8") as f:
+                f.write(text)
+            os.chmod(os.path.join(d, rel), 0o644)
+        p = subprocess.run([sys.executable, "-IB", os.path.abspath(__file__), "loaders", d], capture_output=True,
+                           text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+    if p.returncode == 2:
+        raise Refused(p.stdout.strip())
+    if p.returncode != 0:
+        raise Refused("the radio files could not be checked: this checkout's loaders do not run")
+
+
+def loaders(d):
+    """The child of run_loaders, on its private copy."""
+    try:
+        tools("content_check")
+    except ImportError:
+        # The controller imports the modem repository's content check, which this checkout alone does not have.
+        # The table loader uses none of it.
+        stand_in = types.ModuleType("content_check")
+        stand_in.__getattr__ = lambda name: None
+        sys.modules["content_check"] = stand_in
+    gale_key, gale_rx, radio_install = tools("gale_key"), tools("gale_rx"), tools("radio_install")
+    conf = read_text(os.path.join(d, "gale-key.conf"))
+    if conf is not None:
+        unknown = set(key_values(conf, "gale-key.conf")) - gale_key.HostConf.KNOWN - gale_key.HostConf.RETIRED
+        if unknown:
+            named = sorted(k if re.fullmatch(r"[a-z0-9_-]{1,32}", k) else "(not a setting name)" for k in unknown)
+            raise Refused(f"gale-key.conf: not a setting of gale-key: {', '.join(named)}")
+    path = os.path.join(d, "radios.json")
+    text = read_text(path)
+    if text is None:
+        return
+    try:
+        radios = gale_rx.load_radio_table(path, os.getuid())
+    except gale_rx.Refused as e:
+        raise Refused(f"radios.json: {without_names(str(e), text)}") from None
+    offered = {m["file"]: m for m in radio_install.load_models(REPO)}
+    for i, r in enumerate(radios.values(), 1):
+        # What scripts/station_radio.py gives to radio_install.py: the model is the data file's name.
+        if r["transmit"] and r["driver"] == "gale-rx" and r["ptt"] == "gale-key" \
+                and not offered.get(r["driver_file"], {}).get("transmit"):
+            raise Refused(f"radios.json: radio row {i}: the installer offers no transmitting radio of this "
+                          "data file's name (tools/radio_install.py --list)")
+
+
+def without_names(why, table_text):
+    """A loader's reason with the operator's radio and file names replaced by row numbers."""
+    try:
+        rows = [r for r in json.loads(table_text)["radios"] if isinstance(r, dict)]
+    except (ValueError, KeyError, TypeError):
+        return why
+    number = {r.get("radio"): i for i, r in enumerate(rows, 1) if isinstance(r.get("radio"), str)}
+    why = re.sub(r"\bradios \S+ and \S+ name", "two radio rows name", why)
+    why = re.sub(r"\bradio ([a-z][a-z0-9-]{0,15})(:| is listed twice)",
+                 lambda m: f"radio row {number.get(m[1], '?')}{m[2]}", why)
+    for n in sorted({r["driver_file"] for r in rows if isinstance(r.get("driver_file"), str)}, key=len, reverse=True):
+        if n:
+            why = why.replace(n, "its data file")
+    return why
+
+
+def notes_of(files):
+    """Plain notes on what is accepted and not used: folder names and counts only."""
+    used = set(data_files(files)) if "radios.json" in files else set()
+    spare = [r.split("/")[0] for r in files
+             if (r.startswith("ram/") and r != TX_MOUNT) or (r.startswith("health/") and r != "health/idle-cpu.json")
+             or (r.startswith("chrony/") and kind_of(r) != "time")
+             or (r.startswith("radios/") and r[len("radios/"):] not in used)]
+    out = []
+    why = no_table(files)
+    if why:
+        out.append(why)
+    if spare:
+        out.append(f"not used: {', '.join(f'{d} ({spare.count(d)})' for d in sorted(set(spare)))}")
+    head = next(csv.reader(io.StringIO(files.get("core-channels.csv", ""))), [])
+    if {"ant_rx", "ant_tx"} & set(head):
+        out.append("core-channels.csv: ant_rx and ant_tx are not used: the station channel table alone sets the "
+                   "tuner ports")
+    return out
+
+
 def check(files):
+    """The one rule for the station values. Returns the notes to show; raises Refused."""
     station_of(files)
-    check_services(files)
+    tables = check_services(files)
+    for rel in sorted(files):
+        top, _, rest = rel.partition("/")
+        if top in ("identity", "peer"):
+            need_table(rest.split("/")[0], tables, f"{top}/")
+        elif top == "channels":
+            need_table(rest[:-5], tables, "channels/")
     for rel, text in files.items():
         kind = kind_of(rel)
         if kind in ("unused", "manual"):
             check_form(rel, text)
         elif kind == "channel":
-            try:
-                t = json.loads(text)
-                ok = t["service"] == os.path.basename(rel)[:-5] and t["channels"] and all(
-                    LABEL.fullmatch(c["label"]) and type(c["dial_hz"]) is int and 100000 <= c["dial_hz"] <= 60000000
-                    and re.fullmatch(r"[A-Z]{2,4}", c["mode"]) for c in t["channels"])
-            except (ValueError, KeyError, TypeError):
-                ok = False
-            if not ok:
-                raise Refused(f"{rel} is not a channel table (service, and channels with label, dial_hz and mode)")
+            check_channel_table(rel, text)
         elif kind == "identity":
             calls = [w for ln in lines(text) for w in re.split(r"[\s,]+", ln) if w]
             if not calls or len(calls) > 32 or any(not ADDRESS.fullmatch(c.upper()) for c in calls):
                 raise Refused(f"{rel} must hold calls (1 to 15 of A-Z, 0-9 and @)")
+            keying = tables[rel.split("/")[1]]["keying"]
+            if keying["identity_file"] is None:
+                raise Refused(f"{rel}: the service's table names no identity file")
+            if not any(re.fullmatch(keying["call_pattern"], c.upper()) for c in calls):
+                raise Refused(f"{rel}: no call in it matches the service's call_pattern (an ALE address has no '-')")
         elif kind == "address5066":
             v = lines(text)
             if len(v) != 1 or not ADDR_5066.fullmatch(v[0]) or not 1 <= int(v[0], 16) <= 0x0FFFFFFE:
@@ -300,18 +493,19 @@ def check(files):
                 raise Refused(f"{rel.split('/')[0]} file is not JSON") from None
     check_radio(files)
     if "book.csv" in files:
-        for r in rows(files["book.csv"], "book.csv", BOOK_COLUMNS, ("name", "service")):
-            if not re.fullmatch(SVC, r["service"]):
-                raise Refused("book.csv: a service is not a service name")
+        for i, r in enumerate(rows(files["book.csv"], "book.csv", BOOK_COLUMNS, ("name", "service")), 1):
+            need_table(r["service"], tables, f"book.csv row {i}")
     if "core-channels.csv" in files:
-        for r in rows(files["core-channels.csv"], "core-channels.csv", CHANNEL_COLUMNS, ("name", "service")):
-            if not CALL.fullmatch(r["name"].upper()) or not re.fullmatch(SVC, r["service"]) \
-                    or (r.get("label") and not LABEL.fullmatch(r["label"])):
-                raise Refused("core-channels.csv: a name, service or label has a wrong form")
+        plan = rows(files["core-channels.csv"], "core-channels.csv", CHANNEL_COLUMNS, ("name", "service"))
+        for i, r in enumerate(plan, 1):
+            if not CALL.fullmatch(r["name"].upper()) or (r.get("label") and not LABEL.fullmatch(r["label"])):
+                raise Refused(f"core-channels.csv row {i}: a name or label has a wrong form")
+            need_table(r["service"], tables, f"core-channels.csv row {i}")
     if "core-settings.conf" in files:
         for k, v in key_values(files["core-settings.conf"], "core-settings.conf").items():
             if k != "ptt-line" or v not in ("RTS", "DTR"):
                 raise Refused("core-settings.conf may set only ptt-line = RTS or DTR")
+    return notes_of(files)
 
 
 # ---- apply: never over a value that the operator changed later ----------------------------------------------
@@ -673,7 +867,11 @@ def main(argv):
         if argv == ["head-table"]:
             return 0 if head_row(installed_table()) else 3
         if len(argv) == 2 and argv[0] == "check":
-            check(read_values(argv[1]))
+            for note in check(read_values(argv[1])):
+                print(f"  note: {note}")
+            return 0
+        if len(argv) == 2 and argv[0] == "loaders":
+            loaders(argv[1])
             return 0
         if len(argv) == 3 and argv[0] in ("tables", "core"):
             files = read_values(argv[1])

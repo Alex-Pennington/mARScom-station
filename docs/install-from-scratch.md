@@ -258,7 +258,7 @@ must change them.
 | Channels | `/etc/greybeard-ale/channels/*.json` | Copy and edit by hand |
 | Radios and antennas | `/etc/greybeard-ale/radios.json` | `radio_install.py` |
 | PTT line | `gale-key.conf`, and the core setting `ptt-line` | `--ptt-line`, and the screen. They must agree. |
-| Interface serial number | `gale-rx.conf` | Text editor (step 39) |
+| Interface serial number | `gale-rx.conf` | `radio_install.py` writes it (step 39) |
 | Own address and 5066 address | `local/<service>/` | Text editor |
 | Address book, channel plan | Core database | Screen forms |
 
@@ -664,6 +664,25 @@ public repository. The script checks every file before it changes anything, refu
 does not know, and prints no value. Every file is optional. A value that you change later is kept,
 and the run says so. Paths that point to an old installation are not used.
 
+To check a directory without an install, on a computer with `python3` only:
+`python3 -I scripts/station_values.py check DIR`. It reads the files with the programs that use them at
+run time. It refuses:
+
+- A service in `book.csv`, `core-channels.csv`, `identity/`, `peer/` or `channels/` that has no table in
+  `services/` or `plans/services/`. A service name is the one `tools/services.py` accepts.
+- An own address that no call in the file matches to the service's `call_pattern`. An ALE address has
+  letters and digits only (MIL-STD-188-141B Appendix A, A.5.2.4.4). The station call can have `-`.
+- A channel table or radio table that its loader refuses (`tools/channels.py`,
+  `load_radio_table` in `tools/gale_rx.py`), or a transmitting model that `radio_install.py` does not offer.
+- A name in `gale-key.conf` that `gale-key` does not have, or a `ptt-line` there that disagrees with
+  `core-settings.conf`.
+- A tuner `port` under `/dev/serial/by-id/` with no `usb-serial`.
+
+It notes, and does not refuse: extra files under `ram/`, `radios/`, `health/` and `chrony/`, the columns
+`ant_rx` and `ant_tx` of `core-channels.csv` (the station channel table alone sets the tuner ports), and a
+`radios.json` that is `{}` (no radio table) or holds only the receiver's row under `radios` (stage 9 takes
+`sdrInput` from it).
+
 | File | What it sets | Example line (invented) |
 | --- | --- | --- |
 | `appliance.conf` | The station call (`station` only; the other settings are not used) | `station = TEST-A` |
@@ -671,12 +690,12 @@ and the run says so. Paths that point to an old installation are not used.
 | `core-channels.csv` | The core's channel plan; columns `name,service` and optionally `label` | `14BALE,amateur` |
 | `core-settings.conf` | The PTT line | `ptt-line = RTS` |
 | `services/<service>.json` | A service table (`docs/services.md`) | copy `plans/services/amateur.json` |
-| `channels/<service>.json` | A channel table | copy `plans/channels/amateur.json` |
-| `identity/<service>/own_address.txt` | The service's own calls | `TEST-A` |
+| `channels/<service>.json` | A channel table. A row's optional `ale_2g` and `ale_3g` (`true` or `false`, default `true`) allow 2G and 3G ALE link establishment on it | copy `plans/channels/amateur.json` |
+| `identity/<service>/own_address.txt` | The service's own calls, ALE addresses (no `-`) | `TESTA` |
 | `identity/<service>/own_5066_address.txt` | Your STANAG 5066 node address (Annex A: 28 bits) | `0x0000101` |
-| `peer/<service>/peer_5066_addresses.txt` | Peers: call and node address | `TEST-B 0x0000102` |
+| `peer/<service>/peer_5066_addresses.txt` | Peers: ALE address and node address | `TESTB 0x0000102` |
 | `chrony/timesync.conf` | Your local time server, `server` lines only (stage 9) | `server 192.0.2.10 iburst prefer` |
-| `radios.json`, `radios/` | The radio table and radio data files of a transmitter on this computer | |
+| `radios.json`, `radios/` | The radio table and radio data files of a transmitter on this computer. `sdrInput` (`H`, `A`, `B` or `C`; optional) on the receive-only `ale-scan` row selects the receiver's input | `"sdrInput": "A"` |
 | `gale-key.conf` | The PTT line, the sound card and the port names (`ptt-line`, `audio-card`, `cat-port`, `ptt-port`) | `ptt-line = rts` |
 | `ram/run-greybeard-tx.mount` | The RAM outbox; `uid` and `gid` become the station user's | |
 | `health/idle-cpu.json` | Copied to `~/.config/greybeard-ale/`. No program of this version reads it | |
@@ -739,6 +758,9 @@ refused before any change.
   to add on the Pi, until the Pi takes the key.
 - `/etc/draws-station/rtp.env` with the wired port, the `snd-aloop` module files, the network buffer
   setting, the RAM outbox mount, the radio table, `gale-rx.conf` and `gale-rx.service`. No `gale-key`.
+- `draws/upstream.env` can set `DRAWS_PI_SSH_OPTS`, more `ssh` options for the Pi (for example
+  `DRAWS_PI_SSH_OPTS="-p 2222"`). The installer's options come first, and `ssh` takes the first value of
+  an option, so these cannot replace the pinned host key.
 - A Pi that is off or not reachable does not stop the install. After refused logins, a Pi with OpenSSH
   9.8 or later drops this computer for some minutes. The script says that the Pi answers and refuses the
   connection.
