@@ -6,6 +6,11 @@ on:
     paths:
       - .github/workflows/install.yml
       - scripts/install.sh
+      - scripts/install_fresh.sh
+      - scripts/fresh_records.py
+      - docs/install-programs.md
+      - integration/scripts/test_install_fresh.sh
+      - tests/test_fresh_records.py
       - scripts/station_values.py
       - scripts/station_radio.py
       - scripts/install_receiver.sh
@@ -85,6 +90,23 @@ jobs:
           tunnel 4102
           expect 403 http://127.0.0.1:4102/
           echo "PASS: the screen through an SSH tunnel"
+  # A fresh run on a clean computer, a second one over it, a killed one, refused ones and a records breach.
+  fresh:
+    name: fresh mode
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install and check
+        run: |
+          python3 -I tests/test_fresh_records.py
+          shellcheck -S warning scripts/install.sh scripts/install_fresh.sh integration/scripts/test_install_fresh.sh
+          MARSCOM_DISPOSABLE=1 integration/scripts/test_install_fresh.sh
+      - name: Log
+        if: failure()
+        run: tail -n 80 "$HOME"/.local/state/marscom-install/run-*.log || true
   clean:
     name: ${{ matrix.start }} ${{ matrix.name }}
     strategy:
