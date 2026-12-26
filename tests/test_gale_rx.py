@@ -9890,6 +9890,21 @@ class Heard(unittest.TestCase):
         r.ale = None  # no ALE link control: what Runner.__init__ sets when tools/ale_ctl.py is not there
         return r
 
+    def test_a_segment_decode_sends_nothing_to_the_core(self):
+        """The live path alone delivers: the end of a recording's decode, its results written, sends no indication
+        and makes no heard entry. A burst a live decoder delivered, decoded again in its segment (a radio head's
+        recording too), goes to the core once."""
+        sent = []
+        r = self.runner(lambda r, svc, sap, data: sent.append(data) or 1)
+        self.assertEqual(r.live_burst(dict(self.MSG, data_b64=base64.b64encode(b"once").decode())), (True, None))
+        with tempfile.TemporaryDirectory() as d:
+            flac = os.path.join(d, "segment.flac")
+            for path in (flac, flac[:-5] + ".results.json"):
+                write(path, "{}", 0o600)
+            r.decoding, r.tries, r.retry_at = (1, flac), {}, {}
+            r.decode_ended()
+        self.assertEqual((sent, len(r.heard), r.decoding), ([b"once"], 1, None))
+
     def send(self, r, data=b"ZCZC 1\r\nNNNN\r\n", **over):
         return r.live_burst(dict(self.MSG, data_b64=base64.b64encode(data).decode(), **over))
 

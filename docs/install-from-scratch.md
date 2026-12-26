@@ -531,12 +531,18 @@ is absent, and restarts `gale-rx` once:
   `gale-live-110d`. The recorder, `ale-link` and the live decoders read that one stream
   (`docs/station-controller.md`, "The recorder on a stream"). These units talk no CAT and no PTT.
   Stage 10 lets them run only while each is exactly as written by the script.
+- For a transmitter on a Raspberry Pi also `live-socket`, and `gale-live-110a` and `gale-live-110d`. They
+  join the Pi's stream beside `draws-rtprecv`, with the group, port and interface of
+  `/etc/draws-station/rtp.env`; with no `RTP_IFACE` the system picks the interface. There is no sender on
+  this computer, and the recorder keeps its source. A file with no multicast `RTP_DEST` or no `RTP_PORT`
+  stops the run. After a change of that file, run the script again: until then stage 10 fails.
+  The units wait for the network and `draws-rtprecv`.
 - An `audio-source` or `ale-audio-source` that you set is kept. Then the sender and the live decoders
   are not installed. Units of the same programs that were installed another way are not changed.
 
 Still manual: the 5066 node's settings (`s5066-node`, `s5066-air`) and the Appendix A transmitter
 (`gale-appa-tx`), 3G ALE (`ale-rlsu-*`), the link-quality database, the decode deferral settings
-(`defer-lag-s`, `scanner-lag-file`), and the live decoders of a radio on a separate computer.
+(`defer-lag-s`, `scanner-lag-file`).
 
 Stage 9, records folder:
 
@@ -736,8 +742,9 @@ refused before any change.
 - A Pi that is off or not reachable does not stop the install. After refused logins, a Pi with OpenSSH
   9.8 or later drops this computer for some minutes. The script says that the Pi answers and refuses the
   connection.
-- Stage 9 then builds the modem programs and names `ale-link` in `gale-rx.conf`. It installs no sender
-  and no live decoder: those are for a transmitter by USB.
+- Stage 9 then builds the modem programs, names `ale-link` and `live-socket` in `gale-rx.conf`, and
+  installs the live decoders `gale-live-110a` and `gale-live-110d`. It installs no sender: the Pi sends
+  the stream.
 - The channel list on the Pi is manual: `tools/channels.py draws-list` into `draws-chanload`.
 - Stage 10 reads only. It fails when `gale-key` runs, `draws-send` runs, the controller holds a grant,
   or the Pi has a `tx-enabled` file or cannot say. When the Pi does not answer, it says that the Pi's

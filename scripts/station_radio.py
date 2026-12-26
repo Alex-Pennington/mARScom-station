@@ -389,7 +389,7 @@ def radio_head_side(files, host, src):
         print("  the loopback sound card did not load: restart the computer")
     if not buffer:
         print("  the network buffer setting did not load: restart the computer")
-    print("  no gale-key: the Pi keys. The live decoders of this radio are manual")
+    print("  no gale-key: the Pi keys. Stage 9 installs the live decoders of this radio")
     return RESTART
 
 
