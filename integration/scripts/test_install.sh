@@ -631,8 +631,15 @@ sleep 10
 sample
 kill "$busy"
 grep -q '"process": *"yes"' "$notice" || { cat "$notice"; fail "the busy process is not named"; }
-grep -q '"idle_cpu": *{[^}]*"process": *"yes"' <<<"$("$bin/appliance-cli" api station_health)" ||
-    fail "the core does not show the notice"
+health=$("$bin/appliance-cli" api station_health)
+python3 -I -c 'import json, sys
+def found(o):
+    if isinstance(o, dict):
+        return (o.get("idle_cpu") or {}).get("process") == "yes" or any(map(found, o.values()))
+    return isinstance(o, list) and any(map(found, o))
+sys.exit(not found(json.loads(sys.argv[1])))' "$health" ||
+    { echo "$health"; cat "$notice"; date +%s; grep '^idle-cpu-file' "$HOME/.config/phoenix-nest-mars/appliance.conf"
+      fail "the core does not show the notice"; }
 "$install" --stage 9 >"$work/goodlimits.txt" || fail "the run with a limits file"
 ! grep -q 'cannot be raised' "$work/goodlimits.txt" || { cat "$work/goodlimits.txt"; fail "a reason was given"; }
 rm "$limits"
