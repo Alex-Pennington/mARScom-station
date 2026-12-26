@@ -5,6 +5,7 @@
   fresh_records.py take HOME OUT            what must be held, to OUT (root: reads every record)
   fresh_records.py compare HOME OUT VALUES  compare with OUT; one "RECORDS BREACH: ..." line for each kind that is not
                                             held (the file names go to OUT.breach, never to the screen); exit 1
+  fresh_records.py database HOME           the core's database folder
   fresh_records.py aside DB UTC CONF        the core's database: copy, verify, move into core-backups/<UTC>-fresh
   fresh_records.py state-aside STATE        the value state of the old database is set aside
   fresh_records.py state-merge STATE        and merged back where the new run set nothing
@@ -63,14 +64,23 @@ def line_hashes(path):
 
 
 def db_dir(home):
+    """The core's database folder, read as the core reads it (appliance/src/config.cpp): the last db-dir line, in
+    double quotes or not; a leading ~/ is the home folder, and the unit starts there."""
     conf = os.path.join(home, ".config/phoenix-nest-mars/appliance.conf")
-    found = None
+    found = ""
     if os.path.isfile(conf):
         with open(conf, encoding="utf-8", errors="replace") as f:
             for ln in f:
-                m = re.match(r"\s*db-dir\s*=\s*([^#\s]+)", ln)
-                found = m.group(1) if m else found
-    return found or os.path.join(home, ".local/share/phoenix-nest-mars")
+                m = re.match(r'\s*db-dir\s*=\s*(?:"([^"]*)"|([^#]*))', ln)
+                found = (m.group(1) if m.group(1) is not None else m.group(2).strip()) if m else found
+    if found == "~" or found.startswith("~/"):
+        found = home + found[1:]
+    return os.path.normpath(os.path.join(home, found or ".local/share/phoenix-nest-mars"))
+
+
+def database(home):
+    print(db_dir(home))
+    return 0
 
 
 def records(home):
@@ -320,7 +330,7 @@ def programs(doc, start, home, src, station, out, tuner):
 
 
 def main(argv):
-    todo = {"take": take, "compare": compare, "aside": aside, "state-aside": state_aside,
+    todo = {"take": take, "compare": compare, "database": database, "aside": aside, "state-aside": state_aside,
             "state-merge": state_merge, "programs": programs}
     if not argv or argv[0] not in todo:
         print(__doc__, file=sys.stderr)
