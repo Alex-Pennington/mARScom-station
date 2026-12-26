@@ -22,9 +22,9 @@ A fresh installed station (docs/test-procedure.md, "Installed stations"): the ol
 it. From saga over ssh: the published index pins are checked; the station's ~/mARScom-station checkout is moved to
 the index's mARScom-station pin (refused on tracked edits); the operator's station files (DIR/STATION, from
 --station-files, else GALE_INSTALL_STATION_FILES, else ~/.local/share/greybeard-ale/install-station-files) travel on
-ssh stdin to a private directory that is removed on every path; scripts/install.sh --fresh runs there with no
-terminal; installed.record and station_read.install_state are checked; then the guide runner, the controller and
-keyers, WWV, the scanner, DUMMY LOAD, ALE ANSWER, the untouched units, and T2 on that station alone.
+ssh stdin to a private directory that is removed on every path, with the 5066 peer map built from the station files
+of both stations (never typed); scripts/install.sh --fresh runs there with no terminal; installed.record and
+station_read.install_state are checked; then the installed peer maps, the guide runner, the controller and keyers, WWV, the scanner, DUMMY LOAD, ALE ANSWER, the untouched units, and T2 on that station alone.
 
 The station side is this file, sent over ssh on stdin with deploy_station.py (BOOT). docs/deploy-station.md,
 "A fresh station", says each step. The bare files hold the station's values (its call and addresses): they
@@ -868,6 +868,7 @@ def identities(files):
 # station from the other station's identity address and 5066 address in that service. No value is ever printed.
 S5066_OWN = "own_5066_address.txt"
 S5066_PEERS = "peer_5066_addresses.txt"
+GALE_LOCAL = "greybeard-ale/local"  # under HOME: where the controller reads identity/ and peer/ (station_values.py)
 S5066_RE = re.compile(r"0x[0-9A-Fa-f]{1,7}")
 S5066_MAX = 0x0FFFFFFE
 
@@ -944,6 +945,60 @@ def add_peer_files(sets):
                 "# built by --fresh from the other station's bare files: ALE-ADDRESS 5066-ADDRESS\n"
                 + "".join(x + "\n" for x in lines)).encode()
     return sets
+
+
+def with_shipped_tables(files, shipped):
+    """files with each service table of shipped (a plans/services directory) that files does not replace: the tables
+    that an installed station runs."""
+    out = dict(files)
+    for fn in sorted(os.listdir(shipped)) if os.path.isdir(shipped) else ():
+        if fn.endswith(".json"):
+            with open(os.path.join(shipped, fn), "rb") as fh:
+                out.setdefault(f"services/{fn}", fh.read())
+    return out
+
+
+def peer_lines(data):
+    """The 'ALE-ADDRESS 5066-ADDRESS' lines of a peer map that the controller takes."""
+    out = []
+    for ln in data.decode(errors="replace").splitlines():
+        w = ln.split("#", 1)[0].split()
+        if len(w) == 2 and S5066_RE.fullmatch(w[1]) and 1 <= int(w[1], 16) <= S5066_MAX:
+            out.append(w)
+    return out
+
+
+def install_peer_files(files_root, station, files, shipped):
+    """The peer maps of an installed station, {relative path: bytes}, built from the station files of all STATIONS
+    under files_root. Refused when a folder holds a peer/ file, or when a service that the station runs ARQ in gets no
+    peer: the reason names stations, services and files, never a value."""
+    sets = {station: files}
+    for st in STATIONS:
+        if st != station and os.path.isdir(os.path.join(files_root, st)):
+            sets[st] = read_install_files(files_root, st)
+    for st, f in sorted(sets.items()):
+        if any(r.startswith("peer/") for r in f):
+            raise Refused(f"{st}'s station-files folder holds a peer/ file: --fresh builds the peer map, it is never "
+                          "typed")
+    sets = {st: with_shipped_tables(f, shipped) for st, f in sets.items()}
+    maps = {r: d for r, d in add_peer_files(sets)[station].items() if r.startswith("peer/")}
+    for svc in arq_services(sets[station]):
+        if peer_lines(maps[os.path.join("peer", svc, S5066_PEERS)]):
+            continue
+        why = []
+        for o in STATIONS:
+            if o == station:
+                continue
+            if o not in sets:
+                why.append(f"there is no station-files folder for {o}")
+                continue
+            if not identities(sets[o])[0].get(svc, (None, []))[1]:
+                why.append(f"{o} has no identity address in {svc}")
+            missing = s5066_own(sets[o], svc)[1]
+            if missing:
+                why.append(f"{o}: {missing}")
+        raise Refused(f"{station} {svc}: the 5066 peer map would hold no peer: " + "; ".join(why))
+    return maps
 
 
 def s5066_t2(sets, stations=STATIONS):
@@ -3022,10 +3077,21 @@ class InstalledStation(Station):
             return False
         return any(isinstance(r, dict) and r.get("driver") == RECEIVER_DRIVER for r in rows)
 
+    def check_peer_maps(self):
+        """Each service that this station runs ARQ in has a peer map, with a peer, where the controller reads it."""
+        for svc in arq_services(with_shipped_tables(self.files, os.path.join(self.checkout, "plans", "services"))):
+            data = local_bare_file(os.path.join(self.home, GALE_LOCAL, svc), S5066_PEERS)
+            if data is None:
+                raise Failed(f"service {svc}: no 5066 peer map is installed where the controller reads it")
+            if not peer_lines(data):
+                raise Failed(f"service {svc}: the installed 5066 peer map holds no peer")
+            self.say(f"PASS 5066 peer map {svc}")
+
     def post(self):
         """What --fresh does after its deploy: the guide runner, the controller and keyers, WWV and the scanner, DUMMY
         LOAD, ALE ANSWER; then the untouched units against the marks from before install.sh."""
         sx, port, marks = self.sys, self.p["port"], self.p["marks"]
+        self.check_peer_maps()
         self.wait_api(port)
         if sx.show("user", GUIDE_UNIT, "LoadState").get("LoadState") == "loaded":
             restart_unit(sx, "user", GUIDE_UNIT, self.say)
@@ -3361,12 +3427,15 @@ def run_installed(station, files_root, source, dry, screen=None, ssh_host=None, 
             raise ValueError("the index's mARScom-station pin is not a commit")
         files = read_install_files(files_root, station)
         sets = add_peer_files(read_bare(source))
+        peers = install_peer_files(files_root, station, files, os.path.join(repo, "plans", "services"))
+        files.update(peers)
         for v, role in mask_pairs(sets, station) + install_mask_pairs(files, station):
             mask.add(v, role)
         env = t2_env(sets)
     except (Refused, OSError, ValueError, KeyError, csv.Error) as ex:
         return refused(f"{type(ex).__name__}: {ex}" if isinstance(ex, KeyError) else str(ex))
-    log(f"CHECKED the published index pins: mARScom-station {pin[:12]}; {len(files)} station file(s)")
+    log(f"CHECKED the published index pins: mARScom-station {pin[:12]}; {len(files) - len(peers)} station file(s)")
+    log(f"BUILT {len(peers)} 5066 peer map(s) from the station files")
     for st in STATIONS:
         rc_, txt = ssh_out(st, "systemctl is-active " + " ".join(ROUNDTRIP_UNITS) + "; true")
         if rc_ != 0:
