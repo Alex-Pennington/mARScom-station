@@ -60,6 +60,14 @@ def read_table(io, path):
     return remote(io, ["cat", path])
 
 
+# Restart a unit in the scope where it exists: appliance-core is a user unit on a station set up by
+# scripts/install.sh and a system unit on a deployed one. $1 is the unit.
+RESTART_SH = ('export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+              'if systemctl cat "$1" >/dev/null 2>&1; then sudo -n systemctl reset-failed "$1" && '
+              'sudo -n systemctl restart "$1"; else systemctl --user reset-failed "$1" && '
+              'systemctl --user restart "$1"; fi')
+
+
 def install(io, path, data):
     # The deploy map's atomic root-owned copy. No bare file or plan is written.
     remote(io, ["sudo", "-n", "python3", "-I", "-c", deploy_station.INSTALL_PY, path, "root", "root", "644", "-"], data)
@@ -68,8 +76,7 @@ def install(io, path, data):
     if io.station == "gangleri":
         units.insert(1, "gale-key.service")
     for unit in units:
-        remote(io, ["sudo", "-n", "systemctl", "reset-failed", unit])
-        remote(io, ["sudo", "-n", "systemctl", "restart", unit])
+        remote(io, ["sh", "-c", RESTART_SH, "restart", unit])
     if read_table(io, path) != data:
         raise RuntimeError(f"{io.station}: {path} readback differs")
 

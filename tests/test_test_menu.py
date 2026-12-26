@@ -9,10 +9,12 @@ anything; each only records what it was asked.
 """
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
 import pty
+import shlex
 import shutil
 import signal
 import stat
@@ -22,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -195,6 +198,12 @@ if __name__ == "__main__":
     if os.environ.get("WALK_RECORD"):
         with open(os.environ["CALLS"], "a") as fh:
             fh.write(os.path.basename(sys.argv[0])[:-3] + " " + " ".join(sys.argv[1:]) + "\\n")
+    if "--from-saga" in sys.argv and not int(os.environ.get("WALK_RC_T3") or 0):
+        out = sys.argv[sys.argv.index("--summary-dir") + 1]
+        os.makedirs(out, exist_ok=True)
+        for name in ("last.txt", "last.json"):
+            with open(os.path.join(out, name), "w") as fh:
+                fh.write("PASS T3 from saga")
     sys.exit(int(os.environ.get("WALK_RC_" + sys.argv[2 if sys.argv[1] == "run" else 1].upper()) or 0))
 """
 
@@ -236,7 +245,12 @@ fi
 echo "ssh $host $cmd" >> "$CALLS"
 case $cmd in
   # tools/station_read.py (choice 6 finding 6): the units, the checkout, the WWV switch and the test-service probe
-  "systemctl is-active appliance-core.service gale-rx.service gale-key.service; true")
+  'if test -f "$HOME/.local/state/marscom-install/installed.record";'*)
+    [[ " ${INSTALLED_HOSTS:-} " == *" $host "* ]] && echo marscom-installed || echo marscom-not-installed ;;
+  'bash -c '*installed.record*)
+    printf 'installed=yes\ncore=%s\nsrc=mARScom-station\npin mARScom-web %s\ncommit=%s\nedits=0\nstale=0\nverify=%s\n' \
+      "${CORE_STATE:-active}" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "${STATION_COMMIT:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" "${VERIFY_RC:-0}" ;;
+  *"for u in appliance-core.service gale-rx.service gale-key.service"*)
     echo active; [ "$host" = "${UNIT_DOWN_HOST:-}" ] && echo failed || echo active; echo active ;;
   "cd ~/greybeard-ale && git rev-parse HEAD && git --no-optional-locks status --porcelain --untracked-files=no")
     echo "${STATION_HEAD:-0000000000000000000000000000000000000000}"; [ "$host" = "${HAND_EDIT_HOST:-}" ] && echo " M tools/x.py"; exit 0 ;;
@@ -2747,6 +2761,303 @@ class StationRead(Menu):
         self.assertEqual((r.returncode, r.stdout),
                          (1, "gangleri: the engineering take-over is active (/run/greybeard-eng/active)\n"))
         self.assertEqual(self.read("--only", "busy", "gangleri").stdout, "")
+
+
+# Stations set up by scripts/install.sh. The wrapper stands in for the two reads of the index over the network.
+STATION_READ_WRAPPER = """import os, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import real_station_read as real
+
+real.index_release = lambda ref="main": ({}, {"mARScom-station": "a" * 40, "mARScom-web": "b" * 40})
+real.hosted_suite = lambda: ((True, "PROVEN by hosted suite run 7, commit 0123456789ab") if os.environ.get("PROVEN")
+                             else (False, "NOT PROVEN: hosted suite run 7: t0:service-names failed"))
+if __name__ == "__main__":
+    sys.exit(real.main())
+else:
+    sys.modules[__name__] = real
+"""
+
+BOTH = "gangleri har"
+T3_WALK = "agent_walk t3 --from-saga"
+
+
+class InstalledStations(Menu):
+    """Choice 6 and the fresh paths on stations set up by scripts/install.sh."""
+
+    def setup_src(self):
+        shutil.copyfile(os.path.join(ROOT, "tools", "station_read.py"),
+                        os.path.join(self.src, "tools", "real_station_read.py"))
+        _write(os.path.join(self.src, "tools", "station_read.py"), STATION_READ_WRAPPER)
+
+    def installed(self, choice="6", *, steps=(), **env):
+        env.setdefault("INSTALLED_HOSTS", BOTH)
+        r, calls = self.menu(choice, steps=steps, WALK_RECORD="1", **env)
+        with open(self.env["CALLS"]) as f:
+            self.every = f.read()
+        return r, calls
+
+    def assert_ended(self):
+        for off in ("python3 -I - emcon 4100", "python3 -I - off 4100", "python3 -I - grants 4100"):
+            for st in BOTH.split():
+                self.assertIn(f"ssh {st} {off}", self.every)
+
+    def assert_nothing_written(self, calls):
+        self.assertEqual(calls, [])
+        for word in ("emcon 4100", "off 4100", "grants 4100", "wwv_hold.py hold", "deploy --fresh"):
+            self.assertNotIn(word, self.every)
+
+    def test_choice_six_never_freshes_and_walks_t3_from_saga(self):
+        r, calls = self.installed(PROVEN="1")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertFalse(any(c.startswith("deploy") for c in calls), calls)
+        self.assertNotIn("agent_walk t0", " ".join(calls))
+        self.assertNotIn("start gale-roundtrip", self.every)
+        self.assertTrue(any(c.startswith(T3_WALK) for c in calls), calls)
+        self.assertLess(calls.index("fresh t2"), next(i for i, c in enumerate(calls) if c.startswith(T3_WALK)))
+        self.assertTrue(any(c.startswith("leg ") for c in calls), calls)
+        self.assertIn("not run on saga; PROVEN by hosted suite run 7, commit 0123456789ab", r.stdout)
+        self.assertNotIn("run --fresh", r.stdout)
+        self.assert_ended()
+
+    def test_an_unproven_suite_is_not_a_pass(self):
+        r, calls = self.installed()
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("NOT PROVEN: hosted suite run 7: t0:service-names failed", r.stdout)
+        self.assertTrue(any(c.startswith("leg ") for c in calls), calls)
+        self.assert_ended()
+
+    def test_a_t3_the_walk_refuses_is_not_run_and_ends_the_stations(self):
+        r, calls = self.installed(PROVEN="1", WALK_RC_T3="2")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("T3 NOT RUN", r.stdout)
+        self.assertFalse(any(c.startswith("leg ") for c in calls), calls)
+        self.assert_ended()
+
+    def test_a_step_that_says_not_run_does_not_stop_the_later_legs(self):
+        r, calls = self.installed(PROVEN="1", RLSU_RC="2", RLSU_OUT="refused: NOT RUN: no ale3g-gen")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("refused (exit 2): NOT RUN: no ale3g-gen", r.stdout)
+        self.assertTrue(any(c.startswith("follow_on") for c in calls), calls)
+        self.assert_ended()
+
+    def test_named_steps_work_the_same_way(self):
+        r, calls = self.installed("steps", steps=("t2-both", "t3", "ale"))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(calls[0], "fresh t2")
+        self.assertTrue(calls[1].startswith(T3_WALK), calls)
+        self.assert_ended()
+
+    def test_every_fresh_path_refuses_before_anything_is_written(self):
+        for hosts in (BOTH, "har"):
+            for choice, steps in (("2", ()), ("4", ()), ("steps", ("fresh-har", "ale")),
+                                  ("steps", ("scan-cleanup", "fresh-har"))):
+                with self.subTest(hosts=hosts, choice=choice, steps=steps):
+                    _write(self.env["CALLS"], "")
+                    r, calls = self.installed(choice, steps=steps, INSTALLED_HOSTS=hosts)
+                    self.assertEqual(r.returncode, 2, r.stdout)
+                    self.assertIn("REFUSED", r.stdout)
+                    self.assertIn("har was installed by scripts/install.sh", r.stdout)
+                    self.assert_nothing_written(calls)
+        _write(self.env["CALLS"], "")
+        r, calls = self.installed("3", INSTALLED_HOSTS="gangleri")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assert_nothing_written(calls)
+
+    def test_mixed_and_unfit_stations_are_refused(self):
+        for env, why in (({"INSTALLED_HOSTS": "har"}, "not installed by scripts/install.sh"),
+                         ({"VERIFY_RC": "1"}, "--verify exit 1"), ({"CORE_STATE": "failed"}, "appliance-core is failed"),
+                         ({"STATION_COMMIT": "c" * 40}, "difference cannot be read")):
+            with self.subTest(env=env):
+                _write(self.env["CALLS"], "")
+                r, calls = self.installed(PROVEN="1", **env)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn(why, r.stdout)
+                self.assertNotIn("run --fresh", r.stdout)
+                self.assert_nothing_written(calls)
+
+
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+
+
+class InstalledReads(unittest.TestCase):
+    """tools/station_read.py's install_state, its station script, the hosted suite's proof and the restarts, offline."""
+
+    PIN = "a" * 40
+
+    def setUp(self):
+        import station_read
+        self.sr = station_read
+        self.tmp = tempfile.mkdtemp(prefix="installed.", dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        patcher = mock.patch.object(self.sr, "index_release",
+                                    lambda ref="main": ({}, {"mARScom-station": self.PIN, "mARScom-web": "b" * 40}))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def state(self, rc=0, record="installed=yes", **over):
+        got = dict(core="active", src="mARScom-station", commit=self.PIN, edits="0", stale="0", verify="0")
+        web = over.pop("web", "b" * 40)
+        got.update(over)
+        text = "\n".join([record, f"pin mARScom-web {web}", *(f"{k}={v}" for k, v in got.items())]) + "\n"
+        return self.sr.install_state("gangleri", lambda station, cmd: (rc, text))
+
+    def test_the_station_at_the_pin_is_ok(self):
+        got = self.state()
+        self.assertEqual(sorted(got), ["commit", "installed", "ok", "reason"])
+        self.assertEqual((got["installed"], got["ok"], got["commit"]), (True, True, self.PIN))
+
+    def test_each_fault_is_not_ok(self):
+        for over, why in ((dict(core="inactive"), "not active"), (dict(verify="1"), "--verify exit 1"),
+                          (dict(commit=""), "cannot be read"), (dict(edits="2"), "tracked edits"),
+                          (dict(stale="3"), "not those of the checkout"), (dict(web="c" * 40), "mARScom-web")):
+            with self.subTest(over=over):
+                got = self.state(**over)
+                self.assertEqual((got["installed"], got["ok"]), (True, False))
+                self.assertIn(why, got["reason"])
+
+    def test_not_installed_and_unreachable(self):
+        got = self.state(record="installed=no")
+        self.assertEqual((got["installed"], got["ok"], got["commit"]), (False, False, None))
+        got = self.state(rc=255)
+        self.assertEqual((got["installed"], got["ok"]), (False, False))
+        self.assertTrue(got["reason"].startswith("cannot be asked"), got)
+        self.assertIsNone(self.sr.record_state("har", lambda *a: (255, "")))
+        self.assertIn("cannot be asked", self.sr.fresh_refusal("har", lambda *a: (255, "")))
+
+    def test_only_a_difference_no_station_runs_is_accepted_and_it_is_named(self):
+        other = "c" * 40
+        with mock.patch.object(self.sr, "changed_paths",
+                               return_value=["tests/test_x.py", "tools/harness_targets.json"]):
+            got = self.state(commit=other)
+        self.assertTrue(got["ok"], got)
+        self.assertIn("TESTS-ONLY DIFFERENCE", got["reason"])
+        for path in ("tools/gale_rx.py", "scripts/install.sh", "src/ale_link.cpp", "plans/services/amateur.json"):
+            with mock.patch.object(self.sr, "changed_paths", return_value=["tests/test_x.py", path]):
+                got = self.state(commit=other)
+            self.assertFalse(got["ok"], got)
+            self.assertIn(path, got["reason"])
+
+    def test_fresh_station_refuses_before_it_runs(self):
+        import fresh_station
+        for state in (True, None):
+            with mock.patch.object(self.sr, "record_state", return_value=state), \
+                    mock.patch.object(fresh_station, "run") as run, mock.patch("sys.stderr"):
+                self.assertEqual(fresh_station.main(["run", "--host", "har"]), 2)
+                run.assert_not_called()
+
+    def script(self, name, text):
+        _write(os.path.join(self.tmp, "bin", name), "#!/bin/bash\n" + text, exe=True)
+
+    def shell(self, station, cmd):
+        env = dict(GIT_ENV, HOME=self.tmp, PATH=os.path.join(self.tmp, "bin") + os.pathsep + os.environ["PATH"])
+        p = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=30)
+        return p.returncode, p.stdout
+
+    def test_the_station_script_reads_a_real_layout(self):
+        self.script("systemctl", "echo active\n")
+        src = os.path.join(self.tmp, "mARScom-station")
+        tree = os.path.join(self.tmp, ".local", "share", "marscom-install", "station")
+        for root in (src, tree):
+            _write(os.path.join(root, "tools", "a.py"), "a\n")
+        _write(os.path.join(src, "scripts", "install.sh"), "exit 0\n")
+        _write(os.path.join(tree, "scripts", "install.sh"), "exit 0\n")
+        _, out = self.shell("x", "true")
+        for args in (("init", "-q"), ("add", "tools", "scripts"), ("commit", "-qm", "one")):
+            self.shell("x", f"git -C '{src}' " + " ".join(args))
+        head = self.shell("x", f"git -C '{src}' rev-parse HEAD")[1].strip()
+        self.assertEqual(self.sr.install_state("x", self.shell)["reason"], "no installed.record")
+        _write(os.path.join(self.tmp, ".local", "state", "marscom-install", "installed.record"),
+               f"pin mARScom-web {'b' * 40}\n")
+        self.PIN = head
+        got = self.sr.install_state("x", self.shell)
+        self.assertEqual((got["ok"], got["commit"]), (True, head), got)
+        _write(os.path.join(tree, "tools", "a.py"), "old\n")
+        self.assertIn("1 differ", self.sr.install_state("x", self.shell)["reason"])
+
+    def test_restart_uses_the_scope_that_holds_the_unit(self):
+        import follow_on_leg
+        log = os.path.join(self.tmp, "restarts")
+        self.script("sudo", 'shift; echo "sudo $*" >>"$HOME/restarts"; "$@"\n')
+        self.script("systemctl", '[ "$1" = cat ] && { [ "$2" = gale-rx.service ]; exit; }\n'
+                                 '[ "$1" = --user ] && echo "user $*" >>"$HOME/restarts"; exit 0\n')
+        for unit in ("appliance-core.service", "gale-rx.service"):
+            rc, _ = self.shell("x", shlex.join(["sh", "-c", follow_on_leg.RESTART_SH, "restart", unit]))
+            self.assertEqual(rc, 0)
+        with open(log) as fh:
+            self.assertEqual(fh.read().splitlines(),
+                             ["user --user reset-failed appliance-core.service",
+                              "user --user restart appliance-core.service",
+                              "sudo systemctl reset-failed gale-rx.service",
+                              "sudo systemctl restart gale-rx.service"])
+
+    def test_the_station_script_restarts_in_the_same_scope(self):
+        import test_service
+        log = os.path.join(self.tmp, "restarts")
+        self.script("systemctl", '[ "$1" = cat ] && { [ "$2" = gale-rx.service ]; exit; }\n'
+                                 'echo "$*" >>"$HOME/restarts"; exit 0\n')
+        units = ["appliance-core.service", "gale-rx.service"]
+        args = test_service.test_args("unblock", local_home=self.tmp, restart=units, defer_wwv=False,
+                                      ready={"units": units})
+        env = dict(os.environ, HOME=self.tmp, PATH=os.path.join(self.tmp, "bin") + os.pathsep + os.environ["PATH"])
+        p = subprocess.run([sys.executable, "-I", "-"], input=test_service.station_script(args), env=env,
+                           capture_output=True, text=True, timeout=30)
+        self.assertTrue(test_service.answer(p)["ok"], p.stdout + p.stderr)
+        with open(log) as fh:
+            calls = fh.read().splitlines()
+        self.assertEqual(calls, ["--user reset-failed appliance-core.service",
+                                 "--user restart appliance-core.service", "reset-failed gale-rx.service",
+                                 "restart gale-rx.service", "--user is-active --quiet appliance-core.service",
+                                 "is-active --quiet gale-rx.service"])
+
+    def test_rlsu_reads_the_installed_programs(self):
+        import rlsu_leg
+        with self.assertRaisesRegex(rlsu_leg.Refused, "NOT RUN: .* no ale3g-gen, ale3g-decode"):
+            rlsu_leg.installed_programs("har", self.shell)
+        bin_dir = os.path.join(self.tmp, ".local", "lib", "rx", "bin")
+        for prog in ("ale-link", "ale3g-gen", "ale3g-decode"):
+            _write(os.path.join(bin_dir, prog), "x\n", exe=True)
+        _write(os.path.join(self.tmp, ".local", "share", "greybeard-ale", "private", "rx-sched", "gale-rx.conf"),
+               "ale-link = ~/.local/lib/rx/bin/ale-link\n")
+        self.assertEqual(rlsu_leg.installed_programs("har", self.shell),
+                         {"ale-rlsu-generator": "~/.local/lib/rx/bin/ale3g-gen",
+                          "ale-rlsu-decoder": "~/.local/lib/rx/bin/ale3g-decode"})
+
+    def suite(self, t0_rc=0, t1=True, files=b"files\n"):
+        pins = b"pins\n"
+        receipt = {"station-pins.txt": hashlib.sha256(pins).hexdigest(),
+                   "station-files.txt": hashlib.sha256(files).hexdigest()}
+        jobs = [{"side": "base", "name": "t0", "cases": "t0:a t0:b"}, {"side": "base", "name": "t1", "cases": "t1:c"}]
+
+        def fetch(url):
+            return {"station-pins.txt": pins, "station-files.txt": b"files\n",
+                    "jobs.json": json.dumps(jobs).encode()}[url.rsplit("/", 1)[1]]
+
+        def gh(path):
+            if path.endswith("/logs"):
+                if path.endswith("/1/logs"):
+                    return f"x CASE t0:a rc=0 1s\nx CASE t0:b rc={t0_rc} 1s\n"
+                return "x CASE t1:c rc=0 1s\n" if t1 else ""
+            if "/jobs?" in path:
+                return json.dumps({"jobs": [{"name": "base t0", "id": 1}, {"name": "base t1", "id": 2}]})
+            return json.dumps({"workflow_runs": [{"id": 7, "name": "station pin suite", "conclusion": "success",
+                                                  "head_sha": "d" * 40,
+                                                  "head_repository": {"full_name": "Alex-Pennington/mARScom"}}]})
+
+        with mock.patch.object(self.sr, "index_release", lambda ref="main": (receipt, {})), \
+                mock.patch.object(self.sr, "fetch", fetch), mock.patch.object(self.sr, "gh", gh):
+            return self.sr.hosted_suite()
+
+    def test_the_hosted_suite_proves_only_by_its_case_results(self):
+        proven, line = self.suite()
+        self.assertTrue(proven, line)
+        self.assertIn("run 7", line)
+        self.assertIn("d" * 12, line)
+        for kwargs, why in ((dict(t0_rc=1), "t0:b failed"), (dict(t1=False), "t1:c did not report"),
+                            (dict(files=b"other\n"), "no successful hosted suite run")):
+            proven, line = self.suite(**kwargs)
+            self.assertFalse(proven, line)
+            self.assertTrue(line.startswith("NOT PROVEN"), line)
+            self.assertIn(why, line)
 
 
 if __name__ == "__main__":

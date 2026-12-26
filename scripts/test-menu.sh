@@ -25,6 +25,11 @@
 #                                 the station voice step, then EMCON, ALE answers and standing grants off on both
 #                                 stations (pass or fail); one exit code; it asks nothing
 #
+# Stations installed by scripts/install.sh (~/.local/state/marscom-install/installed.record) are never given --fresh:
+# choices 2, 3, 4 and steps fresh-* refuse them (exit 2), and choice 6 and mode-matrix judge them by install.sh
+# --verify and the index's pins (tools/station_read.py), take T0 and T1 from the index's hosted suite (NOT PROVEN:
+# exit not 0), and walk T3 from saga (agent_walk.py t3 --from-saga). docs/test-procedure.md, "Installed stations".
+#
 # Before anything runs, the menu brings its own checkout to saga's main: it fetches saga, then fast-forwards
 # main, or moves a detached checkout to saga/main, and sets .ai-rules to the commit main records. A tracked
 # file changed (except valid generated mode results at the current commit), a local commit not on saga's main, or another branch:
@@ -199,6 +204,33 @@ eng_after_reboot() {
   return 0
 }
 
+# Stations set up by scripts/install.sh. INSTALLED is set by detect_layout when both are.
+INSTALLED=
+INSTALL_REASONS=
+INSTALL_NOTE="not run: installed by scripts/install.sh, and --fresh is never run on an installed station"
+
+# detect_layout: 0 with INSTALLED set (empty: the old deploy), 2 and a REFUSED line when the stations are mixed,
+# cannot be asked, or an installed one is not as installed (tools/station_read.py --layout; read only)
+detect_layout() {  # [quiet]: say nothing when the stations are fit
+  local out rc
+  out=$(python3 -I "$REPO/tools/station_read.py" --layout); rc=$?
+  INSTALLED=
+  INSTALL_REASONS=
+  case $rc:${out%%$'\n'*} in
+    0:deployed) return 0 ;;
+    0:installed) INSTALLED=1; INSTALL_REASONS=${out#*$'\n'}
+                 [ "${1:-}" = quiet ] || printf '== stations installed by scripts/install.sh\n%s\n' "$INSTALL_REASONS"
+                 return 0 ;;
+  esac
+  echo "REFUSED: menu: station setup NOT RUN, nothing was changed: ${out//$'\n'/; }"
+  return 2
+}
+
+# refuse_fresh STATION...: 2 and a REFUSED line for each station --fresh must not touch
+refuse_fresh() {
+  python3 -I "$REPO/tools/station_read.py" --fresh-refusal "$@"
+}
+
 # har_dummy: Har's DUMMY LOAD, from Har's core steps (read only): "ok WRITTEN" when it holds, "none" when it
 # does not; nothing when it cannot be read. It holds until cleared or the antenna setup changes, never by
 # time (ROADMAP 4.1 rule 8), so there is no time left to read.
@@ -236,7 +268,11 @@ c_status() {
   dl=$(har_dummy)
   case $dl in
     "") echo "cannot be read"; rc=2 ;;
-    none) echo "not confirmed (never, cleared, or the antenna setup changed): run choice 4 (fresh Har)" ;;
+    none) if refuse_fresh har >/dev/null 2>&1; then
+            echo "not confirmed (never, cleared, or the antenna setup changed): run choice 4 (fresh Har)"
+          else
+            echo "not confirmed (never, cleared, or the antenna setup changed): confirm it on Har's kiosk (SETTINGS, STEPS)"
+          fi ;;
     *) set -- $dl; echo "confirmed $2; holds until cleared or the antenna setup changes" ;;
   esac
   echo "== last T2"
@@ -270,6 +306,7 @@ c_fresh() {  # STATION...: in order, stopping at the first that is not 0
 c_fresh_end() {
   local st rc=0 where i
   local -a started=() got=()
+  refuse_fresh "$@" || return 2   # before anything: the end steps below write to a station
   ale_trap "$1"
   for st in "$@"; do
     started+=("$st")
@@ -302,8 +339,30 @@ c_t2() {
   return "${rc:-3}"
 }
 
+c_t3_saga() {  # installed stations: the round trip walked from saga (agent_walk.py t3 --from-saga)
+  local b dl rc out dir=$REPO/local/test-results/T3
+  b=$(busy) || { echo "refused: ${b:-a station cannot be asked}"; return 2; }
+  dl=$(har_dummy)
+  case $dl in
+    ""|none) echo "refused: Har's DUMMY LOAD is not confirmed or cannot be read"; return 2 ;;
+  esac
+  echo "== T3: the round trip from saga (agent_walk.py t3 --from-saga)"
+  rm -f -- "$dir/last.txt" "$dir/last.json"   # never an earlier run's result
+  out=$(python3 -I "$REPO/tools/agent_walk.py" t3 --from-saga --summary-dir "$dir" 2>&1); rc=$?
+  echo "$out"
+  lq_collect "$out"
+  if [ $rc = 2 ]; then echo "T3 NOT RUN: agent_walk.py refused it (exit 2)"; return 2; fi
+  [ $rc = 0 ] || return $rc
+  [ -s "$dir/last.txt" ] || { echo "T3 FAILED: the walk exited 0 and wrote no summary"; return 1; }
+  if [[ $(cat "$dir/last.txt") == *"both ways, both kiosks through their relays"* ]]; then
+    python3 -I "$REPO/tools/mode_table.py" t3 < "$dir/last.json" || return 5
+  fi
+  echo "summary: $dir/last.txt"
+}
+
 c_t3() {  # the round trip alone; choice 6 runs it only after both --fresh runs pass
   local b dl rc out t0 sr ts mt
+  if [ -n "$INSTALLED" ]; then c_t3_saga; return; fi
   b=$(busy) || { echo "refused: ${b:-a station cannot be asked}"; return 2; }
   dl=$(har_dummy)
   case $dl in
@@ -419,7 +478,7 @@ wwv_release_all() {  # once per run: 0 when every held station says WWV is back 
       out=$(wwv_on_station release "$st"); one=$?
     fi
     echo "WWV release $st: ${out:-the station did not answer} (exit $one)"
-    [ "$one" = 0 ] || { rc=1; echo "WWV MAY STILL BE HELD OFF at $st: run tools/wwv_hold.py release in its checkout, or --fresh"; }
+    [ "$one" = 0 ] || { rc=1; echo "WWV MAY STILL BE HELD OFF at $st: run tools/wwv_hold.py release in ~/greybeard-ale there$([ -n "$INSTALLED" ] || echo ", or --fresh")"; }
   done
   [ -n "$d" ] && /bin/rm -rf -- "$d"
   [ $rc = 0 ] || WWV_FAILED=1
@@ -452,10 +511,15 @@ go_on() {  # RC STEP [OUTCOME]: 0 when the run goes on after STEP's exit RC; els
   record_result "$rc"
   case $rc in
     0) return 0 ;;
-    2) # Only this read-only address refusal can proceed to the usual station check.
-       [[ $step = follow-on || $step = "$FOLLOW_ON_STEP" ]] &&
-         [[ ${3:-} = "refused (exit 2): REFUSED: follow-on: no service address fits AQC-ALE ("* ]] || return 2
-       reason="address refusal" ;;
+    2) # Only a step that said NOT RUN before it changed anything, or this read-only address refusal, can proceed to
+       # the usual station check.
+       if [[ ${3:-} == *"NOT RUN: "* ]]; then
+         reason="step not run"
+       else
+         [[ $step = follow-on || $step = "$FOLLOW_ON_STEP" ]] &&
+           [[ ${3:-} = "refused (exit 2): REFUSED: follow-on: no service address fits AQC-ALE ("* ]] || return 2
+         reason="address refusal"
+       fi ;;
     5) HARNESS_STEPS+=("$step")
        reason="harness fault"
        echo "== harness fault: $step: marked known broken and logged; are the stations as the run left them?" ;;
@@ -480,6 +544,7 @@ go_on() {  # RC STEP [OUTCOME]: 0 when the run goes on after STEP's exit RC; els
 # both stations at the end whatever happened. It asks nothing. The last lines list each step and its exit.
 T0_T1_STEP="T0 and T1, before any station is touched (ROADMAP 4.1 rule 9)"
 T0_T1=         # the step's outcome for the steps list
+T0_T1_UNPROVEN=   # set when installed stations' T0 and T1 are not proven: the run's exit is not 0
 RUN_T0=        # the epoch second choice 6 began touching stations: the word label step reads rows since then
 # GALE_GATE_SUMMARY_DIR can point to a gate's parent directory containing T0/last.json and T1/last.json.
 station_lock() {
@@ -512,6 +577,14 @@ c_t0_t1() {  # reuse proven tiers on this checkout or run them, stopping at the 
   if [ -n "${T6_NO_T0_T1:-}" ]; then  # T6_NO_T0_T1=1: the station part only (Alex, 2026-12-11: "just run the t6 part not t0 and t1")
     T0_T1="not run (T6_NO_T0_T1)"
     echo "== T0 and T1 not run (T6_NO_T0_T1): the station part only"
+    return 0
+  fi
+  if [ -n "$INSTALLED" ]; then   # installed stations: saga runs no bench tier; the index's hosted suite is the proof
+    local line
+    line=$(python3 -I "$REPO/tools/station_read.py" --hosted-suite); rc=$?
+    T0_T1="not run on saga; ${line:-NOT PROVEN: the hosted suite could not be asked}"
+    [ $rc = 0 ] || T0_T1_UNPROVEN=1
+    echo "== T0 and T1 $T0_T1"
     return 0
   fi
   for t in t0 t1; do
@@ -555,6 +628,7 @@ c_prekey() {
 
 c_t6_preflight() {
   local eng bz
+  detect_layout || return 2
   # Recheck mutable state under the lock after the bench tiers.
   c_t0_t1 || return $?
   station_lock || return $?   # after T0 and T1: saga's bench tiers never hold the stations
@@ -584,8 +658,14 @@ c_t6_setup() {  # shared by choice 6 and the matrix; writes setup outcomes into 
   c_scan_cleanup; rc=$?   # first: a test service an earlier run's scan step left installed is taken out
   if [ "$rc" = 0 ]; then
     for st in gangleri har; do
-      chain_fresh "$st"; rc=$?
-      got[$n]="exit $rc"; n=$((n + 1))
+      if [ -n "$INSTALLED" ]; then
+        echo "== $st: --fresh $INSTALL_NOTE"
+        rc=0; got[$n]=$INSTALL_NOTE
+      else
+        chain_fresh "$st"; rc=$?
+        got[$n]="exit $rc"
+      fi
+      n=$((n + 1))
       if [ "$rc" = 0 ]; then wwv_hold "$st"; rc=$?; fi
       if [ "$rc" != 0 ]; then
         [ "${1:-}" = choice6 ] || return "$rc"   # matrix setup still stops here
@@ -689,7 +769,7 @@ c_update_t3() {
   if [ $rc = 0 ]; then
     c_rlsu; rc=$?
     got[7]=$RLSU
-    go_on $rc "${label[7]}"; rc=$?
+    go_on $rc "${label[7]}" "$RLSU"; rc=$?
   fi
   if [ $rc = 0 ]; then
     c_follow_on; rc=$?
@@ -748,6 +828,7 @@ c_update_t3() {
     fi
   fi
   record_result "$rc"
+  [ -z "$T0_T1_UNPROVEN" ] || record_result 2
   rc=$run_rc
   ale_off_all || rc=1
   wwv_release_all || rc=1
@@ -764,6 +845,7 @@ c_update_t3() {
   echo "== steps"
   for i in "${!label[@]}"; do echo "${label[$i]}: ${got[$i]}"; done
   echo "$T0_T1_STEP: $T0_T1"
+  [ -z "$INSTALLED" ] || { echo "== stations installed by scripts/install.sh"; echo "$INSTALL_REASONS"; }
   echo "$STATION_READ_STEP: ${STATION_READ:-not run}"
   echo "$WWV_HOLD_STEP: $WWV_HOLD"
   echo "$SCAN_CLEANUP_STEP: ${SCAN_CLEANUP:-not run}"
@@ -827,6 +909,7 @@ c_mode_matrix() (  # same lock as the station runs, held through cleanup
       done
     done
   fi
+  [ -z "$T0_T1_UNPROVEN" ] || [ "$rc" != 0 ] || rc=2
   ale_off_all || { [ "$rc" != 0 ] || rc=1; }
   wwv_release_all || { [ "$rc" != 0 ] || rc=1; }
   ale_untrap
@@ -1553,6 +1636,10 @@ c_steps() {  # NAME...: see "station steps" above
   local name rc=0 eng bz i run_rc=0 fresh_failed=
   local -a got=() rcs=()
   station_lock || return $?
+  for name in "$@"; do   # before anything: no end step writes to a station a refused fresh step names
+    [[ $name != fresh-* ]] || refuse_fresh "${name#fresh-}" || return 2
+  done
+  detect_layout || return 2
   RUN_T0=$(date +%s)
   if ! eng=$(eng_marker); then echo "refused: $eng; nothing was run"; return 2; fi
   if ! bz=$(busy); then echo "refused: ${bz:-a station cannot be asked}; nothing was changed"; return 2; fi
@@ -1632,6 +1719,9 @@ menu_preflight() {
     }
   fi
   if [[ $n = 6 || $n = mode-matrix ]] && [ -z "${T6_NO_T0_T1:-}" ]; then
+    detect_layout quiet || return 2
+  fi
+  if [[ $n = 6 || $n = mode-matrix ]] && [ -z "${T6_NO_T0_T1:-}" ] && [ -z "$INSTALLED" ]; then
     local t
     for t in t0 t1; do
       if [[ -f "$REPO/tools/suite_release.py" ]]; then pending+=("$t"); continue; fi

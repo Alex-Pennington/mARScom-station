@@ -3273,6 +3273,11 @@ def main(argv=None):
         return rc
     if not a.host:
         ap.error("run needs --host")
+    import station_read   # before anything is written, on saga or on the station
+    why = station_read.fresh_refusal(a.ssh or a.host)
+    if why:
+        print(f"REFUSED: {why}", file=sys.stderr)
+        return 2
     rc, _ = run(a.host, a.bare_from, a.dry_run, ssh_host=a.ssh)
     return rc
 

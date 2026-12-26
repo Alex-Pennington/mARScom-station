@@ -52,6 +52,44 @@ The step must start within 300 seconds of boot. On an encrypted root the time co
 root mount (`-.mount`), so the passphrase wait is not in it. On a plain root it is the kernel's uptime. The core and
 the kiosk units must both be active. It passes when the first send is confirmed in fewer than ten key presses.
 
+## Installed stations
+
+A station set up by `scripts/install.sh` has `~/.local/state/marscom-install/installed.record`. The test
+never runs `--fresh` on it. Choices 2, 3 and 4, `steps fresh-gangleri` and `steps fresh-har`, and
+`deploy_station.sh --fresh` itself refuse it with exit 2 before anything is written. They also refuse a
+station that cannot be asked. Sections 1, 4 and 6 of this document describe deployed stations only.
+
+Choice 6, `steps` and `mode-matrix` run on installed stations when both are installed. One installed and
+one deployed is refused.
+
+**The station itself** (`tools/station_read.py`, `install_state`). All of these must hold:
+
+- The user unit `appliance-core` is active.
+- `install.sh --verify` exits 0.
+- The sources it was installed from (`~/mARScom-station`, or the install's own copy when the record names
+  its pin) have no tracked edit, and their `tools`, `plans` and `scripts` files are byte for byte what is
+  installed.
+- Every pin in `installed.record` is the pin in the index's published `station-pins.txt`.
+- The station commit is the index's `mARScom-station` pin. One difference from the pin is accepted: in
+  `tests/`, `docs/`, `.github/`, top-level `*.md` and `tools/harness_targets.json` only. No station runs
+  those. The run prints `TESTS-ONLY DIFFERENCE`, both commits and the paths.
+
+**T0 and T1.** saga runs neither. The index's hosted suite (`station pin suite`) on the published
+`station-pins.txt` and `station-files.txt` is the proof. The run's conclusion proves nothing, so every T0
+and T1 case in its job list must be in its logs with `rc=0`. The menu reads the logs with `gh`. It names
+the run and the commit, or prints `NOT PROVEN` with the cases. After `NOT PROVEN` the station steps run and
+the run's exit is not 0.
+
+**The order.** T2 on both stations, then T3 from saga (`agent_walk.py t3 --from-saga`; the summary is in
+`local/test-results/T3`), then the legs. The end steps are those of every run: EMCON, ALE answers and
+standing grants off, WWV given back.
+
+**NOT RUN.** A step the installation cannot run prints `NOT RUN` and the reason, and the run's exit is not
+0. The later legs still run. The RLSU step needs `ale3g-gen` and `ale3g-decode` on the station: it reads
+their paths from `gale-rx.conf`, then beside `ale-link`, then in `~/greybeard-ale`.
+
+A step that restarts `appliance-core` restarts it in the scope where the unit exists.
+
 ## 0. Before you start
 
 - No test is running. `--fresh` refuses while `gale-roundtrip` or `gale-roundtrip-preflight` runs on either station.

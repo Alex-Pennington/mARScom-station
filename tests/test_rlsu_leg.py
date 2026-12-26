@@ -318,6 +318,7 @@ class AlePrecondition(unittest.TestCase):
             def patch(*args, **kwargs):
                 return stack.enter_context(mock.patch(*args, **kwargs))
 
+            patch("station_read.record_state", return_value=False)
             patch("fresh_station.read_bare", return_value=sets)
             patch("fresh_station.t2_env", return_value=env)
             patch("agent_walk.StationIO", side_effect=[mock.Mock(), mock.Mock()])

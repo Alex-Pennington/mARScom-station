@@ -61,6 +61,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -237,12 +238,49 @@ def map_programs(station, repo=REPO):
     return out
 
 
+# Run on an installed station in bash, with the program names as its arguments: each one's path as the controller's
+# settings name it, else beside the ale-link the settings name, else in ~/greybeard-ale's bin or build.
+INSTALLED_PROGRAMS_SH = r"""
+C=$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
+set_in_conf() { sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$C" 2>/dev/null | tail -n 1; }
+link=$(set_in_conf ale-link)
+link=${link/#\~/$HOME}
+for pair in "$@"; do
+    key=${pair%%:*} prog=${pair#*:}
+    p=$(set_in_conf "$key")
+    p=${p/#\~/$HOME}
+    if [ -z "$p" ]; then
+        for d in ${link:+"$(dirname "$link")"} "$HOME/greybeard-ale/bin" "$HOME/greybeard-ale/build"; do
+            [ -x "$d/$prog" ] && { p=$d/$prog; break; }
+        done
+    fi
+    if [ -n "$p" ] && [ -x "$p" ]; then echo "$key=${p/#$HOME/\~}"; else echo "missing=$prog"; fi
+done
+"""
+
+
+def installed_programs(station, run=None):
+    """map_programs for a station set up by scripts/install.sh: the modem paths from its installed layout."""
+    import station_read
+    wanted = dict(PROGRAMS, **{"ale-link": "ale-link"})
+    cmd = "bash -c " + shlex.quote(INSTALLED_PROGRAMS_SH) + " programs " + " ".join(f"{k}:{v}" for k, v in wanted.items())
+    rc, out = (run or station_read.on)(station, cmd)
+    got = [ln.split("=", 1) for ln in out.splitlines() if "=" in ln]
+    missing = [v for k, v in got if k == "missing"]
+    found = {k: v for k, v in got if k in PROGRAMS}
+    if rc != 0 or len(found) + len(missing) < len(PROGRAMS):
+        raise Refused(f"NOT RUN: the installed layout on {station} cannot be read")
+    if missing:
+        raise Refused(f"NOT RUN: the installation on {station} has no {', '.join(missing)}")
+    return found
+
+
 def transmit_channel(status):
     return next((r.get("radioChannel") for r in status.get("radios") or [] if isinstance(r, dict) and r.get("transmit")),
                 None)
 
 
-def derive(sets, service, addrs, statuses, noise, repo=REPO):
+def derive(sets, service, addrs, statuses, noise, repo=REPO, programs=None):
     """{station: {key: value}} and the address map, from the bare files, the controllers' status, each station's
     measured receive noise in dBFS (noise: {station: noise_dbfs}) and the maps."""
     amap = address_map(addrs)
@@ -257,7 +295,7 @@ def derive(sets, service, addrs, statuses, noise, repo=REPO):
             lead = order_lead_ms(ale.get("last"), head=False)
         except Refused as e:
             raise Refused(f"{st}: {e}") from None
-        out[st] = dict(map_programs(st, repo), **{"ale-rlsu-addresses": f"{PRIVATE}/{ADDR_FILE}",
+        out[st] = dict((programs or {}).get(st) or map_programs(st, repo), **{"ale-rlsu-addresses": f"{PRIVATE}/{ADDR_FILE}",
                                                   "ale-rlsu-channel": str(chan), "ale-rlsu-busy-dbfs": f"{busy:g}",
                                                   "ale-rlsu-order-lead-ms": str(lead)})
     return out, amap
@@ -830,19 +868,21 @@ def main(argv=None):
         statuses = {st: al.ctl(ios[st], {"cmd": "status"}) for st in PAIR}
         address_map(addrs)
         channel_index(sets, service, {st: transmit_channel(statuses[st]) for st in PAIR})
+        import station_read
+        programs = {st: installed_programs(st) for st in PAIR if station_read.record_state(st)}
         decoders = {}
         for st in PAIR:
             try:
                 if "2g" not in (statuses[st].get("ale") or {}).get("generations", []):
                     raise Refused("2G ale-link must already be connected")
-                decoders[st] = map_programs(st)["ale-rlsu-decoder"]
+                decoders[st] = (programs.get(st) or map_programs(st))["ale-rlsu-decoder"]
             except Refused as e:
                 raise Refused(f"{st}: {e}") from None
         noise = quiet_noise(ios, decoders, out)
         al.WATCH = lq.Watch
         if missing_measurements(statuses):
             statuses = ale_precondition(ios, addrs, out)
-        values, amap = derive(sets, service, addrs, statuses, noise)
+        values, amap = derive(sets, service, addrs, statuses, noise, programs=programs)
         for st in PAIR:
             v = values[st]
             out(f"{st}: RLSU values derived: channel index {v['ale-rlsu-channel']}, busy {v['ale-rlsu-busy-dbfs']} dBFS, "
