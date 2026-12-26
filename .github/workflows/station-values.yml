@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The check of the station values (scripts/station_values.py check DIR) and the loaders it calls.
+name: station-values
+on:
+  pull_request:
+    paths:
+      - .github/workflows/station-values.yml
+      - scripts/station_values.py
+      - tools/channels.py
+      - tools/services.py
+      - tools/gale_rx.py
+      - tools/gale_key.py
+      - tools/radio_install.py
+      - tools/radio_drivers.py
+      - plans/**
+      - examples/plans/**
+      - tests/test_station_values.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # This checkout alone, with no package installed: what a new computer has.
+      - run: python3 -I tests/test_station_values.py -v
+      - run: python3 -I tests/test_channels.py -v

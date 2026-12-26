@@ -116,6 +116,19 @@ def _check(obj, stem):
     return [dict(r, service=stem) for r in rows]
 
 
+def check_bytes(data, stem):
+    """One channel file's bytes, checked by the rules load_all applies to them (not the owner and mode
+    of the file): its rows, or Refused."""
+    if len(data) > services.MAX_BYTES:
+        raise Refused("larger than %d bytes" % services.MAX_BYTES)
+    try:
+        obj = json.loads(data.decode("utf-8"), object_pairs_hook=services._pairs,
+                         parse_constant=services._no_constant)
+    except (UnicodeDecodeError, ValueError, services.Refused):
+        raise Refused("not a JSON object") from None
+    return _check(obj, stem)
+
+
 def load_all(directory=None, owner_uid=0):
     """{service: [row, ...]}; each row {label, dial_hz, mode, service}, with use, ant_rx and ant_tx
     when the file gives them. refused() lists the files
@@ -144,12 +157,7 @@ def load_all(directory=None, owner_uid=0):
                     data = services._read(entry, dir_fd, owner_uid)
                 except services.Refused as e:
                     raise Refused(str(e)) from None
-                try:
-                    obj = json.loads(data.decode("utf-8"), object_pairs_hook=services._pairs,
-                                     parse_constant=services._no_constant)
-                except (UnicodeDecodeError, ValueError, services.Refused):
-                    raise Refused("not a JSON object") from None
-                out[stem] = _check(obj, stem)
+                out[stem] = check_bytes(data, stem)
             except Refused as e:
                 _refused.append((entry, str(e)))
     finally:
