@@ -14,7 +14,7 @@ scripts/install.sh (stage 8; docs/install-from-scratch.md, section 8).
   station_radio.py pi - STATE TREE        read only: does the Pi take this station's key
 
 A transmitter on a Raspberry Pi (driver draws-unit): `radio` installs this computer's side only and never
-changes the Pi. DRAWS_SRC names the checkout of the helpers (phoenix_nest_mars stations/draws-pi).
+changes the Pi. DRAWS_SRC names the checkout of the helpers (the core repository's stations/draws-pi).
 
 TREE holds the controller's files (tools/, plans/). Output is kinds and counts only, never a value.
 Exit: 0 nothing to restart; 10 restart the units; 11 (radio) the radio's USB ports or sound card are not there,
