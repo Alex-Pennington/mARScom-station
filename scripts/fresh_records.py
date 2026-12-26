@@ -13,12 +13,20 @@
                                             each program of DOC (docs/install-programs.md) was built in this run;
                                             the MELPe library only when MELPE is 1 (--melpe-source was given)
 
+A file of the store is noted by its first bytes: it may grow, and it may not be rewritten. An SQLite database of the
+store (by its header) is noted by its rows instead, because SQLite rewrites its first page at each commit: every noted
+row must be there, and new rows and tables are fine.
+
 No value of the operator is printed."""
+import collections
+import contextlib
 import hashlib
 import json
 import os
+import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -28,6 +36,18 @@ ETC = "/etc/greybeard-ale"
 KEY_STATE = "/var/lib/gale-key"
 MARKERS = ("DUMMY_LOAD_CONFIRMED", "PTT_CONFIRMED", "ON_AIR_ENABLED")
 MELPE, MELPE_LIB = "gale_melpe_stream", "libgale_melpe_stream.so"
+SQLITE = b"SQLite format 3\0"
+SIDECARS = ("-journal", "-wal", "-shm")  # SQLite's own files beside a database: the database's rows are what is held
+
+# What a program changes in place in a row that must survive. Only the database of this name has an exception: it is
+# the LQA database of tools/lqa_db.py (mARScom-link). The line numbers are those of that file.
+LQA_DB = "lqa.sqlite"
+# meta.v of the read positions only: INSERT OR REPLACE at lines 442-443 (offset:FILE, inode:FILE), line 445
+# (days_done) and lines 536 and 543 (offset). The row, by its k, must survive.
+LQA_POSITION = ("meta", "k", "v", re.compile(rb"offset(:.*)?|inode:.*|days_done", re.S))
+# world, from NULL to a service only: line 385 (UPDATE ... SET world) on the rows that line 379 selects
+# (WHERE world IS NULL), in these tables. A world that was set may not change.
+LQA_TAGGED = (("words", "transmissions", "lqa_reports"), "world")
 
 
 def sha(path, size=None):
@@ -58,6 +78,131 @@ def files_under(top, keep=lambda n: True):
 def entry(path):
     st = os.stat(path)
     return [st.st_size, sha(path, st.st_size), st.st_mtime_ns]
+
+
+def is_sqlite(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(len(SQLITE)) == SQLITE
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def is_sidecar(path):
+    return any(path.endswith(s) and is_sqlite(path[:-len(s)]) for s in SIDECARS)
+
+
+@contextlib.contextmanager
+def snapshot(path):
+    """A consistent, read-only view of the database that creates no file beside it. With a rollback journal it is a
+    copy in memory, so that a writer waits for the copy only; a WAL reader makes no writer wait."""
+    with open(path, "rb") as f:
+        wal = 2 in f.read(20)[18:20]
+    uri = pathlib.Path(os.path.abspath(path)).as_uri() + "?mode=ro"
+    if wal:
+        if not os.path.exists(path + "-wal"):
+            uri += "&immutable=1"  # nobody has it open; a plain read would make the -wal and -shm files
+        elif not os.path.exists(path + "-shm"):
+            raise sqlite3.OperationalError("a read would make the -shm file")
+    with contextlib.closing(sqlite3.connect(uri, uri=True, timeout=60, isolation_level=None)) as db:
+        db.execute("BEGIN")
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        if wal:
+            yield db
+            return
+        with contextlib.closing(sqlite3.connect(":memory:", isolation_level=None)) as copy:
+            copy.execute(f"PRAGMA page_size = {int(db.execute('PRAGMA page_size').fetchone()[0])}")
+            db.backup(copy)
+            db.execute("COMMIT")
+            yield copy
+
+
+def quoted(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
+def table_names(db):
+    return [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+            if not r[0].startswith("sqlite_")]
+
+
+def columns(db, table):
+    return [r[1] for r in db.execute(f"PRAGMA table_info({quoted(table)})")]
+
+
+def row_hash(row):
+    return hashlib.sha256(repr(row).encode()).hexdigest()[:32]
+
+
+def row_hashes(db, name, table, cols):
+    """For each row: (hash of the row, hash without the column that may be set from NULL or None, is it NULL)."""
+    position = tagged = None
+    if name == LQA_DB:
+        t, key, value, keys = LQA_POSITION
+        if table == t and key in cols and value in cols:
+            position = cols.index(key), cols.index(value), keys
+        tables, column = LQA_TAGGED
+        if table in tables and column in cols:
+            tagged = cols.index(column)
+    db.text_factory = lambda b: ("text", b)  # text is never equal to a blob, and need not be UTF-8
+    try:
+        for row in db.execute(f"SELECT {', '.join(map(quoted, cols))} FROM {quoted(table)}"):
+            row = list(row)
+            if position:
+                k = row[position[0]]
+                if isinstance(k, tuple) and position[2].fullmatch(k[1]):
+                    row[position[1]] = ...
+            if tagged is None:
+                yield row_hash(row), None, False
+            else:
+                yield row_hash(row), row_hash(row[:tagged] + row[tagged + 1:]), row[tagged] is None
+    finally:
+        db.text_factory = str
+
+
+def database_entry(path):
+    """{table: {"columns": [...], "rows": [hash], "untagged": [hash without the column that was NULL]}}."""
+    out = {}
+    with snapshot(path) as db:
+        for table in table_names(db):
+            cols = columns(db, table)
+            noted = out[table] = {"columns": cols, "rows": [], "untagged": []}
+            for full, without, null in row_hashes(db, os.path.basename(path), table, cols):
+                noted["untagged" if null else "rows"].append(without if null else full)
+    return {"sqlite": out}
+
+
+def database_held(path, was):
+    """None when every noted row is there, else the word for what happened."""
+    if not is_sqlite(path):
+        return "not a database"
+    try:
+        with snapshot(path) as db:
+            if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                return "damaged"
+            there = table_names(db)
+            for table, noted in was.items():
+                if table not in there:
+                    return "lost a table"
+                if not set(noted["columns"]) <= set(columns(db, table)):
+                    return "lost a column"
+                now, without = collections.Counter(), {}
+                for full, part, _ in row_hashes(db, os.path.basename(path), table, noted["columns"]):
+                    now[full] += 1
+                    without[full] = part
+                rows = collections.Counter(noted["rows"])
+                if rows - now:
+                    return "lost a row"
+                left = collections.Counter()
+                for full, n in (now - rows).items():
+                    left[without[full]] += n
+                if collections.Counter(noted["untagged"]) - left:
+                    return "lost a row"
+    except sqlite3.OperationalError:
+        return "not readable"
+    except sqlite3.DatabaseError:
+        return "damaged"
+    return None
 
 
 def line_hashes(path):
@@ -93,7 +238,8 @@ def records(home):
     address = lambda n: re.fullmatch(r"(own|peer)_[A-Za-z0-9_]*address(es)?\.txt", n)  # noqa: E731
     out = {k: {} for k in ("store", "recordings", "backups", "tables", "settings", "keys", "gale-key")}
     for p in files_under(STORE, finished):
-        out["store"][p] = entry(p)
+        if not is_sidecar(p):
+            out["store"][p] = database_entry(p) if is_sqlite(p) else entry(p)
     for top, keep in ((j(".local/share/marscom-install/captures"), finished), (j("greybeard-ale/local"), sound)):
         for p in files_under(top, keep):
             out["recordings"][p] = entry(p)
@@ -120,6 +266,8 @@ def held(kind, path, was, station_files):
     """None when the record is held, else the word for what happened to it."""
     if not os.path.isfile(path):
         return "gone"
+    if isinstance(was, dict):
+        return database_held(path, was["sqlite"])
     if kind == "settings":
         return None if set(was) <= set(line_hashes(path)) else "lost a line"
     size, digest, mtime = was
