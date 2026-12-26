@@ -70,7 +70,7 @@ jobs:
         if: matrix.tree == 'web'
         run: |
           git clone -q https://github.com/Alex-Pennington/mARScom-web.git web
-          git -C web checkout -q 3d0f20addb060aa1aa3e753417888bea1b8bb8cb
+          git -C web checkout -q 079d850b4d5b1c9f5dd07be4c039942d0a52150e
           # every file the change touches, at its place in the assembled tree
           git -C web diff --name-only origin/main...HEAD | while read -r f; do
             to=$(awk -v f="$f" '$1 == "web" && $2 == f { print $3; exit }' index/station-files.txt)
