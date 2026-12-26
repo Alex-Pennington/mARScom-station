@@ -3090,6 +3090,56 @@ class InstalledSaga(unittest.TestCase):
                 self.assertEqual((rc, took), (0, [want]) if want else (2, []))
 
 
+class T3Limit(unittest.TestCase):
+    """t3_from_saga with a stand-in walk in place of agent_walk.py."""
+
+    def walk(self, body, walk_s=fs.T3_WALK_S, stop_s=fs.T3_STOP_S):
+        tmp = tempfile.mkdtemp(prefix="t3-limit.", dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.mkdir(os.path.join(tmp, "tools"))
+        head = f"import os, signal, subprocess, sys, time\nMARK = {os.path.join(tmp, 'mark')!r}\n"
+        put(os.path.join(tmp, "tools", "agent_walk.py"), "w", head + body)
+        out = io.StringIO()
+        with mock.patch.object(fs, "read_bare", lambda source: {}), mock.patch.object(fs, "add_peer_files", lambda s: s), \
+                mock.patch.object(fs, "t2_env", lambda s: {}), mock.patch.object(fs, "T3_WALK_S", walk_s), \
+                mock.patch.object(fs, "T3_STOP_S", stop_s), contextlib.redirect_stdout(out):
+            rc = fs.t3_from_saga("/nowhere", tmp, repo=tmp)
+        return rc, out.getvalue(), os.path.join(tmp, "mark")
+
+    def test_the_limits_are_those_of_the_round_trip_unit(self):
+        self.assertEqual((fs.T3_WALK_S, fs.T3_STOP_S), (3600, 360))
+
+    def test_a_walk_in_time_keeps_its_exit(self):
+        for code in (0, 1, 2, 3):
+            self.assertEqual(self.walk(f"sys.exit({code})\n")[0], code)
+
+    def test_the_limit_stops_the_walk_lets_restore_run_and_fails(self):
+        rc, out, mark = self.walk("def stop(n, f):\n    time.sleep(0.2)\n    open(MARK, 'w').write('RESTORE')\n"
+                                  "    sys.exit(0)\nsignal.signal(signal.SIGTERM, stop)\ntime.sleep(60)\n",
+                                  walk_s=1, stop_s=20)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("T3 FAILED: the walk reached its limit", out)
+        with open(mark) as fh:
+            self.assertEqual(fh.read(), "RESTORE")
+
+    def test_a_walk_that_ignores_the_stop_is_killed_with_its_children(self):
+        rc, out, mark = self.walk("signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                                  "p = subprocess.Popen(['sleep', '60'])\nopen(MARK, 'w').write(str(p.pid))\n"
+                                  "time.sleep(60)\n", walk_s=2, stop_s=1)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("killed", out)
+        with open(mark) as fh:
+            pid = int(fh.read())
+        end = time.time() + 10
+        while os.path.exists(f"/proc/{pid}") and time.time() < end:
+            with open(f"/proc/{pid}/stat") as fh:
+                if fh.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+            time.sleep(0.05)
+        else:
+            self.assertFalse(os.path.exists(f"/proc/{pid}"), "the walk's child still runs")
+
+
 class OneStationT2(unittest.TestCase):
     """Alex, 2026-11-30: "The T2 after --fresh on one station must check only that station; both get checked once
     both are fresh, before T3." Choice 6's first --fresh failed on Har's manifest, so it could never reach Har."""

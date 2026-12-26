@@ -3159,18 +3159,18 @@ class InstalledReads(unittest.TestCase):
         import fresh_station
         got = {}
 
-        def call(argv, env, stdin):
+        def start(argv, env, **kw):
             got.update(argv=argv, env=env)
-            return SimpleNamespace(returncode=1)
+            return SimpleNamespace(returncode=1, poll=lambda: 1)
 
         with mock.patch.object(fresh_station, "read_bare", return_value={}), \
                 mock.patch.object(fresh_station, "add_peer_files", lambda s: s), \
                 mock.patch.object(fresh_station, "t2_env", return_value={"GALE_RT_HAR_ADDR": "X"}):
-            self.assertEqual(fresh_station.t3_from_saga("bare", "out", call=call), 1)
+            self.assertEqual(fresh_station.t3_from_saga("bare", "out", start=start), 1)
         self.assertEqual(got["argv"][-4:], ["t3", "--from-saga", "--summary-dir", "out"])
         self.assertEqual(got["env"]["GALE_RT_HAR_ADDR"], "X")
         with mock.patch.object(fresh_station, "read_bare", side_effect=OSError("gone")), mock.patch("sys.stdout"):
-            self.assertEqual(fresh_station.t3_from_saga("bare", "out", call=self.fail), 2)
+            self.assertEqual(fresh_station.t3_from_saga("bare", "out", start=self.fail), 2)
 
     def test_the_legs_open_an_installed_station_as_agent_walk_does(self):
         state = {"installed": True, "ok": True, "commit": "a" * 40, "reason": ""}
