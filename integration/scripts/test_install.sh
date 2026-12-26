@@ -32,7 +32,7 @@ snapshot() {
                -o -path "$HOME/.local/state/greybeard-ale" -o -path "$HOME/.local/state/greybeard-health" \
                -o -name __pycache__ \) -prune -o ! -type d -printf '%p %s %T@\n' 2>/dev/null || true
         dpkg-query -W -f='${Package} ${Version} ${db:Status-Status}\n'
-        systemctl list-unit-files --no-legend
+        systemctl list-unit-files --no-legend | awk '$2 != "transient"'  # the runner's own scopes come and go
     } | sort
 }
 
