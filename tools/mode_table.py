@@ -753,7 +753,7 @@ class Run:
             if not HASH.fullmatch(row["greybeard_ale"] or "") or (
                     row["radio_pair"] != "modem loopback" and not HASH.fullmatch(row["phoenix_nest_mars"] or "")):
                 raise ValueError(f"missing commit for {row['radio_pair']}, check the deploy manifest "
-                                 "or set GALE_CORE_COMMIT for a supplied T1 binary")
+                                 "(installed station: installed.record and its release receipt) or set GALE_CORE_COMMIT for a supplied T1 binary")
         self.directory.mkdir(parents=True, exist_ok=True)
         # Random tempfile names can resemble calls or channel IDs in public citations.
         citation = self.directory / (uuid.uuid4().hex + ".jsonl")
