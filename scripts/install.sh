@@ -55,8 +55,9 @@ umask 022
 BASE=$HOME/.local/share/marscom-install
 STATE=$HOME/.local/state/marscom-install
 SRC=$BASE/src CORE=$BASE/core WEB=$BASE/web CAPTURES=$BASE/captures
-DATA=$HOME/.local/share/phoenix-nest-mars
-CONF=$HOME/.config/phoenix-nest-mars/appliance.conf
+CORE_APP=phoenix-nest-mars  # the core's folders on the station
+DATA=$HOME/.local/share/$CORE_APP
+CONF=$HOME/.config/$CORE_APP/appliance.conf
 UNIT=$HOME/.config/systemd/user/appliance-core.service
 BIN=$HOME/.local/bin
 EXAMPLE=$HOME/.local/share/appliance-core/appliance.conf.example
@@ -75,7 +76,7 @@ CTL=/run/gale-rx/control.sock
 PACKAGES=(ca-certificates git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev
           zlib1g-dev libexpat1-dev python3-numpy python3-scipy python3-serial alsa-utils acl codec2
           openssh-client nodejs npm)
-# The DRAWS helpers (phoenix_nest_mars stations/draws-pi) for a transmitter on a Pi, at the index's pin of that
+# The DRAWS helpers (the core repository's stations/draws-pi) for a transmitter on a Pi, at the index's pin of that
 # repository (I:station-tree.py).
 DRAWS_PIN=f1e2d4024907cf46389875acc77d6846b5e70cc2
 KEYING_UNITS=('gale-key*' 'gale-rx*' 'gale-live*' 'gale-appa*' 'gale-rtp*')
@@ -818,10 +819,31 @@ rx_unit() {
         "" "[Install]" "WantedBy=multi-user.target"
 }
 
+# The services whose table and channel plan this script installs: every name in the station sources' plans.
+shipped_services() {
+    local f
+    for f in "$STATION_SRC"/plans/{services,channels}/*.json; do
+        [[ ! -e $f ]] || basename "$f" .json
+    done | sort -u
+}
+# Every one of them has both its tables installed. No name at all is a missing table.
+# A service's name for a person, from its table.
+service_label() {
+    python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["display_name"])' \
+        "$STATION_SRC/plans/services/$1.json" 2>/dev/null || echo "$1"
+}
+tables_there() {
+    local s names
+    names=$(shipped_services)
+    [[ -n $names ]] || return 1
+    for s in $names; do
+        [[ -f $TABLES/services/$s.json && -f $TABLES/channels/$s.json ]] || return 1
+    done
+}
 check_8() {
     radio_configured && return 0
     no_radio_conf && [[ -f $TREE/tools/gale_rx.py && $(cat "$STATE/radio.stamp" 2>/dev/null) == "$(radio_stamp)" ]] &&
-        [[ -f $TABLES/services/amateur.json && -f $TABLES/channels/amateur.json ]] &&
+        tables_there &&
         diff -q <(rx_unit) "$RX_UNIT" >/dev/null 2>&1 &&
         systemctl is-enabled -q gale-rx 2>/dev/null && systemctl is-active -q gale-rx && controller_answers
 }
@@ -841,7 +863,7 @@ build_tree() {
         die "The controller's files are not complete."
 }
 work_8() {
-    local i user group table new_tables=0
+    local i user group table names new_tables=0
     user=$(id -un) group=$(id -gn)
     if ((!DRY)); then
         at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
@@ -856,7 +878,9 @@ work_8() {
     must sudo install -d -m 755 /var/lib/gale-rx
     must sudo install -d -m 700 -o "$user" -g "$group" /var/lib/gale-rx/outbox
     must install -d -m 700 "$GALE_DATA"
-    for table in services/amateur.json channels/amateur.json; do
+    names=$(shipped_services)
+    ((DRY)) || [[ -n $names ]] || die "No service table is in $STATION_SRC/plans."
+    for table in $(for i in $names; do echo "services/$i.json channels/$i.json"; done); do
         [[ -e $TABLES/$table ]] && continue  # an operator's table is kept
         must sudo install -D -m 644 "$STATION_SRC/plans/$table" "$TABLES/$table"
         new_tables=1
@@ -1581,10 +1605,13 @@ finish() {
     local side="manual"
     [[ ! -e $STATE/radio-side.done ]] || side="radio installed; receiver manual"
     say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
-    local own="manual (sends are refused without it)" chans=manual
-    ((!APPLIED)) || [[ ! -f $VALUES/identity/amateur/own_address.txt ]] || own="from the station values"
+    local own chans=manual
     ((!APPLIED)) || [[ ! -f $VALUES/core-channels.csv ]] || chans="plan from the station values; check your licence"
-    say "$(printf '      %-22s %s' "Amateur own address" "$own")"
+    for n in $(shipped_services); do
+        own="manual (sends are refused without it)"
+        ((!APPLIED)) || [[ ! -f $VALUES/identity/$n/own_address.txt ]] || own="from the station values"
+        say "$(printf '      %-22s %s' "$(service_label "$n") own address" "$own")"
+    done
     say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
     if [[ $SCREEN == monitor && ${RESULT[7]-} =~ ^(done|already) ]]; then

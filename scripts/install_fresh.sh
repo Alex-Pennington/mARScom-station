@@ -17,7 +17,7 @@ FRESH_TX=$STATE/fresh.tx
 FRESH_PROGRAMS=$STATE/fresh-programs.record
 FRESH_NEED_KB=5242880
 ENG_MARKER=/run/greybeard-eng/active
-CORE_BUILD=${XDG_CACHE_HOME:-$HOME/.cache}/phoenix-nest-mars/build  # packaging/install.sh of the core
+CORE_BUILD=${XDG_CACHE_HOME:-$HOME/.cache}/$CORE_APP/build  # packaging/install.sh of the core
 FRESH_BEGUN=0 FRESH_START=0
 # In the order of the stop: the controller first, so that nothing is ordered after it.
 FRESH_SYSTEM=(gale-rx.service gale-live-110a.service gale-live-110d.service gale-rtp-send.service
@@ -108,7 +108,7 @@ fresh_removals() {
     printf '%s\n' "$SRC" "$CORE" "$WEB" "$TREE" "$MODEM_BUILD" "$CORE_BUILD" "$BASE/npm-cache"
     [[ -e $STATE/owns-core ]] || return 0
     printf '%s\n' "$BIN/appliance-core" "$BIN/appliance-cli" "$HOME/.local/share/appliance-core" \
-        "$HOME/.local/share/doc/phoenix-nest-mars"
+        "$HOME/.local/share/doc/$CORE_APP"
     modem_files
     printf '%s\n' "$RXLIB/BUILD.json"
     [[ ! -e $STATE/owns-receiver ]] || printf '%s\n' "$RECV/build"
