@@ -30,14 +30,14 @@ import station_values as sv  # noqa: E402
 SCRATCH = os.path.join(REPO, ".t", "tmp")
 CAT = "usb-Invented_CP2105_TEST0000-if00-port0"
 PTT = "usb-Invented_CP2105_TEST0000-if01-port0"
-TUNER = "usb-Invented_Adapter_TUNER000-if00-port0"
+TUNER = "usb-Invented_Adapter_FAKE1234-if00-port0"
 BY_ID = "/dev/serial/by-id/"
 
 
 def props(path):
     n = os.path.basename(path)
     if n == TUNER:
-        return {"ID_VENDOR_ID": "aaaa", "ID_MODEL_ID": "bbbb", "ID_SERIAL_SHORT": "TUNER000", "ID_USB_INTERFACE_NUM": "00"}
+        return {"ID_VENDOR_ID": "aaaa", "ID_MODEL_ID": "bbbb", "ID_SERIAL_SHORT": "FAKE1234", "ID_USB_INTERFACE_NUM": "00"}
     return {"ID_VENDOR_ID": "10c4", "ID_MODEL_ID": "ea70", "ID_SERIAL_SHORT": "TEST0000",
             "ID_USB_INTERFACE_NUM": "00" if n == CAT else "01"}
 
@@ -415,18 +415,18 @@ class Tuner(Base):
     def setUp(self):
         super().setUp()
         self.put("ldg-tuner.conf", f"port = {BY_ID}{TUNER}\nusb-vendor = aaaa\nusb-product = bbbb\n"
-                 "usb-serial = TUNER000\nlog = /home/old/tuner.jsonl\n")
+                 "usb-serial = FAKE1234\nlog = /home/old/tuner.jsonl\n")
         self.conf = "/home/member/.config/greybeard-ale/ldg-tuner.conf"
 
     def test_absent_then_again_then_operator_change(self):
         code, out = self.run_step("tuner")
         self.assertEqual(code, sr.RESTART, out)
         self.assertIn("not there", out)
-        self.assertNotIn("TUNER000", out)
+        self.assertNotIn("FAKE1234", out)
         conf = self.at(self.conf)
         self.assertIn(f"cat-port = {BY_ID}{CAT}\n", conf)
         self.assertNotIn("/home/old", conf)
-        self.assertIn('ENV{ID_SERIAL_SHORT}=="TUNER000"', self.at(sr.TUNER_RULES))
+        self.assertIn('ENV{ID_SERIAL_SHORT}=="FAKE1234"', self.at(sr.TUNER_RULES))
         self.assertIn("ldg_tuner.py", self.at("/home/member/.config/systemd/user/ldg-tuner.service"))
         self.assertIn("ExecStopPost=-/bin/rm -f %t/ldg-tuner/control.sock\n",
                       self.at("/home/member/.config/systemd/user/ldg-tuner.service"))
