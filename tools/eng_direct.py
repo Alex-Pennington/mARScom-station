@@ -1597,7 +1597,7 @@ def air_send(s, a, conf, row, st, wav, label, scratch, telemetry):
 
 # ---- e17 forensic metadata: stage 8 fields, radio sensors, the modem's structured output ---------------------
 
-# Amateur band edges, Hz (an HF table by name; the record's dial picks the name).
+# HF band edges, Hz (a table by wavelength name; the record's dial picks the name). No key or receive rule reads it.
 BANDS = ((1800000, 2000000, "160m"), (3500000, 4000000, "80m"), (5250000, 5450000, "60m"),
          (7000000, 7300000, "40m"), (10100000, 10150000, "30m"), (14000000, 14350000, "20m"),
          (18068000, 18168000, "17m"), (21000000, 21450000, "15m"), (24890000, 24990000, "12m"),
@@ -1610,7 +1610,7 @@ MODEM_STRIP = {"text", "hex", "payload", "data", "message", "bits", "file", "fil
 
 
 def band_of(hz):
-    """The amateur band name of a dial in Hz, else None."""
+    """The HF band name of a dial in Hz, else None."""
     try:
         hz = int(hz)
     except (TypeError, ValueError):
@@ -1698,7 +1698,7 @@ def air_forensics(rec, station, direction, dial, label, keyer=None, on=None, off
     band = band_of(dial)
     rec["stage8"] = {
         "band": band or "unavailable",
-        "band_reason": None if band else "the dial is not in an amateur band",
+        "band_reason": None if band else "the dial is in no band of the HF band table",
         "channel": label, "dial_hz": dial,
         "utc_start": t(on), "utc_end": t(off),
         "path": {"sender": sender, "receiver": receiver, "direction": direction},

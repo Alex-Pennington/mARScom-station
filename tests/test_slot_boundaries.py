@@ -15,7 +15,8 @@ class Schedule(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        # scan_set returns resolved paths (under_station), and TMPDIR can be a /proc/PID/fd alias.
+        self.root = Path(scratch.name).resolve()
         self.plan = self.root / "schedule"
         self.now = int(datetime(2025, 1, 6, tzinfo=timezone.utc).timestamp())
 
