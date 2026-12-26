@@ -113,8 +113,7 @@ time. The last lines give the count: `cases: N passed, N failed, N did not run`;
 `local/test-results/harness/last.txt` and the logs under `local/test-results/harness/remote/`.
 
 The test host is `GALE_TEST_HOST` (default `munin.internal`), and everything there stays under
-`GALE_TEST_DIR` (default `marscom-tests-1226/t6-run`, under the home): no root, `nice` 19, 6 build jobs, or 12
-when the computer is idle. A passed run removes its trees there; the last results stay.
+`GALE_TEST_DIR` (default `marscom-tests-1226/t6-run`, under the home): no root, `nice` 19, 6 build jobs. A passed run removes its trees there; the last results stay.
 
 **A step not run.** Choice 6 and `mode-matrix` cannot exit 0 when a step is not run or not proven.
 `T6_NO_T0_T1=1` and a leg that says `not run` give an exit that is not 0.

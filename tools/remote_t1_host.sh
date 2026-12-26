@@ -35,9 +35,8 @@ if [ "${1:-}" = stay ]; then
     done
     # The stands' user units take the user manager's niceness, not the caller's.
     printf '#!/bin/sh\nexec /usr/bin/systemd-run --nice=19 "$@"\n' >bin/systemd-run
-    # At most 6 build jobs, 12 when the computer is otherwise idle.
+    # 6 build jobs keep the running threads near the 8 cores of the computer.
     jobs=6
-    awk '$1 < 1 { idle = 1 } END { exit !idle }' /proc/loadavg && jobs=12
     echo "build jobs $jobs, load $(cut -d' ' -f1-3 /proc/loadavg)" | tee results/host.txt
     cat >as-bench <<SH
 #!/bin/bash
