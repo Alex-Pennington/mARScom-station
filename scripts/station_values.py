@@ -333,11 +333,23 @@ def data_files(files):
 
 
 def no_table(files):
-    """radios.json that is {}: it says that there is no radio table. Nothing reads or installs it."""
+    """Why radios.json is no radio table and nothing installs it as one, or None when it is to be one.
+    {}: there is no table. The receiver's row alone, under "radios": stage 9 takes sdrInput from it
+    (scripts/install_receiver.sh); its value is checked by that reader, tools/sdr_input.py."""
     try:
-        return json.loads(files.get("radios.json", "null")) == {}
+        table = json.loads(files.get("radios.json", "null"))
     except ValueError:
-        return False
+        return None
+    if table == {}:
+        return "radios.json is empty: there is no radio table"
+    if not isinstance(table, dict) or set(table) != {"radios"} or not isinstance(table["radios"], list):
+        return None
+    sdr = tools("sdr_input")
+    if len(table["radios"]) != 1 or sdr.sdr_rows(table) != table["radios"]:
+        return None
+    if table["radios"][0].get(sdr.COLUMN) not in sdr.LETTERS:
+        raise Refused(f"radios.json: radio row 1: {sdr.COLUMN} is not one of {', '.join(sdr.LETTERS)}")
+    return "radios.json names only the receiver's input: no radio table is installed from it"
 
 
 def run_loaders(files):
@@ -424,8 +436,9 @@ def notes_of(files):
              or (r.startswith("chrony/") and kind_of(r) != "time")
              or (r.startswith("radios/") and r[len("radios/"):] not in used)]
     out = []
-    if no_table(files):
-        out.append("radios.json is empty: there is no radio table")
+    why = no_table(files)
+    if why:
+        out.append(why)
     if spare:
         out.append(f"not used: {', '.join(f'{d} ({spare.count(d)})' for d in sorted(set(spare)))}")
     head = next(csv.reader(io.StringIO(files.get("core-channels.csv", ""))), [])

@@ -680,7 +680,8 @@ run time. It refuses:
 
 It notes, and does not refuse: extra files under `ram/`, `radios/`, `health/` and `chrony/`, the columns
 `ant_rx` and `ant_tx` of `core-channels.csv` (the station channel table alone sets the tuner ports), and a
-`radios.json` that is `{}` (no radio table).
+`radios.json` that is `{}` (no radio table) or holds only the receiver's row under `radios` (stage 9 takes
+`sdrInput` from it).
 
 | File | What it sets | Example line (invented) |
 | --- | --- | --- |

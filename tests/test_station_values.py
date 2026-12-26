@@ -106,6 +106,12 @@ class Radio(Base):
     def test_an_empty_object_is_no_table(self):
         self.assertIn("no radio table", " ".join(sv.check({"radios.json": "{}"})))
 
+    def test_the_receivers_row_alone(self):
+        row = {"driver": "ale-scan", "receive": True, "transmit": False, "sdrInput": "C"}
+        self.assertIn("receiver's input", " ".join(sv.check({"radios.json": json.dumps({"radios": [row]})})))
+        self.refused({"radios.json": json.dumps({"radios": [dict(row, sdrInput="Q")]})}, "sdrInput")
+        self.refused({"radios.json": json.dumps({"radios": [dict(row, transmit=True)]})}, "radios.json")
+
     def test_the_loaders_rules_name_the_row(self):
         self.refused(self.files(lambda r: r.update(modes=["AM"])), "radio row 1", hide=("ft897d",))
         self.refused(self.files(lambda r: r.update(driver_file="invented.json")), "radio row 1", hide=("invented",))
