@@ -28,4 +28,29 @@ jobs:
           persist-credentials: false
       # This checkout alone, with no package installed: what a new computer has.
       - run: python3 -I tests/test_station_values.py -v
-      - run: python3 -I tests/test_channels.py -v
+  # The channel loader's own tests. One of them needs the sibling repositories' tools beside the station's.
+  channels:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: station
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mARScom-modem
+          ref: b2d70973e197953344196055c17b26021c7d690c
+          path: modem
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/mARScom-link
+          ref: 1d8ad137de130b47bdbf216404d180f5545ff232
+          path: link
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y python3-numpy python3-scipy python3-serial
+      - working-directory: station
+        run: |
+          cp -n ../modem/tools/*.py ../link/tools/*.py tools/
+          python3 -I tests/test_channels.py -v
