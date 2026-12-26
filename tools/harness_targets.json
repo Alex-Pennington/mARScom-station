@@ -358,6 +358,7 @@
   "voice": ["unit:voice", "st:voice"],
   "keying": ["t0:key-path", "unit:keying", "st:tx-read", "st:key-order"],
   "radio": ["unit:radio", "t1:power", "t1:tuner", "t1:frontend", "st:frontend"],
+  "install-gaps": ["unit:install-gaps"],
   "scan-clock": ["unit:scan-clock", "t1:wwv-clock", "st:scan-cleanup", "st:scan-services"],
   "rx": ["t0:untrusted-burst", "unit:rx", "unit:rx-offline", "unit:controller-layers"],
   "core-services": ["t0:store-guard", "t0:service-names", "unit:core-services", "unit:install-core-install", "unit:install-core-controller", "unit:install-core-store", "unit:install-core-migration", "t1:pair", "t1:stand", "t1:station-tables"],
