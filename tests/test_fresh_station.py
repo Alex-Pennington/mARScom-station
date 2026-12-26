@@ -3154,8 +3154,13 @@ class InstalledSaga(unittest.TestCase):
                              ("a pinned deploy", {}, {"GALE_DEPLOY_COMMIT": "abcd"})):
             with self.subTest(why=why):
                 self.busy = "active\n" if why.startswith("a round") else "inactive\ninactive\n"
+                folder = os.path.join(self.values, "gangleri")
+                if why == "no station-files folder":
+                    os.rename(folder, folder + ".away")
                 with mock.patch.dict(os.environ, env):
                     rc, log = self.fresh(**kw)
+                if why == "no station-files folder":
+                    os.rename(folder + ".away", folder)
                 self.assertEqual(rc, 2, log)
                 self.assertIn(why, log)
                 self.assertEqual(self.calls, [])
