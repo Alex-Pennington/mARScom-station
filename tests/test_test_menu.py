@@ -2824,8 +2824,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import real_station_read as real
 
 real.index_release = lambda ref="main": ({}, {"mARScom-station": "a" * 40, "mARScom-web": "b" * 40})
-real.hosted_suite = lambda: ((True, "PROVEN by hosted suite run 7, commit 0123456789ab") if os.environ.get("PROVEN")
-                             else (False, "NOT PROVEN: hosted suite run 7: t0:service-names failed"))
+real.gh = lambda path: sys.exit("the menu asked GitHub for a test result")
 if __name__ == "__main__":
     sys.exit(real.main())
 else:
@@ -2834,6 +2833,8 @@ else:
 
 BOTH = "gangleri har"
 T3_WALK = "agent_walk t3 --from-saga"
+TIERS = ["agent_walk t0 --slot gate", "harness run t1 --remote --slot choice6"]
+SUITE_TIERS = [f"harness run {t} --no-table --no-reuse --slot choice6" for t in ("t0", "t1")]
 
 
 class InstalledStations(Menu):
@@ -2869,10 +2870,10 @@ class InstalledStations(Menu):
         self.assertNotIn("start gale-roundtrip", self.every)
 
     def test_choice_six_freshes_both_by_their_route_and_walks_t3_from_saga(self):
-        r, calls = self.installed(PROVEN="1")
+        r, calls = self.installed()
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assert_no_old_deploy(calls)
-        self.assertNotIn("agent_walk t0", " ".join(calls))
+        self.assertEqual(calls[:2], TIERS, "T0 and T1 before any station is touched")
         self.assertTrue(any(c.startswith(T3_WALK) for c in calls), calls)
         t3 = next(i for i, c in enumerate(calls) if c.startswith(T3_WALK))
         order = [calls.index(c) for c in (*self.FRESH, "fresh t2")]
@@ -2885,18 +2886,18 @@ class InstalledStations(Menu):
         self.assertIn("--fresh har (deploy, T2 on har): exit 0", r.stdout)
         self.assertNotIn("cannot pass", r.stdout)
         self.assertNotRegex(r.stdout, r"(?m)^--fresh \w+[^\n]*not run")
-        self.assertIn("not run on saga; PROVEN by hosted suite run 7, commit 0123456789ab", r.stdout)
+        self.assertIn("(ROADMAP 4.1 rule 9): t0 exit 0, t1 exit 0", r.stdout)
         self.assert_ended()
 
     def test_mode_matrix_freshes_both_by_their_route(self):
-        r, calls = self.installed("mode-matrix", PROVEN="1")
+        r, calls = self.installed("mode-matrix")
         for c in (*self.FRESH, "fresh t2"):
             self.assertIn(c, calls, r.stdout)
         self.assert_no_old_deploy(calls)
         self.assert_ended()
 
     def test_a_failed_fresh_in_choice_six_has_the_old_consequences(self):
-        r, calls = self.installed(PROVEN="1", FRESH_RC_gangleri="1")
+        r, calls = self.installed(FRESH_RC_gangleri="1")
         self.assertEqual(r.returncode, 1, r.stdout)
         for c in self.FRESH:  # a failed Gangleri still lets Har's run
             self.assertIn(c, calls, r.stdout)
@@ -2959,25 +2960,26 @@ class InstalledStations(Menu):
                 if name.startswith("fresh-"):
                     self.assertIn(f"fresh run --host {name[6:]}", calls, r.stdout)
 
-    def test_an_unproven_suite_stops_before_any_station_is_touched(self):
+    def test_a_red_tier_stops_before_any_station_is_touched(self):
         for choice in ("6", "mode-matrix"):
-            with self.subTest(choice=choice):
-                _write(self.env["CALLS"], "")
-                r, calls = self.installed(choice)
-                self.assertEqual(r.returncode, 2, r.stdout)
-                self.assertIn("NOT PROVEN: hosted suite run 7: t0:service-names failed", r.stdout)
-                self.assertIn("no station was touched", r.stdout)
-                self.assert_nothing_written(calls)
+            for tier, ran in (("T0", TIERS[:1]), ("T1", TIERS)):
+                with self.subTest(choice=choice, tier=tier):
+                    _write(self.env["CALLS"], "")
+                    r, calls = self.installed(choice, **{"WALK_RC_" + tier: "1"})
+                    self.assertEqual(r.returncode, 1, r.stdout)
+                    self.assertIn(f"stopped: {tier.lower()} exit 1; no station was touched", r.stdout)
+                    self.assertEqual(calls, ran)
+                    self.assert_nothing_written([])
 
     def test_a_t3_the_walk_refuses_is_not_run_and_ends_the_stations(self):
-        r, calls = self.installed(PROVEN="1", WALK_RC_T3="2")
+        r, calls = self.installed(WALK_RC_T3="2")
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("T3 NOT RUN", r.stdout)
         self.assertFalse(any(c.startswith("leg ") for c in calls), calls)
         self.assert_ended()
 
     def test_a_step_that_says_not_run_does_not_stop_the_later_legs(self):
-        r, calls = self.installed(PROVEN="1", RLSU_RC="2", RLSU_OUT="refused: NOT RUN: no ale3g-gen")
+        r, calls = self.installed(RLSU_RC="2", RLSU_OUT="refused: NOT RUN: no ale3g-gen")
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("refused (exit 2): NOT RUN: no ale3g-gen", r.stdout)
         self.assertTrue(any(c.startswith("follow_on") for c in calls), calls)
@@ -2991,7 +2993,7 @@ class InstalledStations(Menu):
         self.assert_ended()
 
     def test_no_chromium_refuses_before_anything(self):
-        r, calls = self.installed(PROVEN="1", GALE_CHROME="/nonexistent")
+        r, calls = self.installed(GALE_CHROME="/nonexistent")
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("set GALE_CHROME", r.stdout)
         self.assert_nothing_written(calls)
@@ -3000,7 +3002,7 @@ class InstalledStations(Menu):
         shell = os.path.join(self.env["HOME"], "greybeard-ale", ".t", "pw", "chromium_headless_shell-9",
                              "chrome-headless-shell-linux64", "chrome-headless-shell")
         _write(shell, "#!/bin/sh\n", exe=True)
-        r, calls = self.installed(PROVEN="1", GALE_CHROME="")
+        r, calls = self.installed(GALE_CHROME="")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertTrue(any(c.startswith(T3_WALK) for c in calls), calls)
 
@@ -3015,11 +3017,105 @@ class InstalledStations(Menu):
                          ({"STATION_COMMIT": "c" * 40}, "difference cannot be read")):
             with self.subTest(env=env):
                 _write(self.env["CALLS"], "")
-                r, calls = self.installed(PROVEN="1", **env)
+                r, calls = self.installed(**env)
                 self.assertEqual(r.returncode, 2, r.stdout)
                 self.assertIn(why, r.stdout)
                 self.assertNotIn("run --fresh", r.stdout)
                 self.assert_nothing_written(calls)
+
+
+class SuiteTiers(Menu):
+    """Choice 6 in the assembled suite (tools/suite_release.py is there): T0, T1, then the stations, as before the
+    split. A tier that passed on this station tree and this core is not run again."""
+
+    installed = InstalledStations.installed
+
+    def setup_src(self):
+        InstalledStations.setup_src(self)
+        _write(os.path.join(self.src, "tools", "suite_release.py"), "")
+
+    def setUp(self):
+        super().setUp()
+        self.core = os.path.join(os.path.dirname(self.repo), "station-core", "P")
+        self.core_commit("one")
+
+    def core_commit(self, text):
+        if not os.path.isdir(self.core):
+            os.makedirs(self.core)
+            self.git(self.core, "init", "-q")
+        _write(os.path.join(self.core, "core.txt"), text)
+        self.git(self.core, "add", "core.txt")
+        self.git(self.core, "commit", "-q", "-m", text)
+
+    def record(self, *tiers, **more):
+        tree, commit = (self.git(self.repo, "rev-parse", r) for r in ("HEAD^{tree}", "HEAD"))
+        doc = dict(result="pass", tested_commit=commit, run_id="before", ended="2026-12-26T01:02:03Z")
+        code = ("import json, sys; sys.path.insert(0, sys.argv[1]); import test_slot; "
+                "test_slot.publish_pass(sys.argv[2], sys.argv[3], json.loads(sys.argv[4]))")
+        for tier in tiers:
+            subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "tools"), self.repo, tier.lower(),
+                            json.dumps(dict(doc, tier=tier, **more))], check=True, env=self.env)
+        return tree
+
+    def ran(self, **env):
+        _write(self.env["CALLS"], "")
+        r, calls = self.installed(**env)
+        self.all = calls
+        return r, [c for c in calls if c.startswith(("agent_walk t0", "agent_walk t1", "harness run"))]
+
+    def test_both_tiers_run_first_and_nothing_else_is_added(self):
+        r, tiers = self.ran()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(tiers, SUITE_TIERS)
+        self.assertEqual(self.all[:2], SUITE_TIERS)
+
+    def test_a_red_tier_stops_before_any_station_is_touched(self):
+        for tier, want in (("T0", SUITE_TIERS[:1]), ("T1", SUITE_TIERS)):
+            with self.subTest(tier=tier):
+                r, _ = self.ran(**{"WALK_RC_" + tier: "1"})
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertEqual(self.all, want)
+                self.assertIn(f"stopped: {tier.lower()} exit 1; no station was touched", r.stdout)
+
+    def test_a_pass_of_the_same_station_and_core_is_reused(self):
+        self.record("T0", "T1")
+        r, tiers = self.ran()
+        self.assertEqual((r.returncode, tiers), (0, []), r.stdout)
+        self.assertIn("T0 PASS reused gate pass from", r.stdout)
+        self.assertIn("T1 PASS reused gate pass from", r.stdout)
+
+    def test_only_the_tier_without_a_pass_runs(self):
+        self.record("T0")
+        r, tiers = self.ran()
+        self.assertEqual((r.returncode, tiers), (0, SUITE_TIERS[1:]), r.stdout)
+
+    def test_a_pass_of_another_core_or_a_dirty_core_is_not_reused(self):
+        self.record("T0", "T1")
+        self.core_commit("two")
+        self.assertEqual(self.ran()[1], SUITE_TIERS, "another core")
+        self.record("T0", "T1")
+        self.assertEqual(self.ran()[1], [], "the pass of the core that is there")
+        _write(os.path.join(self.core, "core.txt"), "edited")
+        self.assertEqual(self.ran()[1], SUITE_TIERS, "an edited core")
+
+    def test_a_partial_pass_is_not_reused(self):
+        self.record("T1", skip_station_tables=True)
+        self.assertEqual(self.ran()[1], SUITE_TIERS)
+
+    def test_a_local_result_that_names_no_core_is_not_reused(self):
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        for tier in ("T0", "T1"):
+            _write(os.path.join(self.repo, "local/test-results", tier, "last.json"),
+                   json.dumps(dict(tier=tier, result="pass", tested_commit=head, run_id="x",
+                                   ended="2026-12-26T01:02:03Z")))
+        self.assertEqual(self.ran()[1], SUITE_TIERS)
+
+    def test_the_station_part_alone_runs_and_is_not_a_pass(self):
+        r, tiers = self.ran(T6_NO_T0_T1="1")
+        self.assertEqual(tiers, [])
+        self.assertTrue(any(c.startswith(T3_WALK) for c in self.all), r.stdout)
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("(ROADMAP 4.1 rule 9): not run (T6_NO_T0_T1)", r.stdout)
 
 
 sys.path.insert(0, os.path.join(ROOT, "tools"))

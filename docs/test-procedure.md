@@ -15,14 +15,14 @@ Which commit runs depends on whether the checkout holds `tools/suite_release.py`
 
 - **With it**, the menu checks the checkout and its paired core against the published mARScom pair
   (`tools/suite_release.py`) and exits 2 when they differ. It exits 2, with no message, when `GALE_CORE_BIN`,
-  `GALE_CORE_SERVICES`, `T6_NO_T0_T1` or `GALE_DEPLOY_COMMIT` is set, or with `--dev-branch`. It publishes no mode
+  `GALE_CORE_SERVICES` or `GALE_DEPLOY_COMMIT` is set, or with `--dev-branch`. It publishes no mode
   results.
 - **Without it**, the menu fetches saga and brings the checkout to saga's main, then runs the menu as main has it. It
   refuses with exit 2, and runs nothing, when a tracked file is changed (but valid generated `docs/mode-table.jsonl`
   and `docs/mode-table.md` at the current commit), when the checkout holds a commit that is not on saga's main or is
   on another branch, or when saga cannot be fetched. An untracked file does not count. A moved `.ai-rules` pointer
   does not count; a changed file inside `.ai-rules` is refused when the pointer has to move. A move that fails is
-  tried once more. Only here do `T6_NO_T0_T1=1` and the pinned bisect work
+  tried once more. Only here does the pinned bisect work
   ([the harness guide](harness.md#pinned-station-bisect)).
 
 | Choice | What runs |
@@ -102,11 +102,9 @@ one deployed is refused.
   `tests/`, `docs/`, `.github/`, top-level `*.md` and `tools/harness_targets.json` only. No station runs
   those. The run prints `TESTS-ONLY DIFFERENCE`, both commits and the paths.
 
-**T0 and T1.** saga runs neither. The index's hosted suite (`station pin suite`) on the published
-`station-pins.txt` and `station-files.txt` is the proof. The run's conclusion proves nothing, so every T0
-and T1 case in its job list must be in its logs with `rc=0`. The menu reads the logs with `gh`. It names
-the run and the commit, or prints `NOT PROVEN` with the cases. After `NOT PROVEN` choice 6 and `mode-matrix`
-stop with exit 2 before any station is touched. `steps NAME...` and `harness.py` single targets test one piece.
+**T0 and T1.** They run first, on the computer that runs the menu, and no station takes part. GitHub's test results are
+not used. A tier that has passed on the same station tree and the same core is not run again. If one fails, choice 6
+and `mode-matrix` stop before any station is touched. `steps NAME...` and `harness.py` single targets test one piece.
 
 **A step not run.** Choice 6 and `mode-matrix` cannot exit 0 when a step is not run or not proven.
 `T6_NO_T0_T1=1` and a leg that says `not run` give an exit that is not 0.
@@ -332,15 +330,14 @@ the order to the audio on Har: 1306.7 ms, less 802 ms to the word phase and abou
 | `--fresh` 1, `FAILED step` | The log names the step and the backup. Nothing was undone or deleted. Fix the cause, then run again |
 | `--fresh` 1, `RECORDS BREACH <path>` | Something else changed that file during the run. Nothing was undone or deleted, and T2 was not run. Read the path, then run again |
 | Menu 2, `REFUSED: menu:` | The line names the cause. Fix it in `SAGA-CHECKOUT` and run the menu again |
-| Menu 2 with no message | `T6_NO_T0_T1` or another variable the paired release refuses is set. Unset it |
+| Menu 2 with no message | A variable the paired release refuses is set. Unset it |
 | T2 `dummy` | Run `--fresh` on that station (section 3) |
 | T3 1 or 3 | Read `last.txt`, then the core's journal on each station at that time (`journalctl -u appliance-core`) |
 | Exit 5 | A harness fault: the test failed to do its part, not the station. The log lists it under `== harness faults` |
 
 ## Choice 6: the run in order
 
-1. T0 and T1, before any station is touched. With `tools/suite_release.py` they always run. Without it, a pass on the
-   same tree is reused.
+1. T0 and T1, before any station is touched. A pass on the same station tree and the same core is reused.
 2. The station lock, then the refusals: an engineering take-over, a round trip running, or a failed pre-key check
    (`tools/prekey_check.py`, read only). Each is exit 2, with nothing changed.
 3. Setup: the scan step's cleanup, `--fresh` Gangleri, `--fresh` Har, T2 on both stations, the front end. After each
