@@ -128,7 +128,7 @@ class Radio(Base):
 
 class Notes(Base):
     def test_what_is_not_used(self):
-        notes = " ".join(sv.check({"ram/other.mount": "x\n", "radios/spare.json": "{}", "health/other.json": "x\n",
+        notes = " ".join(sv.check({"ram/other.mount": "x\n", "radios/spare.json": "{}", "health/other.json": "{}",
                                    "chrony/other.conf": "x\n",
                                    "core-channels.csv": "name,service,ant_rx,ant_tx\nAB1,amateur,1,2\n"}))
         for s in ("chrony (1)", "health (1)", "radios (1)", "ram (1)", "ant_rx and ant_tx"):
