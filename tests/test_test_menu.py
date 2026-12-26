@@ -3081,10 +3081,11 @@ class InstalledReads(unittest.TestCase):
         start = menu[menu.index("view_start() {"):]
         start = start[:start.index("\n}\n") + 3]
         walk = os.path.join(self.tmp, "tools", "agent_walk.py")
-        _write(walk, "import os, socket, sys\ns = socket.socket(socket.AF_UNIX)\n"
-                     f"p = {os.path.join(self.tmp, 'v.sock')!r}\n"
+        # a relative socket path: a UNIX socket address has 108 bytes, and the scratch path may be long
+        _write(walk, "import os, socket, sys\ns = socket.socket(socket.AF_UNIX)\np = 'v.sock'\n"
                      "os.path.exists(p) and os.unlink(p)\ns.bind(p)\nprint(p, flush=True)\nos.read(0, 1)\n")
-        script = start + f'REPO={shlex.quote(self.tmp)}; INSTALLED=1; view_start; echo "view=${{GALE_VIEW:-none}}"\n'
+        script = f'cd {shlex.quote(self.tmp)}\n' + start + \
+            f'REPO={shlex.quote(self.tmp)}; INSTALLED=1; view_start; echo "view=${{GALE_VIEW:-none}}"\n'
         out = os.path.join(self.tmp, "out")
 
         def terminal():

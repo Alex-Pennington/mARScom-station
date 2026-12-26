@@ -262,7 +262,7 @@ def layout(stations=STATIONS, run=None):
 def gh(path):
     """The GitHub API through saga's gh: job logs need a signed-in reader, also on a public repository."""
     for flags in (["--allow-escape-sequences"], []):
-        p = subprocess.run(["gh", "api", *flags, path], capture_output=True, text=True, errors="replace", timeout=120)
+        p = subprocess.run(["gh", "api", *flags, path], capture_output=True, text=True, errors="replace", timeout=60)
         if p.returncode == 0:
             return p.stdout
     raise ValueError("gh api failed")
