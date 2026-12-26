@@ -53,4 +53,5 @@ jobs:
       - working-directory: station
         run: |
           cp -n ../modem/tools/*.py ../link/tools/*.py tools/
+          cp -n ../modem/tests/socket_scratch.py tests/
           python3 -I tests/test_channels.py -v
