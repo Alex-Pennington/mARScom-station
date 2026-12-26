@@ -199,6 +199,12 @@ pass "breach"
 echo "== f8. a fresh run on a station with a radio (on a Pi that is off): the radio side stays"
 command -v ssh-keygen >/dev/null || sudo apt-get install -y --no-install-recommends openssh-client >/dev/null
 sudo systemctl enable -q gale-rx
+# The stand-ins of f3 go: with a step marker, a new transmitter would be "looser than at the start". The notes
+# of the failed run of f7 go with them.
+sudo systemctl stop gale-key-approver
+sudo rm -rf /etc/systemd/system/gale-key-approver.service /var/lib/gale-key
+sudo systemctl daemon-reload
+rm -f "$state/fresh.units" "$state/fresh.tx"
 ssh-keygen -q -t ed25519 -N '' -f "$work/pi_host_key"
 echo "[127.0.0.1]:2222 $(cut -d' ' -f1,2 "$work/pi_host_key.pub")" >"$values/draws/pi_known_hosts"
 printf '%s\n' "DRAWS_PI_HOST=\"$(id -un)@127.0.0.1\"" 'DRAWS_PI_SSH_OPTS="-p 2222"' \

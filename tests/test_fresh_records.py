@@ -23,6 +23,11 @@ def write(path, text):
     return path
 
 
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def quiet(fn, *args):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
@@ -74,7 +79,7 @@ class Records(Base):
                              (lambda: write(self.table, "other\n"), "tables: 1 file(s) rewritten"),
                              (lambda: write(self.conf, "link = controller\n"), "settings: 1 file(s) lost a line"),
                              (lambda: write(self.marker, "other\n"), "gale-key: 1 file(s) rewritten")):
-            before = {p: open(p, "rb").read() for p in (self.marked, self.table, self.conf, self.marker)}
+            before = {p: read(p) for p in (self.marked, self.table, self.conf, self.marker)}
             change()
             rc, out = self.compare()
             self.assertEqual(rc, 1, kind)
@@ -83,7 +88,7 @@ class Records(Base):
             for p, data in before.items():
                 with open(p, "wb") as f:
                     f.write(data)
-            os.utime(self.marker, ns=(0, json.load(open(self.note))["gale-key"][self.marker][2]))
+            os.utime(self.marker, ns=(0, json.loads(read(self.note))["gale-key"][self.marker][2]))
 
     def test_a_killed_runs_note_still_counts(self):
         os.unlink(self.marked)

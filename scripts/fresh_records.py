@@ -177,6 +177,16 @@ def tree_sums(top):
     return out
 
 
+def not_copyable(folder, names):
+    """Sockets and pipes, and files this user cannot read: copytree stops at them."""
+    out = []
+    for n in names:
+        p = os.path.join(folder, n)
+        if not os.path.islink(p) and not os.path.isdir(p) and not (os.path.isfile(p) and os.access(p, os.R_OK)):
+            out.append(n)
+    return out
+
+
 def aside(db, utc, conf):
     """The old --fresh's way with the core's database: a verified copy and the moved folder, never deleted."""
     db = os.path.normpath(db)
@@ -189,12 +199,12 @@ def aside(db, utc, conf):
     bk = os.path.join(os.path.dirname(db), "core-backups", f"{utc}-fresh")
     os.makedirs(os.path.join(bk, "setup"), mode=0o700)
     if os.path.isdir(ETC):
-        shutil.copytree(ETC, os.path.join(bk, "setup", "etc"), symlinks=True)
+        shutil.copytree(ETC, os.path.join(bk, "setup", "etc"), symlinks=True, ignore=not_copyable)
     if os.path.isfile(conf):
         shutil.copy2(conf, os.path.join(bk, "setup", "appliance.conf"))
     want = tree_sums(db)
     copy = os.path.join(bk, "db-dir.copy")
-    shutil.copytree(db, copy, symlinks=True, copy_function=shutil.copy2)
+    shutil.copytree(db, copy, symlinks=True, copy_function=shutil.copy2, ignore=not_copyable)
     if tree_sums(copy) != want:
         print("  core database: the copy does not verify; the database was not moved")
         return 1

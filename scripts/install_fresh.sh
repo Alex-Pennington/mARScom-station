@@ -140,7 +140,8 @@ fresh_preflight() {
     [[ -e $STATE/owns-receiver ]] || [[ ! -e $RECV/scripts && ! -e $RECV/build && ! -e $RECV/tools ]] ||
         refuse "A receiver that this script did not install is in ~/greybeard-ale."
     for r in "$SRC"/*/; do
-        [[ ! -d $r.git ]] || [[ -z $(git -C "$r" status --porcelain -uno 2>/dev/null) ]] ||
+        # --no-optional-locks: a plain status writes the index, and a refused run changes nothing.
+        [[ ! -d $r.git ]] || [[ -z $(git --no-optional-locks -C "$r" status --porcelain -uno 2>/dev/null) ]] ||
             refuse "A fetched source has local changes."
     done
     fresh_busy
