@@ -8,8 +8,9 @@
   fresh_records.py aside DB UTC CONF        the core's database: copy, verify, move into core-backups/<UTC>-fresh
   fresh_records.py state-aside STATE        the value state of the old database is set aside
   fresh_records.py state-merge STATE        and merged back where the new run set nothing
-  fresh_records.py programs DOC START HOME SRC STATION OUT TUNER
-                                            each program of DOC (docs/install-programs.md) was built in this run
+  fresh_records.py programs DOC START HOME SRC STATION OUT TUNER [MELPE]
+                                            each program of DOC (docs/install-programs.md) was built in this run;
+                                            the MELPe library only when MELPE is 1 (--melpe-source was given)
 
 No value of the operator is printed."""
 import hashlib
@@ -25,6 +26,7 @@ STORE = "/srv/greybeard-store"
 ETC = "/etc/greybeard-ale"
 KEY_STATE = "/var/lib/gale-key"
 MARKERS = ("DUMMY_LOAD_CONFIRMED", "PTT_CONFIRMED", "ON_AIR_ENABLED")
+MELPE, MELPE_LIB = "gale_melpe_stream", "libgale_melpe_stream.so"
 
 
 def sha(path, size=None):
@@ -256,13 +258,14 @@ def listed_programs(doc):
             if not inside or not ln.startswith("|") or len(cells) < 2 or cells[0] == "Old deploy built" \
                     or set(cells[0]) <= set("- "):
                 continue
-            if cells[1].startswith(("not installed", "Private")):
+            # A program that only --melpe-source builds is not in the list of every run: programs() adds it.
+            if cells[1].startswith(("not installed", "Private")) or "--melpe-source" in cells[1]:
                 continue
             names += [n.strip(" ()").removeprefix("and ") for n in re.split(r",|\(and ", cells[0])]
     return names
 
 
-def program_places(home, src, station, tuner):
+def program_places(home, src, station, tuner, melpe=False):
     """{name: (path, [source folders])}."""
     j = lambda *p: os.path.join(home, *p)  # noqa: E731
     repo = lambda r: os.path.join(src, f"mARScom-{r}")  # noqa: E731
@@ -281,6 +284,8 @@ def program_places(home, src, station, tuner):
     out["controller tree"] = (tree, [station, repo("modem"), repo("link"), repo("web")])
     if tuner:
         out["tuner"] = (os.path.join(tree, "tools/ldg_tuner.py"), [station])
+    if melpe:  # built from the operator's own source, which is not named here
+        out[MELPE] = (os.path.join(lib, "rx-sched", MELPE_LIB), [])
     return out
 
 
@@ -289,9 +294,15 @@ def commit(folder):
     return p.stdout.strip() if p.returncode == 0 else "unversioned"
 
 
-def programs(doc, start, home, src, station, out, tuner):
-    places = program_places(home, src, station, tuner == "1")
+def programs(doc, start, home, src, station, out, tuner, melpe=""):
+    places = program_places(home, src, station, tuner == "1", melpe == "1")
     names = listed_programs(doc) + ["controller tree"] + (["tuner"] if tuner == "1" else [])
+    if melpe == "1":
+        names.append(MELPE)
+    else:
+        there = os.path.isfile(os.path.join(home, ".local/lib/greybeard-ale/rx-sched", MELPE_LIB))
+        print(f"  NOT BUILT by this run: {MELPE} (no --melpe-source): "
+              + ("the library of an earlier build is kept" if there else "there is no library"))
     rows, bad = [], []
     for name in names:
         if name not in places:
@@ -307,7 +318,7 @@ def programs(doc, start, home, src, station, out, tuner):
             bad.append(f"{name}: older than this run's start")
         digest = sha(found[0]) if os.path.isfile(path) else hashlib.sha256(
             "".join(f"{sha(p)}  {os.path.relpath(p, path)}\n" for p in found).encode()).hexdigest()
-        rows.append(f"{name}\t{'+'.join(commit(s) for s in sources)}\t{digest}\t"
+        rows.append(f"{name}\t{'+'.join(commit(s) for s in sources) or 'own source'}\t{digest}\t"
                     f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(max(times)))}")
     if len(names) < 3:
         bad.append("the list of programs cannot be read")

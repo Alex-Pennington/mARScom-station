@@ -687,8 +687,9 @@ It does these things in this order (`scripts/install_fresh.sh`, `scripts/fresh_r
 2. Notes what must be held: `/srv/greybeard-store`, the recordings of the core and the receiver, earlier
    `core-backups`, the service and channel tables and address files, the settings lines, the station's SSH key,
    gale-key's state and step markers.
-3. Stops the controller first, then the live decoders, the timers, the receiver, the GPS reader, the tuner daemon,
-   the message core and the screen. gale-key and its approver are not stopped.
+3. Stops the controller first, then the live decoders, the Appendix A transmitter, the timers, the catch-up and LQA
+   services, the receiver, the GPS reader, the tuner daemon, the message core and the screen. gale-key and its
+   approver are not stopped.
 4. Copies the core's database, verifies the copy and moves the database into `core-backups/<UTC>-fresh` beside it.
    Nothing of it is deleted. The new core starts on an empty database, and the station values are set in it.
 5. Removes the fetched sources, the build folders (also the core's in `~/.cache`), the built programs, the program
@@ -697,7 +698,8 @@ It does these things in this order (`scripts/install_fresh.sh`, `scripts/fresh_r
    left its port at B0, so its re-open raises no line. A keying unit that did not run is not started.
 7. Runs `--verify`. Writes `~/.local/state/marscom-install/fresh-programs.record`: each program of
    `docs/install-programs.md`, the controller tree and the tuner, with the source commit, the hash and the build
-   time. A program that is missing or older than the run fails the run.
+   time. A program that is missing or older than the run fails the run. The MELPe library is built again and proven
+   only with `--melpe-source DIR`. Without it the run keeps the library that is there and says that it did not build it.
 8. Compares what was noted. A difference is a line `RECORDS BREACH: ...` and exit 1. A file may grow; it may not
    be gone, shorter or rewritten. A table may change only to the file of the station values. The names are in
    `fresh.records.breach` in the state folder.

@@ -137,6 +137,25 @@ class Programs(Base):
         for n in ("rsp2-record", "gale_melpe_stream"):
             self.assertNotIn(n, names)
 
+    def test_the_melpe_library_is_proven_only_with_its_source(self):
+        for path, _ in fr.program_places(self.home, self.path("src"), self.top, False).values():
+            folder = path.endswith(("/web", "/station"))
+            write(os.path.join(path, "f") if folder else path, "x")
+        args = (self.DOC, str(time.time() - 60), self.home, self.path("src"), self.top, self.path("record"), "0")
+        rc, out = quiet(fr.programs, *args)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("NOT BUILT by this run: gale_melpe_stream", out)
+        rc, out = quiet(fr.programs, *args, "1")
+        self.assertEqual(rc, 1)
+        self.assertIn("gale_melpe_stream: missing", out)
+        library = fr.program_places(self.home, self.path("src"), self.top, False, True)["gale_melpe_stream"][0]
+        write(library, "x")
+        rc, out = quiet(fr.programs, *args, "1")
+        self.assertEqual(rc, 0, out)
+        os.utime(library, (0, 0))
+        rc, out = quiet(fr.programs, *args, "1")
+        self.assertIn("gale_melpe_stream: older than this run's start", out)
+
     def test_a_missing_or_old_program_fails(self):
         places = fr.program_places(self.home, self.path("src"), self.top, False)
         for path, _ in places.values():

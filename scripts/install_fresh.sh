@@ -20,9 +20,10 @@ ENG_MARKER=/run/greybeard-eng/active
 CORE_BUILD=${XDG_CACHE_HOME:-$HOME/.cache}/phoenix-nest-mars/build  # packaging/install.sh of the core
 FRESH_BEGUN=0 FRESH_START=0
 # In the order of the stop: the controller first, so that nothing is ordered after it.
-FRESH_SYSTEM=(gale-rx.service gale-live-110a.service gale-live-110d.service gale-rtp-send.service)
-FRESH_USER=(marscom-health.timer greybeard-health.timer ale-scan.service ale-engine.service gps-pps.service
-            ldg-tuner.service appliance-core.service)
+FRESH_SYSTEM=(gale-rx.service gale-live-110a.service gale-live-110d.service gale-rtp-send.service
+              gale-appa-tx.service)  # the Appendix A transmitter writes audio only: it keys nothing
+FRESH_USER=(marscom-health.timer greybeard-health.timer ale-catchup.timer ale-lqa.service ale-scan.service
+            ale-engine.service gps-pps.service ldg-tuner.service appliance-core.service)
 FRESH_SCREEN=gale-kiosk.service
 FRESH_KEYERS=(gale-key-approver.service gale-key.service)
 
@@ -111,7 +112,7 @@ fresh_removals() {
     modem_files
     printf '%s\n' "$RXLIB/BUILD.json"
     [[ ! -e $STATE/owns-receiver ]] || printf '%s\n' "$RECV/build"
-    printf '%s\n' "$STATE"/{core.pins,web.pin,modems.pins,modems.radio,live.stamp,receiver.stamp,radio.stamp,restart-needed}
+    printf '%s\n' "$STATE"/{core.pins,web.pin,modems.pins,modems.radio,live.stamp,appa.stamp,melpe.stamp,receiver.stamp,radio.stamp,restart-needed}
     # A radio on a Pi: this computer's side is installed again from the new sources.
     [[ ! -e $STATE/radio-head ]] || ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" >/dev/null 2>&1 ||
         printf '%s\n' "$STATE/radio-side.done"
@@ -207,6 +208,8 @@ fresh_begin() {
     ((i < 600)) || die "The controller's mover of recordings still runs."
     for u in "${FRESH_USER[@]}"; do ! systemctl --user is-active -q "$u" || must systemctl --user stop "$u"; done
     ! systemctl --user is-active -q marscom-health.service || must systemctl --user stop marscom-health.service
+    # A oneshot that runs is "activating", which is-active does not count.
+    ! systemctl --user cat ale-catchup.service >/dev/null 2>&1 || must systemctl --user stop ale-catchup.service
     ! systemctl is-active -q "$FRESH_SCREEN" || must sudo systemctl stop "$FRESH_SCREEN"
 
     say "Fresh run: the core's database"
@@ -278,7 +281,8 @@ fresh_end() {
     say "$out"
     say "Fresh run: proof of the programs"
     [[ ! -f $TUNER_UNIT ]] || tuner=1
-    out=$(fresh_py programs "$FRESH_DOC" "$FRESH_START" "$HOME" "$SRC" "$STATION_SRC" "$FRESH_PROGRAMS" "$tuner")
+    out=$(fresh_py programs "$FRESH_DOC" "$FRESH_START" "$HOME" "$SRC" "$STATION_SRC" "$FRESH_PROGRAMS" "$tuner" \
+        "${MELPE_SRC:+1}")
     rc=$?
     say "$out"
     ((rc == 0)) || die "A program of the list was not built in this run."
