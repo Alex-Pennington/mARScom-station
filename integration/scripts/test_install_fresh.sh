@@ -127,7 +127,9 @@ echo recording >"$recv/local/amateur/captures/kept.wav"
 echo recording >"$base/captures/kept.wav"
 sudo install -d -m 755 /var/lib/gale-key
 echo marker | sudo tee /var/lib/gale-key/DUMMY_LOAD_CONFIRMED >/dev/null
-printf '[Service]\nExecStart=/bin/sleep infinity\n' | sudo tee /etc/systemd/system/gale-key-approver.service >/dev/null
+# With an [Install] section, so that systemd reads it as disabled and not as static.
+printf '[Service]\nExecStart=/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n' |
+    sudo tee /etc/systemd/system/gale-key-approver.service >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl start gale-key-approver
 approver=$(systemctl show gale-key-approver -p MainPID --value)
