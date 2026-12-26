@@ -1386,7 +1386,7 @@ class Harness203(Menu):
 
     def test_t6_no_t0_t1_runs_the_station_part_only(self):
         r, _ = self.menu(WALK_RECORD="1", T6_NO_T0_T1="1")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)  # a step not run is not a pass
         self.assertFalse([c for c in self.all_calls() if c.startswith(("agent_walk", "harness"))], "no T0 or T1 call")
         self.assertIn("T0 and T1 not run (T6_NO_T0_T1): the station part only", r.stdout)
         self.assertIn("before any station is touched (ROADMAP 4.1 rule 9): not run (T6_NO_T0_T1)", r.stdout)
@@ -2822,7 +2822,8 @@ class InstalledStations(Menu):
 
     def test_choice_six_never_freshes_and_walks_t3_from_saga(self):
         r, calls = self.installed(PROVEN="1")
-        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.returncode, 2, r.stdout)  # no fresh setup ran: never a pass
+        self.assertIn("no fresh setup of an installed station exists yet", r.stdout)
         self.assertFalse(any(c.startswith("deploy") for c in calls), calls)
         self.assertNotIn("agent_walk t0", " ".join(calls))
         self.assertNotIn("start gale-roundtrip", self.every)
@@ -2834,12 +2835,15 @@ class InstalledStations(Menu):
         self.assertNotIn("run --fresh", r.stdout)
         self.assert_ended()
 
-    def test_an_unproven_suite_is_not_a_pass(self):
-        r, calls = self.installed()
-        self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("NOT PROVEN: hosted suite run 7: t0:service-names failed", r.stdout)
-        self.assertTrue(any(c.startswith("leg ") for c in calls), calls)
-        self.assert_ended()
+    def test_an_unproven_suite_stops_before_any_station_is_touched(self):
+        for choice in ("6", "mode-matrix"):
+            with self.subTest(choice=choice):
+                _write(self.env["CALLS"], "")
+                r, calls = self.installed(choice)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("NOT PROVEN: hosted suite run 7: t0:service-names failed", r.stdout)
+                self.assertIn("no station was touched", r.stdout)
+                self.assert_nothing_written(calls)
 
     def test_a_t3_the_walk_refuses_is_not_run_and_ends_the_stations(self):
         r, calls = self.installed(PROVEN="1", WALK_RC_T3="2")
@@ -2873,7 +2877,8 @@ class InstalledStations(Menu):
                              "chrome-headless-shell-linux64", "chrome-headless-shell")
         _write(shell, "#!/bin/sh\n", exe=True)
         r, calls = self.installed(PROVEN="1", GALE_CHROME="")
-        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.returncode, 2, r.stdout)  # it ran; no fresh setup, so not a pass
+        self.assertTrue(any(c.startswith(T3_WALK) for c in calls), calls)
 
     def test_choice_five_is_t2_from_saga(self):
         r, calls = self.installed("5")
