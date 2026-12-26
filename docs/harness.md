@@ -534,8 +534,10 @@ translates the changed paths to the assembled tree and runs what `harness.py sel
 in the index adds what runs for a repository whatever the paths. A change of Markdown files and licences only
 runs the document checks.
 
-A case that fails runs again on the base commit. Only a failure that the base does not have turns the run red.
-The run summary lists each NEW FAILURE and each KNOWN failure by name. A case that cannot run is red.
+A case that fails runs again on the base commit. A failure that the base does not have runs once more on the
+changed commit, and turns the run red when it happens again. The run summary lists each NEW FAILURE, KNOWN
+failure and FLAKY failure (failed once only) by name. A case that cannot run is red.
+A whole `t1` leaves out `t1:aqc`, which runs in its own job when a changed path selects it.
 Station legs, `t1:station-tables`, `t1:110d-full` and `bare-plans` do not run on hosted runners. A change
 that selects one of the last three directly turns the run red: run it on Saga.
 
