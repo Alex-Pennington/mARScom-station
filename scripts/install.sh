@@ -12,6 +12,11 @@
 #   scripts/install.sh --keep-desktop  stage 1 masks ModemManager only; the desktop and services stay
 #   scripts/install.sh --quiet      turn the desktop and services off again after one of these two
 #   scripts/install.sh --undo-quiet    put back what stage 1 turned off, then stop
+#   scripts/install.sh --fresh --station-files DIR [--screen monitor|none]
+#                                   remove what the installation built and build every program again from
+#                                   source; records, tables and the old database are held. No terminal, no
+#                                   questions. Exit 0 passed, 1 a step failed or RECORDS BREACH, 2 refused
+#                                   before any change. With --dry-run: print the plan
 #   scripts/install.sh --station-files DIR
 #                                   also set the operator's own values (stage 8): call, address
 #                                   book, channel plan, tables, identity and 5066 files
@@ -19,6 +24,10 @@
 # Stage 9, the SDRplay receiver (receive only). The vendor's driver is installed only with both:
 #   --sdrplay-run FILE              the SDRplay API 3.15.2 installer for Linux, from the vendor
 #   --accept-sdrplay-licence        you have read the vendor's licence and you accept it
+#
+# Stage 9, MELPe voice. The source is private and is not in this repository:
+#   --melpe-source DIR              the operator's own copy of it (its CMakeLists.txt); built and installed
+#                                   for the voice profiles. Without it those profiles are absent.
 #
 # Stage 7, the station screen on a monitor. With no option the script asks, or keeps what is there
 # when there is no terminal.
@@ -35,7 +44,7 @@
 # transmitter on this computer by USB (gale-key installed, not enabled) and the LDG tuner daemon. For a
 # transmitter on a Raspberry Pi it installs this computer's side only and never changes the Pi.
 # MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
-# Design: docs/install-from-scratch.md.
+# --fresh is in scripts/install_fresh.sh. Design: docs/install-from-scratch.md.
 set -uo pipefail
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin  # the system's tools only, never a private toolchain
@@ -46,8 +55,9 @@ umask 022
 BASE=$HOME/.local/share/marscom-install
 STATE=$HOME/.local/state/marscom-install
 SRC=$BASE/src CORE=$BASE/core WEB=$BASE/web CAPTURES=$BASE/captures
-DATA=$HOME/.local/share/phoenix-nest-mars
-CONF=$HOME/.config/phoenix-nest-mars/appliance.conf
+CORE_APP=phoenix-nest-mars  # the core's folders on the station
+DATA=$HOME/.local/share/$CORE_APP
+CONF=$HOME/.config/$CORE_APP/appliance.conf
 UNIT=$HOME/.config/systemd/user/appliance-core.service
 BIN=$HOME/.local/bin
 EXAMPLE=$HOME/.local/share/appliance-core/appliance.conf.example
@@ -66,7 +76,7 @@ CTL=/run/gale-rx/control.sock
 PACKAGES=(ca-certificates git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev
           zlib1g-dev libexpat1-dev python3-numpy python3-scipy python3-serial alsa-utils acl codec2
           openssh-client nodejs npm)
-# The DRAWS helpers (phoenix_nest_mars stations/draws-pi) for a transmitter on a Pi, at the index's pin of that
+# The DRAWS helpers (the core repository's stations/draws-pi) for a transmitter on a Pi, at the index's pin of that
 # repository (I:station-tree.py).
 DRAWS_PIN=f1e2d4024907cf46389875acc77d6846b5e70cc2
 KEYING_UNITS=('gale-key*' 'gale-rx*' 'gale-live*' 'gale-appa*' 'gale-rtp*')
@@ -88,13 +98,14 @@ KIOSK_FILES=("gale-kiosk-launch $KIOSK_DIR/gale-kiosk-launch 755" "wait.html $KI
              "gale-kiosk.pam /etc/pam.d/gale-kiosk 644"
              "gale-kiosk-policy.json /etc/chromium/policies/managed/gale-kiosk.json 644")
 SCREEN=''
-SDR_RUN='' SDR_ACCEPT=0
+SDR_RUN='' SDR_ACCEPT=0 MELPE_SRC=''
 # SDRplay_RSP_API-Linux-3.15.2.run. The MARSCOM_ name is for tests with a stand-in.
 SDR_SHA=${MARSCOM_SDRPLAY_SHA:-3a97ca764263bbe76fb0f2220e6408942357e8864c19e1408a6d6987af382fe3}
 
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=()
+FRESH=0
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 VALUES_PY=$STATION_SRC/scripts/station_values.py
 IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
@@ -106,6 +117,7 @@ while (($#)); do
     case $1 in
         --dry-run) DRY=1 ;;
         --verify) VERIFY=1 ;;
+        --fresh) FRESH=1 ;;
         --keep-desktop) KEEP=1 AGAIN=0 ;;
         --quiet) AGAIN=1 KEEP=0 ;;
         --undo-quiet) UNDO=1 ;;
@@ -114,6 +126,7 @@ while (($#)); do
         --station-files) VALUES=${2-}; [[ -n $VALUES ]] || { echo "A directory is missing after --station-files." >&2; exit 2; }; shift ;;
         --sdrplay-run) SDR_RUN=${2-}; [[ -n $SDR_RUN ]] || { echo "A file is missing after --sdrplay-run." >&2; exit 2; }; shift ;;
         --accept-sdrplay-licence) SDR_ACCEPT=1 ;;
+        --melpe-source) MELPE_SRC=${2-}; [[ -n $MELPE_SRC ]] || { echo "A directory is missing after --melpe-source." >&2; exit 2; }; shift ;;
         --screen) SCREEN=${2:-?}; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "Unknown option: $1. Use --help." >&2; exit 2 ;;
@@ -206,6 +219,8 @@ check_0() {
     fi
     [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. Nothing in it is changed or removed."
     receiver_preflight
+    [[ -z $MELPE_SRC ]] || grep -qs gale_melpe_stream "$MELPE_SRC/CMakeLists.txt" ||
+        die "--melpe-source: $MELPE_SRC holds no CMakeLists.txt of the MELPe stream library. Nothing was changed."
     # The values are checked here, before the first change.
     [[ -z $VALUES ]] || values check "$VALUES" || die "The station values are refused. Nothing was changed."
 }
@@ -256,7 +271,10 @@ apply_values() {
     ((rc == 0 || rc == 10)) || die "The station tables were not installed."
     if ((rc == 10)); then restart_both; fi
     for ((i = 0; i < 60; i++)); do answers && break; sleep 1; done
+    # A new database: what was set in the old one says nothing about this one.
+    ((!FRESH)) || fresh_py state-aside "$STATE" || die "The value state was not set aside."
     values core "$VALUES" "$STATE" || die "The station values were not all set."
+    ((!FRESH)) || fresh_py state-merge "$STATE" || die "The value state was not merged."
     APPLIED=1
     health_side
     radio_side
@@ -643,7 +661,7 @@ mint_chromium() {
 screen_plan() {
     local answer
     if [[ -z $SCREEN ]] && kiosk_ours; then SCREEN=monitor; fi
-    if [[ -z $SCREEN && -t 0 ]]; then
+    if [[ -z $SCREEN && -t 0 ]] && ((!FRESH)); then
         printf '%s\n' "A monitor shows the station screen only, from the start of the computer." \
             "Ctrl+Alt+F2 gives a login."
         read -rp "Does this station have a monitor? [y/n] " answer
@@ -801,10 +819,31 @@ rx_unit() {
         "" "[Install]" "WantedBy=multi-user.target"
 }
 
+# The services whose table and channel plan this script installs: every name in the station sources' plans.
+shipped_services() {
+    local f
+    for f in "$STATION_SRC"/plans/{services,channels}/*.json; do
+        [[ ! -e $f ]] || basename "$f" .json
+    done | sort -u
+}
+# Every one of them has both its tables installed. No name at all is a missing table.
+# A service's name for a person, from its table.
+service_label() {
+    python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["display_name"])' \
+        "$STATION_SRC/plans/services/$1.json" 2>/dev/null || echo "$1"
+}
+tables_there() {
+    local s names
+    names=$(shipped_services)
+    [[ -n $names ]] || return 1
+    for s in $names; do
+        [[ -f $TABLES/services/$s.json && -f $TABLES/channels/$s.json ]] || return 1
+    done
+}
 check_8() {
     radio_configured && return 0
     no_radio_conf && [[ -f $TREE/tools/gale_rx.py && $(cat "$STATE/radio.stamp" 2>/dev/null) == "$(radio_stamp)" ]] &&
-        [[ -f $TABLES/services/amateur.json && -f $TABLES/channels/amateur.json ]] &&
+        tables_there &&
         diff -q <(rx_unit) "$RX_UNIT" >/dev/null 2>&1 &&
         systemctl is-enabled -q gale-rx 2>/dev/null && systemctl is-active -q gale-rx && controller_answers
 }
@@ -824,7 +863,7 @@ build_tree() {
         die "The controller's files are not complete."
 }
 work_8() {
-    local i user group table new_tables=0
+    local i user group table names new_tables=0
     user=$(id -un) group=$(id -gn)
     if ((!DRY)); then
         at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
@@ -839,7 +878,9 @@ work_8() {
     must sudo install -d -m 755 /var/lib/gale-rx
     must sudo install -d -m 700 -o "$user" -g "$group" /var/lib/gale-rx/outbox
     must install -d -m 700 "$GALE_DATA"
-    for table in services/amateur.json channels/amateur.json; do
+    names=$(shipped_services)
+    ((DRY)) || [[ -n $names ]] || die "No service table is in $STATION_SRC/plans."
+    for table in $(for i in $names; do echo "services/$i.json channels/$i.json"; done); do
         [[ -e $TABLES/$table ]] && continue  # an operator's table is kept
         must sudo install -D -m 644 "$STATION_SRC/plans/$table" "$TABLES/$table"
         new_tables=1
@@ -1148,12 +1189,14 @@ check_9() {
     time_ok || ok=1
     gps_ok || ok=1
     modems_ok || ok=1
+    melpe_ok || ok=1
     [[ ! -e $STATE/restart-needed ]] || ok=1
     return "$ok"
 }
 work_9() {
     store_ok || work_store
     modems_ok || work_modems  # before the receiver: its engine looks for them at its start
+    melpe_ok || work_melpe  # before the receiver: it copies the controller's tree
     receiver_ok || work_receiver  # before the health unit: it names what is installed
     health_ok || work_health
     idle_ok || work_idle
@@ -1177,6 +1220,9 @@ receiver_ok() { no_part "SDR receiver" install_receiver.sh; }
 modems_ok() { no_part "modem programs" install_modems.sh; }
 modem_files() { :; }
 receive_only_unit() { return 1; }
+appa_unit_ours() { return 1; }
+melpe_ok() { [[ -z $MELPE_SRC ]] || no_part "MELPe voice" install_modems.sh; }
+work_melpe() { :; }
 health_args() { echo "--dir $TREE --out $HEALTH_DIR --store $STORE --no-scanner"; }
 
 RECEIVER_PART=0
@@ -1192,6 +1238,8 @@ load_parts() {
     fi
 }
 receiver_possible() {
+    [[ -z $MELPE_SRC || -f $STATION_SRC/scripts/install_modems.sh ]] || ((DRY)) ||
+        die "--melpe-source cannot be honoured: the mARScom-station sources here have no scripts/install_modems.sh. Run this script from a current mARScom-station checkout."
     [[ -z $SDR_RUN ]] || ((RECEIVER_PART || DRY)) ||
         die "--sdrplay-run cannot be honoured: the mARScom-station sources here have no scripts/install_receiver.sh. The SDRplay driver was not installed. Run without the option, or run this script from a current mARScom-station checkout."
 }
@@ -1208,18 +1256,18 @@ installed_record() {
       for u in "$BIN/appliance-core" "$BIN/appliance-cli" "$UNIT" "$RX_UNIT" "$STORE_UNIT" \
                "$USER_UNITS"/{marscom,greybeard}-health.{service,timer} "$USER_UNITS/gps-pps.service" \
                "$KIOSK_UNIT" "$KIOSK_FALLBACK" "$KIOSK_DIR"/* \
-               "$USER_UNITS"/ale-{scan,engine}.service "$SDR_UNIT" "$RECV"/scripts/*.sh "$RECV"/build/ale-{scan,engine} \
+               "$USER_UNITS"/ale-{scan,engine,lqa,catchup}.service "$USER_UNITS/ale-catchup.timer" "$SDR_UNIT" "$RECV"/scripts/*.sh "$RECV"/build/ale-{scan,engine} \
                "$TUNER_UNIT" /etc/udev/rules.d/99-greybeard-*.rules /etc/systemd/system/run-greybeard-tx.mount \
                /etc/systemd/system/gale-key*.service /etc/systemd/system/gale-{key,rx}.service.d/*.conf \
-               /etc/systemd/system/gale-{rtp-send,live-110a,live-110d}.service; do
+               /etc/systemd/system/gale-{rtp-send,live-110a,live-110d,appa-tx}.service; do
           [[ -f $u ]] && printf '%s\0' "$u"
       done
       modem_files | while read -r u; do [[ ! -f $u ]] || printf '%s\0' "$u"; done
     } | LC_ALL=C sort -z | xargs -0 -r sha256sum | sed -E "s|  $HOME/|  ~/|" | sed 's/^/file /'
-    for u in gale-rx.service "${STORE_UNIT##*/}" chrony.service gale-kiosk.service gale-key.service gale-key-approver.service run-greybeard-tx.mount; do
+    for u in gale-rx.service "${STORE_UNIT##*/}" chrony.service gale-kiosk.service gale-key.service gale-key-approver.service gale-appa-tx.service run-greybeard-tx.mount; do
         printf 'unit %s %s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null || true)"
     done
-    for u in appliance-core.service marscom-health.timer greybeard-health.timer gps-pps.service ldg-tuner.service; do
+    for u in appliance-core.service marscom-health.timer greybeard-health.timer gps-pps.service ldg-tuner.service ale-lqa.service ale-catchup.timer; do
         printf 'unit-user %s %s\n' "$u" "$(systemctl --user is-enabled "$u" 2>/dev/null || true)"
     done
 }
@@ -1325,7 +1373,7 @@ tx_state() {
             echo "marker $m ${sum%% *}"
         done
     fi
-    for u in gale-key gale-key-approver gale-rx; do
+    for u in gale-key gale-key-approver gale-rx gale-appa-tx; do
         ! systemctl is-active -q "$u" || echo "active $u"
         ! systemctl is-enabled -q "$u" 2>/dev/null || echo "enabled $u"
     done
@@ -1452,6 +1500,11 @@ check_10() {
     for r in $units; do  # the RTP sender and the live decoders of scripts/install_modems.sh
         ! receive_only_unit "$r" || units=$(grep -vxF "$r" <<<"$units")
     done
+    # The Appendix A transmitter: exactly this script's unit, on a station that was set up or that is locked.
+    if grep -qx gale-appa-tx.service <<<"$units" && appa_unit_ours &&
+        { ((TX_PREPARED)) || { [[ -e $TABLES/radios.json ]] && values locked; }; }; then
+        units=$(grep -vx gale-appa-tx.service <<<"$units")
+    fi
     user_units=$(systemctl --user list-units --all --plain --no-legend "${KEYING_UNITS[@]}" 2>/dev/null | running_units)
     local entry unit
     for entry in "${CONTROLLER_UNITS[@]}"; do
@@ -1504,6 +1557,7 @@ stage() {
         load_parts
         receiver_possible
     fi
+    ((!FRESH || n != 8)) || fresh_tree
     local had=0
     [[ ! -e $STATE/radio-side.done ]] || had=1
     if ((n == 8)) && [[ -n $VALUES ]]; then apply_values; fi
@@ -1530,6 +1584,7 @@ finish() {
     local rc=$? n call="manual"
     trap - EXIT
     [[ -z $CURRENT ]] || RESULT[CURRENT]=failed
+    if ((FRESH)); then fresh_finish "$rc"; rc=$?; fi
     if [[ -z ${RESULT[10]-} ]]; then  # the lock check runs also when a stage stopped the run
         say "Stage 10: ${NAMES[10]}"
         if ! check_10; then RESULT[10]=failed
@@ -1550,10 +1605,13 @@ finish() {
     local side="manual"
     [[ ! -e $STATE/radio-side.done ]] || side="radio installed; receiver manual"
     say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
-    local own="manual (sends are refused without it)" chans=manual
-    ((!APPLIED)) || [[ ! -f $VALUES/identity/amateur/own_address.txt ]] || own="from the station values"
+    local own chans=manual
     ((!APPLIED)) || [[ ! -f $VALUES/core-channels.csv ]] || chans="plan from the station values; check your licence"
-    say "$(printf '      %-22s %s' "Amateur own address" "$own")"
+    for n in $(shipped_services); do
+        own="manual (sends are refused without it)"
+        ((!APPLIED)) || [[ ! -f $VALUES/identity/$n/own_address.txt ]] || own="from the station values"
+        say "$(printf '      %-22s %s' "$(service_label "$n") own address" "$own")"
+    done
     say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
     if [[ $SCREEN == monitor && ${RESULT[7]-} =~ ^(done|already) ]]; then
@@ -1574,6 +1632,10 @@ finish() {
         say "dummy load. Then restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', and"
         say "follow docs/gale-tx.md."
     fi
+    if [[ -e /etc/systemd/system/gale-appa-tx.service ]] && ! systemctl is-enabled -q gale-appa-tx 2>/dev/null; then
+        say "gale-appa-tx (the 5066 node's transmitter) is installed and not enabled. Enable it when transmit is set up:"
+        say "sudo systemctl enable --now gale-appa-tx"
+    fi
     local m
     for m in "${NOTES[@]}"; do say "      manual: $m"; done
     # A run that did no work keeps the record, so that --verify still shows what changed since.
@@ -1584,6 +1646,13 @@ finish() {
     exit "$rc"
 }
 
+if ((FRESH)); then
+    [[ -f $STATION_SRC/scripts/install_fresh.sh ]] ||
+        { echo "REFUSED: --fresh needs the whole mARScom-station checkout. Nothing was changed." >&2; exit 2; }
+    # shellcheck source=scripts/install_fresh.sh
+    . "$STATION_SRC/scripts/install_fresh.sh"
+    fresh_preflight  # a refusal and a dry run end here
+fi
 if ((VERIFY)); then verify; exit; fi
 if ((!DRY)); then
     mkdir -p "$STATE" || { echo "Cannot make $STATE" >&2; exit 1; }
@@ -1609,7 +1678,11 @@ fi
 # A dry run with --quiet reads no marker, so it shows what --quiet would turn off.
 ((!KEEP)) || say "The desktop is kept. To turn it off: scripts/install.sh --quiet"
 if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; fi
+((!FRESH)) || fresh_begin
 for n in {1..9}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
     stage "$n"
+    # The controller is needed again for the stages after the radio.
+    ((!FRESH || n != 8)) || fresh_resume system gale-rx.service
 done
+((!FRESH)) || fresh_end

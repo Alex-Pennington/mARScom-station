@@ -27,8 +27,8 @@ jobs:
                 test_deploy_station, test_scan_services_leg, test_lqa_service_leg, test_ale_leg, test_emcon_leg,
                 test_standing_leg, test_gale_voice, test_payload_modes_leg, test_idle_cpu_leg, test_mode_table,
                 test_harness_waits, test_kiosk_walk, test_agent_walk_tiers]
-        # pins: as the index pins it; change: with this change's station files; web: also with the Web change that
-        # walks installed stations from saga (mARScom-web PR 24)
+        # pins: as the index pins it; change: with this change's station files; web: also with the Web files of a
+        # Web main that walks installed stations from saga (mARScom-web PR 24)
         tree: [pins, change, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -66,21 +66,28 @@ jobs:
             git -C suite/station add tools tests scripts plans
             git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit -qm 'scratch: the change'
           fi
-      - name: Put the Web change's walk on it
+      - name: Put the Web main's walk on it
         if: matrix.tree == 'web'
         run: |
           git clone -q https://github.com/Alex-Pennington/mARScom-web.git web
-          git -C web checkout -q 079d850b4d5b1c9f5dd07be4c039942d0a52150e
-          # every file the change touches, at its place in the assembled tree
-          git -C web diff --name-only origin/main...HEAD | while read -r f; do
-            to=$(awk -v f="$f" '$1 == "web" && $2 == f { print $3; exit }' index/station-files.txt)
-            to=${to:-apps/gale-web/$f}
+          git -C web checkout -q 3fc6c38f80b23f6997b3506f9cc79189fc844281
+          # every Web file of the assembled tree, at its place
+          awk '$1 == "web" { print $2, $3 }' index/station-files.txt | while read -r f to; do
+            [ -f "web/$f" ] || continue
             mkdir -p "suite/station/$(dirname "$to")"
             cp "web/$f" "suite/station/$to"
           done
+          # and what Web changed since the index's pin that the owner map does not list (the kiosk's walk relay):
+          # the assembled tree has it under apps/gale-web
+          pin=$(awk '$1 == "mARScom-web" { print $2 }' index/station-pins.txt)
+          git -C web diff --name-only --diff-filter=AM "$pin" HEAD | while read -r f; do
+            awk -v f="$f" '$1 == "web" && $2 == f { found = 1 } END { exit !found }' index/station-files.txt && continue
+            mkdir -p "suite/station/$(dirname "apps/gale-web/$f")"
+            cp "web/$f" "suite/station/apps/gale-web/$f"
+          done
           git -C suite/station add -u
-          git -C suite/station add tools tests
-          git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit -qm 'scratch: the Web change'
+          git -C suite/station add tools tests apps
+          git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit --allow-empty -qm 'scratch: Web main'
       # The harness refuses scratch under /tmp.
       - name: Run the suite
         working-directory: suite/station

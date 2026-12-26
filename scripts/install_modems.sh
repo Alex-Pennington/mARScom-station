@@ -4,16 +4,19 @@
 # Appendix C, 110D, ALE and the content check of recordings, built from the pins of mARScom-modem
 # and mARScom-link that stage 3 fetches. On a station with its radio side it also names ale-link in
 # gale-rx.conf, on a transmitter on this computer by USB it installs the RTP sender and the live
-# decoders, and on a transmitter on a Raspberry Pi the live decoders only. Sourced by install.sh. Nothing here keys: no unit of this file talks CAT or PTT, and
-# gale-key is never started, stopped or restarted. The MELPe source is not used.
+# decoders, and on a transmitter on a Raspberry Pi the live decoders only. Both get the STANAG 5066
+# node's settings and the Appendix A transmitter (installed, not enabled). Sourced by install.sh.
+# Nothing here keys: no unit of this file talks CAT or PTT, and gale-key is never started, stopped
+# or restarted. The MELPe source is not in this repository: with --melpe-source DIR the operator's
+# own copy is built.
 
 MODEM_LIB=$HOME/.local/lib/greybeard-ale         # tools/gale_tx.py: LIB
 RXLIB=$MODEM_LIB/rx-sched                        # tools/gale_rx.py: LIB; bin-dir is RXLIB/bin
 MODEM_BUILD=$BASE/modems-build
-MODEM_RECIPE=2                                   # raise it when this file builds or places differently
+MODEM_RECIPE=3                                   # raise it when this file builds or places differently
 M110_BINS=(m110a_rx m110d_rx m110d_tx m110a_tx modem_tx_wav m110_lan)
 APPC_BINS=(appc_rx appc_tx)
-LINK_BINS=(ale-rx ale-link s5066-node)
+LINK_BINS=(ale-rx ale-link s5066-node ale3g-gen ale3g-decode)  # tools/rlsu_leg.py takes ale3g-* beside ale-link
 # The content check: reencode_check.py (110A), reencode_serial.py (110D and App. C), and their transmitters.
 CHECK_SCRIPTS=(reencode_check.py reencode_serial.py)
 ENGINE_FILES=(m110a_rx m110d_rx appc_rx modem_tx_wav m110d_tx appc_tx)  # scripts/ale_engine_station.sh: ~/greybeard-ale/bin
@@ -139,12 +142,123 @@ live_units() {
     if on_pi; then printf '%s\n' gale-live-110a gale-live-110d; else printf '%s\n' "${LIVE_UNITS[@]}"; fi
 }
 
+# ---- The STANAG 5066 node on the radio ----
+# gale-rx runs s5066-node beside ale-link (STANAG 5066 Edition 3: the SIS of Annex A, the C_PDUs of Annex B, the
+# D_PDUs and ARQ of Annex C). With s5066-air = radio each of its transmissions goes to the Appendix A transmitter:
+# m110_lan transmit-only, the TCP data socket of MIL-STD-188-110D Appendix A, waveform MIL-STD-188-110 110A 600S.
+# It writes audio to a RAM file and nothing else; gale-rx orders the key as for any other send.
+
+APPA_UNIT=gale-appa-tx
+APPA_MARK='# Made by scripts/install.sh, stage 9.'
+# A transmitter installed by hand: two would hold one port.
+other_appa_units() {
+    local f
+    for f in "$SYSTEM_UNITS/$APPA_UNIT"-*.service; do
+        [[ ! -e $f ]] || return 0
+    done
+    [[ -e $SYSTEM_UNITS/$APPA_UNIT.service ]] && ! grep -qx "$APPA_MARK" "$SYSTEM_UNITS/$APPA_UNIT.service"
+}
+appa_wanted() { radio_station && [[ -n $(usb_radio)$(pi_radio) ]] && ! other_appa_units; }
+# The spool is in RAM: the station's RAM outbox where it has one, else the unit's own folder under /run.
+appa_spool() {
+    local spool
+    spool=$(rx_value appa-tx-spool)
+    if [[ -n $spool ]]; then echo "$spool"
+    elif [[ -e $SYSTEM_UNITS/run-greybeard-tx.mount ]]; then echo /run/greybeard/tx/appa-tx/spool.wav
+    else echo "/run/$APPA_UNIT/spool.wav"; fi
+}
+appa_unit() {
+    local radio spool feed port
+    if on_pi; then radio=$(pi_radio); else radio=$(usb_radio); fi
+    spool=$(appa_spool)
+    feed=$(rx_value live-socket)
+    port=$(rx_value appa-tx)
+    port=${port##*:}
+    printf '%s\n' "$APPA_MARK" "[Unit]" \
+        "Description=mARScom Appendix A transmitter, 110A 600S, for gale-rx (audio only; it keys nothing)" \
+        "Before=gale-rx.service"
+    [[ $spool != /run/greybeard/tx/* ]] || echo "RequiresMountsFor=/run/greybeard/tx"
+    printf '%s\n' "" "[Service]" "User=$(id -un)" "Group=$(id -gn)" "UMask=0077" "Environment=HOME=$HOME" \
+        "NoNewPrivileges=yes"
+    [[ $spool != "/run/$APPA_UNIT/"* ]] || printf '%s\n' "RuntimeDirectory=$APPA_UNIT" "RuntimeDirectoryMode=0700"
+    printf '%s\n' "ExecStart=/usr/bin/python3 -I $TREE/tools/appa_tx.py serve --modem $RXLIB/bin/m110_lan --activity-feed ${feed:-$LIVE_SOCKET} $radio --port ${port:-3400} --spool $spool" \
+        "Restart=on-failure" "RestartSec=5" "" "[Install]" "WantedBy=multi-user.target"
+}
+appa_stamp() {
+    { modem_stamp; cat "$TREE/tools/appa_tx.py" "$TREE/tools/live_110a.py"; } 2>/dev/null | sha256sum | cut -d' ' -f1
+}
+appa_ok() {
+    appa_wanted || return 0
+    [[ $(cat "$STATE/appa.stamp" 2>/dev/null) == "$(appa_stamp)" ]] &&
+        diff -q <(appa_unit) "$SYSTEM_UNITS/$APPA_UNIT.service" >/dev/null 2>&1
+}
+# Installed, never enabled and never started, as gale-key is: the operator enables it with gale-key. One that
+# the operator runs takes new program files.
+work_appa() {
+    appa_ok && return 0
+    appa_unit | put "$SYSTEM_UNITS/$APPA_UNIT.service" 644
+    must sudo systemctl daemon-reload
+    must sudo systemctl try-restart "$APPA_UNIT"
+    ((DRY)) || appa_stamp >"$STATE/appa.stamp"
+}
+# For stage 10: the unit is exactly this file's, with no drop-in.
+appa_unit_ours() {
+    diff -q <(appa_unit) "$SYSTEM_UNITS/$APPA_UNIT.service" >/dev/null 2>&1 &&
+        [[ -z $(systemctl show "$APPA_UNIT" -p DropInPaths --value) ]]
+}
+
+# ---- MELPe voice, from the operator's own source (--melpe-source DIR) ----
+# tools/gale_voice.py takes the library from the folder it runs in: the controller's tree, or the folder of a
+# transmitter on this computer by USB. The source is private and is never copied: it is built out of its folder.
+
+MELPE_NAME=libgale_melpe_stream.so
+MELPE_LIB=$RXLIB/$MELPE_NAME
+melpe_stamp() {
+    (cd "$MELPE_SRC" && find . -type f ! -path './.git/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) 2>/dev/null |
+        sha256sum | cut -d' ' -f1
+}
+melpe_built() { [[ -z $MELPE_SRC ]] || [[ -f $MELPE_LIB && $(cat "$STATE/melpe.stamp" 2>/dev/null) == "$(melpe_stamp)" ]]; }
+melpe_ok() {
+    melpe_built || return 1
+    if [[ ! -f $MELPE_LIB ]]; then
+        note "MELPe voice: no library (--melpe-source DIR was not given): the MELPe voice profiles are absent"
+        return 0
+    fi
+    [[ ! -d $TREE/tools ]] || cmp -s "$MELPE_LIB" "$TREE/tools/$MELPE_NAME"
+}
+work_melpe() {
+    local build=$BASE/melpe-build
+    if ! melpe_built; then
+        say "  Builds the MELPe voice library from the operator's own source."
+        must rm -rf "$build"
+        must cmake -S "$MELPE_SRC" -B "$build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_FLAGS=-w
+        must nice -n 19 cmake --build "$build" -j "$(nproc)" --target gale_melpe_stream
+        must install -D -m 755 "$build/$MELPE_NAME" "$MELPE_LIB"
+        must rm -rf "$build"
+        ((DRY)) || melpe_stamp >"$STATE/melpe.stamp"
+        restart_rx try-restart
+    fi
+    ((DRY)) || [[ -f $MELPE_LIB && -d $TREE/tools ]] || return 0
+    must install -m 755 "$MELPE_LIB" "$TREE/tools/$MELPE_NAME"
+}
+
 # KEY VALUE lines that this station needs in gale-rx.conf.
 rx_wanted() {
     radio_station || return 0
     echo "ale-link $RXLIB/bin/ale-link"
     ! stream_wanted || echo "audio-source $RTP_SOURCE"
     ! live_wanted || echo "live-socket $LIVE_SOCKET"
+    if appa_wanted; then
+        echo "s5066-node $RXLIB/bin/s5066-node"
+        echo "s5066-air radio"
+        echo "appa-tx-spool $(appa_spool)"
+    fi
+    # A decode waits while the scanner trails its radio by more than 30 s (tools/gale_rx.py, Scheduler.defer);
+    # ale-scan writes its lag to this file.
+    if receiver_wanted; then
+        echo "defer-lag-s 30"
+        echo "scanner-lag-file /run/user/$(id -u)/ale-scan.lag.json"
+    fi
 }
 rx_missing() {
     local key value
@@ -244,7 +358,7 @@ modems_ok() {
         note "the RTP sender and live decoders here were installed another way: not changed"
     programs_ok || return 1
     radio_station || return 0
-    [[ $(cat "$STATE/modems.radio" 2>/dev/null) == "$(modem_stamp)" && -z $(rx_missing) ]] && live_units_ok
+    [[ $(cat "$STATE/modems.radio" 2>/dev/null) == "$(modem_stamp)" && -z $(rx_missing) ]] && live_units_ok && appa_ok
 }
 work_modems() {
     local u built=0 changed=0 fresh radio
@@ -270,6 +384,7 @@ work_modems() {
         restart_rx try-restart  # it lets the sound card go before the sender takes it
     fi
     record "$STATE/modems.radio" "$fresh"
+    if appa_wanted; then work_appa; fi
     if ! live_units_ok; then
         for u in $(live_units); do live_unit "$u" | put "$SYSTEM_UNITS/$u.service" 644; done
         if on_pi; then radio=$(pi_radio); else radio=$(usb_radio); fi

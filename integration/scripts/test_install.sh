@@ -32,7 +32,7 @@ snapshot() {
                -o -path "$HOME/.local/state/greybeard-ale" -o -path "$HOME/.local/state/greybeard-health" \
                -o -name __pycache__ \) -prune -o ! -type d -printf '%p %s %T@\n' 2>/dev/null || true
         dpkg-query -W -f='${Package} ${Version} ${db:Status-Status}\n'
-        systemctl list-unit-files --no-legend
+        systemctl list-unit-files --no-legend | awk '$2 != "transient"'  # the runner's own scopes come and go
     } | sort
 }
 
@@ -328,6 +328,17 @@ live_on_pi() {
             { sudo journalctl -u "$u" -n 40; fail "$u does not run"; }
     done
 }
+# The 5066 node's settings and the Appendix A transmitter: installed, never enabled or started.
+arq_side() {  # SPOOL RADIO
+    local bins=$HOME/.local/lib/greybeard-ale/rx-sched/bin unit=/etc/systemd/system/gale-appa-tx.service line
+    for line in "s5066-node = $bins/s5066-node" 's5066-air = radio' "appa-tx-spool = $1"; do
+        grep -qxF "$line" "$conf" || fail "not in gale-rx.conf: $line"
+    done
+    grep -qF -- "--port 3400 --spool $1" "$unit" || fail "gale-appa-tx: not the spool"
+    grep -qF -- "$2 --port" "$unit" || fail "gale-appa-tx: not the radio"
+    ! systemctl is-enabled -q gale-appa-tx || fail "gale-appa-tx is enabled"
+    ! systemctl is-active -q gale-appa-tx || fail "gale-appa-tx was started"
+}
 # A stand-in Pi: an sshd of its own on loopback, invented keys and files.
 prove_head() {
     local pi=$work/pi port=2222 reply
@@ -360,6 +371,7 @@ prove_head() {
     grep -qx 'live-socket = /run/gale-rx/live.sock' "$conf" || fail "no live-socket"
     ! grep -qE '^(ale-)?audio-source *=' "$conf" || fail "the recorder's source was set"
     [[ ! -e /etc/systemd/system/gale-rtp-send.service ]] || fail "a sender was installed"
+    arq_side /run/greybeard/tx/appa-tx/spool.wav draws857
     live_on_pi
 
     reply=$(controller '{"cmd":"status"}')
@@ -435,9 +447,9 @@ assert r["ok"] and not r.get("no_radio") and r["grants"] == [] and "arq_ctl" not
 
     sudo kill "$(sudo cat "$pi/sshd.pid")"
     sudo systemctl disable --now gale-rx draws-rtprecv gale-live-110a gale-live-110d
-    sudo rm /etc/systemd/system/gale-live-110[ad].service
+    sudo rm /etc/systemd/system/gale-live-110[ad].service /etc/systemd/system/gale-appa-tx.service
     sudo systemctl daemon-reload
-    rm -f "$state/live.stamp"
+    rm -f "$state/live.stamp" "$state/appa.stamp"
     sudo rm -rf /etc/greybeard-ale/radios.json /etc/draws-station
     no_stand_in_card
     rm -f "$state/radio-head" "$state/radio-side.done" "$state/radio-side.started" "$state/modems.radio"
@@ -710,6 +722,8 @@ desktop_is_off
 ! systemctl is-active -q display-manager.service || fail "the display manager runs"
 pass "undo and again"
 "$here/integration/scripts/test_receiver.sh" "$install" "$work" || fail "the receiver part"
+# The receiver part builds a MELPe library, and the controller restarts once to take it.
+rx_pid=$(systemctl show gale-rx -p MainPID --value)
 
 echo "== 6. a marked file in the data directory survives"
 echo marked >"$data/marked-file"
@@ -898,7 +912,7 @@ cmp "$tree/tools/gale_key.py" /usr/local/lib/greybeard-ale/gale_key.py || fail "
 grep -q 'gale-key: .* NOT restarted' "$work/refresh.txt" || fail "the restart of gale-key was not said"
 ! systemctl is-active -q gale-key || fail "gale-key was started"
 # Stage 9 adds its lines for this USB transmitter; what was there stays as it was.
-diff "$work/conf.kept" <(grep -vE '^(ale-link|audio-source|live-socket) = ' "$conf") || fail "gale-rx.conf changed"
+diff "$work/conf.kept" <(grep -vE '^(ale-link|audio-source|live-socket|s5066-node|s5066-air|appa-tx-spool) = ' "$conf") || fail "gale-rx.conf changed"
 [[ $(systemctl show gale-rx -p MainPID --value) != "$rx_pid" ]] || fail "the controller was not restarted"
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
 snapshot | grep -v '^/srv/' >"$work/before"  # the store: the live stream records from here on
@@ -916,7 +930,20 @@ grep -qx 'core-unit = appliance-core.service' "$conf" || fail "a setting that wa
 for u in gale-rtp-send gale-live-110a gale-live-110d; do
     systemctl is-enabled -q "$u" || fail "$u is not enabled"
 done
+arq_side /run/gale-appa-tx/spool.wav "$(python3 -I -c 'import json
+print(next(r["radio"] for r in json.load(open("/etc/greybeard-ale/radios.json"))["radios"] if r.get("transmit")))')"
+# The operator enables it: it runs, and the lock check passes it only while it is this script's unit.
+sudo systemctl enable --now gale-appa-tx
 sleep 10
+systemctl is-active -q gale-appa-tx || { sudo journalctl -u gale-appa-tx -n 40; fail "the Appendix A transmitter"; }
+"$install" --stage 10 || fail "the lock check failed with the Appendix A transmitter on a locked station"
+sudo install -d /etc/systemd/system/gale-appa-tx.service.d
+printf '[Service]\nNice=0\n' | sudo tee /etc/systemd/system/gale-appa-tx.service.d/x.conf >/dev/null
+sudo systemctl daemon-reload
+if "$install" --stage 10; then fail "the lock check passed a changed transmitter unit"; fi
+sudo rm -rf /etc/systemd/system/gale-appa-tx.service.d
+sudo systemctl daemon-reload
+sudo systemctl disable --now gale-appa-tx
 systemctl is-active -q gale-live-110a || { sudo journalctl -u gale-live-110a -n 40; fail "the live 110A decoder"; }
 systemctl is-active -q gale-live-110d || { sudo journalctl -u gale-live-110d -n 40; fail "the live 110D decoder"; }
 "$install" --stage 10 || fail "the lock check failed with the receive units"
@@ -948,9 +975,9 @@ diff "$work/before" "$work/after" || fail "the run after it changed something"
 [[ $(systemctl show gale-live-110a -p MainPID --value) == "$live_pid" ]] || fail "the live decoder was restarted"
 ! systemctl is-active -q gale-key || fail "gale-key was started"
 sudo systemctl disable --now gale-rtp-send gale-live-110a gale-live-110d
-sudo rm /etc/systemd/system/gale-{rtp-send,live-110a,live-110d}.service
+sudo rm /etc/systemd/system/gale-{rtp-send,live-110a,live-110d,appa-tx}.service
 sudo systemctl daemon-reload
-rm "$state/modems.radio" "$state/live.stamp"
+rm "$state/modems.radio" "$state/live.stamp" "$state/appa.stamp"
 pass "receive chain of a USB transmitter"
 
 sudo rm -rf /usr/local/lib/greybeard-ale
