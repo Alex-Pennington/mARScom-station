@@ -12,6 +12,11 @@
 #   scripts/install.sh --keep-desktop  stage 1 masks ModemManager only; the desktop and services stay
 #   scripts/install.sh --quiet      turn the desktop and services off again after one of these two
 #   scripts/install.sh --undo-quiet    put back what stage 1 turned off, then stop
+#   scripts/install.sh --fresh --station-files DIR [--screen monitor|none]
+#                                   remove what the installation built and build every program again from
+#                                   source; records, tables and the old database are held. No terminal, no
+#                                   questions. Exit 0 passed, 1 a step failed or RECORDS BREACH, 2 refused
+#                                   before any change. With --dry-run: print the plan
 #   scripts/install.sh --station-files DIR
 #                                   also set the operator's own values (stage 8): call, address
 #                                   book, channel plan, tables, identity and 5066 files
@@ -39,7 +44,7 @@
 # transmitter on this computer by USB (gale-key installed, not enabled) and the LDG tuner daemon. For a
 # transmitter on a Raspberry Pi it installs this computer's side only and never changes the Pi.
 # MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
-# Design: docs/install-from-scratch.md.
+# --fresh is in scripts/install_fresh.sh. Design: docs/install-from-scratch.md.
 set -uo pipefail
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin  # the system's tools only, never a private toolchain
@@ -99,6 +104,7 @@ SDR_SHA=${MARSCOM_SDRPLAY_SHA:-3a97ca764263bbe76fb0f2220e6408942357e8864c19e1408
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=()
+FRESH=0
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 VALUES_PY=$STATION_SRC/scripts/station_values.py
 IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
@@ -110,6 +116,7 @@ while (($#)); do
     case $1 in
         --dry-run) DRY=1 ;;
         --verify) VERIFY=1 ;;
+        --fresh) FRESH=1 ;;
         --keep-desktop) KEEP=1 AGAIN=0 ;;
         --quiet) AGAIN=1 KEEP=0 ;;
         --undo-quiet) UNDO=1 ;;
@@ -263,7 +270,10 @@ apply_values() {
     ((rc == 0 || rc == 10)) || die "The station tables were not installed."
     if ((rc == 10)); then restart_both; fi
     for ((i = 0; i < 60; i++)); do answers && break; sleep 1; done
+    # A new database: what was set in the old one says nothing about this one.
+    ((!FRESH)) || fresh_py state-aside "$STATE" || die "The value state was not set aside."
     values core "$VALUES" "$STATE" || die "The station values were not all set."
+    ((!FRESH)) || fresh_py state-merge "$STATE" || die "The value state was not merged."
     APPLIED=1
     health_side
     radio_side
@@ -650,7 +660,7 @@ mint_chromium() {
 screen_plan() {
     local answer
     if [[ -z $SCREEN ]] && kiosk_ours; then SCREEN=monitor; fi
-    if [[ -z $SCREEN && -t 0 ]]; then
+    if [[ -z $SCREEN && -t 0 ]] && ((!FRESH)); then
         printf '%s\n' "A monitor shows the station screen only, from the start of the computer." \
             "Ctrl+Alt+F2 gives a login."
         read -rp "Does this station have a monitor? [y/n] " answer
@@ -1523,6 +1533,7 @@ stage() {
         load_parts
         receiver_possible
     fi
+    ((!FRESH || n != 8)) || fresh_tree
     local had=0
     [[ ! -e $STATE/radio-side.done ]] || had=1
     if ((n == 8)) && [[ -n $VALUES ]]; then apply_values; fi
@@ -1549,6 +1560,7 @@ finish() {
     local rc=$? n call="manual"
     trap - EXIT
     [[ -z $CURRENT ]] || RESULT[CURRENT]=failed
+    if ((FRESH)); then fresh_finish "$rc"; rc=$?; fi
     if [[ -z ${RESULT[10]-} ]]; then  # the lock check runs also when a stage stopped the run
         say "Stage 10: ${NAMES[10]}"
         if ! check_10; then RESULT[10]=failed
@@ -1607,6 +1619,13 @@ finish() {
     exit "$rc"
 }
 
+if ((FRESH)); then
+    [[ -f $STATION_SRC/scripts/install_fresh.sh ]] ||
+        { echo "REFUSED: --fresh needs the whole mARScom-station checkout. Nothing was changed." >&2; exit 2; }
+    # shellcheck source=scripts/install_fresh.sh
+    . "$STATION_SRC/scripts/install_fresh.sh"
+    fresh_preflight  # a refusal and a dry run end here
+fi
 if ((VERIFY)); then verify; exit; fi
 if ((!DRY)); then
     mkdir -p "$STATE" || { echo "Cannot make $STATE" >&2; exit 1; }
@@ -1632,7 +1651,11 @@ fi
 # A dry run with --quiet reads no marker, so it shows what --quiet would turn off.
 ((!KEEP)) || say "The desktop is kept. To turn it off: scripts/install.sh --quiet"
 if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; fi
+((!FRESH)) || fresh_begin
 for n in {1..9}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
     stage "$n"
+    # The controller is needed again for the stages after the radio.
+    ((!FRESH || n != 8)) || fresh_resume system gale-rx.service
 done
+((!FRESH)) || fresh_end
