@@ -21,6 +21,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # snapshot, make_values and cli are those of test_install.sh.
 eval "$(sed -n '/^snapshot() {/,/^}/p;/^make_values() {/,/^}/p;/^cli() /p;/^stand_in_card() {/,/^}/p' \
     "$here/integration/scripts/test_install.sh")"
+# shellcheck disable=SC2034  # stand_in_card reads it
 CARD_DROPIN=/etc/systemd/system/gale-rx.service.d/test-card.conf
 
 mkdir -p "$work/stand-in"
