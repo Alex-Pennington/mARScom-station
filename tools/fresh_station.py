@@ -3,7 +3,9 @@
 """A fresh station: set it up from blank, from its bare files, then T2 (ROADMAP 4.1 rule 12).
 
   fresh_station.py run --host STATION [--bare-from DIR|HOST:DIR] [--dry-run]
-      on saga, as scripts/deploy_station.sh --fresh: read the station's bare files, refuse when they are
+                   [--station-files DIR] [--screen monitor|none]
+      on a station installed by scripts/install.sh: the route of "A fresh installed station", below.
+      on a deployed station, as scripts/deploy_station.sh --fresh: read the station's bare files, refuse when they are
       incomplete, set the station up over ssh, then run T2 (agent_walk.py t2 --station STATION) from here: that
       station's checks alone. It verifies the published mARScom station and core together. Auxiliary checkouts keep their existing policy.
       --dry-run validates the plan on Saga, reading station service state and Git HEADs only.
@@ -15,6 +17,14 @@
   fresh_station.py saga-main [--ref REF]
       the check every deploy path makes first (issue #230): exit 0 when REF (default HEAD) is on saga's main, else
       exit 2 with the reason, changing nothing. scripts/deploy_*.sh call it; --fresh makes it as its first step.
+
+A fresh installed station (docs/test-procedure.md, "Installed stations"): the old deploy is never sent to
+it. From saga over ssh: the published index pins are checked; the station's ~/mARScom-station checkout is moved to
+the index's mARScom-station pin (refused on tracked edits); the operator's station files (DIR/STATION, from
+--station-files, else GALE_INSTALL_STATION_FILES, else ~/.local/share/greybeard-ale/install-station-files) travel on
+ssh stdin to a private directory that is removed on every path; scripts/install.sh --fresh runs there with no
+terminal; installed.record and station_read.install_state are checked; then the guide runner, the controller and
+keyers, WWV, the scanner, DUMMY LOAD, ALE ANSWER, the untouched units, and T2 on that station alone.
 
 The station side is this file, sent over ssh on stdin with deploy_station.py (BOOT). docs/deploy-station.md,
 "A fresh station", says each step. The bare files hold the station's values (its call and addresses): they
@@ -42,6 +52,7 @@ import pwd
 import re
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -57,6 +68,8 @@ if "station_files" not in sys.modules:
     sys.path.insert(0, HERE)
 import station_files as sf
 DEFAULT_BARE = os.path.expanduser("~/.local/share/greybeard-ale/station-bare-files")
+INSTALL_FILES_ENV = "GALE_INSTALL_STATION_FILES"   # an installed station's files for install.sh: a folder per station
+DEFAULT_INSTALL_FILES = "~/.local/share/greybeard-ale/install-station-files"
 STATIONS = ("gangleri", "har")
 STORE_ROOT = "/srv/greybeard-store"
 CORE_UNIT = "appliance-core.service"
@@ -2766,22 +2779,7 @@ class Station:
         # 8. the controller reads the replaced tables
         restart_controller(sx, p["port"], self.say)
         # 8b. gale-key and its approver, where this station has them, run the code just deployed
-        keyers = [u for u in KEYER_UNITS if sx.show("system", u, "LoadState").get("LoadState") == "loaded"]
-        for u in keyers:
-            restart_unit(sx, "system", u, self.say)
-            self.wait_active("system", u)
-        if keyers:
-            self.say(f"restarted {' and '.join(u.split('.')[0] for u in keyers)} (the deployed code; state untouched)")
-            for _ in range(UNIT_WAIT_S):  # the DUMMY LOAD step goes through gale-key: wait until it answers steps
-                try:
-                    r = sx.api(p["port"], {"cmd": "steps"})
-                    if r.get("ok") is True and isinstance((r.get("steps") or {}).get("dummy_load"), dict):
-                        break
-                except (OSError, ValueError):
-                    pass
-                sx.sleep(1)
-            else:
-                raise Failed(f"the core's steps has no DUMMY LOAD row {UNIT_WAIT_S} s after gale-key's restart")
+        self.restart_keyers()
         # 8c. every other running unit the map lists that runs from a file the deploy changed (verify's data); WWV on
         # first, so a scanner restarted for its build or launcher starts with it
         wwv_changed = self.wwv_on()
@@ -2799,6 +2797,25 @@ class Station:
                 raise Failed("the core's keying settings do not give the PTT line core-settings.conf sets")
             self.say("PTT the core's ptt-line set (settings_set) and read back (keying_settings), as gale-key's")
         return self.confirm_steps()
+
+    def restart_keyers(self):
+        p, sx = self.p, self.sys
+        keyers = [u for u in KEYER_UNITS if sx.show("system", u, "LoadState").get("LoadState") == "loaded"]
+        for u in keyers:
+            restart_unit(sx, "system", u, self.say)
+            self.wait_active("system", u)
+        if keyers:
+            self.say(f"restarted {' and '.join(u.split('.')[0] for u in keyers)} (the deployed code; state untouched)")
+            for _ in range(UNIT_WAIT_S):  # the DUMMY LOAD step goes through gale-key: wait until it answers steps
+                try:
+                    r = sx.api(p["port"], {"cmd": "steps"})
+                    if r.get("ok") is True and isinstance((r.get("steps") or {}).get("dummy_load"), dict):
+                        break
+                except (OSError, ValueError):
+                    pass
+                sx.sleep(1)
+            else:
+                raise Failed(f"the core's steps has no DUMMY LOAD row {UNIT_WAIT_S} s after gale-key's restart")
 
     def confirm_steps(self):
         p, sx = self.p, self.sys
@@ -2865,11 +2882,222 @@ class Station:
         return out
 
 
+# ---- a fresh installed station: the station side -------------------------------------------------------------
+STATION_GIT = "https://github.com/Alex-Pennington/mARScom-station.git"
+STATION_CHECKOUT = "mARScom-station"   # under the station user's home
+INSTALL_RECORD = os.path.join(".local", "state", "marscom-install", "installed.record")
+RECEIVER_ROOT = "greybeard-ale"        # scripts/install.sh's RECV: the receiver's sources and build
+RECEIVER_DRIVER = "ale-scan"
+KIOSK_UNIT = "gale-kiosk.service"
+SCANNER_UNIT = "ale-scan.service"
+INSTALLED_API_PORT = 4100              # the core's line API on an installed station
+BREACH = "RECORDS BREACH:"
+MARKS = "MARKS "                       # the station side's untouched-unit marks, for its second half
+
+
+class InstalledStation(Station):
+    """The station side of a fresh setup of a station that scripts/install.sh installs: two calls, "install" (checkout,
+    station files, install.sh --fresh) and "post" (what a --fresh does after its deploy)."""
+
+    def __init__(self, p, ds, sysx=None, out=None):
+        super().__init__(p, ds, sysx, out)
+        self.home = os.path.expanduser("~")
+        self.checkout = os.path.join(self.home, STATION_CHECKOUT)
+        self.m = {"units": [], "keys": [{"key": ALE_LINK_KEY}]}  # an unset ale-link fails ALE ANSWER
+
+    def install(self):
+        p, sx = self.p, self.sys
+        if sx.hostname() != p["station"]:
+            raise Refused(f"this host is {sx.hostname()}, not {p['station']}")
+        if not sx.can_sudo():
+            raise Refused("sudo -n is refused on the station: install.sh runs with no terminal")
+        busy = [u for u in ROUNDTRIP_UNITS if sx.show("system", u, "ActiveState").get("ActiveState") in BUSY_STATES]
+        if busy:
+            raise Refused(f"a round trip is running here ({', '.join(busy)})")
+        screen = p.get("screen")
+        if not screen and sx.show("system", KIOSK_UNIT, "UnitFileState").get("UnitFileState") == "enabled":
+            screen = "monitor"  # the station had its screen on a monitor: the fresh setup keeps it
+        back = self.move_station()
+        before = unit_marks(sx, UNTOUCHED_UNITS)
+        t0 = time.time()
+        rc, breaches = self.run_install(screen)
+        if rc == 2 and not breaches:
+            self.restore_checkout(back)
+            raise Refused("install.sh --fresh refused before any change (exit 2); the checkout is as it was")
+        for b in breaches:
+            self.say(f"FAILED records: {b}")
+        if rc or breaches:
+            raise Failed(f"install.sh --fresh exit {rc}" + (f", {len(breaches)} records breach(es)" if breaches else ""))
+        record = os.path.join(self.home, INSTALL_RECORD)
+        if not os.path.isfile(record):
+            raise Failed("install.sh --fresh passed and left no installed.record")
+        if os.path.getmtime(record) < t0 - 1:
+            raise Failed("install.sh --fresh passed and left the installed.record of an earlier install")
+        self.say("installed.record written by this run")
+        print(MARKS + json.dumps({"before": before, "t0": t0}), file=self.out, flush=True)
+
+    def move_station(self):
+        """The station's checkout at the index's mARScom-station pin. Returns what to check out to put it back."""
+        p, co, pin = self.p, self.checkout, self.p["pin"]
+        rc, head, _ = git_run(co, "rev-parse", "--verify", "HEAD^{commit}")
+        if rc:
+            raise Refused(f"no {STATION_CHECKOUT} checkout in the station user's home")
+        rc, dirty, _ = git_run(co, "status", "--porcelain", "--untracked-files=no")
+        if rc or dirty:
+            raise Refused(f"the {STATION_CHECKOUT} checkout has changes to tracked files or cannot be checked")
+        branch = git_run(co, "symbolic-ref", "--quiet", "--short", "HEAD")[1]  # empty when detached
+        if git_run(co, "cat-file", "-e", pin + "^{commit}")[0]:
+            git_run(co, "fetch", "--quiet", "--no-tags", p["url"], pin)
+            if git_run(co, "cat-file", "-e", pin + "^{commit}")[0]:
+                raise Refused(f"the {STATION_CHECKOUT} checkout cannot fetch the index pin {pin[:12]}")
+        rc, script, _ = git_run(co, "show", f"{pin}:scripts/install.sh")
+        if rc or "--fresh)" not in script:
+            raise Refused(f"scripts/install.sh at the index pin {pin[:12]} has no --fresh")
+        if head != pin:
+            rc, _, err = git_run(co, "checkout", "--quiet", "--no-overwrite-ignore", "--detach", pin)
+            if rc or git_run(co, "rev-parse", "HEAD")[1] != pin:
+                raise Refused(f"the {STATION_CHECKOUT} checkout did not move to {pin[:12]}: {err}")
+        self.say(f"CHECKED the {STATION_CHECKOUT} checkout: {head[:12]} -> index pin {pin[:12]}")
+        return branch or head
+
+    def restore_checkout(self, back):
+        if git_run(self.checkout, "checkout", "--quiet", "--no-overwrite-ignore", back)[0]:
+            self.warn(f"the {STATION_CHECKOUT} checkout stays at the index pin")
+
+    def run_install(self, screen):
+        """scripts/install.sh --fresh on the operator's station files, which are in a private directory (mode 700)
+        for this run alone: (exit code, its RECORDS BREACH lines)."""
+        runtime = os.environ.get("XDG_RUNTIME_DIR")
+        private = tempfile.mkdtemp(prefix="marscom-station-files-",
+                                   dir=runtime if runtime and os.path.isdir(runtime) else self.home)
+        # removes the directory also when this process is killed: it sees the pipe close
+        keeper = subprocess.Popen(["sh", "-c", 'cat >/dev/null; rm -rf -- "$1"', "sh", private],
+                                  stdin=subprocess.PIPE, start_new_session=True)
+        proc, breaches = None, []
+        try:
+            for rel, data in sorted(self.files.items()):
+                if os.path.isabs(rel) or ".." in rel.split("/"):
+                    raise Refused("an unsafe station file name")
+                path = os.path.join(private, rel)
+                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+                with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as fh:
+                    fh.write(data)
+            argv = ["bash", os.path.join(self.checkout, "scripts", "install.sh"), "--fresh", "--station-files", private]
+            if screen:
+                argv += ["--screen", screen]
+            self.say(f"RUN scripts/install.sh --fresh --station-files (private directory)"
+                     f"{' --screen ' + screen if screen else ''}")
+            proc = subprocess.Popen(argv, cwd=self.home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT)
+            for ln in proc.stdout:
+                text = ln.decode(errors="replace").rstrip().replace(private, "<station files>")
+                self.say(text)
+                if BREACH in text:
+                    breaches.append(text.strip())
+            try:
+                return proc.wait(timeout=60), breaches
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                raise Failed("scripts/install.sh did not exit within 60 s after its last output") from None
+        finally:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+            shutil.rmtree(private, ignore_errors=True)
+            keeper.stdin.close()
+            keeper.wait(10)
+            if os.path.lexists(private):
+                raise Failed("the private station-files directory could not be removed")
+
+    def scanner_files(self):
+        root = os.path.join(self.home, RECEIVER_ROOT)
+        return [os.path.join(root, "build", "ale-scan"), os.path.join(root, "scripts", "station_scan.sh"),
+                os.path.join(root, "scripts", "ale_scan_alpha.sh"),
+                os.path.join(self.home, ".config", "systemd", "user", SCANNER_UNIT)]
+
+    def wants_receiver(self):
+        try:
+            rows = json.loads(self.files.get("radios.json") or b"{}").get("radios") or []
+        except (ValueError, AttributeError):
+            return False
+        return any(isinstance(r, dict) and r.get("driver") == RECEIVER_DRIVER for r in rows)
+
+    def post(self):
+        """What --fresh does after its deploy: the guide runner, the controller and keyers, WWV and the scanner, DUMMY
+        LOAD, ALE ANSWER; then the untouched units against the marks from before install.sh."""
+        sx, port, marks = self.sys, self.p["port"], self.p["marks"]
+        self.wait_api(port)
+        if sx.show("user", GUIDE_UNIT, "LoadState").get("LoadState") == "loaded":
+            restart_unit(sx, "user", GUIDE_UNIT, self.say)
+            self.wait_active("user", GUIDE_UNIT)
+            self.say(f"RESTARTED {GUIDE_UNIT} and checked active")
+        else:
+            self.say(f"{GUIDE_UNIT}: not on this station")
+        if sx.decoder_replaced():
+            sx.systemctl("user", "stop", DECODE_UNIT)
+            self.say(f"stopped {DECODE_UNIT.split('.')[0]}: it ran a decoder the install replaced")
+        restart_controller(sx, port, self.say)
+        self.restart_keyers()
+        if sx.show("user", SCANNER_UNIT, "LoadState").get("LoadState") == "loaded":
+            build = os.path.join(self.home, RECEIVER_ROOT, SCANNER_BUILDS[SCANNER_UNIT][0])
+            self.m["units"] = [{"unit": SCANNER_UNIT, "scope": "user", "files": [build]}]
+        elif self.wants_receiver():
+            raise Failed(f"the station files name a receiver and {SCANNER_UNIT} is not installed")
+        self.ensure_scanning(self.wwv_on())
+        rc = self.confirm_steps()
+        self.check_untouched(marks["before"], marks["t0"])
+        return rc
+
+    def check_untouched(self, before, t0):
+        """UNTOUCHED_UNITS as they were: the same state, main pid and start, unless this run restarted the scanner on
+        purpose, or install.sh replaced its build, launcher or unit (its restart, and sdrplay's with it)."""
+        def replaced(path):
+            try:
+                return os.stat(path).st_ctime >= t0 - 1
+            except OSError:
+                return False
+
+        rebuilt = any(replaced(f) for f in self.scanner_files())
+        after = unit_marks(self.sys, UNTOUCHED_UNITS)
+        changed = []
+        for unit, was in sorted(before.items()):
+            now = after.get(unit)
+            if was[0] != "active" or unit in self.restarted_untouched or (now and list(now) == list(was)):
+                continue
+            if now and now[0] == "active" and rebuilt:
+                continue
+            changed.append(unit)
+        if changed:
+            raise Failed(f"{', '.join(changed)} changed (state, main pid or start): it was to be left alone")
+        self.say(f"untouched units held ({len(before)})")
+
+
+def installed_main(p, out, ds, sysx=None):
+    st = InstalledStation(p, ds, sysx, out)
+
+    def stopped(signum, frame):
+        raise Failed(f"signal {signum}")
+
+    old = {s: signal.signal(s, stopped) for s in (signal.SIGHUP, signal.SIGTERM)}
+    try:
+        return (st.install() or 0) if p["phase"] == "install" else st.post()
+    except Refused as ex:
+        st.say(f"REFUSED {ex}")
+        return 2
+    except (Failed, OSError, RuntimeError, ValueError, KeyError) as ex:
+        st.say(f"FAILED {'step' if isinstance(ex, Failed) else type(ex).__name__}: {ex}")
+        return 1
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+
+
 def station_main(stream, out=sys.stdout, ds=None, sysx=None, manifest=None):
     """The station side: the payload is one JSON line on stream. Exit as the module docstring says."""
     if ds is None:
         ds = sys.modules["deploy_station"]
     p = json.loads(stream.readline())
+    if p.get("phase"):
+        return installed_main(p, out, ds, sysx)
     st = Station(p, ds, sysx, out, manifest)
     rc = 0
     try:
@@ -2992,6 +3220,197 @@ def payload(station, v, sets, m_text, map_name, dry, utc, pairs):
 
 def suite_checkout(repo):
     return os.path.realpath(repo) == os.path.realpath(REPO) or os.path.isfile(os.path.join(repo, "tools", "suite_release.py"))
+
+
+def send_station(log, station, p, repo, ssh_host=None):
+    """Run the station side on station with payload p, its lines into the log: (exit code 0, 1 or 2, or None when ssh
+    did not end; the marks the station side reported, or None)."""
+    helper = sf.bundled_helper()
+    me = open(os.path.join(repo, "tools", "fresh_station.py"), "rb").read()
+    stream = (b"%d\n" % len(helper) + helper + b"%d\n" % len(me) + me + json.dumps(p).encode() + b"\n")
+    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host or station, "python3 -I -c " + shlex.quote(BOOT)]
+    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    proc.stdin.write(stream)
+    proc.stdin.close()
+    marks = None
+    for ln in proc.stdout:
+        line = ln.decode(errors="replace").rstrip()
+        if line.startswith(MARKS):
+            marks = json.loads(line[len(MARKS):])
+            continue
+        log(f"[{station}] {line}")
+    try:
+        rc = proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
+        log("FAILED station ssh did not exit within 60 s after its last output")
+        return None, marks
+    if rc not in (0, 1, 2):
+        log(f"FAILED the station side ended with exit {rc}")
+        rc = 1
+    return rc, marks
+
+
+def read_install_files(root, station):
+    """{relative path: bytes} of the operator's station-files folder of one station, for scripts/install.sh. Nothing of
+    it is printed."""
+    folder = os.path.join(root, station)
+    if not os.path.isdir(folder):
+        raise Refused(f"no station-files folder for {station}: name the directory with --station-files or "
+                      f"{INSTALL_FILES_ENV}")
+    files = {}
+    for dp, dns, fns in os.walk(folder):
+        if any(os.path.islink(os.path.join(dp, n)) for n in dns + fns):
+            raise Refused(f"{station}'s station-files folder holds a link")
+        for fn in fns:
+            path = os.path.join(dp, fn)
+            data = local_bare_file(dp, fn)
+            if data is None:
+                raise Refused(f"{station}'s station-files folder holds something that is no plain file")
+            files[os.path.relpath(path, folder)] = data
+    if not files:
+        raise Refused(f"{station}'s station-files folder is empty")
+    return files
+
+
+def install_mask_pairs(files, station):
+    """Every value of the station files that a log line could carry, by its role."""
+    pairs, services = [], set()
+    for rel in files:
+        mt = re.match(r"(?:services|channels|identity|peer)/([^/.]+)", rel)
+        if mt:
+            services.add(mt.group(1).lower())
+
+    def add(value, role):
+        value = str(value).strip().strip('"')
+        if value and value.lower() not in services and value.upper() not in ("RTS", "DTR", "TRUE", "FALSE", "AUTO"):
+            pairs.append((value, f"<{station} {role}>"))
+
+    def walk(node, key=""):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, str(k).lower())
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, key)
+        elif re.search(r"freq|hz|serial|call|address|host", key) or (key == "name"):
+            add(node, "value")
+
+    for rel, data in sorted(files.items()):
+        text = data.decode(errors="replace")
+        if rel == "appliance.conf" and conf_station(data):
+            add(conf_station(data), "station call")
+        elif rel in ("book.csv", "core-channels.csv"):
+            for row in csv.DictReader(io.StringIO(text)):
+                for k in ("name", "label", "call", "ri", "ale", "members"):
+                    for v in re.split(r"[\s;,]+", row.get(k) or ""):
+                        add(v, "book or channel value")
+        elif rel.endswith("own_address.txt"):
+            for a in identity_addresses(data):
+                add(a, "own address")
+        elif rel.endswith(S5066_OWN) or rel.startswith("peer/"):
+            for ln in text.splitlines():
+                for v in ln.split("#", 1)[0].split():
+                    add(v, "address")
+                    if S5066_RE.fullmatch(v):
+                        n = int(v, 16)
+                        for form in (f"0x{n:07X}", f"0x{n:07x}", f"0x{n:X}", f"0x{n:x}"):
+                            add(form, "5066 address")
+        elif rel.endswith(".json"):
+            try:
+                walk(json.loads(data))
+            except ValueError:
+                pass
+        elif rel.startswith("chrony/"):
+            for v in re.findall(r"(?m)^\s*server\s+(\S+)", text):
+                add(v, "time server")
+        elif rel.endswith((".conf", ".env")):
+            for k, v in env_values(data).items():
+                if k not in ("ptt-line", "poll-s") and not k.endswith("-MS"):
+                    add(v, "station value")
+    return pairs
+
+
+def run_installed(station, files_root, source, dry, screen=None, ssh_host=None, repo=REPO, t2=None, out_dir=None,
+                  read=None):
+    """A fresh setup of an installed station, from saga: (exit code 0/1/2/3, log path). read(host, command) is
+    station_read.on."""
+    import station_read
+    read = read or station_read.on
+    utc = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    out_dir = out_dir or os.path.join(repo, "local", "fresh")
+    logpath = os.path.join(out_dir, f"{station}-{utc}{'-dry' if dry else ''}.log")
+    mask = Mask()
+    log = Log(logpath, mask)
+    host = ssh_host or station
+
+    def refused(why):
+        log(f"REFUSED {why}")
+        log(f"fresh {station}: refused on saga; nothing was sent or changed; exit 2")
+        return 2, logpath
+
+    log(f"fresh {station}: an installed station, by scripts/install.sh --fresh{' (dry run)' if dry else ''}; "
+        f"log {logpath}")
+    if os.getenv("GALE_DEPLOY_COMMIT"):
+        return refused("a pinned deploy cannot apply to a station installed by scripts/install.sh")
+    try:
+        pin = station_read.index_release()[1]["mARScom-station"]
+        if not re.fullmatch(r"[0-9a-f]{40}", pin):
+            raise ValueError("the index's mARScom-station pin is not a commit")
+        files = read_install_files(files_root, station)
+        sets = add_peer_files(read_bare(source))
+        for v, role in mask_pairs(sets, station) + install_mask_pairs(files, station):
+            mask.add(v, role)
+        env = t2_env(sets)
+    except (Refused, OSError, ValueError, KeyError, csv.Error) as ex:
+        return refused(f"{type(ex).__name__}: {ex}" if isinstance(ex, KeyError) else str(ex))
+    log(f"CHECKED the published index pins: mARScom-station {pin[:12]}; {len(files)} station file(s)")
+    for st in STATIONS:
+        rc_, txt = ssh_out(st, "systemctl is-active " + " ".join(ROUNDTRIP_UNITS) + "; true")
+        if rc_ != 0:
+            return refused(f"cannot ask {st} whether a round trip runs: {txt.strip()[-200:]}")
+        if roundtrip_busy(txt):
+            return refused(f"a round trip is running on {st}")
+    log("CHECKED no round trip runs on either station")
+    if dry:
+        rc_, out = read(host, f'git -C "$HOME/{STATION_CHECKOUT}" rev-parse HEAD && git -C "$HOME/{STATION_CHECKOUT}" '
+                              "--no-optional-locks status --porcelain --untracked-files=no")
+        lines = out.splitlines()
+        if rc_ != 0 or not lines:
+            return refused(f"{station}'s {STATION_CHECKOUT} checkout cannot be read")
+        if len(lines) > 1:
+            return refused(f"{station}'s {STATION_CHECKOUT} checkout has changes to tracked files")
+        log(f"PLAN {station}: checkout {lines[0][:12]} to index pin {pin[:12]}, then scripts/install.sh --fresh, the "
+            "checks and T2. No file sent; nothing was changed.")
+        return 0, logpath
+    p = {"station": station, "phase": "install", "utc": utc, "port": INSTALLED_API_PORT, "pin": pin,
+         "url": STATION_GIT, "screen": screen, "mask": mask.pairs,
+         "files": {r: base64.b64encode(d).decode() for r, d in files.items()}}
+    rc, marks = send_station(log, station, p, repo, ssh_host)
+    if rc == 0 and marks is None:
+        log("FAILED the station side reported no untouched-unit marks")
+        rc = 1
+    if rc != 0:
+        rc = 1 if rc is None else rc
+        log(f"fresh {station}: FAIL; T2 not run; exit {rc}")
+        return rc, logpath
+    state = station_read.install_state(host, read)
+    log(f"{station} install_state: {state['reason']}")
+    if not state["ok"]:
+        log(f"fresh {station}: FAIL; the station is not as installed; T2 not run; exit 1")
+        return 1, logpath
+    post = dict(p, phase="post", marks=marks)
+    rc, _ = send_station(log, station, post, repo, ssh_host)
+    if rc != 0:
+        rc = 1 if rc is None else rc
+        log(f"fresh {station}: FAIL; T2 not run; exit {rc}")
+        return rc, logpath
+    t2dir = os.path.join(out_dir, f"{station}-{utc}-t2")
+    rc = run_t2(log, env, t2dir, station, repo, t2, sets=sets)
+    log(f"fresh {station}: {'PASS' if rc == 0 else 'FAIL'}; T2 on {station} exit {rc} ({os.path.join(t2dir, 'last.txt')}); "
+        f"exit {rc}")
+    return rc, logpath
 
 
 def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, core_saga=None):
@@ -3165,25 +3584,9 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
         except (ImportError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
             log(f"REFUSED mARScom pair before dispatch: {exc}")
             return 2, logpath
-    helper = sf.bundled_helper()
-    me = open(os.path.join(repo, "tools", "fresh_station.py"), "rb").read()
-    stream = (b"%d\n" % len(helper) + helper + b"%d\n" % len(me) + me + json.dumps(p).encode() + b"\n")
-    argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host or station, "python3 -I -c " + shlex.quote(BOOT)]
-    proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    proc.stdin.write(stream)
-    proc.stdin.close()
-    for ln in proc.stdout:
-        log(f"[{station}] {ln.decode(errors='replace').rstrip()}")
-    try:
-        rc = proc.wait(timeout=60)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=5)
-        log("FAILED station ssh did not exit within 60 s after its last output")
+    rc, _ = send_station(log, station, p, repo, ssh_host)
+    if rc is None:
         return 1, logpath
-    if rc not in (0, 1, 2):
-        log(f"FAILED the station side ended with exit {rc}")
-        rc = 1
     if rc != 0 or dry:
         log(f"fresh {station}: {'dry run done' if dry and rc == 0 else 'FAIL'}; T2 {'not run (dry run)' if dry else 'not run'}; exit {rc}")
         return rc, logpath
@@ -3265,6 +3668,8 @@ def main(argv=None):
     ap.add_argument("--ssh", help="the ssh host (default: the station's name)")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--summary-dir", help="t3: where the walk writes its summary")
+    ap.add_argument("--station-files", help="run, installed station: the directory with one folder per station")
+    ap.add_argument("--screen", choices=("monitor", "none"), help="run, installed station: passed to install.sh")
     a = ap.parse_args(argv)
     if a.action == "t3":
         if a.host or a.ssh or a.dry_run or not a.summary_dir:
@@ -3292,9 +3697,17 @@ def main(argv=None):
     if not a.host:
         ap.error("run needs --host")
     import station_read   # before anything is written, on saga or on the station
-    why = station_read.fresh_refusal(a.ssh or a.host)
-    if why:
-        print(f"REFUSED: {why}", file=sys.stderr)
+    installed = station_read.record_state(a.ssh or a.host)
+    if installed is None:
+        print(f"REFUSED: {a.ssh or a.host}: cannot be asked whether it was installed by scripts/install.sh; nothing "
+              "was changed", file=sys.stderr)
+        return 2
+    if installed:  # never the old deploy payload: install.sh sets it up
+        root = a.station_files or os.environ.get(INSTALL_FILES_ENV) or os.path.expanduser(DEFAULT_INSTALL_FILES)
+        rc, _ = run_installed(a.host, root, a.bare_from, a.dry_run, a.screen, ssh_host=a.ssh)
+        return rc
+    if a.station_files or a.screen:
+        print("REFUSED: --station-files and --screen are for a station installed by scripts/install.sh", file=sys.stderr)
         return 2
     rc, _ = run(a.host, a.bare_from, a.dry_run, ssh_host=a.ssh)
     return rc

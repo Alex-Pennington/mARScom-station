@@ -33,6 +33,44 @@ import deploy_station as ds  # noqa: E402
 import fresh_station as fs  # noqa: E402
 
 
+# No unit test reaches a real station: from some computers Gangleri and Har answer ssh. A stand-in ssh and scp are
+# first on PATH for this whole file, and a test that reaches one with no stand-in of its own fails, on each computer.
+NO_STATION = tempfile.TemporaryDirectory(prefix="no-station-", dir=os.environ.get("TMPDIR") or None)
+for _tool in ("ssh", "scp"):
+    with open(os.path.join(NO_STATION.name, _tool), "w") as _fh:
+        _fh.write('#!/bin/sh\nprintf "%.120s\\n" "$*" >>"${0%/*}/calls"\nexit 255\n')
+    os.chmod(os.path.join(NO_STATION.name, _tool), 0o755)
+os.environ["PATH"] = NO_STATION.name + os.pathsep + os.environ.get("PATH", "")
+_run_test = unittest.TestCase.run
+
+
+def _no_station(test):
+    calls = os.path.join(NO_STATION.name, "calls")
+    if os.path.exists(calls):
+        with open(calls) as fh:
+            got = fh.read()
+        os.remove(calls)
+        test.fail("this test called ssh or scp with no stand-in of its own:\n" + got)
+
+
+def _run_guarded(test, result=None):
+    test.addCleanup(_no_station, test)  # registered first, so it runs after the test's own cleanups
+    return _run_test(test, result)
+
+
+unittest.TestCase.run = _run_guarded
+
+
+class NoStationGuard(unittest.TestCase):
+    def test_ssh_and_scp_are_the_stand_ins(self):
+        for tool in ("ssh", "scp"):
+            self.assertEqual(shutil.which(tool), os.path.join(NO_STATION.name, tool))
+
+    def test_a_call_fails_the_test_that_made_it(self):
+        subprocess.run(["ssh", "gangleri", "true"])
+        with self.assertRaisesRegex(AssertionError, "gangleri"):
+            _no_station(self)
+
 class Guard(unittest.TestCase):
     def test_scan_waits_for_first_controller_poll(self):
         sx = mock.Mock()
@@ -2760,6 +2798,296 @@ class SuiteSync(GitPair):
         self.assertEqual(self.sent["commits"][-1]["sha"], self.a)
         self.assertFalse(any(c[0] == "popen" for c in self.fake.calls))
         self.assertIn("No payload sent", log)
+
+
+# ---- a fresh installed station (run_installed and its station side), against a stand-in of install.sh --fresh ------
+
+STAND_IN = r"""#!/usr/bin/env bash
+# stand-in of scripts/install.sh --fresh --station-files DIR [--screen monitor|none]
+while (($#)); do
+    case $1 in --fresh) ;; --station-files) D=$2; shift ;; --screen) S=$2; shift ;; *) exit 2 ;; esac
+    shift
+done
+printf '%s\n' "$D" >"$HOME/private"
+stat -c %a "$D" >"$HOME/private-mode"
+(cd "$D" && find . -type f | sort) >"$HOME/private-files"
+echo "screen=${S:-unset}"
+echo "call QQ9CALL set from $D"
+[ -z "${STAND_BREACH:-}" ] || echo "RECORDS BREACH: /srv/greybeard-store/x gone"
+if [ "${STAND_RC:-0}" = 0 ] && [ -z "${STAND_NO_RECORD:-}" ]; then
+    mkdir -p "$HOME/.local/state/marscom-install"
+    echo record >"$HOME/.local/state/marscom-install/installed.record"
+fi
+exit "${STAND_RC:-0}"
+"""
+
+
+class InstalledHost(FakeHost):
+    """FakeHost with an installed station's units."""
+
+    def __init__(self, tmp):
+        super().__init__(tmp, "QQ9CALL", ["core"], tmp, "unit")
+        self.kiosk = "disabled"
+
+    def show(self, scope, unit, *props):
+        got = super().show(scope, unit, *props)
+        if unit == fs.KIOSK_UNIT:
+            got["UnitFileState"] = self.kiosk
+        return got
+
+
+class InstalledSide(unittest.TestCase):
+    """The station side, run here with HOME in a temporary folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="installed-side.", dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = os.path.join(self.tmp, "home")
+        self.co = os.path.join(self.home, fs.STATION_CHECKOUT)
+        self.run_dir = os.path.join(self.tmp, "run")
+        os.makedirs(os.path.join(self.co, "scripts"))
+        os.makedirs(self.run_dir)
+        env = mock.patch.dict(os.environ, HOME=self.home, XDG_RUNTIME_DIR=self.run_dir)
+        env.start()
+        self.addCleanup(env.stop)
+        git(self.tmp, "init", "-q", "-b", "main", self.co)
+        self.install_sh = os.path.join(self.co, "scripts", "install.sh")
+        put(self.install_sh, "w", "# no fresh mode\n")
+        git(self.co, "add", "-A")
+        git(self.co, "commit", "-q", "-m", "A")
+        self.a = git(self.co, "rev-parse", "HEAD")
+        put(self.install_sh, "w", STAND_IN)
+        git(self.co, "commit", "-q", "-a", "-m", "B")
+        self.b = git(self.co, "rev-parse", "HEAD")
+        git(self.co, "checkout", "-q", "--detach", self.a)
+        self.host = InstalledHost(self.tmp)
+
+    def payload(self, phase="install", files=None, **more):
+        files = {"appliance.conf": b"station = QQ9CALL\n", "identity/amateur/own_address.txt": b"QQ9CALL\n",
+                 "radios.json": b'{"radios": []}'} if files is None else files
+        return dict({"station": "fake", "phase": phase, "utc": "20261226T000000Z", "port": 4100, "pin": self.b,
+                     "url": "/nonexistent", "screen": None, "mask": [["QQ9CALL", "<call>"]],
+                     "files": {r: base64.b64encode(d).decode() for r, d in files.items()}}, **more)
+
+    def go(self, p, **env):
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, **env):
+            rc = fs.installed_main(p, out, ds, self.host)
+        return rc, out.getvalue()
+
+    def read(self, name):
+        with open(os.path.join(self.home, name)) as fh:
+            return fh.read().strip()
+
+    def head(self):
+        return git(self.co, "rev-parse", "HEAD")
+
+    def assert_files_removed(self):
+        self.assertFalse(os.path.lexists(self.read("private")))
+        self.assertEqual(os.listdir(self.run_dir), [])
+
+    def test_a_pass_moves_the_checkout_runs_the_installer_and_removes_the_files(self):
+        rc, out = self.go(self.payload())
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.head(), self.b)
+        self.assertEqual(self.read("private-mode"), "700")
+        self.assertIn("./identity/amateur/own_address.txt", self.read("private-files"))
+        self.assertNotIn("QQ9CALL", out)
+        self.assertIn("installed.record written by this run", out)
+        self.assertIn("screen=unset", out)
+        self.assertIn(fs.MARKS, out)
+        self.assert_files_removed()
+
+    def test_a_monitor_screen_is_kept(self):
+        self.host.kiosk = "enabled"
+        rc, out = self.go(self.payload())
+        self.assertIn("screen=monitor", out)
+        rc, out = self.go(self.payload(screen="none"))
+        self.assertIn("screen=none", out)
+
+    def test_tracked_edits_refuse_before_anything_moves(self):
+        put(self.install_sh, "a", "# edited\n")
+        rc, out = self.go(self.payload())
+        self.assertEqual(rc, 2, out)
+        self.assertIn("changes to tracked files", out)
+        self.assertEqual(self.head(), self.a)
+        self.assertFalse(os.path.exists(os.path.join(self.home, "private")))
+
+    def test_a_pin_without_a_fresh_mode_refuses(self):
+        rc, out = self.go(self.payload(pin=self.a))
+        self.assertEqual(rc, 2, out)
+        self.assertIn("has no --fresh", out)
+        self.assertEqual(self.head(), self.a)
+
+    def test_the_installers_refusal_puts_the_checkout_back(self):
+        rc, out = self.go(self.payload(), STAND_RC="2")
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(self.head(), self.a)
+        self.assert_files_removed()
+
+    def test_a_failed_step_a_breach_and_a_missing_record_fail(self):
+        for env, why in (({"STAND_RC": "1"}, "exit 1"), ({"STAND_BREACH": "1"}, "records breach"),
+                         ({"STAND_NO_RECORD": "1"}, "installed.record")):
+            with self.subTest(env=env):
+                record = os.path.join(self.home, fs.INSTALL_RECORD)
+                if os.path.exists(record):
+                    os.remove(record)
+                rc, out = self.go(self.payload(), **env)
+                self.assertEqual(rc, 1, out)
+                self.assertIn(why, out)
+                self.assertNotIn(fs.MARKS, out)
+                self.assert_files_removed()
+
+    def test_an_unsafe_name_is_refused_and_nothing_stays(self):
+        rc, out = self.go(self.payload(files={"../x": b"1"}))
+        self.assertEqual(rc, 2, out)
+        self.assertEqual(os.listdir(self.run_dir), [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "x")))
+
+    def post(self, files=None, before=None, t0=None, **host):
+        self.host.state.update(host)
+        before = fs.unit_marks(self.host, fs.UNTOUCHED_UNITS) if before is None else before
+        marks = {"before": before, "t0": time.time() if t0 is None else t0}
+        return self.go(self.payload("post", files=files, marks=marks))
+
+    def test_after_the_install_dummy_load_ale_answer_and_the_scanner(self):
+        rc, out = self.post(**{"ale-scan.service": "active", "sdrplay.service": "active"})
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([s for s, _ in self.host.steps_taken], [fs.DUMMY_STEP, fs.ALE_STEP])
+        self.assertIn("PASS scanner ale-scan.service", out)
+        self.assertIn("untouched units held", out)
+
+    def test_wwv_held_off_by_an_earlier_run_is_turned_on(self):
+        off = os.path.join(self.home, fs.RECEIVER_ROOT, fs.WWV_OFF)
+        os.makedirs(os.path.dirname(off))
+        put(off, "w", fs.WWV_HOLD_TEXT)
+        rc, out = self.post(**{"ale-scan.service": "active"})
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(off))
+        self.assertIn("WWV turned on", out)
+
+    def test_a_receiver_in_the_station_files_needs_its_scanner(self):
+        rc, out = self.post(files={"radios.json": b'{"radios": [{"driver": "ale-scan"}]}'})
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ale-scan.service is not installed", out)
+        self.assertEqual(self.host.steps_taken, [])
+
+    def test_an_untouched_unit_that_changed_fails_unless_the_installer_replaced_the_scanner(self):
+        units = {"ale-scan.service": "active", "sdrplay.service": "active"}
+        before = {"system sdrplay.service": ["active", "1", "1"], "user ale-scan.service": ["active", "2", "2"]}
+        rc, out = self.post(before=before, **units)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("sdrplay.service", out)
+        build = os.path.join(self.home, fs.RECEIVER_ROOT, "build", "ale-scan")
+        os.makedirs(os.path.dirname(build))
+        put(build, "w", "new")
+        rc, out = self.post(before=before, t0=time.time() - 60, **units)
+        self.assertEqual(rc, 0, out)
+
+    def test_an_unset_ale_link_fails(self):
+        self.host.ale.update(applies=False, why=fs.ALE_LINK_UNSET)
+        rc, out = self.post()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("ale-link", out)
+
+
+class InstalledSaga(unittest.TestCase):
+    """run_installed on saga: every reach outward faked."""
+
+    def setUp(self):
+        import station_read
+        self.sr = station_read
+        self.tmp = tempfile.mkdtemp(prefix="installed-saga.", dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.values = os.path.join(self.tmp, "values")
+        os.makedirs(os.path.join(self.values, "har", "identity", "amateur"))
+        put(os.path.join(self.values, "har", "identity", "amateur", "own_address.txt"), "w", "QQ9SECRET\n")
+        put(os.path.join(self.values, "har", "book.csv"), "w", "name,service\nQQ9PEER,amateur\n")
+        self.calls, self.sent, self.ok, self.rc = [], [], True, {"install": 0, "post": 0}
+        self.busy = "inactive\ninactive\n"
+
+        def send(log, station, p, repo, ssh_host=None):
+            self.calls.append(p["phase"])
+            self.sent.append(p)
+            log(f"[{station}] QQ9SECRET and QQ9PEER")
+            return self.rc[p["phase"]], {"before": {}, "t0": 0}
+
+        def state(station, run):
+            self.calls.append("state")
+            return {"installed": True, "ok": self.ok, "commit": "a" * 40, "reason": "judged"}
+
+        def t2(log, env, t2dir, station=None, repo=None, t2=None, sets=None):
+            self.calls.append(("t2", station))
+            return 3 if self.rc.get("t2") else 0
+
+        for target, name, value in (
+                (station_read, "index_release", lambda ref="main": ({}, {"mARScom-station": "c" * 40})),
+                (station_read, "install_state", state), (fs, "send_station", send), (fs, "run_t2", t2),
+                (fs, "ssh_out", lambda host, cmd: (0, self.busy)), (fs, "read_bare", lambda source: {}),
+                (fs, "add_peer_files", lambda sets: sets), (fs, "t2_env", lambda sets: {}),
+                (fs, "mask_pairs", lambda sets, station: [])):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def fresh(self, dry=False, station="har", **kw):
+        rc, log = quiet(fs.run_installed, station, self.values, "/nowhere", dry, out_dir=self.tmp,
+                        read=lambda host, cmd: (0, "a" * 40 + "\n"), **kw)
+        return rc, text(log)
+
+    def test_the_order_and_the_payload(self):
+        rc, log = self.fresh()
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(self.calls, ["install", "state", "post", ("t2", "har")])
+        self.assertEqual(self.sent[0]["pin"], "c" * 40)
+        self.assertEqual(sorted(self.sent[0]["files"]), ["book.csv", "identity/amateur/own_address.txt"])
+        self.assertNotIn("QQ9", log)
+        self.assertIn("fresh har: PASS; T2 on har exit 0", log)
+
+    def test_each_failure_stops_there(self):
+        for change, want, calls in ((("install", 1), 1, ["install"]), (("install", 2), 2, ["install"]),
+                                    (("install", None), 1, ["install"]), (("post", 1), 1, ["install", "state", "post"]),
+                                    (("t2", 1), 3, ["install", "state", "post", ("t2", "har")])):
+            with self.subTest(change=change):
+                self.calls, self.rc = [], {"install": 0, "post": 0, change[0]: change[1]}
+                rc, log = self.fresh()
+                self.assertEqual((rc, self.calls), (want, calls), log)
+        self.calls, self.rc, self.ok = [], {"install": 0, "post": 0}, False
+        rc, log = self.fresh()
+        self.assertEqual((rc, self.calls), (1, ["install", "state"]), log)
+
+    def test_refusals_send_nothing(self):
+        for why, kw, env in (("no station-files folder", {"station": "gangleri"}, {}),
+                             ("a round trip is running", {}, {}),
+                             ("a pinned deploy", {}, {"GALE_DEPLOY_COMMIT": "abcd"})):
+            with self.subTest(why=why):
+                self.busy = "active\n" if why.startswith("a round") else "inactive\ninactive\n"
+                with mock.patch.dict(os.environ, env):
+                    rc, log = self.fresh(**kw)
+                self.assertEqual(rc, 2, log)
+                self.assertIn(why, log)
+                self.assertEqual(self.calls, [])
+
+    def test_a_link_in_the_station_files_is_refused(self):
+        os.symlink("/etc/hostname", os.path.join(self.values, "har", "appliance.conf"))
+        rc, log = self.fresh()
+        self.assertEqual((rc, self.calls), (2, []), log)
+
+    def test_a_dry_run_sends_nothing(self):
+        rc, log = self.fresh(dry=True)
+        self.assertEqual((rc, self.calls), (0, []), log)
+        self.assertIn("No file sent; nothing was changed", log)
+
+    def test_main_never_sends_the_old_deploy_to_an_installed_station(self):
+        for state, want in ((True, "installed"), (False, "old"), (None, None)):
+            with self.subTest(state=state):
+                took = []
+                with mock.patch.object(self.sr, "record_state", lambda host: state), \
+                        mock.patch.object(fs, "run", lambda *a, **k: took.append("old") or (0, "")), \
+                        mock.patch.object(fs, "run_installed", lambda *a, **k: took.append("installed") or (0, "")), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    rc = fs.main(["run", "--host", "har"])
+                self.assertEqual((rc, took), (0, [want]) if want else (2, []))
 
 
 class OneStationT2(unittest.TestCase):
