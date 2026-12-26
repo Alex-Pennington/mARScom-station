@@ -231,7 +231,7 @@ if __name__ == "__main__":
     out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "local", "test-results", "harness")
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "last.txt"), "w") as fh:
-        fh.write("cases: %s\n" % ("2 passed, 1 failed, 0 did not run" if rc else "3 passed, 0 failed, 0 did not run"))
+        fh.write("cases: %s\\n" % ("2 passed, 1 failed, 0 did not run" if rc else "3 passed, 0 failed, 0 did not run"))
     sys.exit(rc)
 """
 
