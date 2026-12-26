@@ -132,6 +132,7 @@ KEYER_UNITS = ("gale-key-approver.service", "gale-key.service")
 # A round trip drives both stations' cores and keys: --fresh changes nothing while one runs (2026-11-30: a
 # --fresh during T3 stopped Gangleri's core mid-test).
 ROUNDTRIP_UNITS = ("gale-roundtrip.service", "gale-roundtrip-preflight.service")
+T3_WALK_S, T3_STOP_S = 3600, 360     # T3 from saga, as gale-roundtrip.service: TimeoutStartSec, TimeoutStopSec
 BUSY_STATES = ("active", "activating", "deactivating", "reloading")
 GALE_KEY_STATE = "/var/lib/gale-key"          # gale-key's markers, the DUMMY LOAD marker among them
 PI_GATE = "/etc/draws-station/tx-enabled"     # the 857Draws unit's DUMMY LOAD gate (har.map, remote pi)
@@ -3646,9 +3647,12 @@ def both_t2(source, repo=REPO, t2=None, out_dir=None):
     return rc, logpath
 
 
-def t3_from_saga(source, summary_dir, repo=REPO, call=subprocess.run):
+def t3_from_saga(source, summary_dir, repo=REPO, start=subprocess.Popen):
     """T3 on two installed stations, walked from here (agent_walk.py t3 --from-saga), with T2's values from the bare
-    files. agent_walk masks what it prints. Its exit code; 2 when the bare files give no values."""
+    files. agent_walk masks what it prints. The limits of the round trip's unit hold here: T3_WALK_S for the walk, then
+    SIGTERM, which agent_walk answers with RESTORE, T3_STOP_S for that, then SIGKILL. Its exit code; 1 when the walk
+    reached its limit, whatever it answered to the stop; 3 when this run was stopped; 2 when the bare files give no
+    values."""
     try:
         env = t2_env(add_peer_files(read_bare(source)))
     except (Refused, OSError, ValueError) as ex:
@@ -3656,7 +3660,38 @@ def t3_from_saga(source, summary_dir, repo=REPO, call=subprocess.run):
         return 2
     argv = [sys.executable, "-I", os.path.join(repo, "tools", "agent_walk.py"), "t3", "--from-saga",
             "--summary-dir", summary_dir]
-    return call(argv, env=dict(os.environ, **env), stdin=subprocess.DEVNULL).returncode
+    stopped, late = [], False
+    previous = {s: signal.signal(s, lambda n, _f: stopped.append(n))
+                for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    proc = None
+    try:
+        # a process group of its own, so that the kill takes the walk's children with it
+        proc = start(argv, env=dict(os.environ, **env), stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + T3_WALK_S
+        while proc.poll() is None and not stopped and not late:
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                late = time.monotonic() >= deadline
+        if proc.poll() is None:
+            proc.terminate()  # the walk alone: RESTORE still needs what it started
+            try:
+                proc.wait(timeout=T3_STOP_S)
+            except subprocess.TimeoutExpired:
+                print(f"T3: the walk did not end within {T3_STOP_S:g} s of the stop: killed", flush=True)
+    finally:
+        if proc is not None and proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=10)
+        for s, handler in previous.items():
+            signal.signal(s, handler)
+    if late:
+        print(f"T3 FAILED: the walk reached its limit of {T3_WALK_S:g} s", flush=True)
+        return 1
+    if stopped:
+        print(f"T3 FAILED: stopped by signal {stopped[0]}", flush=True)
+        return 3
+    return proc.returncode if proc.returncode >= 0 else 1
 
 
 def main(argv=None):
