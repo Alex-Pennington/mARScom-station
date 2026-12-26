@@ -1,0 +1,303 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# shellcheck shell=bash disable=SC2154  # the variables and helpers are those of scripts/install.sh
+# scripts/install.sh --fresh (docs/install-from-scratch.md, "A fresh run"): remove what the installation built and
+# build every program again from source. Sourced by install.sh. The order: refuse (exit 2, no change), note what
+# must be held, stop, set the core's database aside, remove, then the stages, then the proof.
+#
+# Keying: nothing here keys, orders a transmission, writes a step marker or grants an ALE answer. gale-key and its
+# approver are not stopped. Where they run, they are restarted after the stages so that they run the new code, as
+# the old --fresh did: gale-key's first open of the PTT port raises both lines for a moment. A keying unit that was
+# not running is not started, and one that was not enabled is not left enabled.
+
+FRESH_PY=$STATION_SRC/scripts/fresh_records.py
+FRESH_DOC=$STATION_SRC/docs/install-programs.md
+FRESH_BASELINE=$STATE/fresh.records
+FRESH_UNITS=$STATE/fresh.units      # what ran and what was enabled, until a run ends
+FRESH_TX=$STATE/fresh.tx
+FRESH_PROGRAMS=$STATE/fresh-programs.record
+FRESH_NEED_KB=5242880
+ENG_MARKER=/run/greybeard-eng/active
+CORE_BUILD=${XDG_CACHE_HOME:-$HOME/.cache}/phoenix-nest-mars/build  # packaging/install.sh of the core
+FRESH_BEGUN=0 FRESH_START=0
+# In the order of the stop: the controller first, so that nothing is ordered after it.
+FRESH_SYSTEM=(gale-rx.service gale-live-110a.service gale-live-110d.service gale-rtp-send.service)
+FRESH_USER=(marscom-health.timer greybeard-health.timer ale-scan.service ale-engine.service gps-pps.service
+            ldg-tuner.service appliance-core.service)
+FRESH_SCREEN=gale-kiosk.service
+FRESH_KEYERS=(gale-key-approver.service gale-key.service)
+
+fresh_py() { python3 -IB "$FRESH_PY" "$@"; }
+# Exit 2: nothing of the installation was changed.
+refuse() {
+    echo "REFUSED: $* Nothing was changed." >&2
+    exit 2
+}
+
+# The controller's own answer: a send or a keyed radio. No answer is not a transmission.
+controller_sends() {
+    python3 -I -c 'import json, socket, sys
+def ask(cmd):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(10)
+        s.connect(sys.argv[1])
+        s.sendall(json.dumps({"cmd": cmd}).encode() + b"\n")
+        return json.loads(s.makefile().readline())
+try:
+    busy = "send" in (ask("cpu_activity").get("active") or [])
+    busy = busy or any(r.get("radioKeyed") for r in ask("status").get("radios") or [] if isinstance(r, dict))
+except (OSError, ValueError, AttributeError):
+    busy = False
+sys.exit(0 if busy else 1)' "$CTL" 2>/dev/null
+}
+
+fresh_busy() {
+    local u state
+    [[ ! -e $ENG_MARKER ]] || refuse "A test is in progress: the engineering take-over is active."
+    for u in gale-roundtrip.service gale-roundtrip-preflight.service; do
+        state=$(systemctl is-active "$u" 2>/dev/null)
+        [[ $state != active && $state != activating && $state != reloading ]] || refuse "A test is in progress: $u runs."
+    done
+    [[ ! -e $RECV/local/scan-services-test ]] || refuse "A test is in progress: a test service is installed."
+    ! pgrep -f 'python3[0-9.]* .*tools/[A-Za-z0-9_]+_leg\.py' >/dev/null || refuse "A test is in progress: a test leg runs."
+    state=$(tx_state) || refuse "The transmit state cannot be read, so a transmission cannot be ruled out."
+    ! grep -qx keyed <<<"$state" || refuse "A transmission is in progress: something is keyed, or an order to key runs."
+    ! systemctl is-active -q gale-rx || ! controller_sends || refuse "A transmission is in progress: the controller sends."
+}
+
+# The pins of the index, read before the first change. The run then builds that very commit.
+fresh_pins() {
+    local ref=${MARSCOM_INDEX_REF:-main} at r
+    if ((DRY)); then
+        [[ $ref =~ ^[0-9a-f]{40}$ ]] || git ls-remote --exit-code "$GIT_BASE/mARScom.git" "$ref" >/dev/null 2>&1 ||
+            refuse "The pins cannot be read: the index does not answer."
+        return 0
+    fi
+    at=$STATE/fresh-index
+    rm -rf "$at"
+    command -v git >/dev/null || return 0  # a clean computer: stage 2 installs git, stage 3 reads the pins
+    git init -q "$at" && git -C "$at" fetch -q --depth=1 "$GIT_BASE/mARScom.git" "$ref" >/dev/null 2>&1 &&
+        git -C "$at" checkout -q --detach FETCH_HEAD || { rm -rf "$at"; refuse "The pins cannot be read."; }
+    for r in "${REPOS[@]}"; do
+        awk -v r="$r" '$1 == r && $2 ~ /^[0-9a-f]+$/ && length($2) == 40 {found = 1} END {exit !found}' \
+            "$at/station-pins.txt" 2>/dev/null || { rm -rf "$at"; refuse "The pins cannot be read: no pin of $r."; }
+    done
+    [[ -f $at/station-files.txt && -f $at/download-source.sh ]] || { rm -rf "$at"; refuse "The pins cannot be read."; }
+    MARSCOM_INDEX_REF=$(git -C "$at" rev-parse HEAD)
+    export MARSCOM_INDEX_REF
+    rm -rf "$at"
+}
+
+fresh_plan() {
+    local p u
+    echo "Plan of a fresh run:"
+    echo "  keeps: /srv/greybeard-store, recordings, the operator's tables and settings, gale-key's state and markers"
+    echo "  stops: ${FRESH_SYSTEM[*]} $FRESH_SCREEN ${FRESH_USER[*]} (where they run)"
+    echo "  moves the core's database into core-backups/<UTC>-fresh, with a verified copy; a new one is set up"
+    while read -r p; do [[ ! -e $p ]] || echo "  removes ${p/#$HOME/\~}"; done < <(fresh_removals)
+    echo "  builds from source: core, cli, web screen, controller tree, modem, link, ale-engine, ale-scan"
+    echo "  keeps the SDRplay driver and the packages"
+    for u in "${FRESH_KEYERS[@]}"; do
+        ! systemctl is-active -q "$u" || echo "  restarts $u (it runs now; the PTT lines rise for a moment)"
+    done
+    echo "Dry run: nothing was changed."
+}
+
+# Every path that a fresh run removes. Nothing here is a record, a table, a setting or a state.
+fresh_removals() {
+    printf '%s\n' "$SRC" "$CORE" "$WEB" "$TREE" "$MODEM_BUILD" "$CORE_BUILD" "$BASE/npm-cache"
+    [[ -e $STATE/owns-core ]] || return 0
+    printf '%s\n' "$BIN/appliance-core" "$BIN/appliance-cli" "$HOME/.local/share/appliance-core" \
+        "$HOME/.local/share/doc/phoenix-nest-mars"
+    modem_files
+    printf '%s\n' "$RXLIB/BUILD.json"
+    [[ ! -e $STATE/owns-receiver ]] || printf '%s\n' "$RECV/build"
+    printf '%s\n' "$STATE"/{core.pins,web.pin,modems.pins,modems.radio,live.stamp,receiver.stamp,radio.stamp,restart-needed}
+    # A radio on a Pi: this computer's side is installed again from the new sources.
+    [[ ! -e $STATE/radio-head ]] || printf '%s\n' "$STATE/radio-side.done"
+}
+
+# All refusals. A dry run prints the plan and ends here.
+fresh_preflight() {
+    local r db_kb=0 db
+    [[ -z $ONLY && $TO == 10 ]] || refuse "--fresh runs all stages: not with --stage or --to."
+    ((!VERIFY && !UNDO)) || refuse "--fresh goes with neither --verify nor --undo-quiet."
+    [[ -n $VALUES ]] || refuse "--fresh needs --station-files DIR."
+    [[ $STATION_SRC == "$OWN" && -f $FRESH_PY && -f $FRESH_DOC ]] ||
+        refuse "--fresh needs the whole mARScom-station checkout, not the script alone."
+    [[ $(realpath "$OWN")/ != "$(realpath -m "$BASE")"/* ]] || refuse "This checkout is one that --fresh removes."
+    ((EUID != 0)) || refuse "Do not run this script as root."
+    sudo -n true 2>/dev/null || refuse "--fresh asks nothing: sudo must run without a password."
+    (check_0) || refuse "The preflight of stage 0 failed (above)."
+    (($(df -Pk "$HOME" | awk 'NR==2 {print $4}') >= FRESH_NEED_KB)) || refuse "Less than 5 GB is free in the home folder."
+    db=$(fresh_db)
+    [[ ! -d $db ]] || db_kb=$(du -sk "$db" | cut -f1)
+    (($(df -Pk "$HOME" | awk 'NR==2 {print $4}') >= FRESH_NEED_KB + 2 * db_kb)) ||
+        refuse "There is no room for a copy of the core's database."
+    [[ -e $STATE/owns-radio || ! -e $RX_UNIT ]] || refuse "A controller that this script did not install is here."
+    driver_there || [[ -n $SDR_RUN ]] ||
+        refuse "The receiver programs cannot be built: no SDRplay driver. Give --sdrplay-run and --accept-sdrplay-licence."
+    [[ -e $STATE/owns-receiver ]] || [[ ! -e $RECV/scripts && ! -e $RECV/build && ! -e $RECV/tools ]] ||
+        refuse "A receiver that this script did not install is in ~/greybeard-ale."
+    for r in "$SRC"/*/; do
+        [[ ! -d $r.git ]] || [[ -z $(git -C "$r" status --porcelain -uno 2>/dev/null) ]] ||
+            refuse "A fetched source has local changes."
+    done
+    fresh_busy
+    if ((DRY)); then
+        fresh_pins
+        fresh_plan
+        exit 0
+    fi
+    mkdir -p "$STATE" || refuse "Cannot make $STATE."
+    exec 9>"$STATE/fresh.lock" && flock -n 9 || refuse "Another fresh run is in progress."
+    fresh_pins
+    exec </dev/null  # no terminal: nothing is asked
+}
+
+fresh_db() {
+    local db
+    db=$(sed -nE 's/^[[:space:]]*db-dir[[:space:]]*=[[:space:]]*([^#[:space:]]+).*/\1/p' "$CONF" 2>/dev/null | tail -n 1)
+    echo "${db:-$DATA}"
+}
+
+# "scope unit active" and "scope unit enabled|disabled" lines; a unit that was not there has none.
+fresh_note_units() {
+    local u
+    for u in "${FRESH_SYSTEM[@]}" "$FRESH_SCREEN" "${FRESH_KEYERS[@]}"; do
+        ! systemctl is-active -q "$u" || echo "system $u active"
+        if systemctl cat "$u" >/dev/null 2>&1; then
+            if systemctl is-enabled -q "$u" 2>/dev/null; then echo "system $u enabled"; else echo "system $u disabled"; fi
+        fi
+    done
+    for u in "${FRESH_USER[@]}"; do ! systemctl --user is-active -q "$u" || echo "user $u active"; done
+}
+fresh_was() { grep -qxF "$1 $2 $3" "$FRESH_UNITS"; }
+
+fresh_begin() {
+    local u i p saved out
+    FRESH_BEGUN=1
+    say "Fresh run: what must be held"
+    out=$(sudo -n python3 -IB "$FRESH_PY" take "$HOME" "$FRESH_BASELINE") || die "What must be held was not noted. $out"
+    say "$out"
+    sudo -n chown "$(id -u):$(id -g)" "$FRESH_BASELINE" || die "What must be held was not noted."
+
+    # A run after a killed one: the state before that one counts too.
+    if [[ -f $FRESH_TX ]]; then
+        TX_START+=$'\n'$(grep -E '^(active|enabled|transmitter) ' "$FRESH_TX")
+    fi
+    printf '%s\n' "$TX_START" >"$FRESH_TX" || die "Cannot write $FRESH_TX"
+    saved=$(cat "$FRESH_UNITS" 2>/dev/null)
+    if [[ -n $saved ]]; then
+        # Its unit lines win for "enabled": the killed run can have changed it.
+        { echo "$saved"; fresh_note_units | grep ' active$'; } | sort -u >"$FRESH_UNITS.new"
+    else
+        fresh_note_units >"$FRESH_UNITS.new"
+    fi
+    mv "$FRESH_UNITS.new" "$FRESH_UNITS" || die "Cannot write $FRESH_UNITS"
+
+    say "Fresh run: stop the services"
+    for u in "${FRESH_SYSTEM[@]}"; do ! systemctl is-active -q "$u" || must sudo systemctl stop "$u"; done
+    ! systemctl --user is-active -q gale-rx-decode || must systemctl --user stop gale-rx-decode
+    for ((i = 0; i < 600; i++)); do  # the controller's mover moves recordings: it ends by itself
+        systemctl --user is-active -q gale-rx-mover 2>/dev/null || break
+        sleep 1
+    done
+    ((i < 600)) || die "The controller's mover of recordings still runs."
+    for u in "${FRESH_USER[@]}"; do ! systemctl --user is-active -q "$u" || must systemctl --user stop "$u"; done
+    ! systemctl --user is-active -q marscom-health.service || must systemctl --user stop marscom-health.service
+    ! systemctl is-active -q "$FRESH_SCREEN" || must sudo systemctl stop "$FRESH_SCREEN"
+
+    say "Fresh run: the core's database"
+    out=$(fresh_py aside "$(fresh_db)" "$(date -u +%Y%m%dT%H%M%SZ)" "$CONF") ||
+        die "The core's database was not set aside. $out"
+    say "$out"
+
+    say "Fresh run: remove what the installation built"
+    while read -r p; do
+        [[ -e $p || -L $p ]] || continue
+        must rm -rf "$p"
+    done < <(fresh_removals)
+    # No cache of an earlier build.
+    export npm_config_cache=$BASE/npm-cache
+    FRESH_START=$(date +%s)
+    # A test's stop or change in the middle of a run.
+    [[ ${MARSCOM_DISPOSABLE-} != 1 || -z ${MARSCOM_TEST_AFTER_REMOVE-} ]] || bash -c "$MARSCOM_TEST_AFTER_REMOVE"
+}
+
+# Stage 8, before the station values: an earlier controller with a radio keeps stage 8 from building its tree.
+fresh_tree() {
+    [[ -f $TREE/tools/gale_rx.py ]] || build_tree
+}
+
+# Start again what ran before. Keying units are not started here.
+fresh_resume() {  # fresh_resume scope unit...
+    local scope=$1 u ctl
+    shift
+    for u in "$@"; do
+        fresh_was "$scope" "$u" active || continue
+        if [[ $scope == system ]]; then ctl=(sudo systemctl); else ctl=(systemctl --user); fi
+        ! "${ctl[@]}" is-active -q "$u" || continue
+        "${ctl[@]}" cat "$u" >/dev/null 2>&1 || continue  # a screen that --screen none removed
+        run "${ctl[@]}" reset-failed "$u" || true
+        run "${ctl[@]}" start "$u" || say "  $u did not start."
+    done
+}
+# What was disabled stays disabled.
+fresh_disabled() {
+    local u
+    for u in "${FRESH_SYSTEM[@]}" "${FRESH_KEYERS[@]}"; do
+        fresh_was system "$u" disabled && systemctl is-enabled -q "$u" 2>/dev/null || continue
+        if fresh_was system "$u" active; then run sudo systemctl disable "$u"
+        else run sudo systemctl disable --now "$u"; fi || say "  $u could not be disabled again."
+    done
+}
+
+# After the stages: services, gale-key, the record, --verify and the proof of the programs.
+fresh_end() {
+    local u tuner=0 out rc
+    fresh_resume user "${FRESH_USER[@]}"
+    fresh_resume system "${FRESH_SYSTEM[@]}" "$FRESH_SCREEN"
+    for u in "${FRESH_KEYERS[@]}"; do
+        fresh_was system "$u" active || continue
+        say "  Restarts $u, which ran before this run, for its new code. The PTT lines can rise for a moment."
+        run sudo systemctl reset-failed "$u" || true
+        must sudo systemctl restart "$u"
+    done
+    fresh_disabled
+    for u in "${FRESH_USER[@]}"; do
+        ! fresh_was user "$u" active || systemctl --user is-active -q "$u" || die "$u ran before this run and does not now."
+    done
+    for u in "${FRESH_SYSTEM[@]}" "${FRESH_KEYERS[@]}"; do
+        ! fresh_was system "$u" active || systemctl is-active -q "$u" || die "$u ran before this run and does not now."
+    done
+    save_record
+    say "Fresh run: verify"
+    out=$(verify) || die "$out"
+    say "$out"
+    say "Fresh run: proof of the programs"
+    [[ ! -f $TUNER_UNIT ]] || tuner=1
+    out=$(fresh_py programs "$FRESH_DOC" "$FRESH_START" "$HOME" "$SRC" "$STATION_SRC" "$FRESH_PROGRAMS" "$tuner")
+    rc=$?
+    say "$out"
+    ((rc == 0)) || die "A program of the list was not built in this run."
+}
+
+# Every exit of a fresh run that began: the records are compared, and after a failure the services come back.
+fresh_finish() {  # fresh_finish RC; returns the exit code
+    local rc=$1 out
+    ((FRESH_BEGUN)) || return "$rc"
+    FRESH_BEGUN=0
+    if ((rc)); then
+        fresh_resume user "${FRESH_USER[@]}"
+        fresh_resume system "${FRESH_SYSTEM[@]}" "$FRESH_SCREEN"
+        fresh_disabled
+    fi
+    say "Fresh run: the records"
+    out=$(sudo -n python3 -IB "$FRESH_PY" compare "$HOME" "$FRESH_BASELINE" "$VALUES") || rc=1
+    say "$out"
+    sudo -n chown "$(id -u):$(id -g)" "$FRESH_BASELINE.breach" 2>/dev/null
+    rm -f "$FRESH_BASELINE"
+    # After a failure the next run takes the state before this one with it.
+    ((rc)) || rm -f "$FRESH_UNITS" "$FRESH_TX"
+    return "$rc"
+}
