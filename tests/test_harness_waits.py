@@ -42,6 +42,7 @@ LONG = {
     "idle_cpu_leg": {  # minute samples, including partial intervals and up to 80 min of batch decoding
         "SAMPLE_ALLOWANCE_S": 125, "QUIET_S": 120, "QUIET_WAIT_S": 5400, "REMOTE_CAP_S": 10800,
     },
+    "fresh_station": {"T3_WALK_S": 3600, "T3_STOP_S": 360},  # the round trip and its RESTORE, as its unit had
     "harness": {"UNIT_TIMEOUT": 900},  # a whole test file can compile its own native fixtures
     "voice_leg": {"melpe_library": 600, "NPM_CI_S": 900, "PW_TIMEOUT_S": 1800},  # builds and real-time clips
     "standing_leg": {"NPM_CI_S": 900, "PW_TIMEOUT_S": 900},  # browser build and on-air receipt

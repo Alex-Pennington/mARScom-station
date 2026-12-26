@@ -671,6 +671,42 @@ GitHub Actions runs the stage on the Mint image with a screen that only exists i
 - A privileged container with systemd runs the full install. The workflow uses one for a clean
   Ubuntu 24.04 and a clean Mint 22.3, and uses the runner for the headless browser.
 
+### A fresh run
+
+`scripts/install.sh --fresh --station-files DIR [--screen monitor|none]` removes what the installation built and
+builds every program again from source. It needs no terminal and asks nothing. `sudo` must run without a password.
+`--dry-run` prints the plan. `MARSCOM_INDEX_REF` selects the pins (default: `main`).
+
+Exit: 0 passed. 1 a step failed, a program was not proven, or a record was not held. 2 refused before any change.
+
+It does these things in this order (`scripts/install_fresh.sh`, `scripts/fresh_records.py`):
+
+1. Refuses: no or invalid station values, pins that cannot be read, a test or a transmission in progress, less than
+   5 GB free, no SDRplay driver (give `--sdrplay-run` and `--accept-sdrplay-licence`), fetched sources with local
+   changes, a controller or receiver that the script did not install.
+2. Notes what must be held: `/srv/greybeard-store`, the recordings of the core and the receiver, earlier
+   `core-backups`, the service and channel tables and address files, the settings lines, the station's SSH key,
+   gale-key's state and step markers.
+3. Stops the controller first, then the live decoders, the Appendix A transmitter, the timers, the catch-up and LQA
+   services, the receiver, the GPS reader, the tuner daemon, the message core and the screen. gale-key and its
+   approver are not stopped.
+4. Copies the core's database, verifies the copy and moves the database into `core-backups/<UTC>-fresh` beside it.
+   Nothing of it is deleted. The new core starts on an empty database, and the station values are set in it.
+5. Removes the fetched sources, the build folders (also the core's in `~/.cache`), the built programs, the program
+   tree, the web build and the stamps. Then it runs all stages. It keeps the SDRplay driver and the packages.
+6. Starts what ran before. Restarts gale-key and its approver where they ran (`try-restart`): a running gale-key
+   left its port at B0, so its re-open raises no line. A keying unit that did not run is not started.
+7. Runs `--verify`. Writes `~/.local/state/marscom-install/fresh-programs.record`: each program of
+   `docs/install-programs.md`, the controller tree and the tuner, with the source commit, the hash and the build
+   time. A program that is missing or older than the run fails the run. The MELPe library is built again and proven
+   only with `--melpe-source DIR`. Without it the run keeps the library that is there and says that it did not build it.
+8. Compares what was noted. A difference is a line `RECORDS BREACH: ...` and exit 1. A file may grow; it may not
+   be gone, shorter or rewritten. A table may change only to the file of the station values. The names are in
+   `fresh.records.breach` in the state folder.
+
+The run does not set a step marker and does not grant ALE ANSWER. After a run that was stopped or failed, run it
+again.
+
 ## 8. Your station values
 
 `--station-files DIR` takes your own values from one directory. Keep it private: never put it in a

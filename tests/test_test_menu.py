@@ -54,6 +54,8 @@ if sys.argv[1:] == ["check-mode-results"]:
     runpy.run_path(os.path.join(os.path.dirname(__file__), "real_fresh.py"), run_name="__main__")
 with open(os.environ["CALLS"], "a") as fh:
     fh.write("fresh " + " ".join(sys.argv[1:]) + "\\n")
+if sys.argv[1:3] == ["run", "--host"]:   # an installed station's fresh setup: FRESH_RC_<station>, as the fake deploy
+    sys.exit(int(os.environ.get("FRESH_RC_" + sys.argv[3]) or 0))
 sys.exit(int(os.environ.get("T2_BOTH_RC") or 0))
 """
 
@@ -258,11 +260,13 @@ fi
 if [[ $cmd == *installed.record* ]]; then echo "ssh $host install-read" >> "$CALLS"; else echo "ssh $host $cmd" >> "$CALLS"; fi
 case $cmd in
   # tools/station_read.py (choice 6 finding 6): the units, the checkout, the WWV switch and the test-service probe
-  'if test -f "$HOME/.local/state/marscom-install/installed.record";'*)
+  'if test -f "$HOME/.local/state/marscom-install/installed.record"'*)
+    [ "$host" = "${RECORD_FAIL_HOST:-}" ] && exit 255
     [[ " ${INSTALLED_HOSTS:-} " == *" $host "* ]] && echo marscom-installed || echo marscom-not-installed ;;
   'bash -c '*installed.record*)
     printf 'installed=yes\ncore=%s\nsrc=mARScom-station\npin mARScom-web %s\ncommit=%s\nedits=0\nstale=0\nverify=%s\n' \
-      "${CORE_STATE:-active}" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "${STATION_COMMIT:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" "${VERIFY_RC:-0}" ;;
+      "${CORE_STATE:-active}" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb "${STATION_COMMIT:-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" \
+      "$([ "$host" = "${STALE_HOST:-}" ] && echo 1 || echo "${VERIFY_RC:-0}")" ;;
   *"for u in appliance-core.service gale-rx.service gale-key.service"*)
     echo active; [ "$host" = "${UNIT_DOWN_HOST:-}" ] && echo failed || echo active; echo active ;;
   "cd ~/greybeard-ale && git rev-parse HEAD && git --no-optional-locks status --porcelain --untracked-files=no")
@@ -320,6 +324,44 @@ esac
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t.invalid", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@t.invalid", "GIT_CONFIG_NOSYSTEM": "1"}
 
+
+# No unit test reaches a real station: from some computers Gangleri and Har answer ssh. A stand-in ssh and scp are
+# first on PATH for this whole file, and a test that reaches one with no stand-in of its own fails, on each computer.
+NO_STATION = tempfile.TemporaryDirectory(prefix="no-station-", dir=os.environ.get("TMPDIR") or None)
+for _tool in ("ssh", "scp"):
+    with open(os.path.join(NO_STATION.name, _tool), "w") as _fh:
+        _fh.write('#!/bin/sh\nprintf "%.120s\\n" "$*" >>"${0%/*}/calls"\nexit 255\n')
+    os.chmod(os.path.join(NO_STATION.name, _tool), 0o755)
+os.environ["PATH"] = NO_STATION.name + os.pathsep + os.environ.get("PATH", "")
+_run_test = unittest.TestCase.run
+
+
+def _no_station(test):
+    calls = os.path.join(NO_STATION.name, "calls")
+    if os.path.exists(calls):
+        with open(calls) as fh:
+            got = fh.read()
+        os.remove(calls)
+        test.fail("this test called ssh or scp with no stand-in of its own:\n" + got)
+
+
+def _run_guarded(test, result=None):
+    test.addCleanup(_no_station, test)  # registered first, so it runs after the test's own cleanups
+    return _run_test(test, result)
+
+
+unittest.TestCase.run = _run_guarded
+
+
+class NoStationGuard(unittest.TestCase):
+    def test_ssh_and_scp_are_the_stand_ins(self):
+        for tool in ("ssh", "scp"):
+            self.assertEqual(shutil.which(tool), os.path.join(NO_STATION.name, tool))
+
+    def test_a_call_fails_the_test_that_made_it(self):
+        subprocess.run(["ssh", "gangleri", "true"])
+        with self.assertRaisesRegex(AssertionError, "gangleri"):
+            _no_station(self)
 
 def _write(path, text, exe=False):
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -1386,7 +1428,7 @@ class Harness203(Menu):
 
     def test_t6_no_t0_t1_runs_the_station_part_only(self):
         r, _ = self.menu(WALK_RECORD="1", T6_NO_T0_T1="1")
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)  # a step not run is not a pass
         self.assertFalse([c for c in self.all_calls() if c.startswith(("agent_walk", "harness"))], "no T0 or T1 call")
         self.assertIn("T0 and T1 not run (T6_NO_T0_T1): the station part only", r.stdout)
         self.assertIn("before any station is touched (ROADMAP 4.1 rule 9): not run (T6_NO_T0_T1)", r.stdout)
@@ -2820,26 +2862,112 @@ class InstalledStations(Menu):
         for word in ("emcon 4100", "off 4100", "grants 4100", "wwv_hold.py hold", "deploy --fresh"):
             self.assertNotIn(word, self.every)
 
-    def test_choice_six_never_freshes_and_walks_t3_from_saga(self):
+    FRESH = ["fresh run --host gangleri", "fresh run --host har"]
+
+    def assert_no_old_deploy(self, calls):
+        self.assertFalse(any(c.startswith("deploy") for c in calls), calls)
+        self.assertNotIn("start gale-roundtrip", self.every)
+
+    def test_choice_six_freshes_both_by_their_route_and_walks_t3_from_saga(self):
         r, calls = self.installed(PROVEN="1")
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertFalse(any(c.startswith("deploy") for c in calls), calls)
+        self.assert_no_old_deploy(calls)
         self.assertNotIn("agent_walk t0", " ".join(calls))
-        self.assertNotIn("start gale-roundtrip", self.every)
         self.assertTrue(any(c.startswith(T3_WALK) for c in calls), calls)
-        self.assertLess(calls.index("fresh t2"), next(i for i, c in enumerate(calls) if c.startswith(T3_WALK)))
+        t3 = next(i for i, c in enumerate(calls) if c.startswith(T3_WALK))
+        order = [calls.index(c) for c in (*self.FRESH, "fresh t2")]
+        self.assertEqual(order, sorted(order), calls)
+        self.assertLess(order[-1], t3)
         self.assertNotIn("T3-WITHOUT-THE-STATION-LOCK", calls)
-        self.assertTrue(any(c.startswith("leg ") for c in calls), calls)
+        for st in BOTH.split():
+            self.assertIn(f"ssh {st} cd ~/greybeard-ale && python3 -I tools/wwv_hold.py hold", self.every)
+        self.assertIn("--fresh gangleri (deploy, T2 on gangleri): exit 0", r.stdout)
+        self.assertIn("--fresh har (deploy, T2 on har): exit 0", r.stdout)
+        self.assertNotIn("cannot pass", r.stdout)
+        self.assertNotRegex(r.stdout, r"(?m)^--fresh \w+[^\n]*not run")
         self.assertIn("not run on saga; PROVEN by hosted suite run 7, commit 0123456789ab", r.stdout)
-        self.assertNotIn("run --fresh", r.stdout)
         self.assert_ended()
 
-    def test_an_unproven_suite_is_not_a_pass(self):
-        r, calls = self.installed()
-        self.assertEqual(r.returncode, 2, r.stdout)
-        self.assertIn("NOT PROVEN: hosted suite run 7: t0:service-names failed", r.stdout)
-        self.assertTrue(any(c.startswith("leg ") for c in calls), calls)
+    def test_mode_matrix_freshes_both_by_their_route(self):
+        r, calls = self.installed("mode-matrix", PROVEN="1")
+        for c in (*self.FRESH, "fresh t2"):
+            self.assertIn(c, calls, r.stdout)
+        self.assert_no_old_deploy(calls)
         self.assert_ended()
+
+    def test_a_failed_fresh_in_choice_six_has_the_old_consequences(self):
+        r, calls = self.installed(PROVEN="1", FRESH_RC_gangleri="1")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        for c in self.FRESH:  # a failed Gangleri still lets Har's run
+            self.assertIn(c, calls, r.stdout)
+        self.assertIn("stopped: T2 gate FAIL (--fresh gangleri including T2, exit 1); no further keyed steps", r.stdout)
+        self.assertNotIn("fresh t2", calls)
+        self.assertFalse(any(c.startswith((T3_WALK, "leg ")) for c in calls), calls)
+        self.assert_ended()
+
+    def test_choices_two_three_four_take_the_route(self):
+        for choice, want in (("2", self.FRESH), ("3", self.FRESH[:1]), ("4", self.FRESH[1:])):
+            with self.subTest(choice=choice):
+                _write(self.env["CALLS"], "")
+                r, calls = self.installed(choice)
+                self.assertEqual(r.returncode, 0, r.stdout)
+                self.assertEqual([c for c in calls if c.startswith("fresh ")], want, r.stdout)
+                self.assert_no_old_deploy(calls)
+        _write(self.env["CALLS"], "")
+        r, calls = self.installed("2", FRESH_RC_gangleri="1")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("stopped: --fresh gangleri did not pass", r.stdout)
+        self.assertEqual([c for c in calls if c.startswith("fresh ")], self.FRESH[:1])
+
+    def test_an_installed_station_beside_a_deployed_one_keeps_its_own_route(self):
+        r, calls = self.installed("2", INSTALLED_HOSTS="har")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual([c for c in calls if c.startswith(("fresh ", "deploy "))],
+                         ["deploy --fresh --host gangleri", self.FRESH[1]], r.stdout)
+
+    def test_a_station_that_cannot_be_asked_is_refused_before_anything(self):
+        for choice, steps in (("2", ()), ("4", ()), ("steps", ("fresh-har",))):
+            with self.subTest(choice=choice):
+                _write(self.env["CALLS"], "")
+                r, calls = self.installed(choice, steps=steps, RECORD_FAIL_HOST="har")
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("har: cannot be asked", r.stdout)
+                self.assert_nothing_written(calls)
+
+    def test_a_fresh_step_replaces_a_station_that_is_not_as_installed(self):
+        r, calls = self.installed("steps", steps=("fresh-har",), STALE_HOST="har")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn(self.FRESH[1], calls)
+        _write(self.env["CALLS"], "")
+        r, calls = self.installed("steps", steps=("ale",), STALE_HOST="har")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assert_nothing_written(calls)
+
+    def test_each_step_name_has_a_route_on_an_installed_station(self):
+        with open(os.path.join(ROOT, "scripts", "test-menu.sh")) as fh:
+            names = re.search(r'(?s)\nSTEP_NAMES="(.*?)"', fh.read()).group(1).split()
+        self.assertGreater(len(names), 20)
+        for name in names:
+            with self.subTest(step=name):
+                steps = ("ale", name) if name in ("word-label", "lqa-service") else (name,)
+                _write(self.env["CALLS"], "")
+                r, calls = self.installed("steps", steps=steps)
+                self.assertEqual(r.returncode, 0, r.stdout)
+                self.assertNotIn("REFUSED", r.stdout)
+                self.assertRegex(r.stdout, rf"(?m)^{name}: 0: ")
+                self.assert_no_old_deploy(calls)
+                if name.startswith("fresh-"):
+                    self.assertIn(f"fresh run --host {name[6:]}", calls, r.stdout)
+
+    def test_an_unproven_suite_stops_before_any_station_is_touched(self):
+        for choice in ("6", "mode-matrix"):
+            with self.subTest(choice=choice):
+                _write(self.env["CALLS"], "")
+                r, calls = self.installed(choice)
+                self.assertEqual(r.returncode, 2, r.stdout)
+                self.assertIn("NOT PROVEN: hosted suite run 7: t0:service-names failed", r.stdout)
+                self.assertIn("no station was touched", r.stdout)
+                self.assert_nothing_written(calls)
 
     def test_a_t3_the_walk_refuses_is_not_run_and_ends_the_stations(self):
         r, calls = self.installed(PROVEN="1", WALK_RC_T3="2")
@@ -2874,27 +3002,12 @@ class InstalledStations(Menu):
         _write(shell, "#!/bin/sh\n", exe=True)
         r, calls = self.installed(PROVEN="1", GALE_CHROME="")
         self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue(any(c.startswith(T3_WALK) for c in calls), calls)
 
     def test_choice_five_is_t2_from_saga(self):
         r, calls = self.installed("5")
         self.assertIn("fresh t2", calls, r.stdout)
         self.assertNotIn("start gale-roundtrip", self.every)
-
-    def test_every_fresh_path_refuses_before_anything_is_written(self):
-        for hosts in (BOTH, "har"):
-            for choice, steps in (("2", ()), ("4", ()), ("steps", ("fresh-har", "ale")),
-                                  ("steps", ("scan-cleanup", "fresh-har"))):
-                with self.subTest(hosts=hosts, choice=choice, steps=steps):
-                    _write(self.env["CALLS"], "")
-                    r, calls = self.installed(choice, steps=steps, INSTALLED_HOSTS=hosts)
-                    self.assertEqual(r.returncode, 2, r.stdout)
-                    self.assertIn("REFUSED", r.stdout)
-                    self.assertIn("har was installed by scripts/install.sh", r.stdout)
-                    self.assert_nothing_written(calls)
-        _write(self.env["CALLS"], "")
-        r, calls = self.installed("3", INSTALLED_HOSTS="gangleri")
-        self.assertEqual(r.returncode, 2, r.stdout)
-        self.assert_nothing_written(calls)
 
     def test_mixed_and_unfit_stations_are_refused(self):
         for env, why in (({"INSTALLED_HOSTS": "har"}, "not installed by scripts/install.sh"),
@@ -3046,18 +3159,18 @@ class InstalledReads(unittest.TestCase):
         import fresh_station
         got = {}
 
-        def call(argv, env, stdin):
+        def start(argv, env, **kw):
             got.update(argv=argv, env=env)
-            return SimpleNamespace(returncode=1)
+            return SimpleNamespace(returncode=1, poll=lambda: 1)
 
         with mock.patch.object(fresh_station, "read_bare", return_value={}), \
                 mock.patch.object(fresh_station, "add_peer_files", lambda s: s), \
                 mock.patch.object(fresh_station, "t2_env", return_value={"GALE_RT_HAR_ADDR": "X"}):
-            self.assertEqual(fresh_station.t3_from_saga("bare", "out", call=call), 1)
+            self.assertEqual(fresh_station.t3_from_saga("bare", "out", start=start), 1)
         self.assertEqual(got["argv"][-4:], ["t3", "--from-saga", "--summary-dir", "out"])
         self.assertEqual(got["env"]["GALE_RT_HAR_ADDR"], "X")
         with mock.patch.object(fresh_station, "read_bare", side_effect=OSError("gone")), mock.patch("sys.stdout"):
-            self.assertEqual(fresh_station.t3_from_saga("bare", "out", call=self.fail), 2)
+            self.assertEqual(fresh_station.t3_from_saga("bare", "out", start=self.fail), 2)
 
     def test_the_legs_open_an_installed_station_as_agent_walk_does(self):
         state = {"installed": True, "ok": True, "commit": "a" * 40, "reason": ""}
