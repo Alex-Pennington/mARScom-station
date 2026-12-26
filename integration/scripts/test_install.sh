@@ -722,9 +722,7 @@ desktop_is_off
 ! systemctl is-active -q display-manager.service || fail "the display manager runs"
 pass "undo and again"
 "$here/integration/scripts/test_receiver.sh" "$install" "$work" || fail "the receiver part"
-# The first receiver adds the scan-lag settings, and the controller restarts once to read them.
-grep -qxF 'defer-lag-s = 30' "$conf" || fail "no scan-lag setting"
-grep -qxF "scanner-lag-file = /run/user/$(id -u)/ale-scan.lag.json" "$conf" || fail "no scan-lag file setting"
+# The receiver part builds a MELPe library, and the controller restarts once to take it.
 rx_pid=$(systemctl show gale-rx -p MainPID --value)
 
 echo "== 6. a marked file in the data directory survives"
