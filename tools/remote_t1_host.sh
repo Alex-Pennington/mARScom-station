@@ -1,6 +1,60 @@
 #!/bin/bash
 # Run once on a fresh c-8 with Git snapshots in /scratch.
+#   remote_t1_host.sh stay ROOT   on a computer that stays (harness.py --on-test-host): no root, no packages,
+#                                 nothing outside ROOT. It leaves ROOT/as-bench, as the c-8 setup does.
 set -eu
+
+if [ "${1:-}" = stay ]; then
+    root=${2:?usage: remote_t1_host.sh stay ROOT}
+    tools=$root/tools
+    cd "$root"
+    umask 022
+    export TMPDIR=$root/tmp
+    rm -rf ale station-core tmp walks results home/phoenix_nest_mars
+    mkdir -p tmp walks results/units home bin "$tools"
+    git init -q ale
+    git -C ale fetch -q "$root/in/station.bundle" HEAD
+    git -C ale checkout -q --detach FETCH_HEAD
+    git init -q station-core/P
+    git -C station-core/P fetch -q "$root/in/core.bundle" HEAD
+    git -C station-core/P checkout -q -b marscom-release FETCH_HEAD
+    git -C station-core/P rev-parse HEAD >core.head
+    # The UI audits read their pinned core commit from this path under HOME.
+    ln -s "$root/station-core/P" home/phoenix_nest_mars
+    # The hosted job's Node, and flac, unpacked here: nothing is installed on the computer.
+    if [ ! -x "$tools/node/bin/node" ]; then
+        nice -n 19 npm install --global --prefix "$tools/node" node@22 --no-audit --no-fund >node.log 2>&1
+    fi
+    if [ ! -x "$tools/deb/usr/bin/flac" ]; then
+        (cd tmp && apt-get download -qq flac && dpkg -x flac_*.deb "$tools/deb")
+    fi
+    # No station is reached from here, as none is from a hosted job. Test stand-ins come before these in PATH.
+    for t in ssh scp; do
+        printf '#!/bin/sh\necho "test host: no %s from a test" >&2\nexit 255\n' "$t" >"bin/$t"
+    done
+    # The stands' user units take the user manager's niceness, not the caller's.
+    printf '#!/bin/sh\nexec /usr/bin/systemd-run --nice=19 "$@"\n' >bin/systemd-run
+    # At most 6 build jobs, 12 when the computer is otherwise idle.
+    jobs=6
+    awk '$1 < 1 { idle = 1 } END { exit !idle }' /proc/loadavg && jobs=12
+    echo "build jobs $jobs, load $(cut -d' ' -f1-3 /proc/loadavg)" | tee results/host.txt
+    cat >as-bench <<SH
+#!/bin/bash
+runtime=/run/user/\$(id -u)
+exec env -i HOME=$root/home USER=\$(id -un) LOGNAME=\$(id -un) SHELL=/bin/bash LANG=C.UTF-8 \\
+    PATH=$root/bin:$tools/node/bin:$tools/deb/usr/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \\
+    TMPDIR=$root/tmp XDG_RUNTIME_DIR="\$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=\$runtime/bus" \\
+    PLAYWRIGHT_BROWSERS_PATH=$tools/pw GALE_NO_TABLE=1 GALE_JOBS=$jobs CMAKE_BUILD_PARALLEL_LEVEL=$jobs \\
+    nice -n 19 "\$@"
+SH
+    chmod 755 as-bench bin/*
+    ./as-bench systemd-run --user --collect --quiet --wait true
+    cd ale/apps/gale-web
+    "$root/as-bench" npm ci --no-audit --no-fund >"$root/results/npm.log" 2>&1
+    "$root/as-bench" npx playwright install chromium >"$root/results/browser.log" 2>&1
+    exit 0
+fi
+
 cd /scratch
 # The DO image's UFW drops locally generated multicast arriving on eth0.
 ip route replace 239.192.85.0/24 dev lo

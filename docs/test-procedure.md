@@ -102,11 +102,19 @@ one deployed is refused.
   `tests/`, `docs/`, `.github/`, top-level `*.md` and `tools/harness_targets.json` only. No station runs
   those. The run prints `TESTS-ONLY DIFFERENCE`, both commits and the paths.
 
-**T0 and T1.** saga runs neither. The index's hosted suite (`station pin suite`) on the published
-`station-pins.txt` and `station-files.txt` is the proof. The run's conclusion proves nothing, so every T0
-and T1 case in its job list must be in its logs with `rc=0`. The menu reads the logs with `gh`. It names
-the run and the commit, or prints `NOT PROVEN` with the cases. After `NOT PROVEN` choice 6 and `mode-matrix`
-stop with exit 2 before any station is touched. `steps NAME...` and `harness.py` single targets test one piece.
+**T0 and T1.** saga runs neither. Choice 6 and `mode-matrix` send the exact clean commit of the assembled
+checkout, and of `../station-core/P`, to the test host and run them there with the harness
+(`tools/harness.py run t0 t1 t1-cases --on-test-host`): every T0 check, the whole T1 tier and every T1 case
+by name. Then the station tables run on saga, on the core the test host built: two ssh reads and the core's
+`--check-services` on a copy. Every case must pass. A failure, a case that did not run, a skipped phase, a lost
+connection, a timeout, another commit or a changed tree stops the run with its exit before any station is
+touched. A whole T0 or T1 tier pass of the exact same clean tree is reused; the T1 cases by name run every
+time. The last lines give the count: `cases: N passed, N failed, N did not run`; the rows are in
+`local/test-results/harness/last.txt` and the logs under `local/test-results/harness/remote/`.
+
+The test host is `GALE_TEST_HOST` (default `munin.internal`), and everything there stays under
+`GALE_TEST_DIR` (default `marscom-tests-1226/t6-run`, under the home): no root, `nice` 19, 6 build jobs, or 12
+when the computer is idle. A passed run removes its trees there; the last results stay.
 
 **A step not run.** Choice 6 and `mode-matrix` cannot exit 0 when a step is not run or not proven.
 `T6_NO_T0_T1=1` and a leg that says `not run` give an exit that is not 0.
@@ -339,8 +347,7 @@ the order to the audio on Har: 1306.7 ms, less 802 ms to the word phase and abou
 
 ## Choice 6: the run in order
 
-1. T0 and T1, before any station is touched. With `tools/suite_release.py` they always run. Without it, a pass on the
-   same tree is reused.
+1. T0 and T1 on the test host, before any station is touched. A whole tier pass on the same clean tree is reused.
 2. The station lock, then the refusals: an engineering take-over, a round trip running, or a failed pre-key check
    (`tools/prekey_check.py`, read only). Each is exit 2, with nothing changed.
 3. Setup: the scan step's cleanup, `--fresh` Gangleri, `--fresh` Har, T2 on both stations, the front end. After each

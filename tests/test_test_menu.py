@@ -9,7 +9,6 @@ anything; each only records what it was asked.
 """
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 import re
@@ -156,6 +155,10 @@ LQA_POLL_STEP = ("LQA polling across the scan channels, and the call on the chan
 LQA_STEP = ("LQA kept and reported per service, a test service beside the run's (last; one ALE call in the run's "
             "service, into the dummy loads)")
 
+# The harness call of choice 6 and mode-matrix (the test host), with no tier reused and with both reused.
+EVERY_TIER = "harness run t0 t1 t1-cases --on-test-host --no-reuse --no-table --slot choice6"
+CASES_ONLY = "harness run t1-cases --on-test-host --no-reuse --no-table --slot choice6"
+
 # Fake the local walk and remote harness. It records its call in CALLS only when WALK_RECORD is set (so the
 # calls lists of the older tests stay as they are) and exits with WALK_RC_T0 / WALK_RC_T1.
 FAKE_WALK = """# fake agent_walk.py: record the call (WALK_RECORD); exit with WALK_RC_<tier>
@@ -219,7 +222,17 @@ if __name__ == "__main__":
         for name in ("last.txt", "last.json"):
             with open(os.path.join(out, name), "w") as fh:
                 fh.write("PASS T3 from saga")
-    sys.exit(int(os.environ.get("WALK_RC_" + sys.argv[2 if sys.argv[1] == "run" else 1].upper()) or 0))
+    if sys.argv[1] != "run":
+        sys.exit(int(os.environ.get("WALK_RC_" + sys.argv[1].upper()) or 0))
+    # harness.py run NAME... --on-test-host: the first named tier with a WALK_RC_<name> gives the exit, and the run
+    # leaves the count line in its last.txt
+    rc = next((int(os.environ["WALK_RC_" + n.upper()]) for n in sys.argv[2:]
+               if os.environ.get("WALK_RC_" + n.upper())), 0)
+    out = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "local", "test-results", "harness")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "last.txt"), "w") as fh:
+        fh.write("cases: %s\n" % ("2 passed, 1 failed, 0 did not run" if rc else "3 passed, 0 failed, 0 did not run"))
+    sys.exit(rc)
 """
 
 FAKE_PAIR = """# fake eng_pair.py: record the call; exit with PAIR_RC
@@ -1368,13 +1381,30 @@ class Harness203(Menu):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("not shown to be this run's", r.stdout)
 
-    def test_local_t0_and_remote_t1_after_deploy_check_before_setup(self):
+    def test_t0_and_t1_run_on_the_test_host_after_deploy_check_before_setup(self):
         r, _ = self.menu(WALK_RECORD="1", WALK_REQUIRE_STATIONS_FREE="1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         calls = [c for c in self.all_calls() if not c.startswith("ssh") or "start" in c]
-        self.assertEqual(calls[:2], ["agent_walk t0 --slot gate", "harness run t1 --remote --slot choice6"])
-        self.assertEqual(calls[2], CLEANUP)
-        self.assertIn("T0 and T1, before any station is touched (ROADMAP 4.1 rule 9): t0 exit 0, t1 exit 0", r.stdout)
+        self.assertEqual(calls[0], EVERY_TIER)
+        self.assertEqual(calls[1], CLEANUP)
+        self.assertIn("T0 and T1, before any station is touched (ROADMAP 4.1 rule 9): on the test host, exit 0; "
+                      "cases: 3 passed, 0 failed, 0 did not run", r.stdout)
+
+    def test_a_test_host_that_is_lost_or_refuses_stops_before_setup(self):
+        for rc in ("2", "5"):   # refused (no ssh, not clean), harness fault (lost connection, timeout, another tree)
+            with self.subTest(rc=rc):
+                _write(self.env["CALLS"], "")
+                r, _ = self.menu(WALK_RECORD="1", WALK_RC_T0=rc)
+                self.assertEqual(r.returncode, int(rc), r.stdout + r.stderr)
+                self.assertEqual([c for c in self.all_calls() if not c.startswith("ssh")], [EVERY_TIER])
+                self.assertIn("no station was touched", r.stdout)
+
+    def test_a_last_runs_count_is_never_shown_for_this_one(self):
+        _write(os.path.join(self.repo, "local", "test-results", "harness", "last.txt"), "cases: 99 passed\n")
+        _write(os.path.join(self.repo, "tools", "harness.py"), "import sys; sys.exit(5)\n")
+        self.git(self.repo, "update-index", "--assume-unchanged", "tools/harness.py")
+        r, _ = self.menu()
+        self.assertNotIn("99 passed", r.stdout)
 
     def write_gate_result(self, tier, commit, result="pass", root=None):
         root = root or os.path.join(self.repo, "local", "test-results")
@@ -1389,7 +1419,7 @@ class Harness203(Menu):
         t1 = self.write_gate_result("T1", head, root=gate)
         r, _ = self.menu(WALK_RECORD="1", GALE_GATE_SUMMARY_DIR=gate)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertFalse(any(c.startswith(("agent_walk", "harness")) for c in self.all_calls()))
+        self.assertEqual([c for c in self.all_calls() if c.startswith(("agent_walk", "harness"))], [CASES_ONLY])
         self.assertIn(f"T0 reused {t0} (run gate, commit {head})", r.stdout)
         self.assertIn(f"T1 reused {t1} (run gate, commit {head})", r.stdout)
 
@@ -1412,7 +1442,7 @@ class Harness203(Menu):
         r, _ = self.menu(WALK_RECORD="1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual([c for c in self.all_calls() if c.startswith(("agent_walk", "harness"))],
-                         ["agent_walk t0 --slot gate"])
+                         ["harness run t0 t1-cases --on-test-host --no-reuse --no-table --slot choice6"])
         self.assertIn(f"T1 PASS reused gate pass from {tested} (landing) on tree {tree} "
                       f"in checkout {self.src}, run landing, age ", r.stdout)
         self.assertIn(f"(HEAD {head})", r.stdout)
@@ -1423,7 +1453,7 @@ class Harness203(Menu):
         self.write_gate_result("T1", head, result="fail")
         r, _ = self.menu(WALK_RECORD="1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual([c for c in self.all_calls() if not c.startswith("ssh")][:2], ["agent_walk t0 --slot gate", "harness run t1 --remote --slot choice6"])
+        self.assertEqual([c for c in self.all_calls() if not c.startswith("ssh")][0], EVERY_TIER)
         self.assertNotIn(" reused ", r.stdout)
 
     def test_t6_no_t0_t1_runs_the_station_part_only(self):
@@ -1436,13 +1466,14 @@ class Harness203(Menu):
     def test_a_red_t1_stops_the_run_before_station_setup(self):
         r, _ = self.menu(WALK_RECORD="1", WALK_RC_T1="1")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertEqual([c for c in self.all_calls() if not c.startswith("ssh")], ["agent_walk t0 --slot gate", "harness run t1 --remote --slot choice6"], "only the deployment read, no deploy or cleanup")
-        self.assertIn("stopped: t1 exit 1", r.stdout)
+        self.assertEqual([c for c in self.all_calls() if not c.startswith("ssh")], [EVERY_TIER], "only the deployment read, no deploy or cleanup")
+        self.assertIn("on the test host, exit 1; cases: 2 passed, 1 failed, 0 did not run", r.stdout)
+        self.assertIn("stopped: T0 and T1 did not all pass", r.stdout)
 
-    def test_a_red_t0_stops_before_t1(self):
+    def test_a_red_t0_stops_before_any_station_setup(self):
         r, _ = self.menu(WALK_RECORD="1", WALK_RC_T0="3")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertEqual([c for c in self.all_calls() if not c.startswith("ssh")], ["agent_walk t0 --slot gate"])
+        self.assertEqual([c for c in self.all_calls() if not c.startswith("ssh")], [EVERY_TIER])
 
     def test_a_busy_station_is_not_touched_by_the_cleanup(self):
         r, calls = self.menu(RT_ACTIVE_HOST="har")
@@ -2824,8 +2855,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import real_station_read as real
 
 real.index_release = lambda ref="main": ({}, {"mARScom-station": "a" * 40, "mARScom-web": "b" * 40})
-real.hosted_suite = lambda: ((True, "PROVEN by hosted suite run 7, commit 0123456789ab") if os.environ.get("PROVEN")
-                             else (False, "NOT PROVEN: hosted suite run 7: t0:service-names failed"))
 if __name__ == "__main__":
     sys.exit(real.main())
 else:
@@ -2869,7 +2898,7 @@ class InstalledStations(Menu):
         self.assertNotIn("start gale-roundtrip", self.every)
 
     def test_choice_six_freshes_both_by_their_route_and_walks_t3_from_saga(self):
-        r, calls = self.installed(PROVEN="1")
+        r, calls = self.installed()
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assert_no_old_deploy(calls)
         self.assertNotIn("agent_walk t0", " ".join(calls))
@@ -2885,18 +2914,18 @@ class InstalledStations(Menu):
         self.assertIn("--fresh har (deploy, T2 on har): exit 0", r.stdout)
         self.assertNotIn("cannot pass", r.stdout)
         self.assertNotRegex(r.stdout, r"(?m)^--fresh \w+[^\n]*not run")
-        self.assertIn("not run on saga; PROVEN by hosted suite run 7, commit 0123456789ab", r.stdout)
+        self.assertIn("on the test host, exit 0", r.stdout)
         self.assert_ended()
 
     def test_mode_matrix_freshes_both_by_their_route(self):
-        r, calls = self.installed("mode-matrix", PROVEN="1")
+        r, calls = self.installed("mode-matrix")
         for c in (*self.FRESH, "fresh t2"):
             self.assertIn(c, calls, r.stdout)
         self.assert_no_old_deploy(calls)
         self.assert_ended()
 
     def test_a_failed_fresh_in_choice_six_has_the_old_consequences(self):
-        r, calls = self.installed(PROVEN="1", FRESH_RC_gangleri="1")
+        r, calls = self.installed(FRESH_RC_gangleri="1")
         self.assertEqual(r.returncode, 1, r.stdout)
         for c in self.FRESH:  # a failed Gangleri still lets Har's run
             self.assertIn(c, calls, r.stdout)
@@ -2959,25 +2988,25 @@ class InstalledStations(Menu):
                 if name.startswith("fresh-"):
                     self.assertIn(f"fresh run --host {name[6:]}", calls, r.stdout)
 
-    def test_an_unproven_suite_stops_before_any_station_is_touched(self):
+    def test_a_red_bench_run_stops_before_any_station_is_touched(self):
         for choice in ("6", "mode-matrix"):
             with self.subTest(choice=choice):
                 _write(self.env["CALLS"], "")
-                r, calls = self.installed(choice)
-                self.assertEqual(r.returncode, 2, r.stdout)
-                self.assertIn("NOT PROVEN: hosted suite run 7: t0:service-names failed", r.stdout)
+                r, calls = self.installed(choice, WALK_RC_T1="1")
+                self.assertEqual(r.returncode, 1, r.stdout)
                 self.assertIn("no station was touched", r.stdout)
-                self.assert_nothing_written(calls)
+                self.assertEqual(calls, [EVERY_TIER])
+                self.assert_nothing_written([])
 
     def test_a_t3_the_walk_refuses_is_not_run_and_ends_the_stations(self):
-        r, calls = self.installed(PROVEN="1", WALK_RC_T3="2")
+        r, calls = self.installed(WALK_RC_T3="2")
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("T3 NOT RUN", r.stdout)
         self.assertFalse(any(c.startswith("leg ") for c in calls), calls)
         self.assert_ended()
 
     def test_a_step_that_says_not_run_does_not_stop_the_later_legs(self):
-        r, calls = self.installed(PROVEN="1", RLSU_RC="2", RLSU_OUT="refused: NOT RUN: no ale3g-gen")
+        r, calls = self.installed(RLSU_RC="2", RLSU_OUT="refused: NOT RUN: no ale3g-gen")
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("refused (exit 2): NOT RUN: no ale3g-gen", r.stdout)
         self.assertTrue(any(c.startswith("follow_on") for c in calls), calls)
@@ -2991,7 +3020,7 @@ class InstalledStations(Menu):
         self.assert_ended()
 
     def test_no_chromium_refuses_before_anything(self):
-        r, calls = self.installed(PROVEN="1", GALE_CHROME="/nonexistent")
+        r, calls = self.installed(GALE_CHROME="/nonexistent")
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("set GALE_CHROME", r.stdout)
         self.assert_nothing_written(calls)
@@ -3000,7 +3029,7 @@ class InstalledStations(Menu):
         shell = os.path.join(self.env["HOME"], "greybeard-ale", ".t", "pw", "chromium_headless_shell-9",
                              "chrome-headless-shell-linux64", "chrome-headless-shell")
         _write(shell, "#!/bin/sh\n", exe=True)
-        r, calls = self.installed(PROVEN="1", GALE_CHROME="")
+        r, calls = self.installed(GALE_CHROME="")
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertTrue(any(c.startswith(T3_WALK) for c in calls), calls)
 
@@ -3015,7 +3044,7 @@ class InstalledStations(Menu):
                          ({"STATION_COMMIT": "c" * 40}, "difference cannot be read")):
             with self.subTest(env=env):
                 _write(self.env["CALLS"], "")
-                r, calls = self.installed(PROVEN="1", **env)
+                r, calls = self.installed(**env)
                 self.assertEqual(r.returncode, 2, r.stdout)
                 self.assertIn(why, r.stdout)
                 self.assertNotIn("run --fresh", r.stdout)
@@ -3234,43 +3263,6 @@ class InstalledReads(unittest.TestCase):
         self.assertEqual(rlsu_leg.installed_programs("har", self.shell),
                          {"ale-rlsu-generator": "~/.local/lib/rx/bin/ale3g-gen",
                           "ale-rlsu-decoder": "~/.local/lib/rx/bin/ale3g-decode"})
-
-    def suite(self, t0_rc=0, t1=True, files=b"files\n"):
-        pins = b"pins\n"
-        receipt = {"station-pins.txt": hashlib.sha256(pins).hexdigest(),
-                   "station-files.txt": hashlib.sha256(files).hexdigest()}
-        jobs = [{"side": "base", "name": "t0", "cases": "t0:a t0:b"}, {"side": "base", "name": "t1", "cases": "t1:c"}]
-
-        def fetch(url):
-            return {"station-pins.txt": pins, "station-files.txt": b"files\n",
-                    "jobs.json": json.dumps(jobs).encode()}[url.rsplit("/", 1)[1]]
-
-        def gh(path):
-            if path.endswith("/logs"):
-                if path.endswith("/1/logs"):
-                    return f"x CASE t0:a rc=0 1s\nx CASE t0:b rc={t0_rc} 1s\n"
-                return "x CASE t1:c rc=0 1s\n" if t1 else ""
-            if "/jobs?" in path:
-                return json.dumps({"jobs": [{"name": "base t0", "id": 1}, {"name": "base t1", "id": 2}]})
-            return json.dumps({"workflow_runs": [{"id": 7, "name": "station pin suite", "conclusion": "success",
-                                                  "head_sha": "d" * 40,
-                                                  "head_repository": {"full_name": "Alex-Pennington/mARScom"}}]})
-
-        with mock.patch.object(self.sr, "index_release", lambda ref="main": (receipt, {})), \
-                mock.patch.object(self.sr, "fetch", fetch), mock.patch.object(self.sr, "gh", gh):
-            return self.sr.hosted_suite()
-
-    def test_the_hosted_suite_proves_only_by_its_case_results(self):
-        proven, line = self.suite()
-        self.assertTrue(proven, line)
-        self.assertIn("run 7", line)
-        self.assertIn("d" * 12, line)
-        for kwargs, why in ((dict(t0_rc=1), "t0:b failed"), (dict(t1=False), "t1:c did not report"),
-                            (dict(files=b"other\n"), "no successful hosted suite run")):
-            proven, line = self.suite(**kwargs)
-            self.assertFalse(proven, line)
-            self.assertTrue(line.startswith("NOT PROVEN"), line)
-            self.assertIn(why, line)
 
 
 if __name__ == "__main__":
