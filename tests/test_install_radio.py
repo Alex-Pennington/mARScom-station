@@ -208,6 +208,31 @@ class Radio(Base):
         self.assertFalse(os.path.exists(self.root + "/etc"))
 
 
+class Health(Base):
+    LIMITS = "/home/member/.config/greybeard-ale/idle-cpu.json"
+
+    def health(self):
+        files = sv.read_values(self.values)
+        host = sr.Host(self.state, TREE, self.root, "/home/member", "member")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = sr.health(files, host)
+        return code, out.getvalue()
+
+    def test_limits_alone_and_the_operators_file_is_kept(self):
+        code, out = self.health()
+        self.assertEqual(code, sr.DONE, out)
+        self.assertEqual(self.at(self.LIMITS), "{}\n")
+        self.assertFalse(os.path.exists(self.root + "/etc"))  # no radio setup
+        with open(self.root + self.LIMITS, "w") as f:
+            f.write('{"mine": 1}\n')
+        self.put("health/idle-cpu.json", '{"newer": 2}\n')
+        code, out = self.health()
+        self.assertEqual(code, sr.DONE, out)
+        self.assertEqual(self.at(self.LIMITS), '{"mine": 1}\n')
+        self.assertIn("kept as you changed it 1", out)
+
+
 class CoreUnit(Base):
     CONF = "/home/member/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf"
 

@@ -13,6 +13,8 @@ on:
       - integration/scripts/test_modems.sh
       - integration/scripts/loopback_modems.py
       - tests/test_station_health.py
+      - tests/test_install_idle_cpu.py
+      - integration/tools/health_sample.py
       - scripts/station_scan.sh
       - scripts/ale_engine_station.sh
       - scripts/lib_store.sh
@@ -47,6 +49,7 @@ jobs:
       - name: Install and check
         run: |
           python3 -I tests/test_station_health.py
+          python3 -I tests/test_install_idle_cpu.py
           shellcheck -S warning scripts/install_modems.sh integration/scripts/test_modems.sh scripts/install.sh integration/scripts/test_install.sh integration/scripts/test_receiver.sh integration/scripts/test_install_kiosk.sh scripts/install_receiver.sh scripts/station_scan.sh
           MARSCOM_DISPOSABLE=1 integration/scripts/test_install.sh /usr/bin/google-chrome
       # The other computer is a network namespace, so its own port 4101 is free.
