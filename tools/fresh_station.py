@@ -3243,15 +3243,33 @@ def both_t2(source, repo=REPO, t2=None, out_dir=None):
     return rc, logpath
 
 
+def t3_from_saga(source, summary_dir, repo=REPO, call=subprocess.run):
+    """T3 on two installed stations, walked from here (agent_walk.py t3 --from-saga), with T2's values from the bare
+    files. agent_walk masks what it prints. Its exit code; 2 when the bare files give no values."""
+    try:
+        env = t2_env(add_peer_files(read_bare(source)))
+    except (Refused, OSError, ValueError) as ex:
+        print(f"REFUSED: T3: the bare files give no values: {ex}; nothing was run")
+        return 2
+    argv = [sys.executable, "-I", os.path.join(repo, "tools", "agent_walk.py"), "t3", "--from-saga",
+            "--summary-dir", summary_dir]
+    return call(argv, env=dict(os.environ, **env), stdin=subprocess.DEVNULL).returncode
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="fresh_station.py")
-    ap.add_argument("action", choices=("run", "t2", "saga-main", "check-mode-results"))
+    ap.add_argument("action", choices=("run", "t2", "t3", "saga-main", "check-mode-results"))
     ap.add_argument("--ref", default="HEAD", help="saga-main: the commit to check (default HEAD)")
     ap.add_argument("--host", choices=STATIONS)
     ap.add_argument("--bare-from", default=DEFAULT_BARE)
     ap.add_argument("--ssh", help="the ssh host (default: the station's name)")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--summary-dir", help="t3: where the walk writes its summary")
     a = ap.parse_args(argv)
+    if a.action == "t3":
+        if a.host or a.ssh or a.dry_run or not a.summary_dir:
+            ap.error("t3 walks both stations: --summary-dir, and no --host, --ssh or --dry-run")
+        return t3_from_saga(a.bare_from, a.summary_dir)
     if a.action == "check-mode-results":
         try:
             check_mode_results(REPO)

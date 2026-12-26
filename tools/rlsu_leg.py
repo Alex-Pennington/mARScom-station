@@ -835,6 +835,7 @@ def walk(ios, addrs, values, amap, base, out=print, switcher=switch, way=None):
 
 
 def main(argv=None):
+    import station_read
     import agent_walk as aw
     import ale_leg as al
     import link_quality as lq
@@ -862,7 +863,7 @@ def main(argv=None):
         for st in PAIR:
             d = os.path.join(base, st)
             os.makedirs(d, exist_ok=True)
-            ios[st] = aw.StationIO(st, d, ctl=True)
+            ios[st] = aw.StationIO(st, d, ctl=True, **station_read.install_of(aw, st))
         service = env.get("GALE_RT_SERVICE") or aw.rt_service(ios, {})
         out(f"== Stage 6, fixed-channel RLSU and 5066 ARQ: {PAIR[0]} calls {PAIR[1]}, then back, in {service}")
         statuses = {st: al.ctl(ios[st], {"cmd": "status"}) for st in PAIR}

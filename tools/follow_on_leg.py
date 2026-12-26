@@ -392,6 +392,7 @@ def main():
 
     base = HERE.parent / "local" / "follow-on-leg" / datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     ios = {}
+    import station_read
 
     def out(s):
         try:
@@ -402,7 +403,7 @@ def main():
     try:
         for k in PAIR:
             (base / k).mkdir(parents=True)
-            ios[k] = aw.StationIO(k, str(base / k))
+            ios[k] = aw.StationIO(k, str(base / k), **station_read.install_of(aw, k))
         service = choose_service(ios, out)
         if service is None:
             return 2

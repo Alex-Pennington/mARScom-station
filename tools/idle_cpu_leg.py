@@ -397,12 +397,13 @@ def check(io):
 
 
 def main():
+    import station_read
     import tempfile
 
     failed = unmeasured = False
     with tempfile.TemporaryDirectory(prefix="idle-cpu-walk.") as directory:
         for station in aw.RT_PAIR:
-            io = aw.StationIO(station, directory, ctl=False)
+            io = aw.StationIO(station, directory, ctl=False, **station_read.install_of(aw, station))
             try:
                 check(io)
             except NotMeasured as why:

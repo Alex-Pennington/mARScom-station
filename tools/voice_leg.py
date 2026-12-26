@@ -712,6 +712,7 @@ def walk(clips, ios, addrs, service, scratch, out=print, web=None, rundir=None, 
 
 
 def main(argv=None):
+    import station_read
     import agent_walk as aw
     import fresh_station
     ap = argparse.ArgumentParser(prog="voice_leg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -751,7 +752,8 @@ def main(argv=None):
         for st in PAIR:
             d = os.path.join(base, st)
             os.makedirs(d, exist_ok=True)
-            ios[st] = aw.StationIO(st, d, ctl=True)  # the controller's status: is MELPe installed (melpe_missing)
+            # ctl: the controller's status says whether MELPe is installed (melpe_missing)
+            ios[st] = aw.StationIO(st, d, ctl=True, **station_read.install_of(aw, st))
         service = env.get("GALE_RT_SERVICE") or aw.rt_service(ios, {})
         out(f"== Stage 7 voice: {PAIR[0]} to {PAIR[1]}, then back, in {service}, walked on both kiosks")
         rc = walk(clips, ios, addrs, service, scratch, out=out, rundir=base, melpe=a.melpe_library)

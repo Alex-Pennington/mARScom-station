@@ -209,6 +209,19 @@ INSTALLED=
 INSTALL_REASONS=
 INSTALL_NOTE="not run: installed by scripts/install.sh, and --fresh is never run on an installed station"
 
+# find_chrome: the Chromium that drives an installed station's screen here (agent_walk.py): GALE_CHROME, else the
+# newest headless shell under ~/greybeard-ale/.t/pw; exported; 2 when neither is an executable file
+find_chrome() {
+  local p
+  if [ -z "${GALE_CHROME:-}" ]; then
+    for p in "$HOME"/greybeard-ale/.t/pw/chromium_headless_shell-*/chrome-headless-shell-linux64/chrome-headless-shell; do
+      [ -x "$p" ] && GALE_CHROME=$p
+    done
+  fi
+  [ -n "${GALE_CHROME:-}" ] && [ -f "$GALE_CHROME" ] && [ -x "$GALE_CHROME" ] || return 2
+  export GALE_CHROME
+}
+
 # detect_layout: 0 with INSTALLED set (empty: the old deploy), 2 and a REFUSED line when the stations are mixed,
 # cannot be asked, or an installed one is not as installed (tools/station_read.py --layout; read only)
 detect_layout() {  # [quiet]: say nothing when the stations are fit
@@ -218,7 +231,11 @@ detect_layout() {  # [quiet]: say nothing when the stations are fit
   INSTALL_REASONS=
   case $rc:${out%%$'\n'*} in
     0:deployed) return 0 ;;
-    0:installed) INSTALLED=1; INSTALL_REASONS=${out#*$'\n'}
+    0:installed) if ! find_chrome; then
+                   echo "REFUSED: menu: station setup NOT RUN, nothing was changed: no Chromium here for the stations' screens: set GALE_CHROME to an executable one (none under ~/greybeard-ale/.t/pw)"
+                   return 2
+                 fi
+                 INSTALLED=1; INSTALL_REASONS=${out#*$'\n'}
                  [ "${1:-}" = quiet ] || printf '== stations installed by scripts/install.sh\n%s\n' "$INSTALL_REASONS"
                  return 0 ;;
   esac
@@ -328,6 +345,10 @@ c_fresh_end() {
 }
 
 c_t2() {
+  # installed stations have no gale-roundtrip-preflight unit: their T2 is the one walked from here
+  case $(python3 -I "$REPO/tools/station_read.py" --layout 2>/dev/null | head -n 1) in
+    installed) detect_layout || return 2; c_t2_both; return ;;
+  esac
   local b rc
   b=$(eng_marker) || { echo "refused: $b; nothing was run"; return 2; }
   b=$(busy) || { echo "refused: ${b:-a station cannot be asked}"; return 2; }
@@ -341,6 +362,7 @@ c_t2() {
 
 c_t3_saga() {  # installed stations: the round trip walked from saga (agent_walk.py t3 --from-saga)
   local b dl rc out dir=$REPO/local/test-results/T3
+  take_station_lock || return $?   # agent_walk.py does not look: the menu holds the lock for the whole run, T3 too
   b=$(busy) || { echo "refused: ${b:-a station cannot be asked}"; return 2; }
   dl=$(har_dummy)
   case $dl in
@@ -348,7 +370,7 @@ c_t3_saga() {  # installed stations: the round trip walked from saga (agent_walk
   esac
   echo "== T3: the round trip from saga (agent_walk.py t3 --from-saga)"
   rm -f -- "$dir/last.txt" "$dir/last.json"   # never an earlier run's result
-  out=$(python3 -I "$REPO/tools/agent_walk.py" t3 --from-saga --summary-dir "$dir" 2>&1); rc=$?
+  out=$(python3 -I "$REPO/tools/fresh_station.py" t3 --summary-dir "$dir" 2>&1); rc=$?
   echo "$out"
   lq_collect "$out"
   if [ $rc = 2 ]; then echo "T3 NOT RUN: agent_walk.py refused it (exit 2)"; return 2; fi

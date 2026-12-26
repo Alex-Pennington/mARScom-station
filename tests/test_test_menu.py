@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,6 +46,9 @@ exit "${!v:-0}"
 
 FAKE_FRESH = """# fake fresh_station.py: record the call, exit with T2_BOTH_RC
 import os, sys
+if sys.argv[1:2] == ["t3"]:   # as the real one: agent_walk.py t3 --from-saga
+    walk = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent_walk.py")
+    os.execv(sys.executable, [sys.executable, "-I", walk, "t3", "--from-saga", *sys.argv[2:]])
 if sys.argv[1:] == ["check-mode-results"]:
     import runpy
     runpy.run_path(os.path.join(os.path.dirname(__file__), "real_fresh.py"), run_name="__main__")
@@ -198,6 +202,15 @@ if __name__ == "__main__":
     if os.environ.get("WALK_RECORD"):
         with open(os.environ["CALLS"], "a") as fh:
             fh.write(os.path.basename(sys.argv[0])[:-3] + " " + " ".join(sys.argv[1:]) + "\\n")
+    if "--from-saga" in sys.argv:   # the menu must hold the station lock for this walk
+        import fcntl
+        with open(os.environ.get("GALE_STATION_LOCK") or os.path.join(os.environ["HOME"], "t9-station.lock"), "a") as lk:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with open(os.environ["CALLS"], "a") as fh:
+                    fh.write("T3-WITHOUT-THE-STATION-LOCK\\n")
+            except OSError:
+                pass
     if "--from-saga" in sys.argv and not int(os.environ.get("WALK_RC_T3") or 0):
         out = sys.argv[sys.argv.index("--summary-dir") + 1]
         os.makedirs(out, exist_ok=True)
@@ -242,7 +255,7 @@ if grep -q '^deploy ' "$CALLS"; then
   UNIT_DOWN_HOST=${LATER_UNIT_DOWN_HOST:-${UNIT_DOWN_HOST:-}}
   TEST_LEFT_HOST=${LATER_TEST_LEFT_HOST:-${TEST_LEFT_HOST:-}}
 fi
-echo "ssh $host $cmd" >> "$CALLS"
+if [[ $cmd == *installed.record* ]]; then echo "ssh $host install-read" >> "$CALLS"; else echo "ssh $host $cmd" >> "$CALLS"; fi
 case $cmd in
   # tools/station_read.py (choice 6 finding 6): the units, the checkout, the WWV switch and the test-service probe
   'if test -f "$HOME/.local/state/marscom-install/installed.record";'*)
@@ -2791,6 +2804,7 @@ class InstalledStations(Menu):
 
     def installed(self, choice="6", *, steps=(), **env):
         env.setdefault("INSTALLED_HOSTS", BOTH)
+        env.setdefault("GALE_CHROME", "/bin/true")
         r, calls = self.menu(choice, steps=steps, WALK_RECORD="1", **env)
         with open(self.env["CALLS"]) as f:
             self.every = f.read()
@@ -2814,6 +2828,7 @@ class InstalledStations(Menu):
         self.assertNotIn("start gale-roundtrip", self.every)
         self.assertTrue(any(c.startswith(T3_WALK) for c in calls), calls)
         self.assertLess(calls.index("fresh t2"), next(i for i, c in enumerate(calls) if c.startswith(T3_WALK)))
+        self.assertNotIn("T3-WITHOUT-THE-STATION-LOCK", calls)
         self.assertTrue(any(c.startswith("leg ") for c in calls), calls)
         self.assertIn("not run on saga; PROVEN by hosted suite run 7, commit 0123456789ab", r.stdout)
         self.assertNotIn("run --fresh", r.stdout)
@@ -2846,6 +2861,24 @@ class InstalledStations(Menu):
         self.assertEqual(calls[0], "fresh t2")
         self.assertTrue(calls[1].startswith(T3_WALK), calls)
         self.assert_ended()
+
+    def test_no_chromium_refuses_before_anything(self):
+        r, calls = self.installed(PROVEN="1", GALE_CHROME="/nonexistent")
+        self.assertEqual(r.returncode, 2, r.stdout)
+        self.assertIn("set GALE_CHROME", r.stdout)
+        self.assert_nothing_written(calls)
+
+    def test_the_headless_shell_of_greybeard_ale_is_used(self):
+        shell = os.path.join(self.env["HOME"], "greybeard-ale", ".t", "pw", "chromium_headless_shell-9",
+                             "chrome-headless-shell-linux64", "chrome-headless-shell")
+        _write(shell, "#!/bin/sh\n", exe=True)
+        r, calls = self.installed(PROVEN="1", GALE_CHROME="")
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_choice_five_is_t2_from_saga(self):
+        r, calls = self.installed("5")
+        self.assertIn("fresh t2", calls, r.stdout)
+        self.assertNotIn("start gale-roundtrip", self.every)
 
     def test_every_fresh_path_refuses_before_anything_is_written(self):
         for hosts in (BOTH, "har"):
@@ -3008,6 +3041,39 @@ class InstalledReads(unittest.TestCase):
                                  "--user restart appliance-core.service", "reset-failed gale-rx.service",
                                  "restart gale-rx.service", "--user is-active --quiet appliance-core.service",
                                  "is-active --quiet gale-rx.service"])
+
+    def test_t3_gets_its_values_from_the_bare_files(self):
+        import fresh_station
+        got = {}
+
+        def call(argv, env, stdin):
+            got.update(argv=argv, env=env)
+            return SimpleNamespace(returncode=1)
+
+        with mock.patch.object(fresh_station, "read_bare", return_value={}), \
+                mock.patch.object(fresh_station, "add_peer_files", lambda s: s), \
+                mock.patch.object(fresh_station, "t2_env", return_value={"GALE_RT_HAR_ADDR": "X"}):
+            self.assertEqual(fresh_station.t3_from_saga("bare", "out", call=call), 1)
+        self.assertEqual(got["argv"][-4:], ["t3", "--from-saga", "--summary-dir", "out"])
+        self.assertEqual(got["env"]["GALE_RT_HAR_ADDR"], "X")
+        with mock.patch.object(fresh_station, "read_bare", side_effect=OSError("gone")), mock.patch("sys.stdout"):
+            self.assertEqual(fresh_station.t3_from_saga("bare", "out", call=self.fail), 2)
+
+    def test_the_legs_open_an_installed_station_as_agent_walk_does(self):
+        state = {"installed": True, "ok": True, "commit": "a" * 40, "reason": ""}
+        aw = SimpleNamespace(installed_stations=lambda sts: {s: state for s in sts if s == "har"})
+        self.assertEqual(self.sr.install_of(aw, "har"), {"install": state})
+        self.assertEqual(self.sr.install_of(aw, "gangleri"), {})
+        self.assertEqual(self.sr.install_of(SimpleNamespace(), "har"), {})
+        opened = 0
+        for name in sorted(os.listdir(os.path.join(ROOT, "tools"))):
+            if name.endswith("_leg.py"):
+                with open(os.path.join(ROOT, "tools", name)) as fh:
+                    for line in fh:
+                        if "aw.StationIO(" in line:
+                            opened += 1
+                            self.assertIn("station_read.install_of(aw, ", line, name)
+        self.assertGreaterEqual(opened, 10)
 
     def test_rlsu_reads_the_installed_programs(self):
         import rlsu_leg

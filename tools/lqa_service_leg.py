@@ -431,6 +431,7 @@ def step_line(value):
 
 
 def main(argv=None):
+    import station_read
     import agent_walk as aw
     import fresh_station
     ap = argparse.ArgumentParser(prog="lqa_service_leg", description=__doc__,
@@ -458,7 +459,7 @@ def main(argv=None):
         for st in PAIR:
             d = os.path.join(base, st)
             os.makedirs(d, exist_ok=True)
-            ios[st] = aw.StationIO(st, d, ctl=True)
+            ios[st] = aw.StationIO(st, d, ctl=True, **station_read.install_of(aw, st))
         import link_quality as lq
         ale_leg.WATCH = lq.Watch
         scans = {st: ssl.StationScan(io) for st, io in ios.items()}

@@ -347,12 +347,13 @@ def settle(ios, out):
 
 def finish_cleanup(out):
     """Before the next payload prekey, finish an interrupted idle wait without touching either kiosk."""
+    import station_read
     marker = pending_idle()
     if not marker.exists():
         return
     import agent_walk as aw
     with tempfile.TemporaryDirectory() as logs:
-        ios = {st: aw.StationIO(st, logs, ctl=False) for st in PAIR}
+        ios = {st: aw.StationIO(st, logs, ctl=False, **station_read.install_of(aw, st)) for st in PAIR}
         try:
             if settle(ios, lambda line: out(aw.mask(line))):
                 marker.unlink(missing_ok=True)
@@ -470,6 +471,7 @@ def clear_park(ios):
 
 
 def main(argv=None):
+    import station_read
     import agent_walk as aw
     import fresh_station
     import standing_leg
@@ -503,7 +505,7 @@ def main(argv=None):
         for st in PAIR:
             d = os.path.join(base, st)
             os.makedirs(d, exist_ok=True)
-            ios[st] = aw.StationIO(st, d, ctl=True)
+            ios[st] = aw.StationIO(st, d, ctl=True, **station_read.install_of(aw, st))
         names = {}
         for st in PAIR:
             ios[st].open()

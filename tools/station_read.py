@@ -232,6 +232,16 @@ def install_state(station, run):
                         "--verify passed, core active", commit)
 
 
+def install_of(aw, station):
+    """What a leg passes to aw.StationIO for station: {"install": its install_state} when scripts/install.sh set it up,
+    else {}. aw.installed_stations decides, so the legs open an installed station's screen as agent_walk does (a browser
+    here through ssh); it raises aw.DriverError for a station that cannot be asked. An agent_walk without the function
+    opens every station the older way."""
+    find = getattr(aw, "installed_stations", None)
+    got = find([station]) if find else {}
+    return {"install": got[station]} if station in got else {}
+
+
 def layout(stations=STATIONS, run=None):
     """("installed"|"deployed"|"mixed"|"unknown", {station: reason}, fit). fit: a run may use this layout."""
     run = run or on

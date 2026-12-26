@@ -609,6 +609,7 @@ def run(ios, service, out=print, gks=None):
 
 
 def main(argv=None):
+    import station_read
     import agent_walk as aw
     import fresh_station
     ap = argparse.ArgumentParser(prog="emcon_leg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -629,7 +630,7 @@ def main(argv=None):
         for st in PAIR:
             d = os.path.join(base, st)
             os.makedirs(d, exist_ok=True)
-            ios[st] = aw.StationIO(st, d, ctl=False)
+            ios[st] = aw.StationIO(st, d, ctl=False, **station_read.install_of(aw, st))
         service = env.get("GALE_RT_SERVICE") or aw.rt_service(ios, {})
         out(f"== EMCON revokes every grant: {PAIR[0]}, then {PAIR[1]}, in {service}")
         rc = run(ios, service, out=out, gks={st: ssh_gale_key(st) for st in PAIR})

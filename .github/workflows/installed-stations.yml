@@ -11,9 +11,9 @@ on:
       - tools/fresh_station.py
       - tools/follow_on_leg.py
       - tools/test_service.py
-      - tools/rlsu_leg.py
+      - tools/*_leg.py
+      - tests/test_*_leg.py
       - tests/test_test_menu.py
-      - tests/test_rlsu_leg.py
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,8 +24,12 @@ jobs:
       fail-fast: false
       matrix:
         suite: [test_test_menu, test_harness, test_rlsu_leg, test_follow_on_leg, test_fresh_station,
-                test_deploy_station, test_scan_services_leg, test_lqa_service_leg, test_ale_leg]
-        tree: [pins, change]
+                test_deploy_station, test_scan_services_leg, test_lqa_service_leg, test_ale_leg, test_emcon_leg,
+                test_standing_leg, test_gale_voice, test_payload_modes_leg, test_idle_cpu_leg, test_mode_table,
+                test_harness_waits, test_kiosk_walk, test_agent_walk_tiers]
+        # pins: as the index pins it; change: with this change's station files; web: also with the Web change that
+        # walks installed stations from saga (mARScom-web PR 24)
+        tree: [pins, change, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -56,12 +60,23 @@ jobs:
           base greybeard-ale-public g 76d5c2b940365713f88582571730d332f2f2e8e6
           base phoenix_nest_mars p f1e2d4024907cf46389875acc77d6846b5e70cc2
           bash index/prepare-suite.sh "$PWD/suite" "$PWD/g" "$PWD/p"
-          if [ "${{ matrix.tree }}" = change ]; then
+          if [ "${{ matrix.tree }}" != pins ]; then
             cp -r change/tools change/tests change/scripts change/plans suite/station/
             # The harness tests judge a clean tree, as the assembled one is.
             git -C suite/station add tools tests scripts plans
             git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit -qm 'scratch: the change'
           fi
+      - name: Put the Web change's walk on it
+        if: matrix.tree == 'web'
+        run: |
+          git init -q web
+          git -C web fetch -q --depth=1 https://github.com/Alex-Pennington/mARScom-web.git a66317f553e09772c33862485d770cb47f925f66
+          git -C web checkout -q FETCH_HEAD
+          for f in tools/agent_walk.py tests/test_agent_walk_tiers.py tests/test_kiosk_walk.py; do
+            cp "web/operator/$f" "suite/station/$f"
+          done
+          git -C suite/station add tools tests
+          git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit -qm 'scratch: the Web change'
       # The harness refuses scratch under /tmp.
       - name: Run the suite
         working-directory: suite/station
