@@ -18,7 +18,7 @@
       the check every deploy path makes first (issue #230): exit 0 when REF (default HEAD) is on saga's main, else
       exit 2 with the reason, changing nothing. scripts/deploy_*.sh call it; --fresh makes it as its first step.
 
-A fresh installed station (docs/deploy-station.md, "A fresh installed station"): the old deploy is never sent to
+A fresh installed station (docs/test-procedure.md, "Installed stations"): the old deploy is never sent to
 it. From saga over ssh: the published index pins are checked; the station's ~/mARScom-station checkout is moved to
 the index's mARScom-station pin (refused on tracked edits); the operator's station files (DIR/STATION, from
 --station-files, else GALE_INSTALL_STATION_FILES, else ~/.local/share/greybeard-ale/install-station-files) travel on
