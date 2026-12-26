@@ -157,11 +157,7 @@ fresh_preflight() {
     exec </dev/null  # no terminal: nothing is asked
 }
 
-fresh_db() {
-    local db
-    db=$(sed -nE 's/^[[:space:]]*db-dir[[:space:]]*=[[:space:]]*([^#[:space:]]+).*/\1/p' "$CONF" 2>/dev/null | tail -n 1)
-    echo "${db:-$DATA}"
-}
+fresh_db() { fresh_py database "$HOME"; }
 
 # "scope unit active" and "scope unit enabled|disabled" lines; a unit that was not there has none.
 fresh_note_units() {

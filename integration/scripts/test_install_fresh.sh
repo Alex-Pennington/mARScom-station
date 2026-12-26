@@ -168,6 +168,7 @@ all_built "$start"
 data_held
 [[ ! -e $base/modems-build/planted && ! -e $HOME/.cache/phoenix-nest-mars/build/planted && ! -e $base/src/planted ]] ||
     fail "an old build folder or source stayed"
+grep -q 'core database: [1-9][0-9]* file' "$work/run.txt" || fail "the database was not moved"
 ! grep -q TEST-Z <<<"$(cli book_list)" || fail "the database is not new"
 [[ $(systemctl show gale-key-approver -p MainPID --value) != "$approver" ]] || fail "the approver was not restarted"
 [[ $(systemctl is-enabled gale-key-approver 2>/dev/null || true) == disabled ]] || fail "a keying unit was enabled"

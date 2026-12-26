@@ -114,6 +114,19 @@ class Database(Base):
         self.assertFalse(os.path.exists(self.path("share/core-backups")))
 
 
+class DatabaseFolder(Base):
+    def test_read_as_the_core_reads_it(self):
+        conf = os.path.join(self.home, ".config/phoenix-nest-mars/appliance.conf")
+        default = os.path.join(self.home, ".local/share/phoenix-nest-mars")
+        self.assertEqual(fr.db_dir(self.home), default)
+        for line, want in (("db-dir = ~/.local/share/phoenix-nest-mars", default),
+                           ('db-dir = "~/a folder"  # mine', os.path.join(self.home, "a folder")),
+                           ("db-dir = /srv/db", "/srv/db"), ("db-dir = data", os.path.join(self.home, "data")),
+                           ("db-dir =", default)):
+            write(conf, line + "\n")
+            self.assertEqual(fr.db_dir(self.home), want, line)
+
+
 class ValueState(Base):
     def test_what_the_new_run_does_not_set_is_kept(self):
         path = write(self.path("values.json"), json.dumps({"table": 1, "core": 2}))
