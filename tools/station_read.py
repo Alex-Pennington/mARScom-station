@@ -22,17 +22,18 @@
                                      one check alone, as scripts/test-menu.sh's busy and eng_marker give it (the menu
                                      calls these: no second copy of either check).
 
-  station_read.py --layout [STATION...]
+  station_read.py --layout [--layout-for STEPS] [STATION...]
                                      how the stations were set up: "installed" (scripts/install.sh, installed.record),
                                      "deployed" (the old --fresh deploy), "mixed" or "unknown", then one reason line
                                      each. Exit 0 for "deployed" and for "installed" with every station fit, else 2.
-  station_read.py --fresh-refusal STATION...
-                                     exit 2 with "REFUSED: ..." for a station that --fresh must not touch.
+                                     A station that a fresh step among STEPS sets up first need not be fit.
+  station_read.py --route STATION    which fresh setup the station takes: "installed" or "deployed"; exit 2 with
+                                     "REFUSED: ..." when it cannot be asked.
   station_read.py --hosted-suite     is T0/T1 of the published index pins proven by a hosted suite run? Exit 0 when
                                      every T0 and T1 case of one ran and passed, else 2 ("NOT PROVEN: ...").
 
 An installed station is judged by its own means (install_state), never by a deploy manifest or a ~/greybeard-ale
-checkout, and --fresh is refused on it.
+checkout, and the old --fresh deploy is never sent to it (fresh_station.py sets it up with install.sh --fresh).
 
 Each line is "STATION: what: value", or a fault line ("STATION: ..." only, for --only). The last line of a full read
 is "station read: ..." with the verdict. Nothing here writes on a station or takes the lock
@@ -71,6 +72,7 @@ PREKEY_TIMEOUT_S = prekey_check.ASK_S + len(STATIONS) * agent_walk.HOST_SCRIPT_T
 
 # A station set up by scripts/install.sh (docs/install-from-scratch.md).
 RECORD = "$HOME/.local/state/marscom-install/installed.record"
+OWNS_CORE = "$HOME/.local/state/marscom-install/owns-core"
 INDEX_REPO = "Alex-Pennington/mARScom"
 INDEX_RAW = f"https://raw.githubusercontent.com/{INDEX_REPO}/"
 SUITE_WORKFLOW = "station pin suite"
@@ -91,14 +93,15 @@ def on(station, cmd, timeout=ASK_S):
 
 
 def record_state(station, run=None):
-    """True: the station has scripts/install.sh's installed.record. False: it has none. None: it cannot be asked."""
-    rc, out = (run or on)(station, f'if test -f "{RECORD}"; then echo marscom-installed; '
+    """True: scripts/install.sh installs the station: it has installed.record, or the mark of a core install.sh made (a
+    fresh setup that stopped partway leaves no record). False: neither. None: it cannot be asked."""
+    rc, out = (run or on)(station, f'if test -f "{RECORD}" || test -f "{OWNS_CORE}"; then echo marscom-installed; '
                                    'else echo marscom-not-installed; fi')
     return {"marscom-installed": True, "marscom-not-installed": False}.get(out.strip()) if rc == 0 else None
 
 
 def fresh_refusal(station, run=None):
-    """Why --fresh must not touch the station, or None. Fails closed when the station cannot be asked."""
+    """Why the old --fresh deploy must not touch the station, or None. Fails closed when the station cannot be asked."""
     state = record_state(station, run)
     if state is False:
         return None
@@ -242,8 +245,9 @@ def install_of(aw, station):
     return {"install": got[station]} if station in got else {}
 
 
-def layout(stations=STATIONS, run=None):
-    """("installed"|"deployed"|"mixed"|"unknown", {station: reason}, fit). fit: a run may use this layout."""
+def layout(stations=STATIONS, run=None, replaced=()):
+    """("installed"|"deployed"|"mixed"|"unknown", {station: reason}, fit). fit: a run may use this layout. replaced:
+    the stations a fresh step sets up before anything depends on them, so how they are now does not count."""
     run = run or on
     with concurrent.futures.ThreadPoolExecutor(len(stations)) as pool:
         states = dict(zip(stations, pool.map(lambda st: record_state(st, run), stations)))
@@ -256,7 +260,8 @@ def layout(stations=STATIONS, run=None):
                          for st, v in states.items()}, False
     with concurrent.futures.ThreadPoolExecutor(len(stations)) as pool:
         got = dict(zip(stations, pool.map(lambda st: install_state(st, run), stations)))
-    return "installed", {st: s["reason"] for st, s in got.items()}, all(s["ok"] for s in got.values())
+    return ("installed", {st: s["reason"] for st, s in got.items()},
+            all(s["ok"] for st, s in got.items() if st not in replaced))
 
 
 def gh(path):
@@ -563,8 +568,8 @@ def deploy_check(steps, out=print, tier="stations", stations=STATIONS):
 
 def ready(steps, out=print, tier="stations", stations=STATIONS, engineering=False, keyed=True, check_prekey=False):
     for step in steps:
-        if step in FRESH_STEPS and record_state(FRESH_STEPS[step]):
-            out(f"REFUSED: {tier}: {step}: {fresh_refusal(FRESH_STEPS[step])}")
+        if step in FRESH_STEPS and os.getenv("GALE_DEPLOY_COMMIT") and record_state(FRESH_STEPS[step]):
+            out(f"REFUSED: {tier}: {step}: a pinned deploy cannot apply to a station installed by scripts/install.sh")
             return 2
     if deploy_check(steps, out, tier, stations):
         return 2
@@ -805,7 +810,8 @@ def main(argv=None):
     ap.add_argument("--in-run", action="store_true")
     ap.add_argument("--head", help="with --in-run: the commit choice 6 deployed")
     ap.add_argument("--layout", action="store_true")
-    ap.add_argument("--fresh-refusal", action="store_true")
+    ap.add_argument("--layout-for", metavar="STEPS", help="--layout: the run's steps, to leave out what they replace")
+    ap.add_argument("--route", choices=STATIONS, help="installed or deployed: which fresh setup the station takes")
     ap.add_argument("--hosted-suite", action="store_true")
     ap.add_argument("stations", nargs="*")
     # Keep --fresh in step order. Parsing it as a flag would also exempt earlier steps.
@@ -837,13 +843,17 @@ def main(argv=None):
     if unknown:
         print(f"refused: no station {', '.join(unknown)}")
         return 2
-    if a.fresh_refusal:
-        refused = [why for why in map(fresh_refusal, sts) if why]
-        for why in refused:
-            print(f"REFUSED: {why}")
-        return 2 if refused else 0
+    if a.route:
+        state = record_state(a.route)
+        if state is None:
+            print(f"REFUSED: {fresh_refusal(a.route)}")
+            return 2
+        print("installed" if state else "deployed")
+        return 0
     if a.layout:
-        kind, reasons, fit = layout(sts)
+        steps = (a.layout_for or "").split()
+        replaced = set(STATIONS) - set(pending_stations(steps, STATIONS)) if steps else ()
+        kind, reasons, fit = layout(sts, replaced=replaced)
         print(kind)
         for st, why in reasons.items():
             print(f"{st}: {why}")

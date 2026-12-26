@@ -54,10 +54,38 @@ the kiosk units must both be active. It passes when the first send is confirmed 
 
 ## Installed stations
 
-A station set up by `scripts/install.sh` has `~/.local/state/marscom-install/installed.record`. The test
-never runs `--fresh` on it. Choices 2, 3 and 4, `steps fresh-gangleri` and `steps fresh-har`, and
-`deploy_station.sh --fresh` itself refuse it with exit 2 before anything is written. They also refuse a
-station that cannot be asked. Sections 1, 4 and 6 of this document describe deployed stations only.
+A station set up by `scripts/install.sh` has `~/.local/state/marscom-install/installed.record`, or `owns-core`
+beside it after a run that did not pass. The test never sends the old deploy to it: `deploy_station.sh --fresh`
+refuses it. Sections 1, 4 and 6 of this document describe deployed stations only.
+
+### The fresh setup
+
+Choices 2, 3 and 4, `steps fresh-gangleri`, `steps fresh-har` and the first two steps of choice 6 and
+`mode-matrix` run `python3 -I tools/fresh_station.py run --host STATION` on saga. A station that cannot be asked how
+it was installed is refused before anything is written.
+
+- **The station files.** One directory holds one folder per station, each what `scripts/install.sh --station-files`
+  takes. It is `--station-files DIR`, else `GALE_INSTALL_STATION_FILES`, else
+  `~/.local/share/greybeard-ale/install-station-files`. The files go to the station over ssh stdin into a directory of
+  mode 700, which is removed at the end on every path. Their values are masked in every log line.
+- **The order.** The index's published pins, no round trip on either station, the station's `~/mARScom-station`
+  checkout moved to the index's `mARScom-station` pin (tracked edits refuse), `scripts/install.sh --fresh
+  --station-files DIR`, `installed.record` and the station's verdict, the controller and keyers started, WWV and the
+  scanner, DUMMY LOAD, ALE ANSWER, the untouched units, then T2 on that station alone.
+- **The screen.** `--screen monitor|none` passes to `install.sh`. Without it a station whose kiosk unit is enabled
+  keeps its monitor screen.
+- **The records.** `install.sh --fresh` compares them. A `RECORDS BREACH:` line or an exit that is not 0 fails the run.
+- **Needs on the station.** Passwordless sudo, and the SDRplay driver where the station files name a receiver.
+
+| Exit | Meaning |
+|---|---|
+| 0 | Set up, verified, checks passed, T2 passed on this station |
+| 1 | A step failed, or a records breach. Read the log |
+| 2 | Refused before anything changed, or T2 was refused |
+| 3 | T2 failed with a driver error |
+
+The log is `local/fresh/<station>-<UTC>.log`, and the T2 summary `local/fresh/<station>-<UTC>-t2/last.txt`.
+`--dry-run` sends no file and changes nothing.
 
 Choice 6, `steps` and `mode-matrix` run on installed stations when both are installed. One installed and
 one deployed is refused.
@@ -80,9 +108,8 @@ and T1 case in its job list must be in its logs with `rc=0`. The menu reads the 
 the run and the commit, or prints `NOT PROVEN` with the cases. After `NOT PROVEN` choice 6 and `mode-matrix`
 stop with exit 2 before any station is touched. `steps NAME...` and `harness.py` single targets test one piece.
 
-**A step not run.** Choice 6 and `mode-matrix` cannot exit 0 when a step is not run or not proven. There is no
-fresh setup of an installed station yet, so on installed stations they cannot pass. `T6_NO_T0_T1=1` and a leg
-that says `not run` also give an exit that is not 0.
+**A step not run.** Choice 6 and `mode-matrix` cannot exit 0 when a step is not run or not proven.
+`T6_NO_T0_T1=1` and a leg that says `not run` give an exit that is not 0.
 
 **The screens.** An installed station has no walk relay. saga drives its screen with a headless Chromium
 through ssh (`agent_walk.py`, `InstalledScreen`); the legs open a station the same way
@@ -95,7 +122,8 @@ changes nothing.
 
 **The order.** T2 on both stations (choice 5 is that T2 too), then T3 from saga (`fresh_station.py t3`, which
 gives `agent_walk.py t3 --from-saga` the values from the bare files; the menu holds the station lock; the summary
-is in `local/test-results/T3`), then the legs. The end steps are those of every run: EMCON, ALE answers and
+is in `local/test-results/T3`), then the legs. The walk has 1 hour; then it is stopped, has 360 s for RESTORE, and is
+killed. A walk that reaches the limit is a FAIL. The end steps are those of every run: EMCON, ALE answers and
 standing grants off, WWV given back.
 
 **NOT RUN.** A step the installation cannot run prints `NOT RUN` and the reason, and the run's exit is not
