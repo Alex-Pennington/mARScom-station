@@ -607,44 +607,6 @@ python3 -IB "$HOME/.local/share/marscom-install/station/tools/radio_install.py" 
     fail "radio_install.py does not run from the installed files"
 pass "refused"
 
-echo "== 4b. the idle CPU notice: no limits file, an invalid one, then one with invented limits"
-limits=$HOME/.config/greybeard-ale/idle-cpu.json notice=$HOME/.local/state/greybeard-health/idle-cpu.json
-systemctl --user is-active -q greybeard-health.timer || fail "the sample timer is not active"
-grep -qxF "idle-cpu-file = $notice" "$HOME/.config/phoenix-nest-mars/appliance.conf" || fail "the core is not told"
-[[ ! -e $limits ]] || fail "a limits file is there"
-grep -q 'cannot be raised: there is no limits file' "$work/full.txt" || fail "the missing limits file was not said"
-sample() { systemctl --user start greybeard-health.service || { journalctl --user -u greybeard-health -n 20; fail "the sample"; }; }
-sample
-grep -q '"process": *null' "$notice" || fail "a notice with no limits file"
-mkdir -p "${limits%/*}"
-echo '{}' >"$limits"
-sample
-grep -q '"process": *null' "$notice" || fail "a notice with an invalid limits file"
-"$install" --stage 9 >"$work/badlimits.txt" || fail "the run with an invalid limits file"
-grep -q 'cannot be raised: the limits file is not valid' "$work/badlimits.txt" || fail "the invalid limits file was not said"
-printf '%s\n' '{"quiet_cpu_pct": 1, "excess_cpu_pct": 1, "process_cpu_pct": 40, "hold_s": 1, "clear_s": 600,' \
-    ' "expected_units": [], "test_units": [], "controller_socket": "/run/gale-rx/control.sock"}' >"$limits"
-yes >/dev/null &
-busy=$!
-sample
-sleep 10
-sample
-kill "$busy"
-grep -q '"process": *"yes"' "$notice" || { cat "$notice"; fail "the busy process is not named"; }
-health=$("$bin/appliance-cli" api station_health)
-python3 -I -c 'import json, sys
-def found(o):
-    if isinstance(o, dict):
-        return (o.get("idle_cpu") or {}).get("process") == "yes" or any(map(found, o.values()))
-    return isinstance(o, list) and any(map(found, o))
-sys.exit(not found(json.loads(sys.argv[1])))' "$health" ||
-    { echo "$health"; cat "$notice"; date +%s; grep '^idle-cpu-file' "$HOME/.config/phoenix-nest-mars/appliance.conf"
-      fail "the core does not show the notice"; }
-"$install" --stage 9 >"$work/goodlimits.txt" || fail "the run with a limits file"
-! grep -q 'cannot be raised' "$work/goodlimits.txt" || { cat "$work/goodlimits.txt"; fail "a reason was given"; }
-rm "$limits"
-pass "idle CPU notice"
-
 echo "== 4. a send with a made-up call is refused"
 if "$bin/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *true'; then
     "$bin/appliance-cli" setup TEST-A
@@ -680,6 +642,44 @@ code=$(python3 -I -c 'import urllib.request; print(urllib.request.urlopen("http:
 [[ $code == 200 ]] || fail "HTTP $code"
 no_device_open
 pass "the core and the web screen"
+
+echo "== 4b. the idle CPU notice: no limits file, an invalid one, then one with invented limits"
+limits=$HOME/.config/greybeard-ale/idle-cpu.json notice=$HOME/.local/state/greybeard-health/idle-cpu.json
+systemctl --user is-active -q greybeard-health.timer || fail "the sample timer is not active"
+grep -qxF "idle-cpu-file = $notice" "$HOME/.config/phoenix-nest-mars/appliance.conf" || fail "the core is not told"
+[[ ! -e $limits ]] || fail "a limits file is there"
+grep -q 'cannot be raised: there is no limits file' "$work/full.txt" || fail "the missing limits file was not said"
+sample() { systemctl --user start greybeard-health.service || { journalctl --user -u greybeard-health -n 20; fail "the sample"; }; }
+sample
+grep -q '"process": *null' "$notice" || fail "a notice with no limits file"
+mkdir -p "${limits%/*}"
+echo '{}' >"$limits"
+sample
+grep -q '"process": *null' "$notice" || fail "a notice with an invalid limits file"
+"$install" --stage 9 >"$work/badlimits.txt" || fail "the run with an invalid limits file"
+grep -q 'cannot be raised: the limits file is not valid' "$work/badlimits.txt" || fail "the invalid limits file was not said"
+printf '%s\n' '{"quiet_cpu_pct": 1, "excess_cpu_pct": 1, "process_cpu_pct": 40, "hold_s": 1, "clear_s": 600,' \
+    ' "expected_units": [], "test_units": [], "controller_socket": "/run/gale-rx/control.sock"}' >"$limits"
+yes >/dev/null &
+busy=$!
+sample
+sleep 10
+sample
+kill "$busy"
+grep -q '"process": *"yes"' "$notice" || { cat "$notice"; fail "the busy process is not named"; }
+health=$("$bin/appliance-cli" api station_health 2>&1) || true  # a refusal is printed below
+python3 -I -c 'import json, sys
+def found(o):
+    if isinstance(o, dict):
+        return (o.get("idle_cpu") or {}).get("process") == "yes" or any(map(found, o.values()))
+    return isinstance(o, list) and any(map(found, o))
+sys.exit(not found(json.loads(sys.argv[1])))' "$health" ||
+    { echo "$health"; cat "$notice"; date +%s; grep '^idle-cpu-file' "$HOME/.config/phoenix-nest-mars/appliance.conf"
+      fail "the core does not show the notice"; }
+"$install" --stage 9 >"$work/goodlimits.txt" || fail "the run with a limits file"
+! grep -q 'cannot be raised' "$work/goodlimits.txt" || { cat "$work/goodlimits.txt"; fail "a reason was given"; }
+rm "$limits"
+pass "idle CPU notice"
 
 echo "== 5. a second run changes nothing"
 pid=$(systemctl --user show appliance-core -p MainPID --value)
