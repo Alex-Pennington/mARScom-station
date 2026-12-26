@@ -3075,6 +3075,39 @@ class InstalledReads(unittest.TestCase):
                             self.assertIn("station_read.install_of(aw, ", line, name)
         self.assertGreaterEqual(opened, 10)
 
+    def test_the_view_starts_on_a_terminal_only_and_never_fails(self):
+        with open(os.path.join(ROOT, "scripts", "test-menu.sh")) as fh:
+            menu = fh.read()
+        start = menu[menu.index("view_start() {"):]
+        start = start[:start.index("\n}\n") + 3]
+        walk = os.path.join(self.tmp, "tools", "agent_walk.py")
+        _write(walk, "import os, socket, sys\ns = socket.socket(socket.AF_UNIX)\n"
+                     f"p = {os.path.join(self.tmp, 'v.sock')!r}\n"
+                     "os.path.exists(p) and os.unlink(p)\ns.bind(p)\nprint(p, flush=True)\nos.read(0, 1)\n")
+        script = start + f'REPO={shlex.quote(self.tmp)}; INSTALLED=1; view_start; echo "view=${{GALE_VIEW:-none}}"\n'
+        out = os.path.join(self.tmp, "out")
+
+        def terminal():
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.execvp("bash", ["bash", "-c", f"{{\n{script}}} >{shlex.quote(out)}"])
+            while True:
+                try:
+                    if not os.read(fd, 4096):
+                        break
+                except OSError:
+                    break
+            os.waitpid(pid, 0)
+            os.close(fd)
+            with open(out) as fh:
+                return fh.read().strip()
+
+        self.assertTrue(terminal().endswith("v.sock"))
+        p = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, start_new_session=True)
+        self.assertEqual(p.stdout.strip(), "view=none")
+        _write(walk, "print('usage')\n")   # an agent_walk without the view
+        self.assertEqual(terminal(), "view=none")
+
     def test_rlsu_reads_the_installed_programs(self):
         import rlsu_leg
         with self.assertRaisesRegex(rlsu_leg.Refused, "NOT RUN: .* no ale3g-gen, ale3g-decode"):

@@ -85,6 +85,10 @@ through ssh (`agent_walk.py`, `InstalledScreen`); the legs open a station the sa
 (`station_read.install_of`). The browser is `GALE_CHROME`, else the newest headless shell under
 `~/greybeard-ale/.t/pw`. With neither, the run is refused before anything.
 
+**The live view.** Choice 5, choice 6, `steps` and `mode-matrix` start `agent_walk.py view` when the menu has a
+terminal. It prints an ssh command and a page address there, never into the log. A view that does not start
+changes nothing.
+
 **The order.** T2 on both stations (choice 5 is that T2 too), then T3 from saga (`fresh_station.py t3`, which
 gives `agent_walk.py t3 --from-saga` the values from the bare files; the menu holds the station lock; the summary
 is in `local/test-results/T3`), then the legs. The end steps are those of every run: EMCON, ALE answers and

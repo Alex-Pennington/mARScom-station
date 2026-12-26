@@ -70,7 +70,7 @@ jobs:
         if: matrix.tree == 'web'
         run: |
           git init -q web
-          git -C web fetch -q --depth=1 https://github.com/Alex-Pennington/mARScom-web.git a66317f553e09772c33862485d770cb47f925f66
+          git -C web fetch -q --depth=1 https://github.com/Alex-Pennington/mARScom-web.git fa37c50aaf852bb41a0b1c38f204dae92e8cdb3a
           git -C web checkout -q FETCH_HEAD
           for f in tools/agent_walk.py tests/test_agent_walk_tiers.py tests/test_kiosk_walk.py; do
             cp "web/operator/$f" "suite/station/$f"

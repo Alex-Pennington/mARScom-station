@@ -222,6 +222,20 @@ find_chrome() {
   export GALE_CHROME
 }
 
+# view_start: the live page of the walks on installed stations (agent_walk.py view; mARScom-web). It tells its ssh
+# command and URL on the terminal alone: with no terminal there is no view, for they must not reach a log. Its stdin is
+# the menu's shell, so it ends with it, and it never holds the station lock. It never fails a run.
+view_start() {
+  [ -n "$INSTALLED" ] && [ -z "${GALE_VIEW:-}" ] || return 0
+  { : >/dev/tty; } 2>/dev/null || return 0
+  coproc VIEW { exec 8>&-; exec python3 -I "$REPO/tools/agent_walk.py" view 2>/dev/null; }
+  if { read -r -t 10 GALE_VIEW <&"${VIEW[0]:-}"; } 2>/dev/null && [ -S "$GALE_VIEW" ]; then
+    export GALE_VIEW
+  else
+    unset GALE_VIEW
+  fi
+}
+
 # detect_layout: 0 with INSTALLED set (empty: the old deploy), 2 and a REFUSED line when the stations are mixed,
 # cannot be asked, or an installed one is not as installed (tools/station_read.py --layout; read only)
 detect_layout() {  # [quiet]: say nothing when the stations are fit
@@ -347,7 +361,7 @@ c_fresh_end() {
 c_t2() {
   # installed stations have no gale-roundtrip-preflight unit: their T2 is the one walked from here
   case $(python3 -I "$REPO/tools/station_read.py" --layout 2>/dev/null | head -n 1) in
-    installed) detect_layout || return 2; c_t2_both; return ;;
+    installed) detect_layout || return 2; view_start; c_t2_both; return ;;
   esac
   local b rc
   b=$(eng_marker) || { echo "refused: $b; nothing was run"; return 2; }
@@ -654,6 +668,7 @@ c_t6_preflight() {
   # Recheck mutable state under the lock after the bench tiers.
   c_t0_t1 || return $?
   station_lock || return $?   # after T0 and T1: saga's bench tiers never hold the stations
+  view_start
   RUN_T0=$(date +%s)
   if [ "${1:-}" = mode-matrix ] && [ "${T6_MATRIX_NO_SETUP:-}" = 1 ]; then
     # With no deploy to follow, verify HEAD and manifests again under the lock.
@@ -1662,6 +1677,7 @@ c_steps() {  # NAME...: see "station steps" above
     [[ $name != fresh-* ]] || refuse_fresh "${name#fresh-}" || return 2
   done
   detect_layout || return 2
+  view_start
   RUN_T0=$(date +%s)
   if ! eng=$(eng_marker); then echo "refused: $eng; nothing was run"; return 2; fi
   if ! bz=$(busy); then echo "refused: ${bz:-a station cannot be asked}; nothing was changed"; return 2; fi
@@ -1678,6 +1694,7 @@ c_steps() {  # NAME...: see "station steps" above
   for name in "$@"; do
     if [ -n "$fresh_failed" ] && [[ $name != fresh-* ]]; then break; fi
     echo "== step $name$PIN_HEADER"
+    [ -z "${GALE_VIEW:-}" ] || python3 -I "$REPO/tools/agent_walk.py" view --step "step: $name" >/dev/null 2>&1
     step_run "${@:i+1}"; rc=$?
     got[$i]=$STEP_OUT
     rcs[$i]=$rc
@@ -1844,8 +1861,8 @@ run_choice() {  # N: run it, keep its output in its own log, end with the exit c
     mode-matrix) c_mode_matrix ;;
     7) c_show_t3 ;;
     8) c_tail_fresh "${2:-}" ;;
-    9) c_ale ;;
-    10) c_idle_cpu ;;
+    9) find_chrome; c_ale ;;
+    10) find_chrome; c_idle_cpu ;;
     steps) c_steps "${@:2}" ;;
     e*) c_eng "$n" "${@:2}" ;;
     *) echo "no choice $n"; return 2 ;;
