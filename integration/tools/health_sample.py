@@ -500,6 +500,21 @@ def notice_settings(path):
     return config
 
 
+def station_settings(path):
+    """notice_settings, with where a station's sampler reads its activity. scripts/install.sh checks with it too."""
+    config = notice_settings(path)
+    if not isinstance(config.get("controller_socket"), str) or not config["controller_socket"]:
+        raise ValueError("controller_socket is required")
+    if not isinstance(config.get("test_units"), list) or any(
+        not isinstance(unit, str) or re.fullmatch(r"[a-zA-Z0-9_.@-]+[.]service", unit) is None
+        or unit.startswith("-") for unit in config["test_units"]
+    ):
+        raise ValueError("test_units must list configured system service names")
+    if "key_socket" in config and not isinstance(config["key_socket"], str):
+        raise ValueError("key_socket must be a socket path")
+    return config
+
+
 def idle_cpu_notice(rec, previous, config, activities, *, mover_cpu_s=0, mover_pids=()):
     """Advance the notice by one interval with known activity coverage."""
     elapsed = rec.get("interval_s", 0)
@@ -778,16 +793,7 @@ def main(argv=None, roots=None):
         config = activity = None
         if a.idle_cpu_settings:
             try:
-                config = notice_settings(a.idle_cpu_settings)
-                if not isinstance(config.get("controller_socket"), str) or not config["controller_socket"]:
-                    raise ValueError("controller_socket is required")
-                if not isinstance(config.get("test_units"), list) or any(
-                    not isinstance(unit, str) or re.fullmatch(r"[a-zA-Z0-9_.@-]+[.]service", unit) is None
-                    or unit.startswith("-") for unit in config["test_units"]
-                ):
-                    raise ValueError("test_units must list configured system service names")
-                if "key_socket" in config and not isinstance(config["key_socket"], str):
-                    raise ValueError("key_socket must be a socket path")
+                config = station_settings(a.idle_cpu_settings)
                 activity = read_activity(config)
             except FileNotFoundError:
                 config = None

@@ -13,6 +13,8 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "$HOME/install-test.XXXXXX")
 mkdir "$work/a folder with a space"
 cp -r "$here/scripts" "$here/tools" "$here/plans" "$work/a folder with a space/"
+mkdir -p "$work/a folder with a space/integration/tools"  # the idle CPU sampler
+cp "$here/integration/tools/health_sample.py" "$work/a folder with a space/integration/tools/"
 values=$work/values
 conf=$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
 install="$work/a folder with a space/scripts/install.sh"
@@ -27,7 +29,7 @@ snapshot() {
         find "$HOME" /etc /usr/local /opt /srv /var/lib/gale-key /var/lib/gale-rx -xdev \
             \( -path "$work" -o -path "$state" -o -path "$data" -o -path "$HOME/work" -o -path "$HOME/actions-runner" \
                -o -path "$HOME/runners" -o -path "$HOME/.local/share/greybeard-ale" -o -path "$HOME/greybeard-ale" \
-               -o -path "$HOME/.local/state/greybeard-ale" \
+               -o -path "$HOME/.local/state/greybeard-ale" -o -path "$HOME/.local/state/greybeard-health" \
                -o -name __pycache__ \) -prune -o ! -type d -printf '%p %s %T@\n' 2>/dev/null || true
         dpkg-query -W -f='${Package} ${Version} ${db:Status-Status}\n'
         systemctl list-unit-files --no-legend
@@ -126,6 +128,8 @@ t = json.load(open(sys.argv[1]))
 del t["channels"][0]
 json.dump(t, open(sys.argv[2], "w"))' "$here/plans/channels/amateur.json" "$values/channels/amateur.json"
     echo '{}' >"$values/radios.json"
+    mkdir -p "$values/health"
+    echo '{}' >"$values/health/idle-cpu.json"
     mkdir -p "$values/chrony"
     echo 'server 192.0.2.10 iburst prefer minpoll 2 maxpoll 4' >"$values/chrony/timesync.conf"
     # The other files of an existing station folder: checked for form, reported, never installed.
@@ -184,6 +188,7 @@ prove_values() {
     cmp "$values/identity/amateur/own_5066_address.txt" "$HOME/greybeard-ale/local/amateur/own_5066_address.txt" ||
         fail "the 5066 address"
     cmp "$values/chrony/timesync.conf" /etc/chrony/conf.d/greybeard-timesync.conf || fail "the time server file"
+    cmp "$values/health/idle-cpu.json" "$HOME/.config/greybeard-ale/idle-cpu.json" || fail "the limits file"
     grep -q 'no transmitter on this computer keyed by gale-key' "$work/values.txt" ||
         fail "a radio table with no transmitter was not reported"
     systemctl --user is-enabled -q ldg-tuner || fail "the tuner daemon is not enabled"
@@ -637,6 +642,44 @@ code=$(python3 -I -c 'import urllib.request; print(urllib.request.urlopen("http:
 [[ $code == 200 ]] || fail "HTTP $code"
 no_device_open
 pass "the core and the web screen"
+
+echo "== 4b. the idle CPU notice: no limits file, an invalid one, then one with invented limits"
+limits=$HOME/.config/greybeard-ale/idle-cpu.json notice=$HOME/.local/state/greybeard-health/idle-cpu.json
+systemctl --user is-active -q greybeard-health.timer || fail "the sample timer is not active"
+grep -qxF "idle-cpu-file = $notice" "$HOME/.config/phoenix-nest-mars/appliance.conf" || fail "the core is not told"
+[[ ! -e $limits ]] || fail "a limits file is there"
+grep -q 'cannot be raised: there is no limits file' "$work/full.txt" || fail "the missing limits file was not said"
+sample() { systemctl --user start greybeard-health.service || { journalctl --user -u greybeard-health -n 20; fail "the sample"; }; }
+sample
+grep -q '"process": *null' "$notice" || fail "a notice with no limits file"
+mkdir -p "${limits%/*}"
+echo '{}' >"$limits"
+sample
+grep -q '"process": *null' "$notice" || fail "a notice with an invalid limits file"
+"$install" --stage 9 >"$work/badlimits.txt" || fail "the run with an invalid limits file"
+grep -q 'cannot be raised: the limits file is not valid' "$work/badlimits.txt" || fail "the invalid limits file was not said"
+printf '%s\n' '{"quiet_cpu_pct": 1, "excess_cpu_pct": 1, "process_cpu_pct": 40, "hold_s": 1, "clear_s": 600,' \
+    ' "expected_units": [], "test_units": [], "controller_socket": "/run/gale-rx/control.sock"}' >"$limits"
+yes >/dev/null &
+busy=$!
+sample
+sleep 10
+sample
+kill "$busy"
+grep -q '"process": *"yes"' "$notice" || { cat "$notice"; fail "the busy process is not named"; }
+health=$("$bin/appliance-cli" api station_health 2>&1) || true  # a refusal is printed below
+python3 -I -c 'import json, sys
+def found(o):
+    if isinstance(o, dict):
+        return (o.get("idle_cpu") or {}).get("process") == "yes" or any(map(found, o.values()))
+    return isinstance(o, list) and any(map(found, o))
+sys.exit(not found(json.loads(sys.argv[1])))' "$health" ||
+    { echo "$health"; cat "$notice"; date +%s; grep '^idle-cpu-file' "$HOME/.config/phoenix-nest-mars/appliance.conf"
+      fail "the core does not show the notice"; }
+"$install" --stage 9 >"$work/goodlimits.txt" || fail "the run with a limits file"
+! grep -q 'cannot be raised' "$work/goodlimits.txt" || { cat "$work/goodlimits.txt"; fail "a reason was given"; }
+rm "$limits"
+pass "idle CPU notice"
 
 echo "== 5. a second run changes nothing"
 pid=$(systemctl --user show appliance-core -p MainPID --value)

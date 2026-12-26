@@ -4,8 +4,9 @@
 scripts/install.sh (stage 8; docs/install-from-scratch.md, section 8).
 
   station_radio.py radio DIR STATE TREE   gale-rx and gale-key for the operator's radio (tools/radio_install.py),
-                                          the RAM outbox and the health settings. gale-key is left disabled
+                                          and the RAM outbox. gale-key is left disabled
   station_radio.py tuner DIR STATE TREE   the tuner daemon's configuration, port rule and user unit
+  station_radio.py health DIR STATE TREE  the limits of the idle CPU notice
   station_radio.py core-unit - STATE TREE core-unit in gale-rx.conf, so that the controller serves the message core
   station_radio.py code - STATE TREE      the program files of an installed USB radio side, from TREE; no setting
   station_radio.py transmitter DIR STATE TREE   exit 0 when the values name a transmitter this script installs
@@ -421,10 +422,6 @@ def pi(host, env=None):
 
 
 def radio(files, values_dir, host):
-    if "health/idle-cpu.json" in files:
-        json.loads(files["health/idle-cpu.json"])
-        host.owned("health settings", "idle-cpu", IDLE_CPU, files["health/idle-cpu.json"])
-        print("  health settings: installed (no sampler of this version reads them)")
     if sv.head_row(files.get("radios.json", "{}")):
         return radio_head_side(files, host, os.environ.get("DRAWS_SRC", ""))
     row = transmit_row(files)
@@ -492,6 +489,14 @@ def radio(files, values_dir, host):
     if silent:
         print("  THE RADIO DOES NOT ANSWER (switched off?). The radio side is installed: switch the radio on.")
     return RESTART
+
+
+def health(files, host):
+    """The limits of the idle CPU notice, for the sampler of scripts/install.sh. A file that the operator
+    changed is kept. No radio setup is part of it."""
+    if "health/idle-cpu.json" in files:
+        host.owned("health settings", "idle-cpu", IDLE_CPU, files["health/idle-cpu.json"])
+    return DONE
 
 
 def tuner_conf(files):
@@ -619,8 +624,8 @@ def code(host):
 
 
 def main(argv):
-    if len(argv) != 4 or argv[0] not in ("radio", "tuner", "core-unit", "code", "transmitter", "head", "pi"):
-        print("usage: station_radio.py radio|tuner|core-unit|code|transmitter|head|pi DIR STATE TREE", file=sys.stderr)
+    if len(argv) != 4 or argv[0] not in ("radio", "tuner", "core-unit", "code", "transmitter", "head", "pi", "health"):
+        print("usage: station_radio.py radio|tuner|core-unit|code|transmitter|head|pi|health DIR STATE TREE", file=sys.stderr)
         return REFUSED
     try:
         if argv[0] == "core-unit":
@@ -636,7 +641,9 @@ def main(argv):
             return 0 if transmit_row(files) or sv.head_row(files.get("radios.json", "{}")) else 3
         sv.check(files)
         host = Host(argv[2], argv[3])
-        return radio(files, argv[1], host) if argv[0] == "radio" else tuner(files, host)
+        if argv[0] == "radio":
+            return radio(files, argv[1], host)
+        return tuner(files, host) if argv[0] == "tuner" else health(files, host)
     except sv.Refused as e:
         print(f"  {e}")
         return REFUSED

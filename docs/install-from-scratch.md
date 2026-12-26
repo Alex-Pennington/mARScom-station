@@ -201,7 +201,7 @@ current source file uses it.
 | 48 | GPS PPS reader unit | A | `S:scripts/install.sh` stage 9. | `systemctl --user is-active gps-pps` | GPS |
 | 49 | WWV time decoder | M | A separate public repository, `phoenix-wwv`. Optional. The scanner runs without it. | `wwv_live` exists | SDR |
 | 50 | Firewall | M | The core and the web screen listen on this computer only (`A:appliance/src/web_server.cpp:424-430`). A station needs no inbound rule. NFS is only for an extra compute machine. | `ss -ltn` | none |
-| 51 | Health sample timer | M | `S:deploy/units/greybeard-health.*`. | Timer is enabled | none |
+| 51 | Health sample timer | A | `S:scripts/install.sh` stage 9, for the idle CPU notice. | `systemctl --user is-active greybeard-health.timer` | none |
 
 ### 2.10 Proof
 
@@ -213,8 +213,8 @@ current source file uses it.
 
 | Status | Steps | Numbers |
 | --- | --- | --- |
-| A, automatic | 27 | 3-6, 8, 9, 11-13, 15, 21-23, 25-28, 30, 31, 35, 37-39, 45, 46, 48, 52 |
-| M, manual | 20 | 1, 2, 7, 10, 14, 16, 17, 19, 20, 24, 29, 32-34, 36, 42, 47, 49-51 |
+| A, automatic | 28 | 3-6, 8, 9, 11-13, 15, 21-23, 25-28, 30, 31, 35, 37-39, 45, 46, 48, 51, 52 |
+| M, manual | 19 | 1, 2, 7, 10, 14, 16, 17, 19, 20, 24, 29, 32-34, 36, 42, 47, 49, 50 |
 | X, missing | 5 | 18, 40, 41, 43, 44 |
 
 "A" means a script does the step. It does not mean one command does the steps in order.
@@ -408,7 +408,7 @@ receiver when it is asked to (below).
 | 6 Settings and service | 8, 27 |
 | 7 Station screen | 35 |
 | 8 Radio, first part | 9, 30, 31 and the controller with no radio. |
-| 9 Receiver, first part | 11, 12, 23, 24, 45, 46, 48, 52, the modem programs and the station health. |
+| 9 Receiver, first part | 11, 12, 23, 24, 45, 46, 48, 51, 52, the modem programs and the station health. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
@@ -564,6 +564,20 @@ Stage 9, station health and time:
   (`health-file`). With no WWV program (`wwv_live`) there is no WWV clock fix, so the health judges
   the host's clock: it warns only when chrony does not answer, is not synchronised, or has an error
   bound over 0.5 s. No standard governs that limit.
+- The idle CPU notice: when CPU stays high while the station is idle, the station screen names the
+  busy process. `greybeard-health.timer` starts `integration/tools/health_sample.py` once a minute as
+  a oneshot user unit; there is no daemon. The sampler logs CPU, memory and temperatures under
+  `~/.local/state/greybeard-health/` and writes `idle-cpu.json` there. The core reads that file
+  (`idle-cpu-file`; a value that you set is kept).
+- The limits are `~/.config/greybeard-ale/idle-cpu.json`, from `health/idle-cpu.json` of your values.
+  The sampler has no default limits. With no file, or a file that is not valid, it raises no notice.
+  It also raises none while the controller's socket, `gale-key`'s socket (`key_socket`) or a unit of
+  `test_units` does not answer. Name in `test_units` only units that are on this computer. The run
+  says which of these applies, as a `manual:` line.
+- To give an installed station the sampler, update the checkout, then run `scripts/install.sh
+  --stage 9`. It does not run the radio setup and does not change a station record. To give new limits
+  to an installed station, run `scripts/install.sh --stage 8 --station-files DIR`; a file that you
+  changed on the station is kept. Stage 8 does its other work too.
 - `chrony` replaces systemd-timesyncd. A local time server goes in `DIR/chrony/timesync.conf`, for
   example `server 192.0.2.10 iburst prefer`. Only `server` lines are accepted, with `iburst`, `prefer`, `minpoll` and `maxpoll`. The pools of
   chrony's own settings stay as the fallback (a stock Mint or Ubuntu names internet pools there; a
@@ -698,7 +712,7 @@ It notes, and does not refuse: extra files under `ram/`, `radios/`, `health/` an
 | `radios.json`, `radios/` | The radio table and radio data files of a transmitter on this computer. `sdrInput` (`H`, `A`, `B` or `C`; optional) on the receive-only `ale-scan` row selects the receiver's input | `"sdrInput": "A"` |
 | `gale-key.conf` | The PTT line, the sound card and the port names (`ptt-line`, `audio-card`, `cat-port`, `ptt-port`) | `ptt-line = rts` |
 | `ram/run-greybeard-tx.mount` | The RAM outbox; `uid` and `gid` become the station user's | |
-| `health/idle-cpu.json` | Copied to `~/.config/greybeard-ale/`. No program of this version reads it | |
+| `health/idle-cpu.json` | The limits of the idle CPU notice (stage 9), copied to `~/.config/greybeard-ale/` | `"hold_s": 180` |
 | `ldg-tuner.conf` | The tuner's adapter (`port`, `usb-vendor`, `usb-product`, `usb-serial`, `poll-s`) | `usb-vendor = aaaa` |
 | other `chrony/` files | Not used by this version | |
 | `network/lan.conf`, `plans/*.plan`, `draws/upstream.env`, `draws/pi_known_hosts`, `pi/chrony-allow.conf` | Never installed: reported as manual | |

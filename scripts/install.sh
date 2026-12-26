@@ -97,6 +97,7 @@ NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]
 RESULT=()
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 VALUES_PY=$STATION_SRC/scripts/station_values.py
+IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
 RADIO_PY=$STATION_SRC/scripts/station_radio.py
 TUNER_UNIT=$HOME/.config/systemd/user/ldg-tuner.service
 
@@ -257,8 +258,16 @@ apply_values() {
     for ((i = 0; i < 60; i++)); do answers && break; sleep 1; done
     values core "$VALUES" "$STATE" || die "The station values were not all set."
     APPLIED=1
+    health_side
     radio_side
     tuner_side
+}
+# The limits of the idle CPU notice. Apart from the radio side, so that a later run can give them to a
+# station whose radio side is installed. A sources checkout of an earlier version copies them in that step.
+health_side() {
+    [[ -f $VALUES/health/idle-cpu.json && -f $TREE/tools/radio_install.py ]] || return 0
+    grep -q '^def health(' "$RADIO_PY" 2>/dev/null || return 0
+    station_py "$RADIO_PY" health "$VALUES" "$STATE" "$TREE" || die "The health settings were not installed."
 }
 
 # ---- Stage 8, the radio side and the tuner, from the station values ----
@@ -776,7 +785,7 @@ sys.exit(not (r.get("ok") is True and r.get("no_radio") is True))' "$CTL" 2>/dev
 }
 radio_stamp() {
     { pin mARScom-modem; pin mARScom-link; pin mARScom-web
-      (cd "$STATION_SRC" && find tools plans scripts -type f ! -path '*/__pycache__/*' -print0 |
+      (cd "$STATION_SRC" && find tools plans scripts integration/tools/health_sample.py -type f ! -path '*/__pycache__/*' -print0 |
            LC_ALL=C sort -z | xargs -0 sha256sum); } 2>/dev/null | sha256sum | cut -d' ' -f1
 }
 rx_unit() {
@@ -804,6 +813,7 @@ build_tree() {
     must rm -rf "$TREE"
     must mkdir -p "$TREE"
     must cp -r "$STATION_SRC/tools" "$STATION_SRC/plans" "$STATION_SRC/scripts" "$TREE/"
+    [[ ! -f $IDLE_SRC ]] || must cp "$IDLE_SRC" "$TREE/tools/health_sample.py"
     if ((DRY)); then would "copy the modem, link and web files that the index's station-files.txt names into $TREE"; return 0; fi
     while read -r owner name target; do
         must mkdir -p "$TREE/$(dirname "$target")"
@@ -986,6 +996,63 @@ work_health() {
     must systemctl --user restart marscom-health.timer
 }
 
+# The idle CPU notice (stage 9): a sample once a minute by a timer, no daemon. The sampler reads the
+# station's limits file and writes the notice that the core shows. With no valid limits file, or with an
+# activity source of that file that does not answer, it raises no notice. The sampler has no default limits.
+IDLE_LIMITS=$HOME/.config/greybeard-ale/idle-cpu.json
+IDLE_OUT=$HOME/.local/state/greybeard-health/idle-cpu.json  # tools/idle_cpu_leg.py reads it there
+idle_service() {
+    printf '%s\n' "[Unit]" "Description=mARScom idle CPU sample (scripts/install.sh)" "" \
+        "[Service]" "Type=oneshot" \
+        "ExecStart=/usr/bin/python3 -I $TREE/tools/health_sample.py sample --idle-cpu-settings $IDLE_LIMITS --idle-cpu-output $IDLE_OUT" \
+        "Nice=19" "IOSchedulingClass=idle" "CPUQuota=10%" "MemoryMax=64M" "TimeoutStartSec=30s"
+}
+idle_timer() {
+    printf '%s\n' "[Unit]" "Description=mARScom idle CPU sample once a minute" "" \
+        "[Timer]" "OnCalendar=*:*:00" "AccuracySec=5s" "" "[Install]" "WantedBy=timers.target"
+}
+idle_ok() {
+    if [[ ! -f $IDLE_SRC ]]; then note "no idle CPU notice: the mARScom-station sources here have no sampler"; return 0; fi
+    if [[ ! -f $TREE/tools/gale_rx.py ]] && ((!DRY)); then note "no idle CPU notice: the controller's files are not there"; return 0; fi
+    cmp -s "$IDLE_SRC" "$TREE/tools/health_sample.py" &&
+        diff -q <(idle_service) "$USER_UNITS/greybeard-health.service" >/dev/null 2>&1 &&
+        diff -q <(idle_timer) "$USER_UNITS/greybeard-health.timer" >/dev/null 2>&1 &&
+        systemctl --user is-enabled -q greybeard-health.timer 2>/dev/null &&
+        systemctl --user is-active -q greybeard-health.timer && core_setting_there idle-cpu-file
+}
+work_idle() {
+    [[ -f $IDLE_SRC ]] || return 0
+    if ((!DRY)); then [[ -f $TREE/tools/gale_rx.py ]] || return 0; fi
+    must mkdir -p "$USER_UNITS" "$TREE/tools"
+    cmp -s "$IDLE_SRC" "$TREE/tools/health_sample.py" || must cp "$IDLE_SRC" "$TREE/tools/health_sample.py"
+    user_unit greybeard-health.service idle_service
+    user_unit greybeard-health.timer idle_timer
+    core_setting idle-cpu-file "$IDLE_OUT"
+    must systemctl --user daemon-reload
+    must systemctl --user enable greybeard-health.timer
+    must systemctl --user restart greybeard-health.timer
+}
+# Why the installed sampler cannot raise a notice now, as a note. Read only; no value of the file is printed.
+idle_report() {
+    local why
+    [[ -f $TREE/tools/health_sample.py ]] || return 0
+    why=$(python3 -IB -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import health_sample as hs
+try:
+    config = hs.station_settings(sys.argv[2])
+except FileNotFoundError:
+    sys.exit(print("there is no limits file ~/.config/greybeard-ale/idle-cpu.json"))
+except (OSError, ValueError) as e:
+    sys.exit(print(f"the limits file is not valid: {e}"))
+why = {"controller": "the controller does not answer on controller_socket",
+       "tests": "a unit of test_units is not on this computer",
+       "keyer": "gale-key does not answer on key_socket"}
+print(", ".join(why[k] for k, v in hs.read_activity(config).items() if v is None))' \
+        "$TREE/tools" "$IDLE_LIMITS" 2>/dev/null) || return 0
+    [[ -z $why ]] || note "the idle CPU notice cannot be raised: $why"
+}
+
 # The operator's local time server: DIR/chrony/timesync.conf of the station values, checked by
 # station_values.py before the first change. Without it chrony keeps the internet pools of its own
 # settings, which stay as the fallback.
@@ -1077,6 +1144,7 @@ check_9() {
     store_ok || ok=1
     receiver_ok || ok=1
     health_ok || ok=1
+    idle_ok || ok=1
     time_ok || ok=1
     gps_ok || ok=1
     modems_ok || ok=1
@@ -1088,6 +1156,7 @@ work_9() {
     modems_ok || work_modems  # before the receiver: its engine looks for them at its start
     receiver_ok || work_receiver  # before the health unit: it names what is installed
     health_ok || work_health
+    idle_ok || work_idle
     time_ok || work_time
     gps_ok || work_gps
     if [[ -e $STATE/restart-needed && -x $BIN/appliance-core ]]; then
@@ -1137,7 +1206,7 @@ installed_record() {
     for r in "${REPOS[@]}"; do printf 'pin %s %s\n' "$r" "$(git -C "$SRC/$r" rev-parse HEAD 2>/dev/null || echo none)"; done
     { find "$TREE/tools" "$TREE/plans" "$TREE/scripts" "$WEB" -type f ! -path '*/__pycache__/*' -print0 2>/dev/null
       for u in "$BIN/appliance-core" "$BIN/appliance-cli" "$UNIT" "$RX_UNIT" "$STORE_UNIT" \
-               "$USER_UNITS"/marscom-health.{service,timer} "$USER_UNITS/gps-pps.service" \
+               "$USER_UNITS"/{marscom,greybeard}-health.{service,timer} "$USER_UNITS/gps-pps.service" \
                "$KIOSK_UNIT" "$KIOSK_FALLBACK" "$KIOSK_DIR"/* \
                "$USER_UNITS"/ale-{scan,engine}.service "$SDR_UNIT" "$RECV"/scripts/*.sh "$RECV"/build/ale-{scan,engine} \
                "$TUNER_UNIT" /etc/udev/rules.d/99-greybeard-*.rules /etc/systemd/system/run-greybeard-tx.mount \
@@ -1150,7 +1219,7 @@ installed_record() {
     for u in gale-rx.service "${STORE_UNIT##*/}" chrony.service gale-kiosk.service gale-key.service gale-key-approver.service run-greybeard-tx.mount; do
         printf 'unit %s %s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null || true)"
     done
-    for u in appliance-core.service marscom-health.timer gps-pps.service ldg-tuner.service; do
+    for u in appliance-core.service marscom-health.timer greybeard-health.timer gps-pps.service ldg-tuner.service; do
         printf 'unit-user %s %s\n' "$u" "$(systemctl --user is-enabled "$u" 2>/dev/null || true)"
     done
 }
@@ -1450,6 +1519,7 @@ stage() {
             RESULT[8]="controller runs, no radio connected"
         fi
     fi
+    if ((n == 9 && !DRY)); then idle_report; fi
     if ((n == 9)) && [[ ${RESULT[9]} != "would do" ]]; then
         RESULT[9]="records folder, health and time${GPS_STATE:+; $GPS_STATE} (${RESULT[9]})"
     fi
