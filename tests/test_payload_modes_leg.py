@@ -226,6 +226,7 @@ class Leg(unittest.TestCase):
         self.table = pl.mode_table.Run(str)
         env = {f"GALE_RT_{st.upper()}_ADDR": "test address" for st in pl.PAIR}
         with (patch.object(pl, "REPO", scratch), patch.object(pl, "poll_channel", side_effect=poll),
+              patch("station_read.install_of", return_value={}),
               patch.object(pl, "step0_on", return_value=step0(modes=modes)), patch.object(pl.mode_table, "active", self.table),
               patch.object(fresh_station, "read_bare"), patch.object(fresh_station, "t2_env", return_value=env),
               patch.object(agent_walk, "learn_values"), patch.object(agent_walk, "kiosk_home"),
@@ -394,6 +395,7 @@ class Leg(unittest.TestCase):
               patch("test_slot.lock_available", return_value=True), patch.object(station_read, "only", return_value=0),
               patch.object(station_read, "prekey", side_effect=prekey),
               patch.object(agent_walk, "StationIO", side_effect=lambda st, *a, **kw: self.ios[st]),
+              patch.object(station_read, "install_of", return_value={}),
               patch.object(standing_leg.time, "sleep", side_effect=release)):
             for interrupted in (False, True):
                 with self.subTest(interrupted=interrupted), patch.object(pl.mode_table, "active") as table:

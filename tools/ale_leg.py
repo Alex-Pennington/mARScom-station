@@ -2725,6 +2725,7 @@ def collective_leg(caller, called, ios, addrs, on_kiosk=aw.on_kiosk, out=print, 
 
 
 def main(argv=None):
+    import station_read
     import fresh_station
     ap = argparse.ArgumentParser(prog="ale_leg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--caller", default="gangleri")
@@ -2766,7 +2767,7 @@ def main(argv=None):
         # Each station's controller: its status read (Alex, 2026-12-01, station reads are allowed): with --scanning the
         # called station's scan plan, park and status.scan_cue; in 6c both stations' status.arq. Its one act: 6c sets
         # the called station's test drop and always clears it (arq_test_drop; Alex, 2026-12-01: only choice 6 sets it).
-        ios[st] = aw.StationIO(st, d, ctl=True)
+        ios[st] = aw.StationIO(st, d, ctl=True, **station_read.install_of(aw, st))
         peer = a.called if st == a.caller else a.caller
         ios[st].peer_addresses = {svc: addresses for svc, (_, addresses) in fresh_station.identities(sets[peer])[0].items()
                                   if addrs[peer] in addresses}

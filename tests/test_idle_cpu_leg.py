@@ -98,6 +98,7 @@ class Leg(unittest.TestCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         measure = leg.measure
         with (mock.patch.object(leg.aw, "RT_PAIR", [st.station]), mock.patch.object(leg.aw, "StationIO") as station,
+              mock.patch("station_read.install_of", return_value={}),
               mock.patch.object(leg, "StationLink", return_value=st),
               mock.patch.object(leg, "measure", side_effect=lambda *args: measure(*args, clock=st.clock)),
               contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr)):

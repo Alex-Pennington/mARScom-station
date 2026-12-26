@@ -602,6 +602,8 @@ class FailFast(unittest.TestCase):
 
     def test_deploy_before_t2_and_t3_station_access(self):
         with mock.patch.object(agent_walk, 'under_unit', return_value=True), \
+                mock.patch.object(agent_walk, 'installed_stations', return_value={}, create=True), \
+                mock.patch.object(harness.station_read, 'record_state', return_value=False), \
                 mock.patch.object(harness.station_read, 'checkout', return_value=('0' * 40, [])):
             for tier in ('t2', 't3'):
                 self.walk([tier, '--summary-dir', str(self.root), '--set', 'GANGLERI_ADDR=A',

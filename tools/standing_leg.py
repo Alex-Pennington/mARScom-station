@@ -706,6 +706,7 @@ def walk(ios, addrs, service, base, out=print, web=None, watch=None):
 
 
 def main(argv=None):
+    import station_read
     import agent_walk as aw
     import fresh_station
     ap = argparse.ArgumentParser(prog="standing_leg", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -730,7 +731,7 @@ def main(argv=None):
         for st in PAIR:
             d = os.path.join(base, st)
             os.makedirs(d, exist_ok=True)
-            ios[st] = aw.StationIO(st, d, ctl=False)
+            ios[st] = aw.StationIO(st, d, ctl=False, **station_read.install_of(aw, st))
         service = env.get("GALE_RT_SERVICE") or aw.rt_service(ios, {})
         out(f"== Stage 5, the station runs itself: {PAIR[0]} to {PAIR[1]}, then back, in {service}")
         rc = walk(ios, addrs, service, base, out=out, watch=lq.Watch)

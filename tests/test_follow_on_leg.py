@@ -157,6 +157,8 @@ class FollowOn(unittest.TestCase):
             station.port = 1
             station.close = lambda: None
         self.mock(leg.aw, "StationIO", lambda k, path: self.ios[k])
+        import station_read
+        self.mock(station_read, "install_of", lambda aw, k: {})
         self.mock(leg, "HERE", Path(self.tmp.name) / "tools")
         self.mock(leg.signal, "signal")
         self.mock(sys, "argv", ["follow_on_leg.py"])

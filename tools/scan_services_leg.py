@@ -494,6 +494,7 @@ class StationScan:
 
 
 def main(argv=None):
+    import station_read
     import agent_walk as aw
     import fresh_station
     ap = argparse.ArgumentParser(prog="scan_services_leg", description=__doc__,
@@ -518,7 +519,7 @@ def main(argv=None):
         for st in PAIR:
             d = os.path.join(base, st)
             os.makedirs(d, exist_ok=True)
-            ios[st] = aw.StationIO(st, d, ctl=True)
+            ios[st] = aw.StationIO(st, d, ctl=True, **station_read.install_of(aw, st))
         scans = {st: StationScan(io) for st, io in ios.items()}
         if a.cleanup:
             out(f"== a test service left by an earlier scan step: {PAIR[0]}, then {PAIR[1]}")

@@ -248,12 +248,16 @@ def write(path, text):
 def tables():
     t = services.load_all(SDIR, owner_uid=services.trusted_uid(0), caller="scan-services-test", quiet=True)
     return t, sorted(n for n, _ in services.refused())
+def user_scope(u):
+    # appliance-core is a user unit on a station set up by scripts/install.sh, a system unit on a deployed one
+    os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    return run(["systemctl", "cat", u])[0] != 0
 def ready():
     end, why = time.time() + A["wait_s"], ""
     while True:
         why = ""
         for u in A["ready"].get("units", []):
-            if run(["systemctl", "is-active", "--quiet", u])[0]:
+            if run(["systemctl"] + (["--user"] if user_scope(u) else []) + ["is-active", "--quiet", u])[0]:
                 why = f"{u} is not active"
         for u in A["ready"].get("user_units", []):
             if run(["systemctl", "--user", "is-active", "--quiet", u])[0]:
@@ -281,6 +285,7 @@ def restart_unit(u, user=False):
     and the removal's restart was refused with start-limit-hit): reset-failed first, which clears the unit's failed
     state and its start-rate counter. The unit's own limits are left as they are. A restart that still fails names
     what systemd holds (Result, ActiveState)."""
+    user = user or user_scope(u)
     base = ["systemctl", "--user"] if user else SUDO + ["systemctl"]
     run(base + ["reset-failed", u])
     rc, err = run(base + ["restart", u])

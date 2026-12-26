@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The test menu and the legs' offline tests, on the whole station tree that the index assembles from its pins:
+# once as pinned, and once with the station files of this change on it. No station, radio or secret.
+name: Test menu
+on:
+  pull_request:
+    paths:
+      - .github/workflows/installed-stations.yml
+      - scripts/test-menu.sh
+      - tools/station_read.py
+      - tools/fresh_station.py
+      - tools/follow_on_leg.py
+      - tools/test_service.py
+      - tools/*_leg.py
+      - tests/test_*_leg.py
+      - tests/test_test_menu.py
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  suites:
+    name: ${{ matrix.suite }} (${{ matrix.tree }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [test_test_menu, test_harness, test_rlsu_leg, test_follow_on_leg, test_fresh_station,
+                test_deploy_station, test_scan_services_leg, test_lqa_service_leg, test_ale_leg, test_emcon_leg,
+                test_standing_leg, test_gale_voice, test_payload_modes_leg, test_idle_cpu_leg, test_mode_table,
+                test_harness_waits, test_kiosk_walk, test_agent_walk_tiers]
+        # pins: as the index pins it; change: with this change's station files; web: also with the Web change that
+        # walks installed stations from saga (mARScom-web PR 24)
+        tree: [pins, change, web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: change
+      - uses: actions/checkout@v4
+        with:
+          repository: Alex-Pennington/mARScom
+          persist-credentials: false
+          path: index
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: python -m pip install jsonschema==4.26.0 numpy==2.3.5 scipy==1.17.0 pyserial==3.5
+      - run: sudo apt-get update && sudo apt-get install -y libsndfile1 libsqlite3-dev
+      - name: Assemble the station tree
+        run: |
+          base() {
+            git init -q "$2"
+            git -C "$2" fetch -q --depth=1 "https://github.com/Alex-Pennington/$1.git" "$3"
+            git -C "$2" checkout -q FETCH_HEAD
+          }
+          base greybeard-ale-public g 76d5c2b940365713f88582571730d332f2f2e8e6
+          base phoenix_nest_mars p f1e2d4024907cf46389875acc77d6846b5e70cc2
+          bash index/prepare-suite.sh "$PWD/suite" "$PWD/g" "$PWD/p"
+          if [ "${{ matrix.tree }}" != pins ]; then
+            cp -r change/tools change/tests change/scripts change/plans suite/station/
+            # The harness tests judge a clean tree, as the assembled one is.
+            git -C suite/station add tools tests scripts plans
+            git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit -qm 'scratch: the change'
+          fi
+      - name: Put the Web change's walk on it
+        if: matrix.tree == 'web'
+        run: |
+          git clone -q https://github.com/Alex-Pennington/mARScom-web.git web
+          git -C web checkout -q 079d850b4d5b1c9f5dd07be4c039942d0a52150e
+          # every file the change touches, at its place in the assembled tree
+          git -C web diff --name-only origin/main...HEAD | while read -r f; do
+            to=$(awk -v f="$f" '$1 == "web" && $2 == f { print $3; exit }' index/station-files.txt)
+            to=${to:-apps/gale-web/$f}
+            mkdir -p "suite/station/$(dirname "$to")"
+            cp "web/$f" "suite/station/$to"
+          done
+          git -C suite/station add -u
+          git -C suite/station add tools tests
+          git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit -qm 'scratch: the Web change'
+      # The harness refuses scratch under /tmp.
+      - name: Run the suite
+        working-directory: suite/station
+        run: |
+          mkdir -p .t/tmp
+          TMPDIR=$PWD/.t/tmp python3 -I tests/${{ matrix.suite }}.py

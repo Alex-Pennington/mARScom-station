@@ -22,17 +22,34 @@
                                      one check alone, as scripts/test-menu.sh's busy and eng_marker give it (the menu
                                      calls these: no second copy of either check).
 
+  station_read.py --layout [STATION...]
+                                     how the stations were set up: "installed" (scripts/install.sh, installed.record),
+                                     "deployed" (the old --fresh deploy), "mixed" or "unknown", then one reason line
+                                     each. Exit 0 for "deployed" and for "installed" with every station fit, else 2.
+  station_read.py --fresh-refusal STATION...
+                                     exit 2 with "REFUSED: ..." for a station that --fresh must not touch.
+  station_read.py --hosted-suite     is T0/T1 of the published index pins proven by a hosted suite run? Exit 0 when
+                                     every T0 and T1 case of one ran and passed, else 2 ("NOT PROVEN: ...").
+
+An installed station is judged by its own means (install_state), never by a deploy manifest or a ~/greybeard-ale
+checkout, and --fresh is refused on it.
+
 Each line is "STATION: what: value", or a fault line ("STATION: ..." only, for --only). The last line of a full read
-is "station read: ..." with the verdict. Nothing here writes on a station or takes the lock. Values are states,
+is "station read: ..." with the verdict. Nothing here writes on a station or takes the lock
+(install.sh --verify, run on an installed station, writes only its own verify.diff). Values are states,
 commits and unit names only: no call or address is read or printed.
 """
 import argparse
 import concurrent.futures
+import hashlib
+import json
 import os
 import re
+import shlex
 import socket
 import subprocess
 import sys
+import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -52,6 +69,16 @@ ASK_S = 30
 # Parallel quick checks, one host-script budget per sequential T2 walk, and startup overhead.
 PREKEY_TIMEOUT_S = prekey_check.ASK_S + len(STATIONS) * agent_walk.HOST_SCRIPT_TIMEOUT_S + 10
 
+# A station set up by scripts/install.sh (docs/install-from-scratch.md).
+RECORD = "$HOME/.local/state/marscom-install/installed.record"
+INDEX_REPO = "Alex-Pennington/mARScom"
+INDEX_RAW = f"https://raw.githubusercontent.com/{INDEX_REPO}/"
+SUITE_WORKFLOW = "station pin suite"
+# Paths whose difference from the pin changes nothing a station runs: install.sh copies no tests, documents or
+# workflows, and the harness's test map is read by no station service.
+TEST_ONLY_DIRS = ("tests/", "docs/", ".github/")
+TEST_ONLY_FILES = ("tools/harness_targets.json",)
+
 
 def on(station, cmd, timeout=ASK_S):
     """(exit, stdout) of cmd on the station over ssh; exit 255 and the reason when ssh fails or times out."""
@@ -61,6 +88,233 @@ def on(station, cmd, timeout=ASK_S):
     except (OSError, subprocess.TimeoutExpired):
         return 255, f"no answer within {timeout} s"
     return p.returncode, p.stdout
+
+
+def record_state(station, run=None):
+    """True: the station has scripts/install.sh's installed.record. False: it has none. None: it cannot be asked."""
+    rc, out = (run or on)(station, f'if test -f "{RECORD}"; then echo marscom-installed; '
+                                   'else echo marscom-not-installed; fi')
+    return {"marscom-installed": True, "marscom-not-installed": False}.get(out.strip()) if rc == 0 else None
+
+
+def fresh_refusal(station, run=None):
+    """Why --fresh must not touch the station, or None. Fails closed when the station cannot be asked."""
+    state = record_state(station, run)
+    if state is False:
+        return None
+    if state:
+        return (f"{station} was installed by scripts/install.sh (installed.record): the old deploy would overwrite "
+                "that installation; nothing was changed")
+    return f"{station}: cannot be asked whether it was installed by scripts/install.sh; nothing was changed"
+
+
+# Run on the station in bash. Read only, except that install.sh --verify writes its own verify.diff.
+INSTALL_SCRIPT = r"""
+R=$HOME/.local/state/marscom-install/installed.record
+test -f "$R" || { echo installed=no; exit 0; }
+echo installed=yes
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+echo "core=$(systemctl --user is-active appliance-core.service)"
+if grep -q '^pin mARScom-station ' "$R"; then d=.local/share/marscom-install/src/mARScom-station; else d=mARScom-station; fi
+D=$HOME/$d
+echo "src=$d"
+grep '^pin ' "$R"
+echo "commit=$(git -C "$D" rev-parse HEAD 2>/dev/null)"
+if s=$(git -C "$D" --no-optional-locks status --porcelain --untracked-files=no 2>/dev/null); then
+    echo "edits=$(printf '%s' "$s" | grep -c .)"
+fi
+if l=$(git -C "$D" ls-files tools plans scripts 2>/dev/null) && [ -n "$l" ]; then
+    n=0
+    while IFS= read -r f; do
+        cmp -s "$D/$f" "$HOME/.local/share/marscom-install/station/$f" || n=$((n + 1))
+    done <<<"$l"
+    echo "stale=$n"
+fi
+bash "$D/scripts/install.sh" --verify >/dev/null 2>&1
+echo "verify=$?"
+"""
+
+_PINS = {}
+
+
+def fetch(url):
+    """The bytes at a public URL of the index."""
+    with urllib.request.urlopen(url, timeout=15) as response:
+        return response.read(1 << 20)
+
+
+def index_release(ref="main"):
+    """The index's published receipt and its station pins, checked against the receipt's digest."""
+    if ref not in _PINS:
+        receipt = json.loads(fetch(f"{INDEX_RAW}{ref}/station-candidate.json"))
+        raw = fetch(f"{INDEX_RAW}{ref}/station-pins.txt")
+        if hashlib.sha256(raw).hexdigest() != receipt["station-pins.txt"]:
+            raise ValueError("the index's station-pins.txt is not the one its receipt names")
+        _PINS[ref] = (receipt, dict(line.split() for line in raw.decode().splitlines() if line.strip()))
+    return _PINS[ref]
+
+
+def changed_paths(pin, commit, station, src, run):
+    """The paths that differ between the pin and the station's commit, read from a checkout that holds both (this
+    one, its sibling mARScom-station, or the station's), or None."""
+    diff = ["diff", "--name-only", "--no-renames", pin, commit, "--"]
+    for repo in (REPO, os.path.join(os.path.dirname(REPO), "mARScom-station")):
+        try:
+            p = subprocess.run(["git", "-C", repo, *diff], capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if p.returncode == 0:
+            return p.stdout.split("\n")[:-1]
+    rc, out = run(station, f'git -C "$HOME/{src}" ' + " ".join(diff))
+    return out.split("\n")[:-1] if rc == 0 else None
+
+
+def test_only(path):
+    return path.startswith(TEST_ONLY_DIRS) or path in TEST_ONLY_FILES or ("/" not in path and path.endswith(".md"))
+
+
+def install_state(station, run):
+    """A station set up by scripts/install.sh, judged by its own means. run(station, command) -> (exit, stdout) runs a
+    shell command on it (station_read.on is one). Returns {"installed": bool, "ok": bool, "commit": str|None,
+    "reason": str}. A station that cannot be asked is installed False, ok False, reason "cannot be asked...".
+
+    ok needs all of: the user unit appliance-core active; install.sh --verify exit 0; the sources it was installed
+    from with no tracked edit and byte for byte what is installed; every pin in installed.record the index's; and the
+    station sources at the index's mARScom-station pin. The one difference accepted from that pin is in tests,
+    documents, workflows and the harness's test map alone, and the reason then says TESTS-ONLY DIFFERENCE and names
+    both commits."""
+    def answer(ok, reason, commit=None, installed=True):
+        return {"installed": installed, "ok": ok, "commit": commit, "reason": reason}
+
+    rc, out = run(station, "bash -c " + shlex.quote(INSTALL_SCRIPT))
+    lines = out.splitlines()
+    if rc != 0 or not lines or lines[0] not in ("installed=yes", "installed=no"):
+        return answer(False, f"cannot be asked (exit {rc})", installed=False)
+    if lines[0] == "installed=no":
+        return answer(False, "no installed.record", installed=False)
+    got = dict(ln.split("=", 1) for ln in lines if "=" in ln)
+    recorded = dict(ln.split()[1:3] for ln in lines if ln.startswith("pin ") and len(ln.split()) == 3)
+    commit = got.get("commit") if re.fullmatch(r"[0-9a-f]{40}", got.get("commit", "")) else None
+    if got.get("core") != "active":
+        return answer(False, f"the user unit appliance-core is {got.get('core') or 'unknown'}, not active", commit)
+    if got.get("verify") != "0":
+        return answer(False, f"install.sh --verify exit {got.get('verify', 'unknown')}: the installed files or units "
+                             "are not as recorded", commit)
+    if commit is None:
+        return answer(False, "the commit of the sources it was installed from cannot be read")
+    if got.get("edits") != "0":
+        return answer(False, f"the sources it was installed from have tracked edits ({got.get('edits', 'unreadable')})",
+                      commit)
+    if got.get("stale") != "0":
+        return answer(False, f"the installed station files are not those of the checkout at {commit[:12]} "
+                             f"({got.get('stale', 'unreadable')} differ): run scripts/install.sh on it", commit)
+    try:
+        _, pins = index_release()
+        pin = pins["mARScom-station"]
+    except (OSError, ValueError, KeyError) as ex:
+        return answer(False, f"the index's pins cannot be read ({type(ex).__name__})", commit)
+    other = sorted(repo for repo, sha in recorded.items() if repo != "mARScom-station" and pins.get(repo) != sha)
+    if other or not recorded:
+        return answer(False, ("installed from pins that are not the index's: " + ", ".join(other)) if other else
+                      "installed.record names no pin", commit)
+    if commit == pin:
+        return answer(True, f"--verify passed, core active, station commit {commit[:12]} is the index pin", commit)
+    paths = changed_paths(pin, commit, station, got.get("src", "mARScom-station"), run)
+    if not paths:
+        return answer(False, f"station commit {commit[:12]} is not the index pin {pin[:12]} and the difference "
+                             "cannot be read", commit)
+    real = [p for p in paths if not test_only(p)]
+    if real:
+        return answer(False, f"station commit {commit[:12]} differs from the index pin {pin[:12]} in "
+                             f"{len(real)} installed or built file(s): {', '.join(real[:5])}", commit)
+    return answer(True, f"TESTS-ONLY DIFFERENCE from the index pin: station commit {commit[:12]}, pin {pin[:12]}, "
+                        f"differing only in {', '.join(paths[:5])}{' and more' if len(paths) > 5 else ''}; "
+                        "--verify passed, core active", commit)
+
+
+def install_of(aw, station):
+    """What a leg passes to aw.StationIO for station: {"install": its install_state} when scripts/install.sh set it up,
+    else {}. aw.installed_stations decides, so the legs open an installed station's screen as agent_walk does (a browser
+    here through ssh); it raises aw.DriverError for a station that cannot be asked. An agent_walk without the function
+    opens every station the older way."""
+    find = getattr(aw, "installed_stations", None)
+    got = find([station]) if find else {}
+    return {"install": got[station]} if station in got else {}
+
+
+def layout(stations=STATIONS, run=None):
+    """("installed"|"deployed"|"mixed"|"unknown", {station: reason}, fit). fit: a run may use this layout."""
+    run = run or on
+    with concurrent.futures.ThreadPoolExecutor(len(stations)) as pool:
+        states = dict(zip(stations, pool.map(lambda st: record_state(st, run), stations)))
+    if any(v is None for v in states.values()):
+        return "unknown", {st: "cannot be asked" for st, v in states.items() if v is None}, False
+    if not any(states.values()):
+        return "deployed", {st: "no installed.record" for st in stations}, True
+    if not all(states.values()):
+        return "mixed", {st: "installed by scripts/install.sh" if v else "not installed by scripts/install.sh"
+                         for st, v in states.items()}, False
+    with concurrent.futures.ThreadPoolExecutor(len(stations)) as pool:
+        got = dict(zip(stations, pool.map(lambda st: install_state(st, run), stations)))
+    return "installed", {st: s["reason"] for st, s in got.items()}, all(s["ok"] for s in got.values())
+
+
+def gh(path):
+    """The GitHub API through saga's gh: job logs need a signed-in reader, also on a public repository."""
+    for flags in (["--allow-escape-sequences"], []):
+        p = subprocess.run(["gh", "api", *flags, path], capture_output=True, text=True, errors="replace", timeout=60)
+        if p.returncode == 0:
+            return p.stdout
+    raise ValueError("gh api failed")
+
+
+def hosted_suite():
+    """(proven, line): T0 and T1 of the published index pins by a hosted suite run of the index. A run's conclusion
+    proves nothing (its wrapper exits 0 over failed cases), so every T0 and T1 case its job list names must be in its
+    logs with rc=0."""
+    try:
+        receipt, _ = index_release()
+        for page in (1, 2, 3):
+            runs = json.loads(gh(f"repos/{INDEX_REPO}/actions/runs?event=push&per_page=100&page={page}"))
+            for r in runs["workflow_runs"]:
+                if (r["name"] != SUITE_WORKFLOW or r["conclusion"] != "success"
+                        or r["head_repository"]["full_name"] != INDEX_REPO):
+                    continue
+                sha = r["head_sha"]
+                if any(hashlib.sha256(fetch(f"{INDEX_RAW}{sha}/{name}")).hexdigest() != receipt[name]
+                       for name in ("station-pins.txt", "station-files.txt")):
+                    continue
+                return suite_cases(r["id"], sha)
+            if len(runs["workflow_runs"]) < 100:
+                break
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as ex:
+        return False, f"NOT PROVEN: the hosted suite of the index cannot be read ({type(ex).__name__})"
+    return False, "NOT PROVEN: no successful hosted suite run of the index has the published station pins and files"
+
+
+def suite_cases(run_id, sha):
+    """hosted_suite's verdict on one run of the published pins."""
+    named = f"hosted suite run {run_id} of {INDEX_REPO}, commit {sha[:12]}"
+    wanted = {}
+    for job in json.loads(fetch(f"{INDEX_RAW}{sha}/ci/jobs.json")):
+        cases = [c for c in job["cases"].split() if c.startswith(("t0:", "t1:"))]
+        if cases:
+            wanted[f"{job['side']} {job['name']}"] = cases
+    every = [c for cases in wanted.values() for c in cases]
+    if not all(any(c.startswith(tier) for c in every) for tier in ("t0:", "t1:")):
+        return False, f"NOT PROVEN: {named}: its job list names no T0 or no T1 case"
+    jobs = {j["name"]: j["id"] for j in
+            json.loads(gh(f"repos/{INDEX_REPO}/actions/runs/{run_id}/jobs?per_page=100"))["jobs"]}
+    bad = []
+    for name, cases in wanted.items():
+        log = gh(f"repos/{INDEX_REPO}/actions/jobs/{jobs[name]}/logs") if name in jobs else ""
+        results = {}
+        for case, rc in re.findall(r"CASE (t[01]:\S+) rc=(\d+)", log):
+            results[case] = results.get(case, True) and rc == "0"
+        bad += [f"{c} {'failed' if c in results else 'did not report'}" for c in cases if not results.get(c)]
+    if bad:
+        return False, f"NOT PROVEN: {named}: {', '.join(bad)}"
+    return True, f"PROVEN by {named}: all {len(every)} T0 and T1 cases passed on the published pins"
 
 
 def eng(station):
@@ -84,9 +338,12 @@ def busy(station):
 
 
 def units(station):
-    """{unit: state} of UNITS_UP and UNITS_SEEN, or None when the station cannot be asked."""
+    """{unit: state} of UNITS_UP and UNITS_SEEN, each in the scope (system or user) where it exists, or None when the
+    station cannot be asked."""
     names = UNITS_UP + UNITS_SEEN
-    rc, out = on(station, f"systemctl is-active {' '.join(names)}; true", 6)
+    rc, out = on(station, 'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; '
+                 f'for u in {" ".join(names)}; do if systemctl cat "$u" >/dev/null 2>&1; then systemctl is-active "$u"; '
+                 'else systemctl --user is-active "$u"; fi; done; true', 6)
     if rc != 0:
         return None
     got = out.split()
@@ -254,7 +511,19 @@ def deploy_check(steps, out=print, tier="stations", stations=STATIONS):
         out(f"REFUSED: {tier}: unreadable checkout HEAD: restore the checkout")
         return 2
 
+    installed = {}
+
     def check(st):
+        installed[st] = record_state(st)
+        if installed[st]:
+            if pin:
+                return "installed", "a pinned deploy cannot apply to a station installed by scripts/install.sh"
+            got = install_state(st, on)
+            if not got["ok"]:
+                return "installed", got["reason"]
+            if got["reason"].startswith("TESTS-ONLY"):
+                out(f"{st}: {got['reason']}")
+            return None
         try:
             if socket.gethostname().split(".")[0] == st:
                 edits = subprocess.check_output(["git", "--no-optional-locks", "status", "--porcelain",
@@ -278,7 +547,11 @@ def deploy_check(steps, out=print, tier="stations", stations=STATIONS):
         failures = [(st, result) for st, result in zip(pending, pool.map(check, pending)) if result]
     if failures:
         st, (sha, why) = failures[0]
-        if tier == "mode-matrix" and os.environ.get("T6_MATRIX_NO_SETUP") == "1":
+        if installed.get(st):
+            out(f"REFUSED: {tier}: {st}: {why}")
+        elif installed.get(st) is None and sha == "unknown":
+            out(f"REFUSED: {tier}: {st}: {why}: check that the station answers")
+        elif tier == "mode-matrix" and os.environ.get("T6_MATRIX_NO_SETUP") == "1":
             detail = f" ({why})" if sha == head[:12] or sha == "unknown" else ""
             out(f"REFUSED: {tier}: T6_MATRIX_NO_SETUP=1 but {st} is deployed at {sha}, "
                 f"checkout is {head[:12]}{detail}: run without it (or --fresh)")
@@ -289,13 +562,18 @@ def deploy_check(steps, out=print, tier="stations", stations=STATIONS):
 
 
 def ready(steps, out=print, tier="stations", stations=STATIONS, engineering=False, keyed=True, check_prekey=False):
+    for step in steps:
+        if step in FRESH_STEPS and record_state(FRESH_STEPS[step]):
+            out(f"REFUSED: {tier}: {step}: {fresh_refusal(FRESH_STEPS[step])}")
+            return 2
     if deploy_check(steps, out, tier, stations):
         return 2
     if "rlsu" in steps or tier == "choice6":
         import rlsu_leg
         try:
             for station in stations:
-                rlsu_leg.map_programs(station)
+                if not record_state(station):   # an installed station's programs are the RLSU step's own read
+                    rlsu_leg.map_programs(station)
         except rlsu_leg.Refused as exc:
             out(f"REFUSED: {tier}: {exc}: check the ALE station deploy maps")
             return 2
@@ -443,8 +721,14 @@ def read_station(station, in_run, head, main):
     cant = cant or b == 2
     say("round trip running", "; ".join(blines) if b else "none", b != 0)
     cant = service_state(station, say) or cant
-    h, edits = checkout(station)
-    if h is None:
+    installed = record_state(station)
+    if installed:
+        got = install_state(station, on)
+        say("installed by scripts/install.sh", got["reason"], not got["ok"])
+    h, edits = (None, None) if installed else checkout(station)
+    if installed:
+        pass
+    elif h is None:
         say("checkout", edits, True)
     else:
         if in_run:
@@ -520,12 +804,19 @@ def main(argv=None):
     ap.add_argument("--only", choices=("busy", "eng"))
     ap.add_argument("--in-run", action="store_true")
     ap.add_argument("--head", help="with --in-run: the commit choice 6 deployed")
+    ap.add_argument("--layout", action="store_true")
+    ap.add_argument("--fresh-refusal", action="store_true")
+    ap.add_argument("--hosted-suite", action="store_true")
     ap.add_argument("stations", nargs="*")
     # Keep --fresh in step order. Parsing it as a flag would also exempt earlier steps.
     argv = sys.argv[1:] if argv is None else argv
     if "--fresh" in argv and ("--deploy" in argv or "--ready" in argv):
         argv = [step for arg in argv for step in (FRESH_STEPS if arg == "--fresh" else (arg,))]
     a = ap.parse_args(argv)
+    if a.hosted_suite:
+        proven, line = hosted_suite()
+        print(line)
+        return 0 if proven else 2
     if a.pin:
         try:
             print(deploy_pin(os.environ["GALE_DEPLOY_COMMIT"]))
@@ -546,6 +837,17 @@ def main(argv=None):
     if unknown:
         print(f"refused: no station {', '.join(unknown)}")
         return 2
+    if a.fresh_refusal:
+        refused = [why for why in map(fresh_refusal, sts) if why]
+        for why in refused:
+            print(f"REFUSED: {why}")
+        return 2 if refused else 0
+    if a.layout:
+        kind, reasons, fit = layout(sts)
+        print(kind)
+        for st, why in reasons.items():
+            print(f"{st}: {why}")
+        return 0 if fit else 2
     if a.only:
         return only(a.only, sts, lambda s: print(s, flush=True))
     if a.in_run and not a.head:
