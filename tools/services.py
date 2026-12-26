@@ -113,6 +113,7 @@ SCHEMA = {
         "formats": "ignored", "encryption": "bool", "key_source": "text?", "acks": "text",
         "automatic_modes": "automatic_modes", "reference_old_s": "posint", "names_private": "bool",
         "originator_prefix": "prefix", "channel_designator": "designator",
+        "module": "module",
     },
     "receive": {
         "scan_plan": "text", "schedule_source": "text?", "park_channel": "text?",
@@ -124,7 +125,7 @@ SCHEMA = {
 
 
 # Columns a table may leave out. A value present is checked; null is not a value.
-OPTIONAL = ("originator_prefix", "channel_designator", "payload_modes", "voice_modes", "step0_bench")
+OPTIONAL = ("originator_prefix", "channel_designator", "module", "payload_modes", "voice_modes", "step0_bench")
 VOICE_MODES = ("codec2-700c", "melpe-600", "melpe-1200", "melpe-2400")
 _PAYLOAD_MODE_RE = re.compile(r"(?:75|150|300|600|1200|2400)[SL]|4800S|D(?:0[SML]|(?:[1-9]|1[0-3])[USML])"
                               r"|C(?:(?:3200|4800|6400|8000|9600)(?:US|VS|S|M|L|VL)|12800US)")
@@ -204,6 +205,8 @@ KINDS = {
     "designator": (lambda v: isinstance(v, str) and bool(_DESIGNATOR_RE.match(v)),
                    "three capital letters A-Z"),
     "trim": (lambda v: v in TRIMS, " or ".join(TRIMS)),
+    "module": (lambda v: isinstance(v, str) and re.fullmatch(r"[a-z0-9-]{1,32}", v) is not None,
+               "1 to 32 of a-z, 0-9 and -"),
 }
 
 
