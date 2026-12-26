@@ -10,10 +10,10 @@
 MODEM_LIB=$HOME/.local/lib/greybeard-ale         # tools/gale_tx.py: LIB
 RXLIB=$MODEM_LIB/rx-sched                        # tools/gale_rx.py: LIB; bin-dir is RXLIB/bin
 MODEM_BUILD=$BASE/modems-build
-MODEM_RECIPE=2                                   # raise it when this file builds or places differently
+MODEM_RECIPE=3                                   # raise it when this file builds or places differently
 M110_BINS=(m110a_rx m110d_rx m110d_tx m110a_tx modem_tx_wav m110_lan)
 APPC_BINS=(appc_rx appc_tx)
-LINK_BINS=(ale-rx ale-link s5066-node)
+LINK_BINS=(ale-rx ale-link s5066-node ale3g-gen ale3g-decode)  # tools/rlsu_leg.py takes ale3g-* beside ale-link
 # The content check: reencode_check.py (110A), reencode_serial.py (110D and App. C), and their transmitters.
 CHECK_SCRIPTS=(reencode_check.py reencode_serial.py)
 ENGINE_FILES=(m110a_rx m110d_rx appc_rx modem_tx_wav m110d_tx appc_tx)  # scripts/ale_engine_station.sh: ~/greybeard-ale/bin

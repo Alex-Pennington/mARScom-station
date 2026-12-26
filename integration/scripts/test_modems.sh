@@ -27,7 +27,7 @@ if [[ -n $before ]]; then
 fi
 
 echo "== m1. the programs"
-for f in m110a_rx m110d_rx m110d_tx m110a_tx_file modem_tx_wav m110_lan appc_rx appc_tx ale-rx ale-link s5066-node; do
+for f in m110a_rx m110d_rx m110d_tx m110a_tx_file modem_tx_wav m110_lan appc_rx appc_tx ale-rx ale-link s5066-node ale3g-gen ale3g-decode; do
     [[ -x $bin/$f ]] || fail "$bin/$f is not there"
 done
 for f in m110a_rx m110d_rx appc_rx modem_tx_wav m110d_tx appc_tx; do
