@@ -13,6 +13,8 @@ here=$(cd "$(dirname "$0")/../.." && pwd)
 work=$(mktemp -d "$HOME/install-test.XXXXXX")
 mkdir "$work/a folder with a space"
 cp -r "$here/scripts" "$here/tools" "$here/plans" "$work/a folder with a space/"
+mkdir -p "$work/a folder with a space/integration/tools"  # the idle CPU sampler
+cp "$here/integration/tools/health_sample.py" "$work/a folder with a space/integration/tools/"
 values=$work/values
 conf=$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
 install="$work/a folder with a space/scripts/install.sh"
