@@ -70,15 +70,23 @@ jobs:
         if: matrix.tree == 'web'
         run: |
           git clone -q https://github.com/Alex-Pennington/mARScom-web.git web
-          git -C web checkout -q 7d918abed837dee6390233de050b756b4edf3889
+          git -C web checkout -q 3fc6c38f80b23f6997b3506f9cc79189fc844281
           # every Web file of the assembled tree, at its place
           awk '$1 == "web" { print $2, $3 }' index/station-files.txt | while read -r f to; do
             [ -f "web/$f" ] || continue
             mkdir -p "suite/station/$(dirname "$to")"
             cp "web/$f" "suite/station/$to"
           done
+          # and what Web changed since the index's pin that the owner map does not list (the kiosk's walk relay):
+          # the assembled tree has it under apps/gale-web
+          pin=$(awk '$1 == "mARScom-web" { print $2 }' index/station-pins.txt)
+          git -C web diff --name-only --diff-filter=AM "$pin" HEAD | while read -r f; do
+            awk -v f="$f" '$1 == "web" && $2 == f { found = 1 } END { exit !found }' index/station-files.txt && continue
+            mkdir -p "suite/station/$(dirname "apps/gale-web/$f")"
+            cp "web/$f" "suite/station/apps/gale-web/$f"
+          done
           git -C suite/station add -u
-          git -C suite/station add tools tests
+          git -C suite/station add tools tests apps
           git -C suite/station -c user.name=ci -c user.email=ci@example.invalid commit --allow-empty -qm 'scratch: Web main'
       # The harness refuses scratch under /tmp.
       - name: Run the suite
