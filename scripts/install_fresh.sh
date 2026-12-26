@@ -5,9 +5,9 @@
 # must be held, stop, set the core's database aside, remove, then the stages, then the proof.
 #
 # Keying: nothing here keys, orders a transmission, writes a step marker or grants an ALE answer. gale-key and its
-# approver are not stopped. Where they run, they are restarted after the stages so that they run the new code, as
-# the old --fresh did: gale-key's first open of the PTT port raises both lines for a moment. A keying unit that was
-# not running is not started, and one that was not enabled is not left enabled.
+# approver are not stopped. Where they run, they are restarted (try-restart) after the stages so that they run the
+# new code. A running gale-key left its port at B0, so its re-open raises no line (tools/gale_key.py, PttPort.open).
+# A keying unit that was not running is not started, and one that was not enabled is not left enabled.
 
 FRESH_PY=$STATION_SRC/scripts/fresh_records.py
 FRESH_DOC=$STATION_SRC/docs/install-programs.md
@@ -97,7 +97,7 @@ fresh_plan() {
     echo "  builds from source: core, cli, web screen, controller tree, modem, link, ale-engine, ale-scan"
     echo "  keeps the SDRplay driver and the packages"
     for u in "${FRESH_KEYERS[@]}"; do
-        ! systemctl is-active -q "$u" || echo "  restarts $u (it runs now; the PTT lines rise for a moment)"
+        ! systemctl is-active -q "$u" || echo "  restarts $u (it runs now)"
     done
     echo "Dry run: nothing was changed."
 }
@@ -113,7 +113,8 @@ fresh_removals() {
     [[ ! -e $STATE/owns-receiver ]] || printf '%s\n' "$RECV/build"
     printf '%s\n' "$STATE"/{core.pins,web.pin,modems.pins,modems.radio,live.stamp,receiver.stamp,radio.stamp,restart-needed}
     # A radio on a Pi: this computer's side is installed again from the new sources.
-    [[ ! -e $STATE/radio-head ]] || printf '%s\n' "$STATE/radio-side.done"
+    [[ ! -e $STATE/radio-head ]] || ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" >/dev/null 2>&1 ||
+        printf '%s\n' "$STATE/radio-side.done"
 }
 
 # All refusals. A dry run prints the plan and ends here.
@@ -259,9 +260,9 @@ fresh_end() {
     fresh_resume system "${FRESH_SYSTEM[@]}" "$FRESH_SCREEN"
     for u in "${FRESH_KEYERS[@]}"; do
         fresh_was system "$u" active || continue
-        say "  Restarts $u, which ran before this run, for its new code. The PTT lines can rise for a moment."
+        say "  Restarts $u, which ran before this run, for its new code."
         run sudo systemctl reset-failed "$u" || true
-        must sudo systemctl restart "$u"
+        must sudo systemctl try-restart "$u"
     done
     fresh_disabled
     for u in "${FRESH_USER[@]}"; do

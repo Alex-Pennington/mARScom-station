@@ -19,7 +19,9 @@ tree=$base/station
 pass() { echo "PASS: $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 # snapshot, make_values and cli are those of test_install.sh.
-eval "$(sed -n '/^snapshot() {/,/^}/p;/^make_values() {/,/^}/p;/^cli() /p' "$here/integration/scripts/test_install.sh")"
+eval "$(sed -n '/^snapshot() {/,/^}/p;/^make_values() {/,/^}/p;/^cli() /p;/^stand_in_card() {/,/^}/p' \
+    "$here/integration/scripts/test_install.sh")"
+CARD_DROPIN=/etc/systemd/system/gale-rx.service.d/test-card.conf
 
 mkdir -p "$work/stand-in"
 echo 'int sdrplay_api_stand_in;' >"$work/stand-in/lib.c"
@@ -192,6 +194,32 @@ grep -q '^RECORDS BREACH: store: 1 file(s) gone' "$work/breach.txt" || fail "no 
 grep -q "$marked" "$state/fresh.records.breach" || fail "the name is not in the file"
 systemctl --user is-active -q appliance-core && systemctl is-active -q gale-rx || fail "a service does not run"
 pass "breach"
+
+echo "== f8. a fresh run on a station with a radio (on a Pi that is off): the radio side stays"
+command -v ssh-keygen >/dev/null || sudo apt-get install -y --no-install-recommends openssh-client >/dev/null
+sudo systemctl enable -q gale-rx
+ssh-keygen -q -t ed25519 -N '' -f "$work/pi_host_key"
+echo "[127.0.0.1]:2222 $(cut -d' ' -f1,2 "$work/pi_host_key.pub")" >"$values/draws/pi_known_hosts"
+printf '%s\n' "DRAWS_PI_HOST=\"$(id -un)@127.0.0.1\"" 'DRAWS_PI_SSH_OPTS="-p 2222"' \
+    'PI_TX_SPOOL=/var/spool/invented' 'PI_TXWAV=/usr/local/bin/draws-txwav' >"$values/draws/upstream.env"
+cp "$here/examples/plans/radios-bravo.json" "$values/radios.json"
+stand_in_card Draws857
+"$install" --station-files "$values" >"$work/radio.txt" 2>&1 || { cat "$work/radio.txt"; fail "the radio was not installed"; }
+rxconf=$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf
+has_radio() {
+    [[ -e /etc/greybeard-ale/radios.json && -e $state/radio-side.done ]] || fail "no radio side"
+    ! grep -qE '^radio *= *none' "$rxconf" || fail "gale-rx.conf says radio = none"
+    systemctl is-active -q gale-rx gale-live-110a gale-live-110d || fail "the radio's services do not run"
+    ! systemctl cat gale-key >/dev/null 2>&1 || fail "gale-key was installed"
+}
+has_radio
+start=$(date +%s)
+fresh "$work/run.txt" 0
+has_radio
+grep -q 'Radio .*controller with the radio' "$work/run.txt" || fail "stage 8 result"
+(($(stat -c %Y "$tree/tools/gale_rx.py") >= start)) || fail "the controller tree was not built again"
+! grep -q 'RECORDS BREACH' "$work/run.txt" || fail "a records breach"
+pass "radio kept"
 
 if grep -E 'TEST-?[ABCZ]|0x000010[12]' "$work"/run.txt "$work"/breach.txt "$state"/run-*.log; then
     fail "a value is on the screen or in a log"

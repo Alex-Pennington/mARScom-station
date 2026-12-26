@@ -693,8 +693,8 @@ It does these things in this order (`scripts/install_fresh.sh`, `scripts/fresh_r
    Nothing of it is deleted. The new core starts on an empty database, and the station values are set in it.
 5. Removes the fetched sources, the build folders (also the core's in `~/.cache`), the built programs, the program
    tree, the web build and the stamps. Then it runs all stages. It keeps the SDRplay driver and the packages.
-6. Starts what ran before. Restarts gale-key and its approver where they ran: gale-key's first open of the PTT port
-   raises both lines for a moment. A keying unit that did not run is not started.
+6. Starts what ran before. Restarts gale-key and its approver where they ran (`try-restart`): a running gale-key
+   left its port at B0, so its re-open raises no line. A keying unit that did not run is not started.
 7. Runs `--verify`. Writes `~/.local/state/marscom-install/fresh-programs.record`: each program of
    `docs/install-programs.md`, the controller tree and the tuner, with the source commit, the hash and the build
    time. A program that is missing or older than the run fails the run.
