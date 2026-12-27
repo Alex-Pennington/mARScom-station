@@ -116,7 +116,21 @@ def share_lock():
 
 
 def supervise(command):
+    """Run the menu with its run record (tools/run_record.py). The record is sent last: the stations are safe by then,
+    and this process holds no lock."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import run_record
+    menu = run_record.Menu(command, STATIONS, out=run_record.note)
+    previous = {sig: signal.getsignal(sig) for sig in SIGNALS}
+    try:
+        code = supervise_menu(command, menu.env())
+    finally:                    # supervise_menu takes the signals for the menu only
+        for sig, handler in previous.items():
+            signal.signal(sig, signal.SIG_DFL if handler is None else handler)
+    return menu.end(code)
+
+
+def supervise_menu(command, extra):
     import test_slot
     if test_slot._prctl(test_slot._PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0):
         raise OSError("cannot supervise station legs")
@@ -131,7 +145,7 @@ def supervise(command):
     owner, sender = socket.socketpair()
     with owner, sender:
         sender.set_inheritable(True)
-        env = dict(os.environ, GALE_MENU_SOCKET=str(sender.fileno()), GALE_MENU_PARENT=str(os.getpid()))
+        env = dict(os.environ, GALE_MENU_SOCKET=str(sender.fileno()), GALE_MENU_PARENT=str(os.getpid()), **extra)
         child = subprocess.Popen(command, env=env, process_group=0, close_fds=False)
         sender.close()
         while not pending:
@@ -195,4 +209,7 @@ if __name__ == "__main__":
         if failures:
             sys.exit("STOP UNCONFIRMED: " + ", ".join(failures))
     else:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import run_record
+        run_record.enabled = True
         sys.exit(supervise(sys.argv[1:]))
