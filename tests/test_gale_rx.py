@@ -8307,6 +8307,52 @@ class UnitAleGrant(unittest.TestCase):
         self.call("unit_ale_done", 8, gale_rx.radio_head.Outcome(None, 11, "may have gone out"))
         self.assertEqual(self.r.unit_halt, "may have gone out", "a may-have-gone-out stops every later send")
 
+    def test_a_frame_between_two_questions_is_counted_once(self):
+        """The TX indicator's count, through ale-link's own order of a frame (Manager.order_frame), on a radio
+        head: a frame that begins and ends between two questions shows as one more order, not two."""
+        from ale_ctl import Manager
+
+        self.grant()
+        original = self.r.ale
+        manager = Manager(self.r)
+        manager.proc = original.proc
+        manager.proc.connected = lambda: True
+        manager.proc.send = lambda line: None
+        manager.order_done = original.order_done
+        self.r.ale = manager
+        self.r.cat_radio = lambda: self.claim()["radio"]
+        self.r.sha256_of = lambda path: gale_rx.sha256_file(path)[0]
+
+        class Drv(gale_rx.radio_head.DrawsUnit):
+            def __init__(self):
+                pass
+
+            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+                return gale_rx.radio_head.Outcome(True, 0, "", tx={
+                    "ptt_on": "2026-12-01T01:00:00.100Z", "play_start": "2026-12-01T01:00:00.212Z",
+                    "ptt_off": "2026-12-01T01:00:01.900Z", "audio_s": 1.568, "player": "held"})
+
+            def hold_refusal(self):
+                return None
+
+            def hold_check(self):
+                return True
+        self.r.cat = Drv()
+        c = dict(self.claim(), claim=1, ale_channel="A", owner="ale")
+        self.r.claims = {c["radio"]: c}
+        before = self.r.tx_state()
+        manager.order_frame(7, c, "responding", "TESTCALL1", self.frame(), None, time.time())
+        end = time.time() + 5
+        while not self.r.done and time.time() < end:
+            time.sleep(0.01)
+        _tag, n, _sent, out, _why = self.r.done[0]
+        self.call("unit_ale_done", n, out)
+        self.assertTrue(self.done_calls[-1][1]["keyed"], self.done_calls)
+        manager.key(c, False)  # order_done's part, replaced here
+        after = self.r.tx_state()
+        self.assertEqual((before["keyed"], after["keyed"]), (False, False))
+        self.assertEqual(after["orders"] - before["orders"], 1)
+
     # ---- a prepared RLSU reply: draws-send holds draws-txwav's go? until the listen clears (2026-12-04) ----
     def prepared(self, ready, listen=None):
         """The answer ordered with an RLSU schedule (target 300 ms out, latest 392 ms), ale_ctl's rlsu_ready answered
