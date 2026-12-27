@@ -682,35 +682,56 @@ GitHub Actions runs the stage on the Mint image with a screen that only exists i
 builds every program again from source. It needs no terminal and asks nothing. `sudo` must run without a password.
 `--dry-run` prints the plan. `MARSCOM_INDEX_REF` selects the pins (default: `main`).
 
-Exit: 0 passed. 1 a step failed, a program was not proven, or a record was not held. 2 refused before any change.
+Exit: 0 passed. 1 a step failed, a program was not proven, or a record was not held. 2 refused before any change to
+the installation: a refusal of step 1 or a failed download of step 2.
 
 It does these things in this order (`scripts/install_fresh.sh`, `scripts/fresh_records.py`):
 
 1. Refuses: no or invalid station values, pins that cannot be read, a test or a transmission in progress, less than
    5 GB free, no SDRplay driver (give `--sdrplay-run` and `--accept-sdrplay-licence`), fetched sources with local
    changes, a controller or receiver that the script did not install.
-2. Notes what must be held: `/srv/greybeard-store`, the recordings of the core and the receiver, earlier
+2. Downloads everything that the stages take from the network, into `~/.local/share/marscom-install/download`:
+   - The missing apt packages of stages 2, 7 and 9 (`apt-get update`, then `--download-only`). The stages install
+     them and do not run `apt-get update` again. A computer with no `git` or `npm` gets the stage 2 packages
+     installed here.
+   - The index and each source at its pin, as bare Git copies. For a transmitter on a Pi also
+     `phoenix_nest_mars`. Stage 3 fetches from these copies.
+   - The npm packages of the lock file of `mARScom-web`, into a new npm cache (`npm ci --ignore-scripts`). Stage 5
+     builds from this cache (`prefer-offline`).
+
+   The folder is made new at each run, and a run that passed removes it. No program that an earlier run built is in
+   it. If a download fails, the run ends with exit 2 and the old installation is not changed. Then it looks again
+   for a test or a transmission.
+3. Notes what must be held: `/srv/greybeard-store`, the recordings of the core and the receiver, earlier
    `core-backups`, the service and channel tables and address files, the settings lines, the station's SSH key,
    gale-key's state and step markers.
-3. Stops the controller first, then the live decoders, the Appendix A transmitter, the timers, the catch-up and LQA
+4. Stops the controller first, then the live decoders, the Appendix A transmitter, the timers, the catch-up and LQA
    services, the receiver, the GPS reader, the tuner daemon, the message core and the screen. gale-key and its
    approver are not stopped.
-4. Copies the core's database, verifies the copy and moves the database into `core-backups/<UTC>-fresh` beside it.
+5. Copies the core's database, verifies the copy and moves the database into `core-backups/<UTC>-fresh` beside it.
    Nothing of it is deleted. The new core starts on an empty database, and the station values are set in it.
-5. Removes the fetched sources, the build folders (also the core's in `~/.cache`), the built programs, the program
+6. Removes the fetched sources, the build folders (also the core's in `~/.cache`), the built programs, the program
    tree, the web build and the stamps. Then it runs all stages. It keeps the SDRplay driver and the packages.
-6. Starts what ran before. Restarts gale-key and its approver where they ran (`try-restart`): a running gale-key
+7. Starts what ran before. Restarts gale-key and its approver where they ran (`try-restart`): a running gale-key
    left its port at B0, so its re-open raises no line. A keying unit that did not run is not started.
-7. Runs `--verify`. Writes `~/.local/state/marscom-install/fresh-programs.record`: each program of
+8. Runs `--verify`. Writes `~/.local/state/marscom-install/fresh-programs.record`: each program of
    `docs/install-programs.md`, the controller tree and the tuner, with the source commit, the hash and the build
    time. A program that is missing or older than the run fails the run. The MELPe library is built again and proven
    only with `--melpe-source DIR`. Without it the run keeps the library that is there and says that it did not build it.
-8. Compares what was noted. A difference is a line `RECORDS BREACH: ...` and exit 1. A file may grow; it may not
+9. Compares what was noted. A difference is a line `RECORDS BREACH: ...` and exit 1. A file may grow; it may not
    be gone, shorter or rewritten. A table may change only to the file of the station values. The names are in
    `fresh.records.breach` in the state folder.
 
 The run does not set a step marker and does not grant ALE ANSWER. After a run that was stopped or failed, run it
 again.
+
+### A download that fails
+
+The npm packages are tried three times when the network fails, in a normal install and in a fresh run. Each try is in
+the run log. npm takes the versions and hashes of the lock file each time. A hash that does not agree and a bad lock
+file are not network failures: they are not tried again. After the last try the message says that the internet
+connection broke and that the setup can be started again. For a fresh run that had not yet stopped or removed
+anything, it also says that the old installation was not changed.
 
 ### Sources from another place
 

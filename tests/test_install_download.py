@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""scripts/install.sh: a fresh run downloads everything before it removes anything, and a failed npm download is
+tried again (docs/install-from-scratch.md, "A download that fails").
+
+  python3 -I tests/test_install_download.py
+
+Real git and npm, against invented repositories and a package registry on this computer (127.0.0.1). The functions
+and the main flow are those of install.sh and install_fresh.sh, with a test HOME. Stand-ins take the place of sudo,
+systemctl, the stages other than 3 and 5, and the waits, so nothing of this computer changes. No standard governs
+an installer."""
+import base64
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import tarfile
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+SCRATCH = os.path.join(REPO, ".t", "tmp")
+REPOS = ("mARScom-apps", "mARScom-network", "mARScom-contracts", "mARScom-web", "mARScom-modem", "mARScom-link")
+BROKE = "The internet connection broke."
+KEPT = "The old installation was not changed."
+
+# After the functions of install.sh.
+STAND_INS = r'''
+DRY=0
+mkdir -p "$STATE"
+LOG=$STATE/run-test.log
+: >>"$LOG"
+TX_START='' SCREEN=none VALUES=$HOME/values
+sleep() { :; }
+sudo() { echo "sudo $*" >>"$T/calls"; }
+systemctl() { return 1; }
+station_py() { return 3; }  # no transmitter on a Pi
+missing_packages() { :; }
+installed() { true; }
+store_kind() { echo external; }
+'''
+# After install_fresh.sh, before the lines of the main flow of install.sh.
+FLOW_STAND_INS = r'''
+fresh_busy() { :; }
+fresh_py() { echo "stand-in $1"; }
+fresh_resume() { :; }
+fresh_end() { :; }
+stage() { case $1 in 3 | 5) "work_$1" ;; esac; }
+'''
+
+
+def sh_text(name):
+    with open(os.path.join(REPO, "scripts", name), encoding="utf-8") as f:
+        return f.read()
+
+
+def package():
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode="w:gz") as tar:
+        body = b'{"name": "invented", "version": "1.0.0"}'
+        info = tarfile.TarInfo("package/package.json")
+        info.size = len(body)
+        tar.addfile(info, io.BytesIO(body))
+    return data.getvalue()
+
+
+class Registry:
+    """One package. reset: the first N requests end with a connection reset (-1: each one). body: what it sends."""
+
+    def __init__(self):
+        self.body = package()
+        self.reset = 0
+        self.requests = 0
+        registry = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                registry.requests += 1
+                if registry.reset:
+                    registry.reset -= registry.reset > 0
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.connection.close()
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(registry.body)))
+                self.end_headers()
+                self.wfile.write(registry.body)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                pass  # the reset that the test made
+
+        self.server = Server(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        os.makedirs(SCRATCH, exist_ok=True)
+        self.t = tempfile.mkdtemp(prefix="dl.", dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.registry = Registry()
+        self.addCleanup(self.registry.close)
+        self.home = os.path.join(self.t, "home")
+        self.base = os.path.join(self.home, ".local/share/marscom-install")
+        self.state = os.path.join(self.home, ".local/state/marscom-install")
+        os.makedirs(os.path.join(self.home, "values"))
+        self.put("checkout/tools/gale_rx.py", "")  # install.sh: this is a whole Station checkout
+        for part in ("install_fresh.sh", "install_receiver.sh", "install_modems.sh"):
+            self.put("checkout/scripts/" + part, sh_text(part))
+        self.origins = os.path.join(self.t, "origins")
+        self.make_origins()
+
+    def put(self, rel, text):
+        path = os.path.join(self.t, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+
+    def git(self, *args):
+        return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t.invalid", "-c",
+                               "init.defaultBranch=main", *args], capture_output=True, text=True, check=True,
+                              env={"HOME": self.home, "PATH": "/usr/bin:/bin"}).stdout.strip()
+
+    def origin(self, name, files):
+        work = os.path.join(self.t, "work", name)
+        for rel, text in files.items():
+            self.put(f"work/{name}/{rel}", text)
+        self.git("init", "-q", work)
+        self.git("-C", work, "add", "--", *files)
+        self.git("-C", work, "commit", "-q", "-m", "invented")
+        self.git("clone", "-q", "--bare", work, os.path.join(self.origins, name + ".git"))
+        return self.git("-C", work, "rev-parse", "HEAD")
+
+    def make_origins(self):
+        integrity = "sha512-" + base64.b64encode(hashlib.sha512(self.registry.body).digest()).decode()
+        root = {"name": "web", "version": "1.0.0", "dependencies": {"invented": "1.0.0"}}
+        web = {
+            "package.json": json.dumps(dict(root, scripts={"build": "mkdir -p dist && echo new >dist/index.html"})),
+            "package-lock.json": json.dumps({"name": "web", "version": "1.0.0", "lockfileVersion": 3, "packages": {
+                "": root, "node_modules/invented": {
+                    "version": "1.0.0", "resolved": f"{self.registry.url}/invented/-/invented-1.0.0.tgz",
+                    "integrity": integrity}}}),
+        }
+        pins = [f"{r} {self.origin(r, web if r == 'mARScom-web' else {'file': r})}" for r in REPOS]
+        helper = 'download_source() { git "$@" || git "$@"; }\n'
+        self.origin("mARScom", {"station-pins.txt": "\n".join(pins) + "\n", "station-files.txt": "\n",
+                                "download-source.sh": helper})
+
+    def install_old(self):
+        """An installation that works, and its snapshot."""
+        for rel in ("src/mARScom-web/old", "core/old", "web/index.html", "station/tools/gale_rx.py"):
+            self.put(os.path.join("home/.local/share/marscom-install", rel), "old\n")
+        self.put("home/.local/state/marscom-install/web.pin", "old\n")
+        return self.snapshot()
+
+    def snapshot(self):
+        found = {}
+        for top in (self.base, self.state):
+            for folder, dirs, files in os.walk(top):
+                if folder == self.base:
+                    dirs[:] = [d for d in dirs if d != "download"]
+                for name in files:
+                    if not name.startswith("run-") and name != "fresh.lock":
+                        with open(os.path.join(folder, name), "rb") as f:
+                            found[os.path.relpath(os.path.join(folder, name), self.t)] = f.read()
+        return found
+
+    def run_install(self, body, fresh=False, extra=""):
+        """BODY after the functions of install.sh; returns the exit code and what was on the screen."""
+        functions, _, main = sh_text("install.sh").partition("\n# ---- Run ----\n")
+        script = functions + "\n" + STAND_INS
+        if fresh:
+            script += '. "$STATION_SRC/scripts/install_fresh.sh"\n'
+            script += FLOW_STAND_INS
+        self.put("checkout/scripts/run.sh", script + extra + "\n" + body + "\n")
+        r = subprocess.run(
+            ["bash", os.path.join(self.t, "checkout/scripts/run.sh"), *(["--fresh"] if fresh else [])],
+            capture_output=True, text=True, timeout=300,
+            env={"T": self.t, "HOME": self.home, "MARSCOM_GIT_BASE": self.origins, "TMPDIR": self.t,
+                 "npm_config_fetch_retries": "0", "npm_config_update_notifier": "false"})
+        self.assertNotIn("command not found", r.stderr)
+        self.assertNotIn("unbound variable", r.stderr)
+        return r.returncode, r.stdout + r.stderr
+
+    def fresh(self, extra=""):
+        """The lines of install.sh from the start of the fresh run to its end."""
+        main = sh_text("install.sh").partition("\n# ---- Run ----\n")[2]
+        flow = main[re.search(r"^\(\(!FRESH\)\) \|\| fresh_", main, re.M).start():]
+        return self.run_install(flow, fresh=True, extra=extra)
+
+    def stage_5(self):
+        """Stage 5 of a normal install, its sources already there."""
+        src = os.path.join(self.base, "src")
+        os.makedirs(src, exist_ok=True)
+        for name in ("mARScom", "mARScom-web"):
+            self.git("clone", "-q", os.path.join(self.origins, name + ".git"), os.path.join(src, name))
+        return self.run_install("work_5")
+
+    def tries(self):
+        with open(os.path.join(self.state, "run-test.log"), encoding="utf-8") as f:
+            return re.findall(r"npm packages: try (\d) of 3", f.read())
+
+    def web(self):
+        with open(os.path.join(self.base, "web/index.html"), encoding="utf-8") as f:
+            return f.read()
+
+
+class Fresh(Base):
+    def assert_kept(self, before, code, out):
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.snapshot(), before, out)
+
+    def test_npm_download_fails_before_the_removal(self):
+        before = self.install_old()
+        self.registry.reset = -1
+        code, out = self.fresh()
+        self.assert_kept(before, code, out)
+        self.assertIn("REFUSED: " + BROKE, out)
+        self.assertIn("You can start the setup again. " + KEPT, out)
+        self.assertEqual(self.tries(), ["1", "2", "3"])
+
+    def test_source_download_fails_before_the_removal(self):
+        before = self.install_old()
+        code, out = self.fresh(extra="GIT_BASE=http://127.0.0.1:1")
+        self.assert_kept(before, code, out)
+        self.assertIn(BROKE, out)
+        self.assertIn(KEPT, out)
+
+    def test_package_download_fails_before_the_removal(self):
+        before = self.install_old()
+        code, out = self.fresh(extra=r'''
+missing_packages() { echo invented; }
+sudo() { case " $* " in *" --download-only "*) echo "E: Failed to fetch x  Temporary failure resolving 'x'"; return 100 ;; esac; }
+''')
+        self.assert_kept(before, code, out)
+        self.assertIn(BROKE, out)
+        self.assertIn(KEPT, out)
+
+    def test_an_absent_pin_is_not_a_network_failure(self):
+        before = self.install_old()
+        shutil.rmtree(os.path.join(self.origins, "mARScom-link.git"))
+        code, out = self.fresh()
+        self.assert_kept(before, code, out)
+        self.assertIn("This is not a network failure.", out)
+        self.assertNotIn(BROKE, out)
+
+    def test_after_a_run_that_did_not_end_well_nothing_is_said_of_the_old_installation(self):
+        self.install_old()
+        self.put("home/.local/state/marscom-install/fresh.units", "")
+        self.registry.reset = -1
+        code, out = self.fresh()
+        self.assertEqual(code, 2, out)
+        self.assertIn(BROKE, out)
+        self.assertNotIn(KEPT, out)
+
+    def test_the_stages_take_nothing_from_the_network(self):
+        self.install_old()
+        # After the removal the registry and the sources are gone.
+        code, out = self.fresh(extra=r'''
+eval "real_$(declare -f fresh_begin)"
+fresh_begin() { real_fresh_begin; mv "$T/origins" "$T/origins.gone"; }
+''')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.web(), "new\n")
+        self.assertEqual(self.registry.requests, 1, out)  # the download before the removal
+
+
+class Retry(Base):
+    def test_a_try_that_fails_and_one_that_does_not(self):
+        self.registry.reset = 1
+        code, out = self.stage_5()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tries(), ["1", "2"])
+        self.assertEqual(self.web(), "new\n")
+
+    def test_all_tries_fail(self):
+        self.registry.reset = -1
+        code, out = self.stage_5()
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"STOP: {BROKE} The download of the npm packages did not finish. "
+                      "You can start the setup again.", out)
+        self.assertNotIn(KEPT, out)
+        self.assertEqual(self.tries(), ["1", "2", "3"])
+
+    def test_a_hash_fault_is_not_tried_again(self):
+        self.registry.body = self.registry.body + b"changed"
+        code, out = self.stage_5()
+        self.assertEqual(code, 1, out)
+        self.assertIn("This is not a network failure.", out)
+        self.assertNotIn(BROKE, out)
+        self.assertEqual(self.tries(), ["1"])
+
+    def test_a_bad_lock_file_is_not_tried_again(self):
+        code, out = self.run_install('mkdir -p "$T/bad" && echo "{}" >"$T/bad/package.json" && npm_ci "$T/bad"')
+        self.assertEqual(code, 1, out)
+        self.assertIn("This is not a network failure.", out)
+        self.assertEqual(self.tries(), ["1"])
+
+
+if __name__ == "__main__":
+    unittest.main()
