@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
@@ -95,6 +96,102 @@ class Records(Base):
         os.unlink(self.marked)
         quiet(fr.take, self.home, self.note)
         self.assertEqual(self.compare()[0], 1)
+
+
+class Recordings(Base):
+    """A recording is held by its name, size and time of change; its content is never opened."""
+    OLD = 10**9  # seconds of the epoch: long before any note
+
+    def setUp(self):
+        super().setUp()
+        self.recs = [self.path(p) for p in ("store/a/x.flac", "store/a/wwv.CS16",
+                                            "home/.local/share/marscom-install/captures/c.wav",
+                                            "home/greybeard-ale/local/d.flac")]
+        for p in self.recs:
+            self.put(p, "SQLite format 3\0 samples", self.OLD)
+        self.live = self.put(self.path("store/a/live.flac"), "first", time.time() - 10)
+        self.side = self.put(self.path("store/a/x.json"), "record\n", self.OLD)
+        self.note = self.path("baseline")
+        self.assertEqual(self.unopened(fr.take, self.home, self.note)[0], 0)
+
+    def put(self, path, text, mtime):
+        write(path, text)
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def unopened(self, *args):
+        """quiet(*args), and no recording was opened."""
+        real, opened = open, []
+
+        def counting(file, *a, **k):
+            opened.append(str(file))
+            return real(file, *a, **k)
+
+        with mock.patch("builtins.open", counting):
+            out = quiet(*args)
+        self.assertEqual([p for p in opened if fr.is_recording(p)], [])
+        self.assertIn(self.note if args[0] is fr.compare else self.side, opened)  # the counter does count
+        return out
+
+    def compare(self):
+        return self.unopened(fr.compare, self.home, self.note, self.path("values"))
+
+    def breach(self, kind, word):
+        rc, out = self.compare()
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(out.splitlines()[0], f"RECORDS BREACH: {kind}: 1 file(s) {word}")
+
+    def test_the_note_holds_no_hash(self):
+        note = json.loads(read(self.note))
+        for p in self.recs + [self.live]:
+            kind = "store" if p.startswith(fr.STORE) else "recordings"
+            self.assertIsNone(note[kind][p][1])
+            self.assertEqual(note[kind][p][3], p == self.live)
+        self.assertEqual(len(note["store"][self.side][1]), 64)
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+
+    def test_lost_shorter_touched_or_grown_long_after(self):
+        for p in self.recs:
+            kind = "store" if p.startswith(fr.STORE) else "recordings"
+            data = read(p).decode()
+            for text, mtime, word in ((data[:-1], self.OLD, "shrank"), (data, self.OLD + 1, "changed time"),
+                                      (data + "more", self.OLD + 9, "grew"), (data + "more", self.OLD, "grew")):
+                self.put(p, text, mtime)
+                self.breach(kind, word)
+            os.unlink(p)
+            self.breach(kind, "gone")
+            self.put(p, data, self.OLD)
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+
+    def test_a_recording_being_written_may_grow(self):
+        for text in ("first", "first and more"):  # closed: the header alone, or more sound
+            self.put(self.live, text, time.time())
+            rc, out = self.compare()
+            self.assertEqual(rc, 0, out)
+        self.put(self.live, "fir", time.time())
+        self.breach("store", "shrank")
+        os.unlink(self.live)
+        self.breach("store", "gone")
+
+    def test_a_json_file_beside_it_is_still_hashed(self):
+        self.put(self.side, "RECORD\n", self.OLD)
+        self.breach("store", "rewritten")
+
+    def test_a_note_of_an_older_version(self):
+        note = {"store": {p: fr.entry(p) for p in (self.recs[0], self.live, self.side)}}
+        write(self.note, json.dumps(note))
+        self.put(self.live, "first and more", time.time())
+        rc, out = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.put(self.recs[0], "SQLite format 3\0 samples and more", self.OLD + 1)
+        self.breach("store", "grew")
+        # A killed run's note: take keeps its entries, and what it knew of the recording that was being written.
+        self.assertEqual(self.unopened(fr.take, self.home, self.note)[0], 0)
+        kept = json.loads(read(self.note))["store"]
+        self.assertEqual([kept[p][1::2] for p in (self.recs[0], self.live)], [[None, False], [None, True]])
+        self.breach("store", "grew")
 
 
 class LiveDatabase(Base):

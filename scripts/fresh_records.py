@@ -17,6 +17,14 @@ A file of the store is noted by its first bytes: it may grow, and it may not be 
 store (by its header) is noted by its rows instead, because SQLite rewrites its first page at each commit: every noted
 row must be there, and new rows and tables are fine.
 
+A recording (a sound or raw sample name, RECORDING_NAMES) of the store or of the recordings kind is noted by its size
+and time of change only, and its content is never opened, not at the note and not at the comparison. It is held when it
+is there with the same size and time. One exception: a recording that was still being written when it was noted (its
+time of change was at most LIVE_S before the note looked at it) may have grown, and its time may have changed; it may
+not be shorter. A note of an older version does not say which recording that was. There it is one whose time of change
+is at most OLD_NOTE_S before the time of the note file, because that version read every record between the two.
+Damage that leaves size and time the same is not found.
+
 No value of the operator is printed."""
 import collections
 import contextlib
@@ -38,6 +46,10 @@ MARKERS = ("DUMMY_LOAD_CONFIRMED", "PTT_CONFIRMED", "ON_AIR_ENABLED")
 MELPE, MELPE_LIB = "gale_melpe_stream", "libgale_melpe_stream.so"
 SQLITE = b"SQLite format 3\0"
 SIDECARS = ("-journal", "-wal", "-shm")  # SQLite's own files beside a database: the database's rows are what is held
+
+RECORDING_NAMES = (".flac", ".wav", ".cs16", ".cu8", ".cs8", ".cf32", ".s16", ".iq", ".raw", ".pcm")
+LIVE_S = 300  # tools/gale_rx.py FLUSH_SETTLE_S: a recording written within this is still being written
+OLD_NOTE_S = 3600
 
 # What a program changes in place in a row that must survive. Only the database of this name has an exception: it is
 # the LQA database of tools/lqa_db.py (mARScom-link). The line numbers are those of that file.
@@ -80,6 +92,47 @@ def entry(path):
     return [st.st_size, sha(path, st.st_size), st.st_mtime_ns]
 
 
+def is_recording(path):
+    return path.lower().endswith(RECORDING_NAMES)
+
+
+def recording_entry(path):
+    """[size, None (no hash), time of change, was it still being written]. The content is not opened."""
+    st = os.stat(path)
+    return [st.st_size, None, st.st_mtime_ns, time.time_ns() - st.st_mtime_ns <= LIVE_S * 10**9]
+
+
+def recording_noted(was, noted_ns):
+    """The entry of a recording from a note that was written at noted_ns, also one of an older version, which held
+    [size, hash, time of change]."""
+    if len(was) > 3:
+        return was
+    size, _, mtime = was
+    return [size, None, mtime, noted_ns - mtime <= OLD_NOTE_S * 10**9]
+
+
+def recording_held(path, was):
+    size, _, mtime, live = was
+    st = os.stat(path)
+    if st.st_size < size:
+        return "shrank"
+    if live or (st.st_size, st.st_mtime_ns) == (size, mtime):
+        return None
+    return "grew" if st.st_size > size else "changed time"
+
+
+def read_note(path):
+    """{kind: {path: what is held}} of the note file."""
+    noted_ns = os.stat(path).st_mtime_ns
+    with open(path, encoding="utf-8") as f:
+        note = json.load(f)
+    for kind in ("store", "recordings"):
+        for p, was in note.get(kind, {}).items():
+            if is_recording(p) and isinstance(was, list):
+                note[kind][p] = recording_noted(was, noted_ns)
+    return note
+
+
 def is_sqlite(path):
     try:
         with open(path, "rb") as f:
@@ -89,7 +142,8 @@ def is_sqlite(path):
 
 
 def is_sidecar(path):
-    return any(path.endswith(s) and is_sqlite(path[:-len(s)]) for s in SIDECARS)
+    return any(path.endswith(s) and not is_recording(path[:-len(s)]) and is_sqlite(path[:-len(s)])
+               for s in SIDECARS)
 
 
 @contextlib.contextmanager
@@ -238,11 +292,13 @@ def records(home):
     address = lambda n: re.fullmatch(r"(own|peer)_[A-Za-z0-9_]*address(es)?\.txt", n)  # noqa: E731
     out = {k: {} for k in ("store", "recordings", "backups", "tables", "settings", "keys", "gale-key")}
     for p in files_under(STORE, finished):
-        if not is_sidecar(p):
+        if is_recording(p):
+            out["store"][p] = recording_entry(p)
+        elif not is_sidecar(p):
             out["store"][p] = database_entry(p) if is_sqlite(p) else entry(p)
     for top, keep in ((j(".local/share/marscom-install/captures"), finished), (j("greybeard-ale/local"), sound)):
         for p in files_under(top, keep):
-            out["recordings"][p] = entry(p)
+            out["recordings"][p] = recording_entry(p) if is_recording(p) else entry(p)
     for p in files_under(os.path.join(os.path.dirname(os.path.normpath(db_dir(home))), "core-backups")):
         out["backups"][p] = entry(p)
     tables = [*files_under(ETC), *files_under(j(".local/share/greybeard-ale"), address),
@@ -266,6 +322,8 @@ def held(kind, path, was, station_files):
     """None when the record is held, else the word for what happened to it."""
     if not os.path.isfile(path):
         return "gone"
+    if kind in ("store", "recordings") and is_recording(path) and isinstance(was, list):
+        return recording_held(path, was)
     if isinstance(was, dict):
         return database_held(path, was["sqlite"])
     if kind == "settings":
@@ -287,8 +345,7 @@ def held(kind, path, was, station_files):
 
 
 def compare(home, baseline, values):
-    with open(baseline, encoding="utf-8") as f:
-        was = json.load(f)
+    was = read_note(baseline)
     station_files = {sha(p) for p in files_under(values)}
     names, rc = [], 0
     for kind, items in was.items():
@@ -313,9 +370,8 @@ def compare(home, baseline, values):
 def take(home, out):
     now = records(home)
     if os.path.isfile(out):  # a run that was killed: what it found stays held
-        with open(out, encoding="utf-8") as f:
-            for kind, items in json.load(f).items():
-                now.setdefault(kind, {}).update(items)
+        for kind, items in read_note(out).items():
+            now.setdefault(kind, {}).update(items)
     fd = os.open(out + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         json.dump(now, f)
