@@ -74,6 +74,22 @@ Each interface and table here says which standard of roadmap section 3.4 it foll
 | CAT | None: roadmap section 3.4 found no standard for one radio's own CAT commands | Protocol families in the controller's own code and one data file per radio (D16 [1]). Below, "Radio drivers" |
 | The scanning call and the scan | 141B A.4.2.1 (2 channels per second), A.5.2.5.1, A.5.5.3.1 (Tsc, 2 Trw per channel), A.5.5.3.2 (stop scan on TO self, Twce), Table A-XV (Ts = C x Td, Tsc >= Ts, Ts max, Twce = 2 Ts), Annex B (Twrt = Twr + Tt) | The scanning receiver is not the radio that answers: the RSP2 hears the call and the FT-897D, moved to the channel during Tsc, answers it. A wideband receiver decodes every channel of a window at once, so the rate is met per cycle (Ts = C / 2 s) and not by stepping one channel at a time. The caller calls on one channel and does not move to the next scanned channel when no response comes (A.5.5.2.3, A.5.5.3.1 "normally"). While the scanner reads WWV it hears no call. Below, "A call heard on the scanner" |
 
+## The TX indicator's question
+
+No standard governs it. `cpu_activity` carries `tx`: `{"keyed", "unknown", "orders"}`. The core's `tx_state` reads it for the
+screen's TX indicator. The controller answers from memory. It does not ask gale-key, CAT or the Pi.
+
+- `keyed`: a key order is open, from the order to its end. It is not the PTT line. It starts before PTT on, and an order that
+  is then refused also shows for a moment. Every key order of the controller is in it: messages, ALE frames (with link
+  quality polls and their answers), ARQ frames, and the bench and first on-air steps.
+- `unknown`: an order got no usable answer. On a radio head this holds until the controller starts again. On gale-key it
+  holds for the order's time limit.
+- `orders`: how many key orders were made since this start. A change shows a key that began and ended between two questions.
+
+It does not cover a transmission that the controller did not order: the engineering take-over, `tools/radio_walk.py`, the
+hand microphone, VOX or the controls of the radio, and a carrier that a CAT tune command starts. After a start of the
+controller during a key it reads not keyed.
+
 ## No radio
 
 `radio = none` in `gale-rx.conf` runs the controller on a computer with no radio. No standard

@@ -700,6 +700,8 @@ class FakeKeyer:
         import socketserver
         self.path, self.keyed, self.silent, self.requests = path, keyed, silent, []
         self.key_s, self.radio_sock, self.radio_answers = key_s, radio_sock, []
+        self.activity = []  # cpu_activity's tx block while each key was on
+        self.silent_key = False  # a key order taken and given no usable answer
         self.refuse = None
         self.refuse_prepare = None  # a step's prepare refused with this reason (the steps on the screen)
         self.key_end = []  # time.monotonic() as each key ends, before the answer
@@ -764,6 +766,10 @@ class FakeKeyer:
         if cmd == "key":
             if self.radio_sock:
                 self.radio_answers.append(ask_unix(self.radio_sock, {"cmd": "radio"}))
+            if self.radio_sock:
+                self.activity.append(ask_unix(self.radio_sock, {"cmd": "cpu_activity"}).get("tx"))
+            if self.silent_key:
+                return None
             self.keyed = True
             played = time.time()
             self.play_start.append(played)
@@ -6750,6 +6756,17 @@ class Controller(Base):
     def spool(self):
         return sorted(os.listdir(self.outbox))
 
+    def tx(self):
+        """cpu_activity's tx block, as the core's tx_state reads it."""
+        return self.ask({"cmd": "cpu_activity"})["tx"]
+
+    def test_a_key_order_with_no_answer_leaves_the_tx_state_unknown(self):
+        self.keyer.silent_key = True
+        self.start(until=lambda: self.radio.freq == NET_HZ)
+        self.client(13).send(b"no answer", ttl=30)
+        self.wait(lambda: self.tx()["unknown"], "the unknown order")
+        self.assertEqual(self.tx(), {"keyed": False, "unknown": True, "orders": 1})
+
     def test_codec_is_the_c_header_s(self):
         # tests/test_sis.py checks every vector; here, gale-rx imports the same module.
         self.assertIs(gale_rx.sis, sis)
@@ -6814,6 +6831,7 @@ class Controller(Base):
         self.start(until=lambda: self.radio.freq == NET_HZ)
         self.assertEqual(self.status()["send_channel"], {SVC_A: "N1", SVC_B: None})
         c = self.client(13)
+        self.assertEqual(self.tx(), {"keyed": False, "unknown": False, "orders": 0})
         c.send(b"one frame", ttl=30)
         r = c.read(timeout=30)
         t_answer = time.monotonic()
@@ -6836,6 +6854,9 @@ class Controller(Base):
         ra = self.keyer.radio_answers[0]
         self.assertEqual((ra["dial_hz"], ra["mode"], ra["channel"], ra["service"], ra["claim"]),
                          (NET_HZ, "DIG", "N1", SVC_A, order["claim"]))
+        self.assertEqual(self.keyer.activity, [{"keyed": True, "unknown": False, "orders": 1}])
+        # The key has ended: not keyed, and the count still tells of it (a key between two questions).
+        self.assertEqual(self.tx(), {"keyed": False, "unknown": False, "orders": 1})
         last = self.status()["last"][0]
         self.assertEqual(last, {"send": last["send"], "sha256": hashlib.sha256(b"one frame").hexdigest(),
                                 "service": SVC_A, "channel": "N1", "result": "keyed", "why": ""})
@@ -7607,6 +7628,7 @@ class StepsOnScreen(Controller):
         ra = self.keyer.radio_answers[-1]  # gale-key's check before PTT: the step's channel, service and claim
         self.assertEqual((ra["dial_hz"], ra["mode"], ra["channel"], ra["service"], ra["claim"]),
                          (PARK_HZ, "DIG", "P1", SVC_A, claim["claim"]))
+        self.assertEqual(self.keyer.activity, [{"keyed": True, "unknown": False, "orders": 1}])
         self.wait(lambda: self.ft897()["claim"] is None and self.held() is None, "the step's claim released")
         self.wait(lambda: self.radio.freq == NET_HZ, "back to the schedule")
         self.assertIn("no step is held", self.ask({"cmd": "step", "step": "bench", "token": "T", "phrase": "y"})["reason"])
@@ -7692,6 +7714,37 @@ class StepsOnScreen(Controller):
 
 for _n in [n for n in vars(Controller) if n.startswith("test_")]:
     setattr(StepsOnScreen, _n, None)  # the controller's own tests run once, in Controller
+
+
+class TxState(unittest.TestCase):
+    """cpu_activity's tx block (the screen's TX indicator), on a runner with only what it reads."""
+
+    def runner(self):
+        r = object.__new__(gale_rx.Runner)
+        r.unit_ale_t, r.claims, r.ale, r.mover = {}, {"ft897d": {"radio": "ft897d"}}, None, None
+        return r
+
+    def test_on_from_the_order_to_its_end_and_counted_after_it(self):
+        r = self.runner()
+        c = r.claims["ft897d"]
+        self.assertEqual(r.tx_state(), {"keyed": False, "unknown": False, "orders": 0})
+        r.key_on(c)
+        self.assertEqual(r.tx_state(), {"keyed": True, "unknown": False, "orders": 1})
+        r.key_off(c)
+        self.assertEqual(r.tx_state(), {"keyed": False, "unknown": False, "orders": 1})
+
+    def test_an_answer_frame_and_a_held_arq_frame_are_keys(self):
+        r = self.runner()
+        r.unit_ale_t[1] = (0.0, None)
+        self.assertTrue(r.tx_state()["keyed"])
+        r.unit_ale_t.clear()
+        r.claims["ft897d"]["arq_held"] = 3
+        self.assertTrue(r.tx_state()["keyed"])
+
+    def test_a_radio_head_send_that_may_have_gone_out_is_unknown(self):
+        r = self.runner()
+        r.unit_halt = "may have been keyed"
+        self.assertEqual(r.tx_state(), {"keyed": False, "unknown": True, "orders": 0})
 
 
 class GrantsFollowGaleKey(unittest.TestCase):
@@ -8206,11 +8259,13 @@ class UnitAleGrant(unittest.TestCase):
         f = self.frame()
         sent = []
 
+        during, runner = [], self.r
         class Drv(gale_rx.radio_head.DrawsUnit):
             def __init__(self):
                 pass
 
             def send(self, wav, timeout_s, dry=False, ale_answer=False):
+                during.append(runner.tx_state()["keyed"])
                 sent.append(wav)
                 flags.append(ale_answer)
                 return gale_rx.radio_head.Outcome(True, 0, "", tx={
@@ -8232,6 +8287,7 @@ class UnitAleGrant(unittest.TestCase):
         self.assertEqual(sent, [f])
         # an ALE answer frame: draws-send --ale-answer, the Pi's second DUMMY LOAD check skipped (Alex, 2026-12-01)
         self.assertEqual(flags, [True])
+        self.assertEqual(during, [True] * len(flags), "the TX indicator's state while draws-send runs")
         tag, n, _sent, out, _why = self.r.done[0]
         self.assertEqual((tag, n), ("ale-unit", 7))
         self.call("unit_ale_done", n, out)
@@ -8250,6 +8306,52 @@ class UnitAleGrant(unittest.TestCase):
         self.assertEqual(self.r.unit_ale_t, {}, "the frame's times are taken once")
         self.call("unit_ale_done", 8, gale_rx.radio_head.Outcome(None, 11, "may have gone out"))
         self.assertEqual(self.r.unit_halt, "may have gone out", "a may-have-gone-out stops every later send")
+
+    def test_a_frame_between_two_questions_is_counted_once(self):
+        """The TX indicator's count, through ale-link's own order of a frame (Manager.order_frame), on a radio
+        head: a frame that begins and ends between two questions shows as one more order, not two."""
+        from ale_ctl import Manager
+
+        self.grant()
+        original = self.r.ale
+        manager = Manager(self.r)
+        manager.proc = original.proc
+        manager.proc.connected = lambda: True
+        manager.proc.send = lambda line: None
+        manager.order_done = original.order_done
+        self.r.ale = manager
+        self.r.cat_radio = lambda: self.claim()["radio"]
+        self.r.sha256_of = lambda path: gale_rx.sha256_file(path)[0]
+
+        class Drv(gale_rx.radio_head.DrawsUnit):
+            def __init__(self):
+                pass
+
+            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+                return gale_rx.radio_head.Outcome(True, 0, "", tx={
+                    "ptt_on": "2026-12-01T01:00:00.100Z", "play_start": "2026-12-01T01:00:00.212Z",
+                    "ptt_off": "2026-12-01T01:00:01.900Z", "audio_s": 1.568, "player": "held"})
+
+            def hold_refusal(self):
+                return None
+
+            def hold_check(self):
+                return True
+        self.r.cat = Drv()
+        c = dict(self.claim(), claim=1, ale_channel="A", owner="ale")
+        self.r.claims = {c["radio"]: c}
+        before = self.r.tx_state()
+        manager.order_frame(7, c, "responding", "TESTCALL1", self.frame(), None, time.time())
+        end = time.time() + 5
+        while not self.r.done and time.time() < end:
+            time.sleep(0.01)
+        _tag, n, _sent, out, _why = self.r.done[0]
+        self.call("unit_ale_done", n, out)
+        self.assertTrue(self.done_calls[-1][1]["keyed"], self.done_calls)
+        manager.key(c, False)  # order_done's part, replaced here
+        after = self.r.tx_state()
+        self.assertEqual((before["keyed"], after["keyed"]), (False, False))
+        self.assertEqual(after["orders"] - before["orders"], 1)
 
     # ---- a prepared RLSU reply: draws-send holds draws-txwav's go? until the listen clears (2026-12-04) ----
     def prepared(self, ready, listen=None):
@@ -8509,11 +8611,13 @@ class UnitAleGrant(unittest.TestCase):
         f = self.frame()
         sent, flags = [], []
 
+        during, runner = [], self.r
         class Drv(gale_rx.radio_head.DrawsUnit):
             def __init__(self):
                 pass
 
             def send(self, wav, timeout_s, dry=False, ale_answer=False):
+                during.append(runner.tx_state()["keyed"])
                 sent.append(wav)
                 flags.append(ale_answer)
                 return gale_rx.radio_head.Outcome(True, 0, "", tx={
@@ -8542,6 +8646,7 @@ class UnitAleGrant(unittest.TestCase):
                                    gale_rx.ale_ctl.utc_s("2026-12-01T01:00:00.200Z") + 9.5, places=3)
         self.assertEqual(len(sent), 3)
         self.assertEqual(flags, [True, True, True], "the answer's fast path: the acknowledgment has the same window")
+        self.assertEqual(during, [True] * len(flags), "the TX indicator's state while draws-send runs")
         self.assertEqual(self.r.grants, {}, "no grant asked or made")
         self.assertIn(("send-ordered", {"kind": "operator", "radio": "draws857", "to": gale_rx.UNIT_PTT, "dry": False,
                                         "ale": "calling"}), self.events)
@@ -12746,6 +12851,7 @@ class AleLinkControl(AleLinkBase):
             self.assertEqual(os.path.dirname(o["wav"]), self.outbox)
             self.assertRegex(o["wav_sha256"], "^[0-9a-f]{64}$")
         self.assertEqual([a["claim"] for a in self.keyer.radio_answers], [cid, cid], "keyed under the link's claim")
+        self.assertEqual(self.keyer.activity, [{"keyed": True, "unknown": False, "orders": n} for n in (1, 2)])
         self.assertIn("holds an ALE link", self.ask({"cmd": "tune", "claim": cid, "service": SVC_A, "channel": "A"})["reason"])
         # A message from the core goes on the link: no claim of its own, ale-link held around it.
         c = self.client(13)
