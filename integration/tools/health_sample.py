@@ -432,8 +432,9 @@ def socket_activity(path):
 
 
 def system_test_activity(units):
-    """A start timestamp also catches a test that runs entirely between samples."""
-    active, counts = [], {}
+    """A start timestamp also catches a test that runs entirely between samples. A unit that systemd does
+    not know ("not-found") runs no test: a station file names the test units of its old install too."""
+    active, counts, absent = [], {}, []
     try:
         for unit in units:
             out = subprocess.check_output(
@@ -442,12 +443,14 @@ def system_test_activity(units):
                 text=True, stderr=subprocess.DEVNULL, timeout=1,
             )
             fields = dict(line.split("=", 1) for line in out.splitlines())
-            if fields["LoadState"] != "loaded":
+            if fields["LoadState"] not in ("loaded", "not-found"):
                 return None
+            if fields["LoadState"] == "not-found":
+                absent.append(unit)
             if fields["ActiveState"] not in ("inactive", "failed"):
                 active.append("station_test_run")
             counts[unit] = int(fields["InactiveExitTimestampMonotonic"])
-        return {"instance": 0, "active": active, "counts": counts}
+        return {"instance": 0, "active": active, "counts": counts, "absent": absent}
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return None
 
@@ -458,6 +461,11 @@ def read_activity(config):
     if config.get("key_socket"):
         sources["keyer"] = socket_activity(config["key_socket"])
     return sources
+
+
+def absent_line(unit):
+    """For the sampler's own output and scripts/install.sh."""
+    return f"idle CPU notice: the test unit {unit} is not on this computer and counts as not running."
 
 
 def sample_activities(previous, current):
@@ -515,6 +523,21 @@ def station_settings(path):
     return config
 
 
+# Units that scripts/install.sh installs under another name than the old install, which station files name.
+RENAMED_UNITS = {"appliance-core.service": "user:appliance-core.service",  # a system unit then
+                 "user:ale-health.service": "user:marscom-health.service"}
+RADIO_UNIT = re.compile(r"(gale-(?:rtp-send|live-110a|live-110d|appa-tx))-[A-Za-z0-9_]+[.]service")  # per radio then
+
+
+def expected_units(config):
+    """The station file's expected_units, each also under the name the unit has now."""
+    units = set(config["expected_units"])
+    for unit in config["expected_units"]:
+        radio = RADIO_UNIT.fullmatch(unit)
+        units.add(f"{radio[1]}.service" if radio else RENAMED_UNITS.get(unit, unit))
+    return units
+
+
 def idle_cpu_notice(rec, previous, config, activities, *, mover_cpu_s=0, mover_pids=()):
     """Advance the notice by one interval with known activity coverage."""
     elapsed = rec.get("interval_s", 0)
@@ -531,6 +554,7 @@ def idle_cpu_notice(rec, previous, config, activities, *, mover_cpu_s=0, mover_p
         return state
 
     by_process, unexpected = {}, {}
+    expected = expected_units(config)
     deployment_cpu_s = 0
     for proc in rec["procs"]:
         name, unit, seconds = proc["name"], proc["unit"], proc["cpu_s"]
@@ -541,7 +565,7 @@ def idle_cpu_notice(rec, previous, config, activities, *, mover_cpu_s=0, mover_p
             continue
         key = (name, unit)
         by_process[key] = by_process.get(key, 0) + seconds
-        if unit not in config["expected_units"] and name not in config.get("expected_names", ()):
+        if unit not in expected and name not in config.get("expected_names", ()):
             unexpected[key] = unexpected.get(key, 0) + seconds
     # The sampler measures the whole deployment tree, children that ended in the interval included.
     deployment_cpu_s = rec.get("deployment_cpu_s", deployment_cpu_s)
@@ -653,6 +677,10 @@ def do_sample(r, d, keep_days, now=None, *, config=None, activity=None):
         if last.get("notice_config") != config:
             last = {}
         activities = sample_activities(last.get("cpu_activity"), activity)
+        absent, before = (((a or {}).get("tests") or {}).get("absent") for a in (activity, last.get("cpu_activity")))
+        if absent != before:  # once for a policy, not once a minute
+            for unit in absent or ():
+                print(absent_line(unit), file=sys.stderr)
         mover_cpu_s, mover_pids = 0, set()
         if activities is not None:
             before = last["cpu_activity"]["controller"]
