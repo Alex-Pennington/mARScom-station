@@ -192,7 +192,8 @@ IMPORT_LINE = re.compile(r"^\s*(?:import|from)[ \t]+(\w+(?:[ \t]*,[ \t]*\w+)*)",
 class StationTools(Base):
     """Every program that is run out of a station's tools folder, with every tools/ module it imports, is in the
     folder that scripts/install.sh build_tree makes. The programs are read from the sources: the command lines
-    that name the station's folder, and the Python that is sent to a station over ssh."""
+    that name the station's folder, and the Python that is sent to a station over ssh. On a station they run out
+    of ~/greybeard-ale, which holds what stage 9 (scripts/install_receiver.sh) copies from that folder."""
 
     def setUp(self):
         super().setUp()
@@ -202,6 +203,8 @@ class StationTools(Base):
                             f"mARScom-{owner} is not beside the assembled tree")
         self.tree = os.path.join(self.t, "installed")
         self.build_tree()
+        self.recv = os.path.join(self.t, "greybeard-ale")
+        self.build_receiver()
 
     def station_files(self):
         """The rows of the index's station-files.txt for the other repositories' tools, plans and scripts."""
@@ -232,6 +235,17 @@ class StationTools(Base):
                            env={"PATH": "/usr/bin:/bin", "DRY": "0", "STATION_SRC": station, "TREE": self.tree,
                                 "SRC": os.path.join(self.t, "src"),
                                 "IDLE_SRC": os.path.join(station, "integration", "tools", "health_sample.py")})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def build_receiver(self):
+        """The folder of an installed receiver, by the copy lines of work_receiver, from mkdir to cmake."""
+        with open(os.path.join(REPO, "scripts", "install_receiver.sh"), encoding="utf-8") as f:
+            lines = re.search(r'^    must mkdir -p "\$RECV/local".*?(?=^    # shellcheck [^\n]*SDR_CMAKE)', f.read(),
+                              re.M | re.S).group(0)
+        r = subprocess.run(["bash", "-c", 'set -euo pipefail\nmust() { "$@"; }\n' + lines], capture_output=True,
+                           text=True, env={"PATH": "/usr/bin:/bin", "RECV": self.recv, "TREE": self.tree,
+                                           "STATION_SRC": os.path.join(self.sources, "mARScom-station"),
+                                           "USER_UNITS": os.path.join(self.t, "user")})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def programs(self):
@@ -284,11 +298,39 @@ class StationTools(Base):
         self.assertEqual({n: w for n, w in found.items()
                           if not os.path.isfile(os.path.join(self.tree, "tools", n))}, {})
 
+    def test_the_receiver_folder_has_the_scripts_modules_that_are_imported(self):
+        local = {os.path.basename(p)[:-3] for p in glob.glob(os.path.join(REPO, "scripts", "*.py"))}
+        todo = [os.path.join("tools", n) for n in self.programs() if n.endswith(".py")]
+        needed = {}
+        while todo:
+            rel = todo.pop()
+            if not os.path.isfile(os.path.join(REPO, rel)):
+                continue
+            with open(os.path.join(REPO, rel), encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    modules = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and not node.level:
+                    modules = [node.module]
+                else:
+                    continue
+                for module in local.intersection(m.split(".")[0] for m in modules):
+                    name = os.path.join("scripts", module + ".py")
+                    if name not in needed:
+                        needed[name] = f"{rel}:{node.lineno}"
+                        todo.append(name)
+        self.assertIn(os.path.join("scripts", "station_values.py"), needed)  # the reading still finds it
+        self.assertEqual({n: w for n, w in needed.items() if not os.path.isfile(os.path.join(self.recv, n))}, {})
+
     def test_the_payload_modes_station_side_answers(self):
-        r = subprocess.run([sys.executable, "-I", "-B", "tools/payload_modes_leg.py", "step0"], cwd=self.tree,
-                           env={"HOME": self.t, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("ok", json.loads(r.stdout.strip().splitlines()[-1]))
+        for folder in (self.tree, self.recv):
+            with self.subTest(folder=os.path.basename(folder)):
+                r = subprocess.run([sys.executable, "-I", "-B", "tools/payload_modes_leg.py", "step0"], cwd=folder,
+                                   env={"HOME": self.t, "PATH": "/usr/bin:/bin"}, capture_output=True, text=True,
+                                   timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn("ok", json.loads(r.stdout.strip().splitlines()[-1]))
 
 
 if __name__ == "__main__":
