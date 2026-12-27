@@ -392,6 +392,8 @@ class Menu(unittest.TestCase):
         _write(os.path.join(self.src, "scripts", "deploy_station.sh"), FAKE_DEPLOY, exe=True)
         _write(os.path.join(self.src, "tools", "fresh_station.py"), FAKE_FRESH)
         shutil.copyfile(os.path.join(ROOT, "tools/fresh_station.py"), os.path.join(self.src, "tools/real_fresh.py"))
+        with open(os.path.join(ROOT, "scripts", "station_values.py")) as f:   # real_fresh.py imports it
+            _write(os.path.join(self.src, "scripts", "station_values.py"), f.read())
         _write(os.path.join(self.src, "tools", "ale_leg.py"), FAKE_LEG)
         _write(os.path.join(self.src, "tools", "voice_leg.py"), FAKE_VOICE)
         for tool in ("agent_walk.py", "harness.py"):

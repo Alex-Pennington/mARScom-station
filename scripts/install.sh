@@ -19,7 +19,10 @@
 #                                   before any change. With --dry-run: print the plan
 #   scripts/install.sh --station-files DIR
 #                                   also set the operator's own values (stage 8): call, address
-#                                   book, channel plan, tables, identity and 5066 files
+#                                   book, channel plan, tables, identity and 5066 files. The channel plan
+#                                   also gets the calling, data and voice rows of each worked service
+#   --peer-station-files DIR        the station files of another station: the 5066 peer map is built
+#                                   from its identity files. Give it once for each station
 #
 # Stage 9, the SDRplay receiver (receive only). The vendor's driver is installed only with both:
 #   --sdrplay-run FILE              the SDRplay API 3.15.2 installer for Linux, from the vendor
@@ -77,7 +80,7 @@ RX_CONF=$GALE_DATA/gale-rx.conf
 RX_UNIT=/etc/systemd/system/gale-rx.service
 CTL=/run/gale-rx/control.sock
 PACKAGES=(ca-certificates git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev
-          zlib1g-dev libexpat1-dev python3-numpy python3-scipy python3-serial alsa-utils acl codec2
+          zlib1g-dev libexpat1-dev python3-numpy python3-scipy python3-serial alsa-utils acl codec2 libsndfile1
           openssh-client nodejs npm)
 # The DRAWS helpers (the core repository's stations/draws-pi) for a transmitter on a Pi, at the index's pin of that
 # repository (I:station-tree.py).
@@ -110,6 +113,7 @@ NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]
 RESULT=()
 FRESH=0
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
+PEERS=()
 VALUES_PY=$STATION_SRC/scripts/station_values.py
 IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
 RADIO_PY=$STATION_SRC/scripts/station_radio.py
@@ -127,6 +131,7 @@ while (($#)); do
         --stage) ONLY=${2-}; shift ;;
         --to) TO=${2-}; shift ;;
         --station-files) VALUES=${2-}; [[ -n $VALUES ]] || { echo "A directory is missing after --station-files." >&2; exit 2; }; shift ;;
+        --peer-station-files) [[ -n ${2-} ]] || { echo "A directory is missing after --peer-station-files." >&2; exit 2; }; PEERS+=("$2"); shift ;;
         --sdrplay-run) SDR_RUN=${2-}; [[ -n $SDR_RUN ]] || { echo "A file is missing after --sdrplay-run." >&2; exit 2; }; shift ;;
         --accept-sdrplay-licence) SDR_ACCEPT=1 ;;
         --melpe-source) MELPE_SRC=${2-}; [[ -n $MELPE_SRC ]] || { echo "A directory is missing after --melpe-source." >&2; exit 2; }; shift ;;
@@ -136,6 +141,7 @@ while (($#)); do
     esac
     shift || { echo "A value is missing after the last option." >&2; exit 2; }
 done
+((!${#PEERS[@]})) || [[ -n $VALUES ]] || { echo "--peer-station-files goes with --station-files." >&2; exit 2; }
 [[ $SCREEN =~ ^(monitor|none)?$ ]] || { echo "--screen is monitor or none." >&2; exit 2; }
 for n in "$TO" "${ONLY:-0}"; do
     [[ $n =~ ^([0-9]|10)$ ]] || { echo "A stage is a number from 0 to 10." >&2; exit 2; }
@@ -225,7 +231,7 @@ check_0() {
     [[ -z $MELPE_SRC ]] || grep -qs gale_melpe_stream "$MELPE_SRC/CMakeLists.txt" ||
         die "--melpe-source: $MELPE_SRC holds no CMakeLists.txt of the MELPe stream library. Nothing was changed."
     # The values are checked here, before the first change.
-    [[ -z $VALUES ]] || values check "$VALUES" || die "The station values are refused. Nothing was changed."
+    [[ -z $VALUES ]] || values check "$VALUES" "${PEERS[@]}" || die "The station values are refused. Nothing was changed."
 }
 
 # ---- The operator's own values (--station-files) ----
@@ -269,7 +275,7 @@ apply_values() {
     say "Station values"
     if ((DRY)); then would "set the values of the station values directory (tables, identity, book, channel plan, settings)"; return 0; fi
     [[ -x $BIN/appliance-core ]] || die "The message core is not installed. Run stage 4 first."
-    values tables "$VALUES" "$STATE"
+    values tables "$VALUES" "$STATE" "${PEERS[@]}"
     rc=$?
     ((rc == 0 || rc == 10)) || die "The station tables were not installed."
     if ((rc == 10)); then restart_both; fi
@@ -1620,13 +1626,14 @@ finish() {
     [[ ! -e $STATE/radio-side.done ]] || side="radio installed; receiver manual"
     say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
     local own chans=manual
-    ((!APPLIED)) || [[ ! -f $VALUES/core-channels.csv ]] || chans="plan from the station values; check your licence"
+    ((!APPLIED)) || chans="plan from the station values and the service channel tables; check your licence"
     for n in $(shipped_services); do
         own="manual (sends are refused without it)"
         ((!APPLIED)) || [[ ! -f $VALUES/identity/$n/own_address.txt ]] || own="from the station values"
         say "$(printf '      %-22s %s' "$(service_label "$n") own address" "$own")"
     done
     say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
+    ((DRY)) || [[ ! -d $TABLES/services || ! -f $VALUES_PY ]] || ! command -v python3 >/dev/null || values peer-notes
     [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
     if [[ $SCREEN == monitor && ${RESULT[7]-} =~ ^(done|already) ]]; then
         say "The monitor shows the station screen. Ctrl+Alt+F2 gives a login."
