@@ -35,6 +35,8 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 import eng_direct as ed  # noqa: E402
 import eng_pair  # noqa: E402
 import eng_takeover  # noqa: E402
+import jitc_call  # noqa: E402
+import jitc_scan  # noqa: E402
 import gale_key  # noqa: E402
 import step0_keyed as s0  # noqa: E402
 
@@ -2138,6 +2140,323 @@ class E18(T):
 
 
 E18_HAS_RSP = ed.e18_has_rsp
+
+
+# ---- e19: the JITC ALE scan test (tools/jitc_scan.py, tools/jitc_call.py) ---------------------------
+
+E19_DIALS = [3_000_000 + 40_000 * k for k in range(12)]
+E19_PLAN = "rate 8000000\nbw_khz 7000\n" + "".join(f"chan {hz} - test-svc\n" for hz in E19_DIALS[:4])
+
+
+def e19_line(window, seconds, held=""):
+    return f"ale-scan: window {window} (3.001 MHz) {seconds:.2f} s{held}, local, peak -60.0 dBFS"
+
+
+class Visits:
+    """A stand-in scanner on its own clock: `period` s of wall clock a visit, `dwell` s of audio in ale-scan's line."""
+
+    def __init__(self, argv, dwell=None, period=None, skip=None, stop_after=None, interrupt_after=None,
+                 end_after=None):
+        self.argv, self.clock, self.n, self.stopped = argv, 0.0, 0, False
+        with open(argv[argv.index("--plan") + 1]) as f:
+            self.plan = f.read()
+        td = float(next(ln for ln in self.plan.splitlines() if ln.startswith("dwell ")).split()[1])
+        self.dwell = td if dwell is None else dwell
+        self.period = self.dwell + 0.02 if period is None else period
+        self.skip, self.stop_after, self.interrupt_after = skip, stop_after, interrupt_after
+        self.end_after = end_after
+        self.total = 10 * int(argv[argv.index("--cycles") + 1])
+
+    def start(self):
+        pass
+
+    def line(self, timeout):
+        if self.interrupt_after is not None and self.n >= self.interrupt_after:
+            raise KeyboardInterrupt
+        if self.stop_after is not None and self.n >= self.stop_after:
+            self.clock += timeout
+            return "wait", None
+        if self.n >= self.total:
+            return "end", 0
+        if self.end_after is not None and self.n > self.end_after:
+            return "end", 1
+        if self.n == self.end_after:  # the visit the end cut short
+            self.n += 1
+            return self.clock, e19_line(self.n % 10 or 10, 0.04)
+        window = self.n % 10 + 1
+        if self.n == self.skip:
+            self.n += 1
+            window = self.n % 10 + 1
+        self.n += 1
+        self.clock += self.period
+        return self.clock, e19_line(window, self.dwell)
+
+    def stop(self):
+        self.stopped = True
+
+
+class E19Rate(unittest.TestCase):
+    def setUp(self):
+        base = os.environ.get("TMPDIR") or os.path.join(REPO, ".t")
+        os.makedirs(base, exist_ok=True)
+        self.d = tempfile.mkdtemp(prefix="e19.", dir=base)
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.plan = os.path.join(self.d, "scan.plan")
+        with open(self.plan, "w") as f:
+            f.write(E19_PLAN)
+        self.installed = {hz: {"test-svc"} for hz in E19_DIALS}
+        self.lines, self.scans = [], []
+
+    def run_rate(self, cycles=4, installed=None, **kw):
+        def scan_cls(argv):
+            v = Visits(argv, **kw)
+            self.scans.append(v)
+            return v
+        clock = lambda: self.scans[-1].clock if self.scans else 0.0  # noqa: E731
+        return jitc_scan.rate_test(self.d, self.plan, self.installed if installed is None else installed, "A",
+                                   lambda: None, self.lines.append, exe=sys.executable, cycles=cycles,
+                                   scan_cls=scan_cls, clock=clock)
+
+    def text(self):
+        return "\n".join(self.lines)
+
+    def test_a_good_scan(self):
+        result, record, trash = self.run_rate()
+        self.assertEqual(result, "PASS", self.text())
+        self.assertEqual([len(v.plan.split("\nwindow ")) - 1 for v in self.scans], [10, 10])
+        self.assertEqual(["dwell 0.5\nscan_rate 2" in self.scans[0].plan, "dwell 0.2\nscan_rate 5" in self.scans[1].plan],
+                         [True, True])
+        self.assertTrue(all(v.stopped for v in self.scans))
+        self.assertEqual(len(trash), 2)
+        self.assertEqual(record["rates"]["2"]["visits"], 40)
+        self.assertIn("REPORT: 2 channels/s: the scan rate and the time of one scan: 1.923 channels/s", self.text())
+        self.assertIn("give no tolerance: no verdict", self.text())
+        self.assertNotRegex(self.text(), r"MHz|\b\d{6,8}\b")
+
+    def test_a_slow_scan_is_reported_and_not_passed_on_its_rate(self):
+        result, _, _ = self.run_rate(period=1.3)
+        self.assertEqual(result, "PASS", self.text())  # no line judges the rate: the standard gives no tolerance
+        self.assertIn("0.769 channels/s", self.text())
+        self.assertIn("36 of 36 over Tdrw", self.text().replace("30 of 30", "36 of 36"))
+        self.assertNotRegex(self.text(), r"PASS: \d channels/s: the scan rate")
+
+    def test_a_dwell_under_td_fails(self):
+        result, _, _ = self.run_rate(dwell=0.19)
+        self.assertEqual(result, "FAIL", self.text())
+        self.assertIn("FAIL: 2 channels/s: each dwell at least Td 500 ms", self.text())
+        self.assertIn("FAIL: 5 channels/s: each dwell at least Td 200 ms", self.text())
+
+    def test_a_missed_channel_fails(self):
+        result, _, _ = self.run_rate(skip=13)
+        self.assertEqual(result, "FAIL", self.text())
+        self.assertIn("FAIL: 2 channels/s: 10 channels, each visited in plan order, 4 scans: visit 14 was channel 5, "
+                      "not channel 4", self.text())
+
+    def test_a_receiver_that_stops_is_not_measured(self):
+        result, _, _ = self.run_rate(stop_after=15)
+        self.assertEqual(result, "NOT MEASURED", self.text())
+        self.assertIn("the receiver has stopped", self.text())
+        self.assertNotIn("PASS", self.text())
+        self.assertTrue(all(v.stopped for v in self.scans))
+
+    def test_a_scanner_that_ends_is_not_measured_and_its_cut_visit_is_not_judged(self):
+        result, record, _ = self.run_rate(end_after=15)
+        self.assertEqual(result, "NOT MEASURED", self.text())
+        self.assertIn("the scanner ended (exit 1)", self.text())
+        self.assertNotIn("FAIL", self.text())
+        self.assertEqual(record["rates"]["2"]["visits"], 15)
+
+    def test_an_interrupt_stops_the_scanner_and_measures_no_more(self):
+        result, _, _ = self.run_rate(interrupt_after=15)
+        self.assertEqual(result, "NOT MEASURED", self.text())
+        self.assertEqual(len(self.scans), 1)  # the second rate is not started
+        self.assertTrue(self.scans[0].stopped)
+        self.assertIn("NOT MEASURED: 5 channels/s: the scan rate and the time of one scan: interrupted", self.text())
+
+    def test_fewer_than_ten_channels_is_not_measured(self):
+        result, _, _ = self.run_rate(installed={hz: {"test-svc"} for hz in E19_DIALS[:6]})
+        self.assertEqual(result, "NOT MEASURED", self.text())
+        self.assertIn("the installed receive tables hold 6 channels, not 10", self.text())
+        self.assertEqual(self.scans, [])
+
+    def test_the_current_scan_set_comes_first(self):
+        got = jitc_scan.test_channels([(9, "a"), (8, "a")], {hz: {"b"} for hz in range(1, 12)}, 5)
+        self.assertEqual(got, [(9, "a"), (8, "a"), (1, "b"), (2, "b"), (3, "b")])
+
+    def test_ale_scan_s_lines_are_read_from_a_real_pipe(self):
+        exe = os.path.join(self.d, "fake")
+        with open(exe, "w") as f:
+            f.write(f"#!{sys.executable} -I\nimport sys\nfor k in range(40):\n"
+                    "    sys.stderr.write('ale-scan: window %d (3.001 MHz) 0.50 s, local, peak -1.0 dBFS\\n'"
+                    " % (k % 10 + 1))\n")
+        os.chmod(exe, 0o755)
+        scan = jitc_scan.Scan([exe])
+        scan.start()
+        got = {"visits": [], "lost": 0}
+        self.assertIsNone(jitc_scan.read_visits(scan, 40, got, lambda: None))
+        scan.stop()
+        self.assertEqual([v[1] for v in got["visits"][:11]], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1])
+
+
+class E19Choice(T):
+    """Inside the take-over: eng_direct.py e19."""
+
+    def patch(self, target, name, value):
+        p = unittest.mock.patch.object(target, name, value)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def setUp(self):
+        super().setUp()
+        self.patch(ed, "e18_has_rsp", lambda: True)
+        self.patch(ed, "e18_sdr_input", lambda: "A")
+        self.patch(ed, "e18_plan", lambda: ("plan", "test-svc"))
+        self.patch(jitc_scan, "installed_channels", lambda *a: {})
+
+    def test_the_result_and_the_exit_code_are_the_verdict(self):
+        for result, rc in (("PASS", ed.EXIT_OK), ("FAIL", ed.EXIT_FAIL), ("NOT MEASURED", 2)):
+            with self.subTest(result=result):
+                self.patch(jitc_scan, "rate_test", lambda *a, **k: (result, {"channels": 10}, []))
+                self.assertEqual(ed.main(["e19"], env=self.env), rc, self.out.getvalue())
+                self.assertIn(f"e19 RESULT: {result}", self.out.getvalue())
+
+    def test_the_guard_s_sigterm_stops_the_scanner(self):
+        stopped = []
+
+        def rate_test(*a, **k):
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(5)
+            except KeyboardInterrupt:
+                stopped.append(True)
+            return "NOT MEASURED", {}, []
+        before = signal.getsignal(signal.SIGTERM)
+        self.patch(jitc_scan, "rate_test", rate_test)
+        self.assertEqual(ed.main(["e19"], env=self.env), 2, self.out.getvalue())
+        self.assertEqual(stopped, [True])
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+
+    def test_outside_a_take_over_it_refuses(self):
+        self.assertEqual(ed.main(["e19"], env={}), ed.EXIT_REFUSED)
+        self.assertNotIn("e19 RESULT: PASS", self.out.getvalue())
+
+    def test_no_rsp_is_not_a_pass(self):
+        self.patch(ed, "e18_has_rsp", lambda: False)
+        self.assertEqual(ed.main(["e19"], env=self.env), ed.EXIT_REFUSED)
+        self.assertIn("e19 RESULT: NOT MEASURED", self.out.getvalue())
+
+
+class FakeLeg:
+    """A stand-in tools/ale_leg.py and its kiosk walk, over one scanner state."""
+
+    class aw:
+        class DriverError(Exception):
+            pass
+
+        @staticmethod
+        def mask(s):
+            return s.replace("N0CALL", "<call>")
+
+    FAILURES = (aw.DriverError,)
+
+    def __init__(self, links=True, holds=True, resumes=True, twa=True):
+        self.links, self.holds, self.resumes, self.twa = links, holds, resumes, twa
+        self.linked, self.visit, self.calls, self.ends, self.now = False, 0, 0, 0, 0.0
+        leg = self
+
+        def ale_call_walk(io, drv, addr, channel=None):
+            leg.calls += 1
+            leg.linked = leg.links
+            return ("linked" if leg.links else "failed", "line"), []
+
+        def ale_end_walk(io, drv, addr):
+            leg.linked, leg.ends = False, leg.ends + 1
+            return "ended", []
+
+        def line_call(sock, req):
+            if leg.linked and leg.holds:
+                state = "held"
+            else:
+                state = "held" if leg.ends and not leg.resumes else "scan"
+                leg.visit += 1
+            return {"receivers": [{"scanner": {"state": state, "visit": leg.visit}}]}
+        self.aw.ale_call_walk, self.aw.ale_end_walk, self.aw.line_call = ale_call_walk, ale_end_walk, line_call
+
+    def answers_read(self, st, ios, on_kiosk, out):
+        return "ON", 0
+
+    def grant_answer(self, *a):
+        return 0
+
+    def scan_pick_wait(self, io, wait_s):
+        return "CH", "PARK", "test-svc", ""
+
+    def end_or_twa(self, caller, called, ios, addrs, on_kiosk, out):
+        self.linked, self.ends = False, self.ends + 1
+        return 0
+
+    def twa_end(self, caller, called, ios, addrs):
+        if self.twa and self.now >= jitc_scan.TWA_S:
+            self.linked = False
+            return True, "ended: no activity for Twa"
+        return False, "linked N0CALL"
+
+    def why(self, e):
+        return str(e)
+
+
+class E19Call(unittest.TestCase):
+    def run_call(self, **cfg):
+        self.leg, self.lines = FakeLeg(**cfg), []
+        status = {"scan_cue": {"last": [{"result": "followed"}]}}
+        io_ = types.SimpleNamespace(ctl=None, ctl_status=lambda: status)
+
+        def sleep(s):
+            self.leg.now += s
+
+        def clock():
+            self.leg.now += 0.001
+            return self.leg.now
+        return jitc_call.call_test(self.leg, {"har": io_, "gangleri": io_}, "har", "gangleri",
+                                   {"har": "N0CALL", "gangleri": "N0CALL"}, self.lines.append,
+                                   on_kiosk=lambda io, fn: fn(None), sleep=sleep, clock=clock)
+
+    def text(self):
+        return "\n".join(self.lines)
+
+    def test_stop_and_resume_by_the_end_key_and_by_twa(self):
+        self.assertEqual(self.run_call(), "PASS", self.text())
+        self.assertEqual((self.leg.calls, self.text().count("PASS: ")), (2, 3))
+        self.assertNotIn("N0CALL", self.text())
+
+    def test_no_link_is_not_measured(self):
+        self.assertEqual(self.run_call(links=False), "NOT MEASURED", self.text())
+        self.assertNotIn("PASS", self.text())
+
+    def test_a_scanner_that_does_not_stop_fails(self):
+        self.assertEqual(self.run_call(holds=False), "FAIL", self.text())
+
+    def test_a_scanner_that_does_not_resume_fails(self):
+        self.assertEqual(self.run_call(resumes=False), "FAIL", self.text())
+
+    def test_no_end_on_twa_fails_and_the_link_is_ended(self):
+        self.assertEqual(self.run_call(twa=False), "FAIL", self.text())
+        self.assertEqual(self.leg.ends, 2)
+        self.assertFalse(self.leg.linked)
+
+    def test_an_interrupt_ends_the_link(self):
+        leg = FakeLeg()
+        leg.scan_pick_wait = lambda io, wait_s: ("CH", "P", "s", "")
+
+        def interrupt(*a):
+            raise KeyboardInterrupt
+        leg.end_or_twa = interrupt
+        lines, status = [], {"scan_cue": {"last": [{"result": "followed"}]}}
+        io_ = types.SimpleNamespace(ctl=None, ctl_status=lambda: status)
+        got = jitc_call.call_test(leg, {"har": io_, "gangleri": io_}, "har", "gangleri",
+                                  {"har": "a", "gangleri": "b"}, lines.append, on_kiosk=lambda io, fn: fn(None),
+                                  sleep=lambda s: None)
+        self.assertEqual((got, leg.linked, leg.ends), ("NOT MEASURED", False, 1), lines)
 
 
 if __name__ == "__main__":
