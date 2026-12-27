@@ -129,9 +129,10 @@ class BothPaths(Base):
 
         patches = [mock.patch.object(t, n, v) for t, n, v in (
             (station_read, "index_release", lambda ref="main": ({}, {"mARScom-station": "c" * 40})),
-            (station_read, "bare_source", lambda: None), (fs, "send_station", send), (fs, "read_bare", lambda s: {}),
+            (fs, "send_station", send), (fs, "read_bare", lambda s: {}),
             (fs, "t2_env", lambda sets: {}), (fs, "mask_pairs", lambda sets, st: []),
             (fs, "ssh_out", lambda host, cmd: (0, "inactive\ninactive\n")))]
+        patches.append(mock.patch.object(station_read, "bare_source", lambda: None, create=True))
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
