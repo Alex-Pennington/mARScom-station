@@ -44,6 +44,7 @@
 # transmitter on this computer by USB (gale-key installed, not enabled) and the LDG tuner daemon. For a
 # transmitter on a Raspberry Pi it installs this computer's side only and never changes the Pi.
 # MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
+# MARSCOM_GIT_BASE=URL takes the sources from URL/REPO.git instead of GitHub.
 # --fresh is in scripts/install_fresh.sh. Design: docs/install-from-scratch.md.
 set -uo pipefail
 
@@ -61,7 +62,9 @@ CONF=$HOME/.config/$CORE_APP/appliance.conf
 UNIT=$HOME/.config/systemd/user/appliance-core.service
 BIN=$HOME/.local/bin
 EXAMPLE=$HOME/.local/share/appliance-core/appliance.conf.example
-GIT_BASE=https://github.com/Alex-Pennington
+# MARSCOM_GIT_BASE: another place that holds REPO.git for each repository (a fresh setup from saga gives the station's
+# own copies, ~/.local/share/marscom-git).
+GIT_BASE=${MARSCOM_GIT_BASE:-https://github.com/Alex-Pennington}
 REPOS=(mARScom-apps mARScom-network mARScom-contracts mARScom-web mARScom-modem mARScom-link)
 # The controller's station files are those of the checkout that holds this script. A script copied
 # alone takes the station repository at the index's pin.

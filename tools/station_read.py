@@ -75,6 +75,8 @@ RECORD = "$HOME/.local/state/marscom-install/installed.record"
 OWNS_CORE = "$HOME/.local/state/marscom-install/owns-core"
 INDEX_REPO = "Alex-Pennington/mARScom"
 INDEX_RAW = f"https://raw.githubusercontent.com/{INDEX_REPO}/"
+# Saga's bare repositories. Where mARScom.git is there, the version list is read from it, not from GitHub.
+BARE = os.environ.get("MARSCOM_BARE_REPOS") or "/opt/repos"
 SUITE_WORKFLOW = "station pin suite"
 # Paths whose difference from the pin changes nothing a station runs: install.sh copies no tests, documents or
 # workflows, and the harness's test map is read by no station service.
@@ -138,6 +140,7 @@ echo "verify=$?"
 """
 
 _PINS = {}
+_BARE_AT = {}   # ref -> the index commit of the bare repository that _PINS[ref] was read from
 
 
 def fetch(url):
@@ -146,14 +149,42 @@ def fetch(url):
         return response.read(1 << 20)
 
 
+def bare_git(*args):
+    """The output of git in saga's bare index repository; ValueError when it fails: never a change to GitHub."""
+    try:
+        p = subprocess.run(["git", "--no-replace-objects", "--git-dir", os.path.join(BARE, "mARScom.git"), *args],
+                           capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"{BARE}/mARScom.git does not answer") from None
+    if p.returncode:
+        raise ValueError(f"{BARE}/mARScom.git cannot be read: {p.stderr.decode(errors='replace').strip()[-200:]}")
+    return p.stdout
+
+
+def bare_source(ref="main"):
+    """(the folder of the bare repositories, the index commit) when index_release(ref) was read there, else None."""
+    return (BARE, _BARE_AT[ref]) if ref in _BARE_AT else None
+
+
 def index_release(ref="main"):
-    """The index's published receipt and its station pins, checked against the receipt's digest."""
+    """The index's published receipt and its station pins, checked against the receipt's digest. From saga's bare
+    repository where there is one, else from GitHub; the source is named on stderr."""
     if ref not in _PINS:
-        receipt = json.loads(fetch(f"{INDEX_RAW}{ref}/station-candidate.json"))
-        raw = fetch(f"{INDEX_RAW}{ref}/station-pins.txt")
+        if os.path.isdir(os.path.join(BARE, "mARScom.git")):
+            at = bare_git("rev-parse", "--verify", f"{ref}^{{commit}}").decode().strip()
+            read = lambda name: bare_git("cat-file", "blob", f"{at}:{name}")
+            source = f"{BARE}/mARScom.git {ref} ({at[:12]})"
+        else:
+            at, source = None, f"GitHub, {INDEX_REPO} {ref}"
+            read = lambda name: fetch(f"{INDEX_RAW}{ref}/{name}")
+        receipt = json.loads(read("station-candidate.json"))
+        raw = read("station-pins.txt")
         if hashlib.sha256(raw).hexdigest() != receipt["station-pins.txt"]:
             raise ValueError("the index's station-pins.txt is not the one its receipt names")
         _PINS[ref] = (receipt, dict(line.split() for line in raw.decode().splitlines() if line.strip()))
+        if at:
+            _BARE_AT[ref] = at
+        print(f"version list: {source}", file=sys.stderr)
     return _PINS[ref]
 
 

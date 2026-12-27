@@ -707,6 +707,18 @@ It does these things in this order (`scripts/install_fresh.sh`, `scripts/fresh_r
 The run does not set a step marker and does not grant ALE ANSWER. After a run that was stopped or failed, run it
 again.
 
+### Sources from another place
+
+`MARSCOM_GIT_BASE=URL scripts/install.sh` takes each repository from `URL/REPO.git`. Without it the sources are on
+GitHub.
+
+A fresh setup that our controller computer (Saga) starts sends the sources to the station by ssh, into
+`~/.local/share/marscom-git/`. The station needs no login to Saga. The version list is that of Saga's bare
+repositories. A pinned commit that they do not hold is a `REFUSED` line.
+
+To uninstall these copies, delete `~/.local/share/marscom-git/`. It holds only copies of public repositories.
+`--fresh` and `--verify` do not read or remove it.
+
 ## 8. Your station values
 
 `--station-files DIR` takes your own values from one directory. Keep it private: never put it in a

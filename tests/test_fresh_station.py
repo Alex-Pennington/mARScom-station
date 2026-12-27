@@ -9,6 +9,7 @@ Offline: no station, no ssh.
 import base64
 import contextlib
 import grp
+import hashlib
 import io
 import json
 import os
@@ -3591,6 +3592,279 @@ class S5066Address(unittest.TestCase):
         mask = fs.Mask(fs.mask_pairs(fs.add_peer_files(self.sets()), "gangleri"))
         for v in ("0x0000101", "0x101", "0X0000101", "0x0000102"):
             self.assertNotIn(v.lower(), mask(f"node {v} up").lower(), v)
+
+
+# ---- the sources from saga's bare repositories (MARSCOM_BARE_REPOS) -------------------------------------------
+
+# a stand-in ssh to one station: the command runs here, with the station's HOME and in it
+FAKE_SSH = r"""#!/bin/sh
+while [ "$1" = -o ]; do shift 2; done
+shift
+cd "$FAKE_STATION_HOME" && HOME="$FAKE_STATION_HOME" exec sh -c "$*"
+"""
+
+
+class BareSaga(unittest.TestCase):
+    """Saga's bare repositories in a temporary folder, a station home beside them, and GitHub not usable: git may use
+    local folders and the stand-in ssh only."""
+
+    REPOS = ("mARScom-apps", "mARScom-network", "mARScom-contracts", "mARScom-web", "mARScom-modem", "mARScom-link")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="bare.", dir=os.environ.get("TMPDIR") or None)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bare, self.home = os.path.join(self.tmp, "repos"), os.path.join(self.tmp, "station")
+        bin_dir = os.path.join(self.tmp, "bin")
+        for d in (self.bare, self.home, bin_dir):
+            os.makedirs(d)
+        put(os.path.join(bin_dir, "ssh"), "w", FAKE_SSH)
+        os.chmod(os.path.join(bin_dir, "ssh"), 0o755)
+        env = mock.patch.dict(os.environ, PATH=bin_dir + os.pathsep + os.environ["PATH"], HOME=self.home,
+                              FAKE_STATION_HOME=self.home, GIT_ALLOW_PROTOCOL="file:ssh",
+                              GIT_SSH_COMMAND=os.path.join(bin_dir, "ssh"), GIT_SSH_VARIANT="ssh",
+                              XDG_CONFIG_HOME=os.path.join(self.home, ".config"))
+        env.start()
+        self.addCleanup(env.stop)
+        with open(os.path.join(os.path.dirname(HERE), "scripts", "install.sh")) as fh:
+            self.install_sh = fh.read()
+        draws = self.repo("phoenix_nest_mars", {"a": "main\n"})
+        side = self.commit("phoenix_nest_mars", {"a": "draws\n"}, branch="side")  # not on main, as the real one
+        self.draws = side
+        self.assertNotEqual(draws, side)
+        script = re.sub(r"(?m)^DRAWS_PIN=\S+$", f"DRAWS_PIN={side}", self.install_sh)
+        self.pins = {r: self.repo(r, {"name": r + "\n"}) for r in self.REPOS}
+        self.pins["mARScom-station"] = self.repo("mARScom-station", {"scripts/install.sh": script})
+        self.index = self.publish(self.pins)
+
+    def work(self, name):
+        return os.path.join(self.tmp, "work", name)
+
+    def repo(self, name, files):
+        os.makedirs(self.work(name))
+        git(self.tmp, "init", "-q", "-b", "main", self.work(name))
+        git(self.tmp, "init", "-q", "--bare", "-b", "main", os.path.join(self.bare, name + ".git"))
+        return self.commit(name, files)
+
+    def commit(self, name, files, branch="main"):
+        work = self.work(name)
+        if branch != "main":
+            git(work, "checkout", "-q", "-b", branch)
+        for rel, data in files.items():
+            os.makedirs(os.path.dirname(os.path.join(work, rel)), exist_ok=True)
+            put(os.path.join(work, rel), "w", data)
+        git(work, "add", *files)
+        git(work, "commit", "-q", "--allow-empty", "-m", "c")
+        sha = git(work, "rev-parse", "HEAD")
+        git(work, "push", "-q", os.path.join(self.bare, name + ".git"), branch)
+        if branch != "main":
+            git(work, "checkout", "-q", "main")
+        return sha
+
+    def publish(self, pins, digest=None):
+        raw = "".join(f"{r} {s}\n" for r, s in pins.items())
+        files = {"station-pins.txt": raw, "download-source.sh": 'download_source() { git "$@"; }\n',
+                 "station-candidate.json": json.dumps(
+            {"format": "marscom-pair-1", "station-pins.txt": digest or hashlib.sha256(raw.encode()).hexdigest()}) + "\n"}
+        if os.path.isdir(self.work("mARScom")):
+            return self.commit("mARScom", files)
+        return self.repo("mARScom", files)
+
+
+class BareSources(BareSaga):
+    def stage3(self, env):
+        """The source stage of scripts/install.sh, cut from the script, on the station home."""
+        base = re.search(r"(?m)^GIT_BASE=.*$", self.install_sh).group(0)
+        stage = self.install_sh.split("# ---- Stage 3: sources at the index's pins ----")[1].split("# ---- Stage 4")[0]
+        repos = " ".join(self.REPOS + ("mARScom-station",))
+        script = (f"set -u\n{base}\nSRC=$HOME/src REPOS=({repos}) FETCHED='' DRY=0\n"
+                  "must() { \"$@\" || exit 1; }\nlog() { echo \"$*\"; }\ndie() { echo \"$*\"; exit 1; }\n"
+                  f"{stage}\nwork_3 && fetch phoenix_nest_mars {self.draws}\n")
+        return subprocess.run(["bash", "-c", script], env=dict(os.environ, **env), capture_output=True, text=True,
+                              timeout=60)
+
+    def test_the_station_gets_the_pins_and_the_sources(self):
+        sources = fs.bare_sources(self.bare, self.index, self.pins)
+        self.assertIn(("phoenix_nest_mars", self.draws), sources)
+        self.assertIn(("mARScom", self.index), sources)
+        lines = []
+        fs.send_sources(lines.append, "fake", self.bare, sources)
+        fs.send_sources(lines.append, "fake", self.bare, sources)  # a second setup: nothing to force
+        got = self.stage3({"MARSCOM_GIT_BASE": "file://" + os.path.join(self.home, fs.STATION_GIT_DIR),
+                           "MARSCOM_INDEX_REF": self.index, "GIT_ALLOW_PROTOCOL": "file"})
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        for repo, sha in list(self.pins.items()) + [("phoenix_nest_mars", self.draws), ("mARScom", self.index)]:
+            self.assertEqual(git(os.path.join(self.home, "src", repo), "rev-parse", "HEAD"), sha, repo)
+
+    def test_without_the_variable_the_installer_keeps_github(self):
+        got = self.stage3({"GIT_ALLOW_PROTOCOL": "file", "MARSCOM_INDEX_REF": self.index})
+        self.assertNotEqual(got.returncode, 0)
+        self.assertIn("transport 'https' not allowed", got.stderr)
+
+    def test_a_pin_that_the_bare_repository_lacks_is_refused_by_name(self):
+        for repo in ("mARScom-web", "mARScom-station"):
+            with self.subTest(repo=repo):
+                with self.assertRaises(fs.Refused) as caught:
+                    fs.bare_sources(self.bare, self.index, dict(self.pins, **{repo: "e" * 40}))
+                self.assertIn(f"{repo}: the bare repository", str(caught.exception))
+                self.assertIn("e" * 40, str(caught.exception))
+        shutil.rmtree(os.path.join(self.bare, "phoenix_nest_mars.git"))
+        with self.assertRaisesRegex(fs.Refused, "phoenix_nest_mars.*" + self.draws):
+            fs.bare_sources(self.bare, self.index, self.pins)
+
+    def test_a_pinned_installer_without_the_variable_is_refused(self):
+        old = self.commit("mARScom-station", {"scripts/install.sh": "# --fresh)\n"})
+        with self.assertRaisesRegex(fs.Refused, "cannot take saga's sources"):
+            fs.bare_sources(self.bare, self.index, dict(self.pins, **{"mARScom-station": old}))
+
+
+class BareVersionList(BareSaga):
+    def reader(self, bare):
+        import station_read
+        patches = [mock.patch.object(station_read, "BARE", bare), mock.patch.dict(station_read._PINS, clear=True),
+                   mock.patch.dict(station_read._BARE_AT, clear=True)]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return station_read
+
+    def test_station_read_takes_the_bare_list_and_says_so(self):
+        sr = self.reader(self.bare)
+        err = io.StringIO()
+        with mock.patch.object(sr, "fetch", side_effect=AssertionError("GitHub")), contextlib.redirect_stderr(err):
+            self.assertEqual(sr.index_release()[1], self.pins)
+        self.assertEqual(sr.bare_source(), (self.bare, self.index))
+        self.assertIn(f"version list: {self.bare}/mARScom.git main", err.getvalue())
+
+    def test_a_bad_digest_and_a_bad_repository_fail_without_github(self):
+        self.publish(self.pins, digest="0" * 64)
+        sr = self.reader(self.bare)
+        with mock.patch.object(sr, "fetch", side_effect=AssertionError("GitHub")):
+            with self.assertRaisesRegex(ValueError, "is not the one its receipt names"):
+                sr.index_release()
+            with self.assertRaisesRegex(ValueError, "cannot be read"):
+                sr.index_release("absent")
+
+    def test_without_bare_repositories_it_reads_github(self):
+        sr = self.reader(os.path.join(self.tmp, "none"))
+        raw = b"mARScom-station " + b"a" * 40 + b"\n"
+        receipt = json.dumps({"station-pins.txt": hashlib.sha256(raw).hexdigest()}).encode()
+        urls = []
+
+        def fetch(url):
+            urls.append(url)
+            return receipt if url.endswith(".json") else raw
+
+        err = io.StringIO()
+        with mock.patch.object(sr, "fetch", fetch), contextlib.redirect_stderr(err):
+            sr.index_release()
+        self.assertEqual([u.startswith(sr.INDEX_RAW) for u in urls], [True, True])
+        self.assertIsNone(sr.bare_source())
+        self.assertIn("version list: GitHub", err.getvalue())
+
+    def test_suite_release_takes_the_bare_list_and_checks_it(self):
+        import suite_release
+        with mock.patch.object(suite_release, "BARE", self.bare), \
+                mock.patch.object(suite_release.urllib.request, "urlopen", side_effect=AssertionError("GitHub")):
+            self.assertEqual(suite_release.published()["format"], "marscom-pair-1")
+            self.assertEqual(suite_release.source(), self.bare + "/mARScom.git main")
+            self.publish(self.pins, digest="0" * 64)
+            with self.assertRaisesRegex(ValueError, "inconsistent published pins"):
+                suite_release.published()
+        with mock.patch.object(suite_release, "BARE", os.path.join(self.tmp, "none")):
+            self.assertEqual(suite_release.source(), "GitHub main")
+
+
+class BareRedirects(InstalledSide):
+    """The station side with the sources saga sent."""
+
+    def git_config(self, *args):
+        return subprocess.run(["git", "config", "--global", *args], capture_output=True, text=True).stdout
+
+    def redirect(self, repo, folder=None):
+        folder = folder or os.path.join(self.home, fs.STATION_GIT_DIR)
+        self.git_config("--add", f"url.file://{folder}/{repo}.git.insteadOf",
+                        f"https://github.com/Alex-Pennington/{repo}.git")
+
+    def test_the_installer_gets_the_sent_sources(self):
+        put(self.install_sh, "w", STAND_IN.replace("echo \"screen=", "echo \"base=${MARSCOM_GIT_BASE:-none} "
+                                                   "ref=${MARSCOM_INDEX_REF:-none}\"\necho \"screen="))
+        git(self.co, "commit", "-q", "-a", "-m", "C")
+        pin = git(self.co, "rev-parse", "HEAD")
+        sent = os.path.join(self.home, fs.STATION_GIT_DIR, "mARScom-station.git")
+        git(self.tmp, "clone", "-q", "--bare", self.co, sent)
+        git(self.co, "checkout", "-q", "--detach", self.a)
+        other = os.path.join(self.tmp, "other")
+        git(self.tmp, "clone", "-q", "--depth=1", "file://" + self.co, other)  # a checkout that lacks the pin
+        shutil.rmtree(self.co)
+        os.rename(other, self.co)
+        rc, out = self.go(self.payload(pin=pin, index="d" * 40), GIT_ALLOW_PROTOCOL="file")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.head(), pin)
+        self.assertIn(f"base=file://{os.path.join(self.home, fs.STATION_GIT_DIR)} ref={'d' * 40}", out)
+
+    def test_the_hand_made_lines_go_and_other_settings_stay(self):
+        self.redirect("mARScom-web")
+        self.redirect("phoenix_nest_mars")
+        self.redirect("mARScom-apps", "/srv/elsewhere")  # another folder: not ours to remove
+        self.git_config("user.name", "operator")
+        self.git_config("url.ssh://host/.insteadOf", "https://example.invalid/")
+        rc, out = self.go(self.payload(index="d" * 40))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("REMOVED 2 insteadOf line(s)", out)
+        left = self.git_config("--list")
+        self.assertNotIn("marscom-git/mARScom-web", left)
+        self.assertNotIn("marscom-git/phoenix_nest_mars", left)
+        self.assertIn("url.file:///srv/elsewhere/mARScom-apps.git.insteadof", left)
+        self.assertIn("user.name=operator", left)
+        self.assertIn("url.ssh://host/.insteadof", left)
+
+    def test_a_gitconfig_left_empty_goes(self):
+        self.redirect("mARScom-web")
+        rc, out = self.go(self.payload(index="d" * 40))
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(os.path.exists(os.path.join(self.home, ".gitconfig")))
+
+    def test_without_sent_sources_the_settings_stay(self):
+        self.redirect("mARScom-web")
+        rc, out = self.go(self.payload())
+        self.assertEqual(rc, 0, out)
+        self.assertIn("marscom-git/mARScom-web", self.git_config("--list"))
+
+
+class BareRunInstalled(InstalledSaga):
+    """run_installed with a version list from the bare repositories."""
+
+    def test_the_sources_are_sent_before_the_station_side(self):
+        order = []
+        with mock.patch.object(station_read_module(), "bare_source", lambda ref="main": ("/repos", "d" * 40)), \
+                mock.patch.object(fs, "bare_sources", lambda bare, index, pins: [("mARScom", index)]), \
+                mock.patch.object(fs, "send_sources", lambda log, host, bare, sources: order.append(list(self.calls))):
+            rc, log = self.fresh()
+        self.assertEqual(rc, 0, log)
+        self.assertEqual(order, [[]])
+        self.assertEqual([p["index"] for p in self.sent], ["d" * 40] * 2)
+        self.assertIn("those of the bare repositories in /repos", log)
+
+    def test_a_missing_commit_refuses_and_nothing_is_sent(self):
+        def lacks(bare, index, pins):
+            raise fs.Refused("mARScom-web: the bare repository does not hold the pinned commit " + "e" * 40)
+
+        with mock.patch.object(station_read_module(), "bare_source", lambda ref="main": ("/repos", "d" * 40)), \
+                mock.patch.object(fs, "bare_sources", lacks):
+            rc, log = self.fresh()
+        self.assertEqual((rc, self.calls), (2, []), log)
+        self.assertIn("REFUSED mARScom-web", log)
+
+    def test_without_bare_repositories_the_payload_has_no_index(self):
+        rc, log = self.fresh()
+        self.assertEqual(rc, 0, log)
+        self.assertNotIn("index", self.sent[0])
+        self.assertIn("takes its sources from GitHub", log)
+
+
+def station_read_module():
+    import station_read
+    return station_read
 
 
 if __name__ == "__main__":

@@ -10,10 +10,29 @@ import urllib.request
 
 INDEX = 'https://raw.githubusercontent.com/Alex-Pennington/mARScom/main/'
 BRANCH = 'marscom-release'
+# Saga's bare repositories. Where mARScom.git is there, the version list is read from it, not from GitHub.
+BARE = os.environ.get('MARSCOM_BARE_REPOS') or '/opt/repos'
+
+
+def bare_index():
+    path = os.path.join(BARE, 'mARScom.git')
+    return path if os.path.isdir(path) else None
+
+
+def source():
+    return (bare_index() + ' main') if bare_index() else 'GitHub main'
 
 
 def published():
+    bare = bare_index()
+    if bare:
+        def git_index(*args):
+            return subprocess.check_output(['git', '--no-replace-objects', '--git-dir', bare, *args], timeout=30)
+        at = git_index('rev-parse', '--verify', 'main^{commit}').decode().strip()
+
     def read(name):
+        if bare:
+            return git_index('cat-file', 'blob', at + ':' + name)
         url = INDEX + name
         with urllib.request.urlopen(url, timeout=15) as response:
             if response.geturl() != url:
@@ -74,4 +93,4 @@ if __name__ == '__main__':
         check(Path(__file__).resolve().parents[1], published())
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
         sys.exit('REFUSED mARScom pair: '+str(exc))
-    print('Verified published mARScom station and core')
+    print('Verified published mARScom station and core (version list: ' + source() + ')')
