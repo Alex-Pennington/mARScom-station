@@ -2300,7 +2300,7 @@ class Service:
         call, why = service_call(self.hc, table)
         if call is None:
             if sid is not None or kt["listen_only_without_call"]:
-                raise Refused(f"no ID call for service {svc} ({why}): it listens only, and gale-key never keys it")
+                raise Refused(f"no ID call for service {services.shown(svc)} ({why}): it listens only, and gale-key never keys it")
             return None, None
         if sid is not None:
             if sid["form"] not in ID_FORMS:
@@ -2480,7 +2480,7 @@ class Service:
         table = self.table_of(req)
         svc = table["service"]
         if not table["transmit"]:
-            raise Refused(f"service {svc} only receives on this station")
+            raise Refused(f"service {services.shown(svc)} only receives on this station")
         call, sid = self.identity(table)
         m = self.markers()
         method = k.method
@@ -2662,7 +2662,7 @@ class Service:
         if not table["transmit"]:
             raise Refused(f"service {svc} only receives on this station")
         if mode not in table["messages"]["automatic_modes"]:
-            raise Refused(f"service {svc} allows no {mode} sends (its table's automatic_modes)")
+            raise Refused(f"service {services.shown(svc)} allows no {mode} sends (its table's automatic_modes)")
         if self.port is None:
             raise Refused(f"the PTT port is not held: {self.port_why}")
         k = Keying(self.hc)
@@ -3051,7 +3051,7 @@ class Service:
                 self.ale_answer_check(req, standing, table)
                 self.ale_follow_on_check(req, standing, table)
                 if (svc, standing) not in self.grants:
-                    raise Refused(f"no standing grant for {standing} in service {svc}: the operator's y when turning "
+                    raise Refused(f"no standing grant for {standing} in service {services.shown(svc)}: the operator's y when turning "
                                   "it on grants it")
                 p = self.plan(req, now, peer_uid)
             elif req.get("ale_follow_on") is not None:

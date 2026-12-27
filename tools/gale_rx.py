@@ -2651,12 +2651,12 @@ def identity_refusal(table, local_dir):
         return None
     rel = k["identity_file"]
     if not rel or not local_dir or os.path.isabs(rel) or ".." in rel.split("/"):
-        return f"no ID call for service {svc} (no identity file under local/): service {svc} listens only"
+        return f"no ID call for service {services.shown(svc)} (no identity file under local/): service {services.shown(svc)} listens only"
     try:
         with open(os.path.join(local_dir, rel), encoding="utf-8") as f:
             text = f.read(65536)
     except (OSError, UnicodeDecodeError):
-        return f"no ID call for service {svc} (its identity file cannot be read): service {svc} listens only"
+        return f"no ID call for service {services.shown(svc)} (its identity file cannot be read): service {services.shown(svc)} listens only"
     try:
         call_re = re.compile(k["call_pattern"])
     except re.error:
@@ -2665,7 +2665,7 @@ def identity_refusal(table, local_dir):
         for word in ln.split("#", 1)[0].replace(",", " ").split():
             if call_re.fullmatch(word.upper()):
                 return None
-    return f"no ID call for service {svc} (no address in its identity file matches its call pattern): service {svc} listens only"
+    return f"no ID call for service {services.shown(svc)} (no address in its identity file matches its call pattern): service {services.shown(svc)} listens only"
 
 
 def unsettable_net_slots(sched):
@@ -3600,7 +3600,7 @@ class Runner:
             return self.named_park(t)
         row, bad = channel_refusal(t, self.chans, self.tables)
         if bad is None and self.scan is not None and not self.scan.service_on(row["service"]):
-            bad = ("service-off", f"service {row['service']} is turned off")
+            bad = ("service-off", f"service {services.shown(row['service'])} is turned off")
         if bad is None:
             t["service"] = row["service"]
             return t
@@ -3624,7 +3624,7 @@ class Runner:
             return t
         if self.scan is not None and not self.scan.service_on(row["service"]):
             t.update(hz=None, mode=None, source=None,
-                     why=f"{t.get('why')}; the park's service {row['service']} is turned off: the radio is left where it is")
+                     why=f"{t.get('why')}; the park's service {services.shown(row['service'])} is turned off: the radio is left where it is")
             return t
         t.update(designator=row["label"], service=row["service"])
         return t
@@ -3694,7 +3694,7 @@ class Runner:
         hz, mode = target.get("hz"), target.get("mode")
         held = self.claims.get(self.cat_radio())
         if claim is None and held is not None and hz is not None:
-            why = f"the radio is claimed by a {held['service']} {held['kind']} claim (priority {held['priority']})"
+            why = f"the radio is claimed by a {services.shown(held['service'])} {held['kind']} claim (priority {held['priority']})"
             if self.sched_deferred is None:
                 self.log("tune-deferred", kind=target["kind"], why_code="claimed")
             self.sched_deferred = why
@@ -4670,7 +4670,7 @@ class Runner:
             return None, f"channel `{label}` is not in the channel table"
         mine = [r for r in rows if r["service"] == svc]
         if not mine:
-            return None, f"channel `{label}` is a {rows[0]['service'] or '(no service)'} channel, not {svc}"
+            return None, f"channel `{label}` is a {services.shown(rows[0]['service']) or '(no service)'} channel, not {services.shown(svc)}"
         if len(mine) > 1:
             return None, f"channel `{label}` is in the channel table twice"
         return mine[0], None
@@ -4697,15 +4697,15 @@ class Runner:
         the reason, naming the rule. dial: the dial read back (step 5); else the channel's."""
         svc, label = table["service"], row["label"]
         if row["service"] != svc:
-            return f"channel `{label}` is a {row['service']} channel, not {svc}"
+            return f"channel `{label}` is a {services.shown(row['service'])} channel, not {services.shown(svc)}"
         if row["mode"] != table["radio"]["default_mode"]:
-            return f"refused: channel `{label}` is not in mode {table['radio']['default_mode']}, the {svc} mode"
+            return f"refused: channel `{label}` is not in mode {table['radio']['default_mode']}, the {services.shown(svc)} mode"
         why = services.key_refusal(table, row["dial_hz"] if dial is None else dial, data=True,
                                    automatic=c["control"] == "automatic")
         if why:
             return f"refused: channel `{label}`: {why}"
         if c.get("standing") is not None and c["standing"] not in table["messages"]["automatic_modes"]:
-            return f"refused: service {svc} allows no automatic mode {c['standing']}"
+            return f"refused: service {services.shown(svc)} allows no automatic mode {c['standing']}"
         return identity_refusal(table, self.local_dir())
 
     # -- the scanner's cue: a call to this station heard while scanning (MIL-STD-188-141B A.5.5.3.2;
@@ -4748,9 +4748,9 @@ class Runner:
         if table is None:
             return f"no table for service {svc}"
         if ale_ctl.ANSWER_MODE not in self.grants.get(svc, ()):
-            return f"no standing grant for {ale_ctl.ANSWER_MODE} in service {svc}: the station does not answer"
+            return f"no standing grant for {ale_ctl.ANSWER_MODE} in service {services.shown(svc)}: the station does not answer"
         if row is None:
-            return f"the scanner's channel is not a channel of {svc} in the channel table"
+            return f"the scanner's channel is not a channel of {services.shown(svc)} in the channel table"
         return self.ale.channel_refusal(row, "2g") or self.table_refusal(
             table, row, {"control": "automatic", "standing": ale_ctl.ANSWER_MODE})
 
@@ -5235,7 +5235,7 @@ class Runner:
         if kind not in CLAIM_KINDS + (RECEIVE_KIND,):
             raise Refused("kind is operator, automatic or receive")
         if not table["transmit"] and kind != RECEIVE_KIND:
-            raise Refused(f"{svc} does not transmit on this station")
+            raise Refused(f"{services.shown(svc)} does not transmit on this station")
         cap = float(self.conf["claim-max-s"])
         hold = req.get("hold_s", cap)
         if not _whole(hold) and not isinstance(hold, float) or isinstance(hold, bool) or not 1 <= hold <= cap:
@@ -5244,7 +5244,7 @@ class Runner:
         if req.get("channel") is not None:
             row, why = self.channel_of(svc, req["channel"])
             if why:
-                raise Refused(why if "not in the" in why else f"channel `{req['channel']}` is not an {svc} channel")
+                raise Refused(why if "not in the" in why else f"channel `{req['channel']}` is not an {services.shown(svc)} channel")
         radio, why = self.pick_radio(row, receive=kind == RECEIVE_KIND)
         if why:
             raise Refused(why)
@@ -5654,9 +5654,9 @@ class Runner:
         if why is None and table is None:
             why = f"no table for service {svc}"
         if why is None and not table["transmit"]:
-            why = f"service {svc} only receives on this station"
+            why = f"service {services.shown(svc)} only receives on this station"
         if why is None and mode not in table["messages"]["automatic_modes"]:
-            why = f"service {svc} allows no {mode} sends (its table's automatic_modes)"
+            why = f"service {services.shown(svc)} allows no {mode} sends (its table's automatic_modes)"
         if why is None and self.unit_halt:
             why = f"no send to the 857Draws unit until gale-rx is restarted: {self.unit_halt}"
         if why is None and seconds is not None:
@@ -5816,7 +5816,7 @@ class Runner:
         if why is None and table is None:
             why = f"no table for service {svc}"
         if why is None and not table["transmit"]:
-            why = f"service {svc} only receives on this station"
+            why = f"service {services.shown(svc)} only receives on this station"
         if why is None and self.unit_halt:
             why = f"no send to the 857Draws unit until gale-rx is restarted: {self.unit_halt}"
         if why is None:
@@ -5866,7 +5866,7 @@ class Runner:
                       or to != own or peer == to):
                     why = f"the {mode} grant covers only the reply on an individual AQC link to this station's own address"
                 elif mode not in self.grants.get(svc, ()):
-                    why = f"no standing grant for {mode} in service {svc}"
+                    why = f"no standing grant for {mode} in service {services.shown(svc)}"
             elif order.get("standing") != ANSWER_MODE or not a:
                 why = ("on the 857Draws unit ALE keys only the answer to a call to this station, and the frames of an "
                        "operator's call to an individual address")
@@ -5876,7 +5876,7 @@ class Runner:
             elif state == "terminating":
                 why = self.ale.answer_refusal(c, state, a["peer"])
             elif ANSWER_MODE not in self.grants.get(svc, ()):
-                why = f"no standing grant for {ANSWER_MODE} in service {svc}"
+                why = f"no standing grant for {ANSWER_MODE} in service {services.shown(svc)}"
             if why is None and not call:
                 try:
                     seconds = radio_head.wav_seconds(path)
@@ -6139,7 +6139,7 @@ class Runner:
         elif order.get("standing") == ANSWER_MODE or (local and order.get("claim") == c.get("claim")
                                                       and self.answered_link(c) is not None):
             why = None if ANSWER_MODE in self.grants.get(svc, ()) else \
-                f"no standing grant for {ANSWER_MODE} in service {svc}"
+                f"no standing grant for {ANSWER_MODE} in service {services.shown(svc)}"
             why = why or self.unit_ale_gate(svc, seconds, attest=False)
         else:
             why = "on the 857Draws unit the 5066 node keys only under the operator's link or the link's ale grant"
@@ -6449,10 +6449,10 @@ class Runner:
         table = self.service_table(req)
         svc = table["service"]
         if not table["transmit"]:
-            raise Refused(f"{svc} does not transmit on this station")
+            raise Refused(f"{services.shown(svc)} does not transmit on this station")
         label = req.get("channel") if req.get("channel") is not None else self.send_channel(svc)
         if label is None:
-            raise Refused(f"no channel for service {svc}")
+            raise Refused(f"no channel for service {services.shown(svc)}")
         row, why = self.channel_of(svc, label)
         if why:
             raise Refused(why)
@@ -7184,7 +7184,7 @@ class Runner:
         message with ARQ goes to the 5066 node instead (tools/arq_ctl.py)."""
         table = self.tables.get(svc)
         if table is None or not table["transmit"]:
-            return sis.UD_REJ_UNKNOWN, f"{svc} does not transmit on this station"
+            return sis.UD_REJ_UNKNOWN, f"{services.shown(svc)} does not transmit on this station"
         modes = table.get("radio", {}).get("payload_modes", ())
         metadata = req.get("payload_metadata")
         automatic = kind == "automatic"
@@ -7214,7 +7214,7 @@ class Runner:
             with self.lock:
                 granted = standing in self.grants.get(svc, ())
             if not granted:
-                return sis.UD_REJ_UNKNOWN, f"no standing grant for {standing} in service {svc}"
+                return sis.UD_REJ_UNKNOWN, f"no standing grant for {standing} in service {services.shown(svc)}"
         # Transport is decided before either radio builds a plain burst. An operator
         # receipt can arrive with the non-ARQ SIS default even on a made link.
         requested = req.get("tx_mode") == sis.TX_ARQ
@@ -7235,7 +7235,7 @@ class Runner:
             return self.arq.submit(cid, svc, kind, dict(req, arq_peer=peer, standing=standing))
         label = self.send_channel(svc)
         if label is None:
-            return sis.UD_REJ_UNKNOWN, f"no channel for service {svc}"
+            return sis.UD_REJ_UNKNOWN, f"no channel for service {services.shown(svc)}"
         if required_channel and label != required_channel:
             return sis.UD_REJ_UNKNOWN, f"this submission requires channel {required_channel}"
         row, why = self.channel_of(svc, label)
@@ -7466,7 +7466,7 @@ class Runner:
                 self.claims[radio] = held
                 self.log("claim-granted", kind=held["kind"], count=len(waiting))
             for e in waiting:
-                e["why"] = (f"the radio is claimed by a {held['service']} {held['kind']} claim "
+                e["why"] = (f"the radio is claimed by a {services.shown(held['service'])} {held['kind']} claim "
                             f"(priority {held['priority']})")
 
     def poll_grants(self, mono):
@@ -7719,7 +7719,7 @@ class Runner:
             with self.lock:
                 granted = mode in self.grants.get(svc, ())
             if not granted:
-                why = f"no standing grant for {mode} in service {svc}"
+                why = f"no standing grant for {mode} in service {services.shown(svc)}"
         return why
 
     def key_claim_refusal(self, cid):

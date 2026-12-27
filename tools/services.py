@@ -411,6 +411,14 @@ def get(name):
     return _tables[name]
 
 
+def shown(name):
+    """The name a sentence for a person gives a service: the display_name of its loaded table when that is
+    another word than the id, else the id as it is. Never for a field, a key, a file name or anything on the air."""
+    table = _tables.get(name)
+    display = table.get("display_name") if table else None
+    return display if display and display.lower() != name.lower() else name
+
+
 def service_of(request, caller=None):
     """The table of the service a request names by `service` or, this release only, `world`."""
     if "world" in request:
