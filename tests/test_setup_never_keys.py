@@ -5,7 +5,7 @@
   python3 -I tests/test_setup_never_keys.py       (in the assembled station tree)
 
 One counter (Keys) reads each key order that the stand can see: an RTS or DTR line that goes high on gale-key's fake
-PTT port, a CAT transmit command of each radio family of plans/radios, a `key` order to gale-key, a request to the
+PTT port, an open of the PTT port by an installer, a CAT transmit command of each radio family of plans/radios, a `key` order to gale-key, a request to the
 message core's station controller (STANAG 5066 SIS) and a draws-send on the Pi head path. Each case reads zero. The
 controls read exactly one, so the counter counts. No radio, serial port, sound card, Pi or other host is reached.
 
@@ -57,6 +57,11 @@ from socket_scratch import socket_scratch  # noqa: E402
 
 SCRATCH = os.path.join(REPO, ".t", "tmp")
 
+# Every open this process makes of a fake PTT port's by-id name: an installer that opened it would raise the line.
+PTT_OPENS = []
+sys.addaudithook(lambda event, args: PTT_OPENS.append(args[0]) if event == "open" and isinstance(args[0], str)
+                 and args[0].endswith((RI.PTT, IR.PTT)) else None)
+
 
 def transmit_frame(family, f):
     """True for a CAT frame of this family that keys the radio (or names the keying command)."""
@@ -93,6 +98,9 @@ class Keys:
 
     def orders(self, keyer):
         self.seen += [("gale-key order", o.get("kind")) for o in keyer.orders("key")]
+
+    def port_opens(self):
+        self.seen += [("open of the PTT port", "") for _ in PTT_OPENS]
 
     def requests(self, got):
         self.seen += [("sis request", g) for g in got]
@@ -131,6 +139,14 @@ class CounterCounts(NoKey):
         k = Keys()
         k.head([{"dry": None}, {"dry": "1"}])
         self.assertEqual(len(k.seen), 1)
+        os.makedirs(SCRATCH, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
+            del PTT_OPENS[:]
+            with open(os.path.join(d, RI.PTT), "w"):
+                pass
+            k = Keys()
+            k.port_opens()
+        self.assertEqual(len(k.seen), 1)
 
 
 # ---- (a) scripts/install.sh for a station with a radio -----------------------------------------------------------
@@ -150,9 +166,11 @@ class InstallRadio(IR.Base, NoKey):
 
     def logged(self, step="radio"):
         frames = []
+        del PTT_OPENS[:]
         code, out = self.run_step(step, lambda: LoggedPort(frames))
         keys = Keys()
         keys.cat("yaesu-5byte", frames)
+        keys.port_opens()
         self.zero(keys)
         return code, out, frames
 
@@ -204,6 +222,8 @@ systemctl() {
     for a; do
         case $a in
             is-active) [[ " $ACTIVE " == *" $unit "* ]]; return ;;
+            stop) ACTIVE=" ${ACTIVE// /  } "; ACTIVE=${ACTIVE// $unit / } ;;
+            start | restart | try-restart) ACTIVE="$ACTIVE $unit " ;;
             is-enabled) if [[ " $ENABLED " == *" $unit "* ]]; then echo enabled; return 0; fi; echo disabled; return 1 ;;
         esac
     done
@@ -297,18 +317,26 @@ class RadioInstall(RI.Base, NoKey):
         with open(os.path.join(REPO, "plans", "radios", model + ".json"), "rb") as f:
             return radio_drivers.parse_radio_file(f.read(), model + ".json")
 
+    def address(self, model):
+        """The CI-V address the model's data file names: its simulator answers at that one alone."""
+        with open(os.path.join(REPO, "plans", "radios", model + ".json")) as f:
+            d = json.load(f)
+        return {"addr": int(d["address"], 16)} if d["family"] == "icom-civ" else {}
+
     def connected(self, family, port=radio_sims.SimPort, **sim):
         """Hooks for a radio of this family on the cable, and its simulator."""
         radio = radio_sims.SIMS[family](**sim)
         return self.hooks(opener=lambda spec, p: radio_drivers.open_driver(spec, port=port(radio))), radio
 
     def install(self, model, hooks, *extra):
+        del PTT_OPENS[:]
         code, res, _ = self.goj("--radio", model, "--ptt-line", "rts", "--audio-card", "CODEC", *extra, hooks=hooks)
         return code, res
 
     def judge(self, radio, family, res=None):
         keys = Keys()
         keys.cat(family, radio.frames)
+        keys.port_opens()
         self.zero(keys)
         for c in (res or {}).get("changes", []):  # no unit is ever started
             self.assertNotRegex(c["path"], r"systemctl .*\b(re)?start\b")
@@ -316,7 +344,7 @@ class RadioInstall(RI.Base, NoKey):
     def test_dry_run_install_and_again_for_each_radio(self):
         for model in self.models:
             family = self.spec(model)["family"]
-            hooks, radio = self.connected(family)
+            hooks, radio = self.connected(family, **self.address(model))
             code, res = self.install(model, hooks, "--dry-run")
             self.assertEqual(code, 0, (model, res))
             self.assertEqual(self.tree(), [], model)
@@ -362,7 +390,7 @@ class RadioInstall(RI.Base, NoKey):
             family = self.spec(model)["family"]
             if family == "icom-pcr":
                 continue
-            hooks, radio = self.connected(family, mute=True)
+            hooks, radio = self.connected(family, mute=True, **self.address(model))
             code, res = self.install(model, hooks)
             self.assertEqual(code, 3, (model, res))
             self.judge(radio, family, res)
@@ -373,7 +401,7 @@ class RadioInstall(RI.Base, NoKey):
             if family == "icom-pcr":
                 continue
             for writes in (0, 1):
-                hooks, radio = self.connected(family, port=lambda s: GonePort(s, writes, self.root))
+                hooks, radio = self.connected(family, port=lambda s: GonePort(s, writes, self.root), **self.address(model))
                 code, res = self.install(model, hooks)
                 self.assertIn(code, (0, 3), (model, writes, res))
                 self.judge(radio, family, res)
@@ -409,7 +437,8 @@ class RadioInstall(RI.Base, NoKey):
 class BadValues(IR.Base, NoKey):
     BAD = (("core-settings.conf", "ptt-line = CAT\n"), ("core-settings.conf", "tune = on\n"),
            ("identity/amateur/own_address.txt", "TEST@\n"), ("radios.json", "{"),
-           ("chrony/timesync.conf", "allow all\n"), ("book.csv", "no,such,columns\n"))
+           ("chrony/timesync.conf", "allow all\n"), ("book.csv", "no,such,columns\n"),
+           ("gale-key.conf", "ptt-line = cat\n"))
 
     def test_refused_before_anything_is_opened_or_written(self):
         for rel, text in self.BAD:
@@ -427,16 +456,6 @@ class BadValues(IR.Base, NoKey):
                 if old is not None:
                     self.put(rel, old)
 
-    def test_a_ptt_line_that_is_no_line_installs_nothing(self):
-        self.put("gale-key.conf", "ptt-line = cat\naudio-card = CODEC\n")
-        frames = []
-        try:
-            code, _ = self.run_step("radio", lambda: LoggedPort(frames))
-        except SystemExit as e:  # radio_install.py's own argument check
-            code = e.code
-        self.assertNotIn(code, (sr.DONE, sr.RESTART))
-        self.assertEqual((frames, self.installed()), ([], []))
-
 
 # ---- (d) start and restart of the services -----------------------------------------------------------------------
 
@@ -453,7 +472,8 @@ class KeyService(GK.Fixture, NoKey):
         self.core_port = self.fake_core.port
         self.fake_rx = GK.FakeRx(self)
         self.addCleanup(self.fake_rx.close)
-        self.write_conf()
+        self.radio = GK.FakeFT897()
+        self.write_conf(outbox=self.outbox)
 
     def count(self):
         keys = Keys()
@@ -522,7 +542,29 @@ class Controller(GR.Base, NoKey):
     cgroup, stop, ask, wait, table, start, client, status, ft897 = (
         GR.Controller.cgroup, GR.Controller.stop, GR.Controller.ask, GR.Controller.wait, GR.Controller.table,
         GR.Controller.start, GR.Controller.client, GR.Controller.status, GR.Controller.ft897)
-    setUp, tearDown = GR.Controller.__dict__["setUp"], GR.Controller.__dict__["tearDown"]
+
+    def setUp(self):  # as GR.Controller's, which cannot be borrowed: it calls super()
+        GR.Base.setUp(self)
+        self.radio = GR.FakeFT897()
+        self.sock = os.path.join(self.d, "ctl.sock")
+        self.keyer.close()
+        os.unlink(self.keyer_sock)
+        self.keyer = GR.FakeKeyer(self.keyer_sock, key_s=1.5, radio_sock=self.sock)
+        self.proc = None
+        self.gale_tx = os.path.join(self.d, "fake_gale_tx.py")
+        GR.write(self.gale_tx, GR.FAKE_GALE_TX, 0o644)
+        self.tx_log = os.path.join(self.d, "gale-tx.jsonl")
+        self.fake_proc = os.path.join(self.d, "proc")
+        self.cgroup(GR.CORE_UNIT)  # this process is the core
+        self.env.update(GALE_RX_PROC=self.fake_proc, FAKE_GALE_TX_LOG=self.tx_log)
+        self.clients = []
+
+    def tearDown(self):
+        for c in self.clients:
+            c.close()
+        if self.proc is not None and self.proc.poll() is None:
+            self.stop()
+        GR.Base.tearDown(self)
 
     def count(self, radios=()):
         keys = Keys()
@@ -541,7 +583,8 @@ class Controller(GR.Base, NoKey):
 
     def test_restart_after_a_stop_in_the_middle_of_a_send(self):
         self.start()
-        self.keyer.key_s = 20
+        self.keyer.key_s, self.keyer.radio_sock = 20, None
+        self.keyer.srv.handle_error = lambda *a: None  # its answer to the killed controller has no reader
         self.client(13).send(b"one frame", ttl=60)
         self.wait(lambda: self.keyer.orders("key"), "the order")
         self.assertEqual(len(self.count().seen), 1)  # the permitted send, counted
@@ -556,13 +599,12 @@ class Controller(GR.Base, NoKey):
         path, old = self.radio.path, self.radio
         old.close()
         time.sleep(3)  # the controller meets the closed port
-        spare = []
+        deadline = time.time() + 40
         self.radio = GR.FakeFT897()
-        while self.radio.path != path and len(spare) < 64:  # the same name again, as a by-id link gives
-            spare.append(self.radio)
+        while self.radio.path != path and time.time() < deadline:  # the same name again, as a by-id link gives
+            self.radio.close()
+            time.sleep(0.5)
             self.radio = GR.FakeFT897()
-        for r in spare:
-            self.addCleanup(r.close)
         self.assertEqual(self.radio.path, path, "no pty with the old name could be made")
         self.wait(lambda: self.radio.frames, "the controller asks the radio again")
         time.sleep(3)
@@ -698,6 +740,7 @@ class Practice(NoKey):
             stop.set()
             for th in threads:
                 th.join(5)
+            server.close_all()
             control.close()
         self.addCleanup(end)
         self.conn = None
@@ -729,7 +772,11 @@ class Practice(NoKey):
 
     def y(self, msg_id):
         """The operator's y, as the screen gives it: prepare, then confirm after the dialog's least time."""
+        deadline = time.time() + 30
         p = self.api(cmd="key_prepare", msg_id=msg_id)
+        while re.search(r"is (queued|sending),", p.get("error", "")) and time.time() < deadline:  # the burst is not written yet
+            time.sleep(0.2)
+            p = self.api(cmd="key_prepare", msg_id=msg_id)
         if not p.get("ok"):
             return p
         time.sleep(1)

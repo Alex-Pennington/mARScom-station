@@ -926,6 +926,29 @@ The dummy-load bench is the step that confirms the PTT line before the radio goe
    that marker is there, nothing keys on air. No installer and not the service creates it, on any
    host.
 
+### What the test of the installation does not see
+
+`tests/test_setup_never_keys.py` counts each key order in the installation, the setup and the
+recovery: a PTT line that goes high on a fake port, an open of the PTT port by an installer, a CAT
+transmit command, a `key` order to gale-key, a request from the message core to the station
+controller and a `draws-send`. The count is zero in each case. It is one for each control.
+
+The test does not see what the kernel does to RTS and DTR inside `open(2)` on a real port ("PTT",
+above). A pty and the fake port cannot show it, so the test is no proof that no line goes high at
+that moment. The fake port only models it: it records a raise at the first open and none at a
+restart, because the port keeps B0. gale-key opens the port when it starts, and these start it or
+let it start:
+
+- `tools/radio_install.py` without `--no-keying-start` enables `gale-key`, and its port rule
+  starts it at a plug-in.
+- `scripts/install_gale_key.sh` does the same.
+- `scripts/install.sh --fresh` restarts a `gale-key` that ran before the run.
+
+With one of these, have the radio off or on a dummy load. The test runs no `install.sh` on a real
+computer: it runs the radio step on a fake root, and the radio side's and the fresh run's own shell
+functions with a stand-in `systemctl`. It does not see a radio that keys by itself (VOX, a footswitch
+or its own panel).
+
 
 ## 110B Appendix C
 
