@@ -5113,7 +5113,18 @@ class Runner:
         mover_cpu = (None if None in live_cpu else self.completed_mover_cpu_s + sum(live_cpu))
         return {"ok": True, "instance": self.cpu_activity_instance,
                 "counts": dict(self.cpu_activity_counts), "active": active,
+                "tx": self.tx_state(),
                 "mover_cpu_s": mover_cpu, "mover_pids": [p.worker_pid for p in running if p.worker_pid]}
+
+    def tx_state(self):
+        """cpu_activity's tx block, for a screen's TX indicator (read only, from memory): keyed, a key order is
+        open (from the order to its end; not the PTT line itself); unknown, an order got no usable answer, so the
+        transmitter's state is not known; orders, how many key orders were made since this start, so that a key
+        that began and ended between two questions still shows."""
+        held = self.__dict__
+        unknown = bool(held.get("unit_halt")) or time.monotonic() < held.get("tx_unknown_until", 0.0)
+        return {"keyed": bool(self.unit_ale_t or self.frame_busy()), "unknown": unknown,
+                "orders": held.get("tx_orders", 0)}
 
     def req_status(self, req=None):
         """Where each radio is, by label and service; its claim; what waits and why; the last send."""
@@ -6727,6 +6738,7 @@ class Runner:
         running mover is stopped at once (mover_hold), before the order reaches the PTT owner."""
         c["keyed"] = True
         c["key_at"] = time.time()
+        self.tx_orders = self.__dict__.get("tx_orders", 0) + 1  # cpu_activity's tx.orders
         self.key_state()["now"][c["radio"]] = c["key_at"]
         ale = getattr(self, "ale", None)
         if isinstance(ale, ale_ctl.Manager):
@@ -7492,6 +7504,9 @@ class Runner:
         with self.lock:
             done, self.done = self.done, []
         for tag, ident, sent, rep, why in done:
+            if tag in ("key", "ale", "arq", "step") and sent and why is not None:
+                # gale-key took a key order and gave no answer: the transmitter may still be keyed.
+                self.tx_unknown_until = time.monotonic() + ORDER_TIMEOUT_S
             if tag == "burst":
                 self.burst_done(ident, sent, rep, why)
             elif tag == "cgroup":
