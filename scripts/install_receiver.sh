@@ -53,7 +53,7 @@ install_driver() {
 
 receiver_stamp() {
     { pin mARScom-modem; pin mARScom-link; radio_stamp; echo "$SDR_CMAKE"
-      (cd "$STATION_SRC" && sha256sum CMakeLists.txt src/* scripts/*.sh examples/scripts/ale_scan_alpha.sh); } 2>/dev/null |
+      (cd "$STATION_SRC" && sha256sum CMakeLists.txt src/* scripts/*.sh scripts/station_values.py examples/scripts/ale_scan_alpha.sh); } 2>/dev/null |
         sha256sum | cut -d' ' -f1
 }
 
@@ -163,6 +163,8 @@ work_receiver() {
     must install -m 755 "$STATION_SRC/examples/scripts/ale_scan_alpha.sh" "$STATION_SRC/scripts/station_scan.sh" \
         "$STATION_SRC/scripts/ale_engine_station.sh" "$STATION_SRC/scripts/lib_store.sh" \
         "$STATION_SRC/scripts/ale_records_station.sh" "$STATION_SRC/scripts/ale_catchup_station.sh" "$RECV/scripts/"
+    # Imported by programs in $RECV/tools (prekey_check.py, through fresh_station.py).
+    must install -m 644 "$STATION_SRC/scripts/station_values.py" "$RECV/scripts/"
     # shellcheck disable=SC2086  # SDR_CMAKE is a test's list of options
     must cmake -S "$STATION_SRC" -B "$RECV/build" -DGALE_REPLAY_ONLY=OFF -DGALE_RTLSDR=OFF -DBUILD_TESTING=OFF \
         "-DMARSCOM_MODEM=$SRC/mARScom-modem" "-DMARSCOM_LINK=$SRC/mARScom-link" $SDR_CMAKE

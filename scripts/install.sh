@@ -1276,7 +1276,7 @@ installed_record() {
       for u in "$BIN/appliance-core" "$BIN/appliance-cli" "$UNIT" "$RX_UNIT" "$STORE_UNIT" \
                "$USER_UNITS"/{marscom,greybeard}-health.{service,timer} "$USER_UNITS/gps-pps.service" \
                "$KIOSK_UNIT" "$KIOSK_FALLBACK" "$KIOSK_DIR"/* \
-               "$USER_UNITS"/ale-{scan,engine,lqa,catchup}.service "$USER_UNITS/ale-catchup.timer" "$SDR_UNIT" "$RECV"/scripts/*.sh "$RECV"/build/ale-{scan,engine} \
+               "$USER_UNITS"/ale-{scan,engine,lqa,catchup}.service "$USER_UNITS/ale-catchup.timer" "$SDR_UNIT" "$RECV"/scripts/*.{sh,py} "$RECV"/build/ale-{scan,engine} \
                "$TUNER_UNIT" /etc/udev/rules.d/99-greybeard-*.rules /etc/systemd/system/run-greybeard-tx.mount \
                /etc/systemd/system/gale-key*.service /etc/systemd/system/gale-{key,rx}.service.d/*.conf \
                /etc/systemd/system/gale-{rtp-send,live-110a,live-110d,appa-tx}.service; do
