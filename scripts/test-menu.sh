@@ -1517,7 +1517,7 @@ c_logs_compare() {
 
 c_eng() {  # eN STATION [--since UTC, e4 only] [--input A|C, e3 only]; e15 takes both stations; e16 runs on saga
   local id=$1 st since= input=
-  case $id in e[1-9]|e1[0-8]) ;; *) echo "REFUSED: engineering: no choice $id: select e1 through e18"; return 2 ;; esac
+  case $id in e[1-9]|e1[0-9]) ;; *) echo "REFUSED: engineering: no choice $id: select e1 through e19"; return 2 ;; esac
   if [ "$id" = e17 ]; then
     shift
     [[ ${1:-} == --payload && $# -ge 4 ]] || return 2
@@ -1558,8 +1558,11 @@ c_eng() {  # eN STATION [--since UTC, e4 only] [--input A|C, e3 only]; e15 takes
   fi
   st=$(eng_station "${2:-}") || { echo "REFUSED: $id: name the station: $id gangleri or $id har; nothing was run"; return 2; }
   shift 2
+  local E19_CALL=
   if [ $# -gt 0 ]; then
-    if [ "$id" = e4 ] && [ $# = 2 ] && [ "$1" = --since ] && [ -n "$2" ]; then
+    if [ "$id" = e19 ] && [ $# = 2 ] && [ "$1" = --with-call ] && [ "$2" = har ] && [ "$st" = gangleri ]; then
+      E19_CALL=har   # the call phase keys both stations into their dummy loads; off unless asked for
+    elif [ "$id" = e4 ] && [ $# = 2 ] && [ "$1" = --since ] && [ -n "$2" ]; then
       since=" --since $(printf '%q' "$2")"
     elif [ "$id" = e3 ] && [ $# = 2 ] && [ "$1" = --input ] && { [ "$2" = A ] || [ "$2" = C ]; }; then
       input=" --input $2"   # the RSPdx A/C comparison, this run only; the scanner keeps the radio table's input
@@ -1585,7 +1588,49 @@ c_eng() {  # eN STATION [--since UTC, e4 only] [--input A|C, e3 only]; e15 takes
     e13) eng_direct_keyed "$st" "LDG tune walk" e13 ;;
     e14) eng_direct_keyed "$st" "Sweep leak (#132)" e14 ;;
     e18) eng_direct "$st" "RSP leakage into the radio" e18 ;;
+    e19) c_e19 "$st" "$E19_CALL" ;;
   esac
+}
+
+# c_e19 STATION [CALLER]: the JITC ALE scan test (tools/jitc_scan.py, tools/jitc_call.py; docs/test-procedure.md, "e19"). The rate phase
+# runs inside the take-over on STATION. With a CALLER, the call phase then runs from saga with both stations in normal
+# operation, the call placed from the caller's kiosk as choice 9 places it; ALE answers, EMCON and grants are off on
+# both at its end, however it ends. The report is kept here, under local/jitc-scan/. Exit: 1 a FAIL, else 2 a line not
+# measured, else 0.
+c_e19() {
+  local st=$1 caller=${2:-} dir rc call_rc b dl
+  dir=$REPO/local/jitc-scan/$(date -u +%Y%m%dT%H%M%SZ)
+  mkdir -p "$dir" && chmod 700 "$dir" || { echo "REFUSED: e19: $dir cannot be made"; return 2; }
+  if [ -n "$caller" ]; then   # before the station is taken over
+    b=$(busy) || { echo "refused: ${b:-a station cannot be asked}; nothing was run"; return 2; }
+    dl=$(har_dummy)
+    case $dl in
+      ""|none) echo "refused: Har's DUMMY LOAD is not confirmed or cannot be read; nothing was run"; return 2 ;;
+    esac
+    find_chrome || { echo "refused: no browser for the kiosk walk (GALE_CHROME); nothing was run"; return 2; }
+  fi
+  eng_direct "$st" "JITC ALE scan rate" e19 2>&1 | tee "$dir/report.txt"; rc=${PIPESTATUS[0]}
+  if ! grep -q '^e19 RESULT: ' "$dir/report.txt"; then   # a refused take-over, a lost ssh, an ended session
+    echo "NOT MEASURED: the scan rate phase gave no result (exit $rc)" | tee -a "$dir/report.txt"
+    [ -z "$caller" ] || echo "NOT MEASURED: the call phase: not run" | tee -a "$dir/report.txt"
+    echo "e19 report: $dir/report.txt"
+    [ "$rc" = 1 ] && return 1
+    return 2
+  fi
+  if [ -n "$caller" ]; then
+    ale_trap
+    python3 -I "$REPO/tools/jitc_call.py" --caller "$caller" --called "$st" 2>&1 | tee -a "$dir/report.txt"
+    call_rc=${PIPESTATUS[0]}
+    ale_off_all || { [ "$call_rc" != 0 ] || call_rc=1; }
+    ale_untrap
+    if ! grep -q '^e19 call RESULT: ' "$dir/report.txt"; then
+      echo "NOT MEASURED: the call phase gave no result (exit $call_rc)" | tee -a "$dir/report.txt"
+      [ "$call_rc" = 1 ] || call_rc=2
+    fi
+    if [ "$rc" = 0 ] || { [ "$rc" = 2 ] && [ "$call_rc" = 1 ]; }; then rc=$call_rc; fi
+  fi
+  echo "e19 report: $dir/report.txt"
+  return $rc
 }
 
 # ---- station steps: choice 6's steps by name, alone or in series (tools/harness.py's station targets) ----
@@ -1733,7 +1778,10 @@ c_steps() {  # NAME...: see "station steps" above
 engineering_preflight() {
   local id=$1 station=$2
   local -a flags=()
-  case $id in e[1-6]|e18) flags+=(--read-only) ;; esac
+  case $id in
+    e[1-6]|e18) flags+=(--read-only) ;;
+    e19) [ -n "${E19_CALL:-}" ] || flags+=(--read-only) ;;
+  esac
   python3 -I "$REPO/tools/station_read.py" --ready "$id" --engineering "$station" "${flags[@]}" || return 2
   station_lock || return 2
   printf '%s' "${MENU_NOTES:-}"
@@ -1926,6 +1974,8 @@ menu() {
   e15  Har's sweep leak on Har's own SDR, else Gangleri's, #133 (tools/eng_pair.py)
        "e15 --cross har" or "--cross gangleri": that station keys, the other station's SDR records (coupling)
   e18  RSP leakage into the radio's receive audio, keys nothing (RSP off, on, off on each automatic channel)
+  e19  JITC ALE scan test on the station's SDR scanner: ten channels at 2 and 5 channels/s, keys nothing
+       (about 15 min); "e19 gangleri --with-call har" also has Har call it twice into the dummy loads
   On saga, keying nothing and taking no station over:
   e17  Modem cross-capture into dummy load: e17 --payload 1200S C3200S D3S --count 1 [--cross har|gangleri]
   e16  Every dev and tester station's ALE word logs compared over the last 24h (tools/station_logs_compare.py);

@@ -613,3 +613,49 @@ Choice 6 runs `tools/air_steps_leg.py` after the controller-only step. On each s
      row must read done.
 
 No station where the steps apply fails the step. Exit 0 pass, 1 fail, 2 refused before anything keyed, 3 driver error.
+
+## Engineering choice e19: the JITC ALE scan test
+
+Command, on saga: `scripts/test-menu.sh e19 gangleri`, or `scripts/test-menu.sh e19 gangleri --with-call har`.
+It is not a part of choice 6. The code is `tools/jitc_scan.py` (rate) and
+`tools/jitc_call.py` (call).
+
+**The scan rate phase** runs inside the engineering take-over. It only receives. It never keys.
+
+1. It makes a list of ten channels at run time: first the channels of the current scan set, then those of the other
+   receive tables of the station. The list and its plan stay in the job's scratch and are removed. Each channel has
+   its own tuning window, so each visit retunes the receiver.
+2. It runs `build/ale-scan` on the SDR input of the station for 100 scans at 2 channels per second, then 100 scans at
+   5 channels per second. The nominal time is 12 minutes.
+3. For each rate it gives a line for "each channel visited in plan order" and a line for "each dwell at least Td".
+   It reports the measured scan rate, the time of one scan from the wall clock and from the sum of the dwells that
+   the scanner reports, and the time of each visit.
+
+**The call phase** (only with `--with-call har`) runs after the take-over ends, with both stations in normal operation.
+It keys both stations into their dummy loads. Har calls from its kiosk, as choice 9 does. The scanner of Gangleri
+scans its usual channels, not the ten-channel list. There are two calls:
+
+1. The first call: the scanner must hold the channel. The end key ends the link. The scanner must scan again.
+2. The second call: no traffic. The link must end on Twa. The scanner must scan again.
+
+At the end, ALE answers, EMCON and standing grants are off on both stations.
+
+| Line | Limit | Source (MIL-STD-188-141B) |
+|---|---|---|
+| Dwell | at least 500 ms at 2 channels/s, 200 ms at 5 | Table A-XV, Td |
+| Scan rate and time of one scan | 2 and 5 channels/s; no tolerance: report only, no verdict | A.4.2.1; JITC 141B procedure, table C-28.1 steps 17 and 18 |
+| Stop on a call | the scanner holds the channel | A.5.5.3.2 |
+| Resume after the end key | the station returns to the available state; no time given | A.5.5.3.5, A.5.5.3.5.1 |
+| Resume after the time limit | the link ends after Twa, 30 s; no tolerance | A.5.5.3.5.2, Table A-XV |
+
+The test watches 60 s for the scanner to scan again. This is the time of the test, not a limit of the standard.
+
+Each line is PASS, FAIL or NOT MEASURED. The exit status is 0 (all lines pass), 1 (a line fails) or 2 (a line is not
+measured). The report is on saga in `local/jitc-scan/<UTC>/report.txt`. It has no frequency and no station call.
+
+What e19 does not measure:
+
+- It does not measure RF. It does not show that the receiver hears a signal inside the dwell (linking probability,
+  A.4.2.3, and the 14 s link time of the JITC link establishment test).
+- It does not measure the retune apart from the visit time.
+- The stop on a call is on the usual scan set, not on ten channels.

@@ -37,6 +37,9 @@ refuses, exit 2, and touches nothing. scripts/test-menu.sh eN STATION runs it th
        of the scan plan, the radio tuned to the channel and its receive audio read with the RSP off, with the RSP
        running (build/ale-scan, the station's plan and input, held on the channel's window) and off again; the
        level and the strongest tone of 300-2700 Hz of each, and the difference the RSP makes; report only
+  e19  the JITC ALE scan test's rate phase (tools/jitc_scan.py), receive only, never a key: build/ale-scan on the
+       station's SDR input visits ten channels, one in each window, at 2 and then 5 channels per second; each
+       line PASS, FAIL or NOT MEASURED (exit 2)
   e15-send, e15-record   issue #133's two halves for a keying station with no SDR of its own, and the
        cross-station coupling either way round (tools/eng_pair.py runs them, one on each station; e15-record
        --keyer names the keying station, Har by default)
@@ -2352,10 +2355,44 @@ def c_e18(s, a, **kw):
     return measured("e18 RSP leakage", s, body, **kw)
 
 
+# ---- e19: the JITC ALE scan test, rate phase (tools/jitc_scan.py), receive only ---------------------
+
+E19 = "e19 JITC ALE scan"
+
+
+def c_e19(s, a, **kw):
+    import jitc_scan
+    if not e18_has_rsp():
+        record_refusal(E19, s.station, "refused: no RSP or SDR on this station")
+        say(f"{E19}: this station has no RSP (SDRplay receiver): nothing was measured, not a pass")
+        say("e19 RESULT: NOT MEASURED")
+        return EXIT_REFUSED
+
+    def body(r):
+        plan, _services = e18_plan()
+        antenna = e18_sdr_input()
+
+        def stop(sig, frame):  # the take-over's guard ends a session with SIGTERM
+            raise KeyboardInterrupt
+
+        previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGTERM, signal.SIGHUP)}
+        try:
+            result, record, trash = jitc_scan.rate_test(r.scratch, plan, jitc_scan.installed_channels(REPO),
+                                                        antenna, lambda: beat(s), say)
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+        r.trash.extend(trash)
+        r.rec.update(input=antenna or "default", result=result, **record)
+        say(f"e19 RESULT: {result}")
+        return jitc_scan.EXIT[result], f"rate phase: {result}"
+    return measured(E19, s, body, **kw)
+
+
 # ---- main -----------------------------------------------------------------------------------------
 
 CHOICES = {"e1": c_e1, "e2": c_e2, "e3": c_e3, "e4": c_e4, "e5": c_e5, "e6": c_e6, "e7": c_e7, "e8": c_e8,
-           "e9": c_e9, "e10": c_e10, "e11": c_e11, "e13": c_e13, "e14": c_e14, "e15": c_e15, "e18": c_e18}
+           "e9": c_e9, "e10": c_e10, "e11": c_e11, "e13": c_e13, "e14": c_e14, "e15": c_e15, "e18": c_e18, "e19": c_e19}
 
 
 def parse_args(argv):

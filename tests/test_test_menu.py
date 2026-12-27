@@ -100,6 +100,18 @@ if __name__ == "__main__":
     sys.exit(int(os.environ.get("__UP___RC") or 0))
 """
 
+# fake jitc_call.py (e19's call phase): record the call; print JITC_OUT; exit with JITC_RC; JITC_KILL=1 signals the menu
+FAKE_JITC = """# fake jitc_call.py
+import os, signal, sys
+with open(os.environ["CALLS"], "a") as fh:
+    fh.write("jitc " + " ".join(sys.argv[1:]) + "\\n")
+if os.environ.get("JITC_KILL"):
+    os.killpg(os.getpgrp(), signal.SIGINT)
+if os.environ.get("JITC_OUT"):
+    print(os.environ["JITC_OUT"])
+sys.exit(int(os.environ.get("JITC_RC") or 0))
+"""
+
 # fake scan_services_leg.py: as FAKE_STEP; with --cleanup (choice 6's first step) SCAN_CLEANUP_OUT and SCAN_CLEANUP_RC
 FAKE_SCAN = """# fake scan_services_leg.py: record the call; print and exit as its step, or as the cleanup with --cleanup
 import os, sys
@@ -301,7 +313,7 @@ case $cmd in
     # the engineering kiosk: a script in the station's own checkout; the script on stdin is kept in ENG_STDIN
     echo "eng $host ${cmd#"cd ~/greybeard-ale && "}" >> "$CALLS"
     if [ -n "${ENG_STDIN:-}" ]; then cat > "$ENG_STDIN"; fi
-    echo "fake $host script"; exit "${ENG_RC:-0}" ;;
+    echo "fake $host script"; [ -z "${ENG_OUT:-}" ] || echo "$ENG_OUT"; exit "${ENG_RC:-0}" ;;
   "test ! -e /run/greybeard-eng/active")  # the engineering take-over's marker: ENG_ACTIVE_HOST has it, ENG_ASK_FAIL_HOST is unreachable
     [ "$host" = "${ENG_ASK_FAIL_HOST:-}" ] && exit 255
     [ "$host" = "${ENG_ACTIVE_HOST:-}" ] && exit 1
@@ -1014,6 +1026,9 @@ class Engineering(Menu):
     take-over (eng_takeover.py enter -- eng_direct.py eN); e12 stays on the appliance path; e15 (#133)
     runs both stations from saga (tools/eng_pair.py)."""
 
+    def setup_src(self):
+        _write(os.path.join(self.src, "tools", "jitc_call.py"), FAKE_JITC)
+
     def run_menu(self, *args, **env):
         open(self.env["CALLS"], "w").close()
         r = self.run_menu_process(["bash", os.path.join(self.repo, "scripts", "test-menu.sh"), *args],
@@ -1025,7 +1040,7 @@ class Engineering(Menu):
 
     @staticmethod
     def ran(lines):
-        return [ln for ln in lines if ln.startswith(("eng", "pair", "logs"))]
+        return [ln for ln in lines if ln.startswith(("eng", "pair", "logs", "jitc"))]
 
     def test_the_menu_lists_the_engineering_kiosk(self):
         r = self.run_menu_process(["bash", os.path.join(self.repo, "scripts", "test-menu.sh")], input="q\n", env=self.env,
@@ -1036,6 +1051,7 @@ class Engineering(Menu):
                      "e13  LDG tune walk (tools/ldg_tune_walk.py --take-over)", "e14  Sweep leak check, #132",
                      "e15  Har's sweep leak on Har's own SDR, else Gangleri's, #133", "takes the\n  station over from the appliance",
                      "e18  RSP leakage into the radio's receive audio, keys nothing",
+                     "e19  JITC ALE scan test on the station's SDR scanner",
                      "e16  Every dev and tester station's ALE word logs compared over the last 24h "
                      "(tools/station_logs_compare.py)", '"e16 --since 6h" for another delta'):
             self.assertIn(line, r.stdout)
@@ -1201,10 +1217,56 @@ class Engineering(Menu):
             self.assertEqual(r.returncode,2)
             self.assertEqual(self.ran(lines),[])
 
+    def reports(self):
+        root = os.path.join(self.repo, "local", "jitc-scan")
+        out = []
+        for d in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            with open(os.path.join(root, d, "report.txt")) as f:
+                out.append(f.read())
+        return out
+
+    def test_e19_a_refused_take_over_is_not_measured(self):
+        r, lines = self.run_menu("e19", "gangleri", ENG_RC="2")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.ran(lines), [f"eng gangleri {ENTER} e19"])
+        self.assertIn("NOT MEASURED: the scan rate phase gave no result (exit 2)", self.reports()[-1])
+
+    def test_e19_with_call_runs_the_call_after_the_take_over_and_turns_answers_off(self):
+        for call_rc, verdict in ((0, "PASS"), (1, "FAIL"), (2, "NOT MEASURED")):
+            with self.subTest(verdict=verdict):
+                r, lines = self.run_menu("e19", "gangleri", "--with-call", "har", ENG_OUT="e19 RESULT: PASS",
+                                         JITC_OUT=f"e19 call RESULT: {verdict}", JITC_RC=str(call_rc),
+                                         GALE_CHROME="/bin/true")
+                self.assertEqual(r.returncode, call_rc, r.stdout + r.stderr)
+                self.assertEqual(self.ran(lines), [f"eng gangleri {ENTER} e19",
+                                                   "jitc --caller har --called gangleri"])
+                self.assertIn("ALE answers off on both stations", r.stdout)
+                self.assertIn(f"e19 call RESULT: {verdict}", self.reports()[-1])
+
+    def test_e19_with_call_and_no_dummy_load_takes_no_station_over(self):
+        r, lines = self.run_menu("e19", "gangleri", "--with-call", "har", HAR_DUMMY="none", GALE_CHROME="/bin/true")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.ran(lines), [])
+
+    def test_e19_interrupted_in_the_call_still_turns_answers_off(self):
+        r, lines = self.run_menu("e19", "gangleri", "--with-call", "har", ENG_OUT="e19 RESULT: PASS",
+                                 JITC_KILL="1", GALE_CHROME="/bin/true")
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(self.env["CALLS"]) as f:
+            self.assertIn("ssh har python3 -I - emcon 4100", f.read().splitlines())
+
+    def test_e19_takes_only_har_as_the_caller_and_only_on_gangleri(self):
+        for args in (("e19", "har", "--with-call", "har"), ("e19", "gangleri", "--with-call", "gangleri"),
+                     ("e19", "gangleri", "--since", "x")):
+            r, lines = self.run_menu(*args)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn("nothing was run", r.stdout)
+            self.assertEqual(self.ran(lines), [])
+
     def test_an_unknown_engineering_choice(self):
-        r, calls = self.menu("e19")
+        r, calls = self.menu("e20")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("no choice e19", r.stdout)
+        self.assertIn("no choice e20", r.stdout)
 
     def test_the_interactive_menu_takes_the_choice_and_the_station_on_one_line(self):
         r = self.run_menu_process(["bash", os.path.join(self.repo, "scripts", "test-menu.sh")], input="e2 gangleri\nq\n",
