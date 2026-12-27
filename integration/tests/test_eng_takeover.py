@@ -9,6 +9,7 @@ loop leaves, and enter reads the station after systemd-run returns (after_guard)
 import io
 import json
 import os
+import pwd
 import shlex
 import shutil
 import subprocess
@@ -1059,6 +1060,41 @@ class Plan(unittest.TestCase):
             self.assertIn(u, g["system"])
         for u in ("ale-catchup.service", "ale-health.service", "greybeard-health.service"):
             self.assertIn(u, g["user"])
+
+
+
+class AudioGroup(unittest.TestCase):
+    """A station set up by scripts/install.sh has no scu17-audio group: its cards are root:audio."""
+
+    def spawn(self, groups, installed):
+        def getgrnam(name):
+            if name not in groups:
+                raise KeyError(name)
+            return types.SimpleNamespace(gr_gid=groups[name])
+        base = os.environ.get("TMPDIR") or os.path.join(ROOT, ".t")
+        os.makedirs(base, exist_ok=True)
+        home = tempfile.mkdtemp(prefix="eng-home.", dir=base)
+        self.addCleanup(shutil.rmtree, home, True)
+        if installed:
+            os.makedirs(os.path.join(home, et.INSTALL_STATE_REL))
+            open(os.path.join(home, et.INSTALL_STATE_REL, installed), "w").close()
+        got = {}
+        host = et.Host("gangleri", pwd.getpwuid(os.getuid()).pw_name)
+        host.pw = types.SimpleNamespace(pw_dir=home, pw_uid=os.getuid(), pw_gid=100)
+        with unittest.mock.patch.object(et.os, "geteuid", lambda: 0), \
+                unittest.mock.patch.object(et.os, "getgrouplist", lambda *a: [100]), \
+                unittest.mock.patch.object(et.grp, "getgrnam", getgrnam), \
+                unittest.mock.patch.object(et.subprocess, "Popen", lambda cmd, **kw: got.update(kw)):
+            host.spawn(["x"], {}, ())
+        return got["extra_groups"]
+
+    def test_on_an_installed_station_the_audio_group_stands_in(self):
+        for mark in ("installed.record", "owns-core"):
+            self.assertEqual(self.spawn({"gale-ptt": 1, "audio": 3}, mark), [1, 3, 100])
+        self.assertEqual(self.spawn({"gale-ptt": 1, "scu17-audio": 2, "audio": 3}, "installed.record"), [1, 2, 100])
+        for groups, mark in (({"gale-ptt": 1}, "installed.record"), ({"gale-ptt": 1, "audio": 3}, None)):
+            with self.assertRaises(et.Failed):
+                self.spawn(groups, mark)
 
 
 if __name__ == "__main__":

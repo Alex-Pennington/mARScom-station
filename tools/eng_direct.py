@@ -33,6 +33,10 @@ refuses, exit 2, and touches nothing. scripts/test-menu.sh eN STATION runs it th
   e14  issue #132: a 5 s unkeyed lead, then make_sweep 300-3000 Hz at -6 dBFS for 20 s; iq_leak, report only
   e15  issue #133 on a station with its own SDR: it keys the sweep (e15-send's, at 8 kHz) through eng_gates and
        records it on its own SDR in the same session; iq_leak round the key's on time, report only
+  e18  RSP leakage into the radio's receive audio, receive only, never a key: for each automatic-control channel
+       of the scan plan, the radio tuned to the channel and its receive audio read with the RSP off, with the RSP
+       running (build/ale-scan, the station's plan and input, held on the channel's window) and off again; the
+       level and the strongest tone of 300-2700 Hz of each, and the difference the RSP makes; report only
   e15-send, e15-record   issue #133's two halves for a keying station with no SDR of its own, and the
        cross-station coupling either way round (tools/eng_pair.py runs them, one on each station; e15-record
        --keyer names the keying station, Har by default)
@@ -65,6 +69,7 @@ No output, log or file names a call, a frequency, a serial or a port path.
 import argparse
 import json
 import os
+import select
 import shlex
 import signal
 import subprocess
@@ -2009,10 +2014,348 @@ def c_e17_hold(s, stdin=None, send=None, record=None):
             return code
 
 
+# ---- e18: the RSP's leakage into the radio's receive audio, receive only ----------------------------
+# Alex, 2026-12-26: the RF leakage between the RSP and the FT radios is tested by the engineering kiosk. Report only:
+# a pass limit is the owner's decision. No key is asked for. The audio stays in memory: no sample is written.
+
+E18_AUDIO_S = 5.0           # each of the three readings
+E18_SETTLE_S = 1.0          # after a tune, and after the scanner stops
+E18_RATE = 48000            # gale_rx.RATE, the rate recorder_argv records
+E18_NFFT = 8192             # 5.9 Hz bins
+E18_LO_HZ, E18_HI_HZ = 300.0, 2700.0
+E18_NEAR_BINS = 2           # a tone is looked for this far either side of a frequency
+E18_AGREE_LEVEL_DB = 3.0    # the two "off" readings agree within these, or the channel is not decided
+E18_AGREE_TONE_DB = 6.0
+E18_START_S = 60.0          # the scanner's start to its window held and streaming
+E18_HOLD_S = 900            # ale-scan's longest hold
+USB_DEVICES = "/sys/bus/usb/devices"
+
+
+def e18_has_rsp(usb=None):
+    """An SDRplay receiver (USB vendor 1df7, as scripts/station_scan.sh reads it), or the radio table's own SDR."""
+    usb = usb or os.environ.get("MARSCOM_SYSFS_USB") or USB_DEVICES
+    try:
+        for d in os.listdir(usb):
+            try:
+                with open(os.path.join(usb, d, "idVendor"), encoding="ascii") as f:
+                    if f.read().strip() == "1df7":
+                        return True
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return has_own_sdr()
+
+
+def e18_sdr_input():
+    """The input the station's scanner listens on: the radio table's; on a station installed with no /etc table,
+    local/sdr-table.json's, as scripts/install_receiver.sh gives it to the ale-scan unit."""
+    import sdr_input
+    import step0_keyed as s0
+    path = s0.RADIOS
+    if not os.path.exists(path):
+        path = os.path.join(REPO, "local", "sdr-table.json")
+    try:
+        return sdr_input.sdr_input(path)
+    except sdr_input.Refused as e:
+        raise Refused(str(e))
+
+
+def e18_parse_plan(path):
+    """[(name, dial_hz, window)] of the plan's automatic-control channels, in plan order; window is 1-based.
+    name is the channel's label, else its place W<window>C<channel> (as ale-scan names it). Never a frequency."""
+    windows, chans = [], []
+    try:
+        with open(path, encoding="utf-8") as f:
+            for ln in f:
+                t = ln.split()
+                if not t or t[0].startswith("#"):
+                    continue
+                if t[0] == "window":
+                    windows.append([int(round(float(x))) for x in t[2:]])
+                elif t[0] == "chan" and len(t) >= 4:
+                    chans.append((int(round(float(t[1]))), t[2], "auto" in t[4:]))
+    except (OSError, ValueError):
+        raise Failed("the scan plan cannot be read")
+    out = []
+    for hz, label, auto in chans:
+        if not auto:
+            continue
+        for w, dials in enumerate(windows, 1):
+            if hz in dials:
+                out.append((label if label != "-" else f"W{w}C{dials.index(hz) + 1}", hz, w))
+                break
+    return out
+
+
+def e18_plan(run=subprocess.run):
+    """(plan path, services) of the scan set now, built as the scanner's launcher builds it (tools/scan_set.py)."""
+    p = run([*py("scan_set.py"), "build", "--station-dir", REPO], capture_output=True, text=True, timeout=20,
+            stdin=subprocess.DEVNULL)
+    words = dict(w.split("=", 1) for w in p.stdout.split() if "=" in w)
+    if p.returncode != 0 or not words.get("plan") or not words.get("scanned"):
+        raise Refused(f"the scan set cannot be built (exit {p.returncode})")
+    return words["plan"], words["scanned"]
+
+
+def e18_ask(path, line):
+    import scan_driver
+    return scan_driver.ask_line(path, line)[0]
+
+
+class E18Scanner:
+    """build/ale-scan as the session's own child, on the station's plan and input, with its control socket. Its
+    words go nowhere; its log stays in the scratch and is removed (it may name a frequency)."""
+
+    def __init__(self, scratch, plan, services, antenna, exe=None, popen=subprocess.Popen):
+        self.exe = exe or os.path.join(REPO, "build", "ale-scan")
+        self.sock = os.path.join(scratch, "scan.sock")
+        self.log = os.path.join(scratch, "scan.log")
+        self.popen, self.proc = popen, None
+        self.argv = [self.exe, "--plan", plan, "--services", services, "--default-service", services.split(",")[0],
+                     "--no-wwv", "--wwv-dir", os.path.join(scratch, "wwv"), "--control", self.sock] + (
+                         ["--antenna", antenna] if antenna else [])
+
+    def start(self, session, window, clock=time.monotonic):
+        """Start, order the hold, and wait until the window is held and samples arrive."""
+        if not os.access(self.exe, os.X_OK):
+            raise Refused("ale-scan is not built in this checkout (build/ale-scan)")
+        with open(self.log, "wb") as lf:
+            self.proc = self.popen(self.argv, cwd=REPO, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=lf)
+        end, ordered, first = clock() + E18_START_S, False, None
+        while True:
+            beat(session)
+            if self.proc.poll() is not None:
+                raise Failed(f"the RSP did not start: ale-scan ended (exit {self.proc.returncode})")
+            if not ordered:
+                rep = e18_ask(self.sock, f"hold {window} {E18_HOLD_S}")
+                ordered = bool(rep and rep.get("ok"))
+            else:
+                at = self.held(window)
+                if at is not None:
+                    if first is None:
+                        first = at
+                    elif at > first:
+                        return
+            if clock() > end:
+                raise Failed(f"the RSP did not start: no held window with samples within {E18_START_S:g} s")
+            time.sleep(0.5)
+
+    def held(self, window):
+        """The stream time when ale-scan says this window is held, else None."""
+        st = e18_ask(self.sock, "status")
+        if not st or not st.get("ok") or st.get("window") != window or (st.get("hold") or {}).get("window") != window:
+            return None
+        at = st.get("stream_unix")
+        return at if isinstance(at, (int, float)) else None
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGINT)
+            try:
+                self.proc.wait(timeout=10)  # well inside the guard's heartbeat
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
+
+
+def e18_audio(session, conf, scratch, seconds=None, popen=subprocess.Popen):
+    """The radio's receive audio, `seconds` of it as int16 mono, recorded as gale-rx records it (the card, or the
+    stream audio-source names). Failed when none comes, when it is short, or when it is digital silence."""
+    import numpy as np
+    import gale_rx
+    seconds = E18_AUDIO_S if seconds is None else seconds
+    source = conf.get("audio-source", "")
+    try:
+        channels = 1 if source else int(conf.get("channels") or 1)
+        argv = gale_rx.recorder_argv(conf.get("audio-card", ""), channels, source)
+    except (gale_rx.Refused, ValueError) as e:
+        raise Refused(f"the radio's receive audio: {e}")
+    want = int(seconds * E18_RATE) * 2 * channels
+    buf = bytearray()
+    with open(os.path.join(scratch, "arecord.log"), "wb") as lf:
+        p = popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=lf)
+        try:
+            end = time.monotonic() + seconds + 15
+            while len(buf) < want and time.monotonic() < end:
+                beat(session)
+                if not select.select([p.stdout], [], [], 0.5)[0]:
+                    continue
+                d = os.read(p.stdout.fileno(), min(65536, want - len(buf)))
+                if not d:
+                    break
+                buf += d
+        finally:
+            p.kill()
+            p.wait()
+            p.stdout.close()
+    if len(buf) < want:
+        raise Failed(f"no audio: {len(buf) // (2 * channels)} of {want // (2 * channels)} samples came")
+    x = np.frombuffer(bytes(buf), dtype="<i2")[::channels]
+    if not x.any():
+        raise Failed("digital silence: every sample is zero")
+    return x
+
+
+def e18_spectrum(x):
+    """(level dBFS, power per bin over E18_LO_HZ..E18_HI_HZ as a ratio to the band's median, bin frequencies)."""
+    import numpy as np
+    v = x.astype(np.float64) / 32768.0
+    v = v - v.mean()
+    level = 10 * np.log10(max(float(np.mean(v * v)), 1e-20))
+    win = np.hanning(E18_NFFT)
+    acc = np.zeros(E18_NFFT // 2 + 1)
+    for i in range(0, v.size - E18_NFFT + 1, E18_NFFT // 2):
+        acc += np.abs(np.fft.rfft(v[i:i + E18_NFFT] * win)) ** 2
+    hz = np.fft.rfftfreq(E18_NFFT, 1 / E18_RATE)
+    band = (hz >= E18_LO_HZ) & (hz <= E18_HI_HZ)
+    p = acc[band]
+    return float(level), p / max(float(np.median(p)), 1e-30), hz[band]
+
+
+def e18_reading(x):
+    import numpy as np
+    level, ratio, hz = e18_spectrum(x)
+    k = int(np.argmax(ratio))
+    return {"level_dbfs": level, "tone_hz": float(hz[k]), "tone_db": float(10 * np.log10(max(ratio[k], 1e-20))),
+            "bin": k, "ratio": ratio}
+
+
+def e18_at(reading, k):
+    """The reading's tone, dB over the median, within E18_NEAR_BINS of bin k."""
+    import numpy as np
+    part = reading["ratio"][max(0, k - E18_NEAR_BINS):k + E18_NEAR_BINS + 1]
+    return float(10 * np.log10(max(float(part.max()), 1e-20)))
+
+
+def e18_compare(off1, on, off2):
+    """What the RSP makes: {"decided", "level_db", "tone_hz", "tone_db", "why"}. The tone difference is at the
+    frequency of the strongest tone with the RSP on. Not decided when the two "off" readings differ."""
+    k = on["bin"]
+    a, b = e18_at(off1, k), e18_at(off2, k)
+    why = []
+    if abs(off1["level_dbfs"] - off2["level_dbfs"]) > E18_AGREE_LEVEL_DB:
+        why.append("the level differs")
+    if abs(a - b) > E18_AGREE_TONE_DB:
+        why.append("the tone differs")
+    return {"decided": not why, "why": " and ".join(why),
+            "level_db": on["level_dbfs"] - (off1["level_dbfs"] + off2["level_dbfs"]) / 2,
+            "tone_hz": on["tone_hz"], "tone_db": on["tone_db"] - (a + b) / 2}
+
+
+def e18_words(r):
+    return f"level {r['level_dbfs']:.1f} dBFS, tone {r['tone_hz']:.0f} Hz {r['tone_db']:.1f} dB"
+
+
+class E18Radio:
+    """The station's radio in receive: tune, with the dial and mode read back. Gangleri: CAT; a radio head: the
+    unit, which refuses a dial that is not on its authorised list."""
+
+    def __init__(self, conf, row):
+        self.conf, self.row = conf, row
+        self.unit = is_unit(row)
+        self.drv = None if self.unit else open_cat(conf, row)
+        self.handle = draws_unit(conf) if self.unit else self.drv
+
+    def read(self):
+        import radio_drivers
+        try:
+            if self.unit:
+                got = self.handle.identify()
+                return int(got["hz"]), got["mode"]
+            return self.handle.read()
+        except (radio_drivers.CatError, radio_drivers.Refused) as e:
+            raise Failed(f"the dial was not read: {e}")
+
+    def tune(self, hz):
+        import radio_drivers
+        import radio_mode
+        try:
+            got = self.handle.tune(hz, radio_mode.DIG)
+        except (radio_drivers.CatError, radio_drivers.Refused) as e:
+            raise Failed(f"the dial was not set: {e}")
+        if tuple(got) != (hz, radio_mode.DIG):
+            raise Failed("the dial read back differs from the channel")
+
+    def close(self):
+        if self.drv is not None:
+            self.drv.close()
+
+
+def c_e18(s, a, **kw):
+    if not e18_has_rsp():
+        record_refusal("e18 RSP leakage", s.station, "refused: no RSP or SDR on this station")
+        say("e18 RSP leakage: exit 2: this station has no RSP (SDRplay receiver): nothing was measured, not a pass")
+        return EXIT_REFUSED
+
+    def body(r):
+        conf, _radios, _name, row = station_cat()
+        plan, services_scanned = e18_plan()
+        channels = e18_parse_plan(plan)
+        if not channels:
+            raise Refused("the scan plan has no automatic-control channel")
+        antenna = e18_sdr_input()
+        scanner = E18Scanner(r.scratch, plan, services_scanned, antenna)
+        r.trash.extend([scanner.log, os.path.join(r.scratch, "arecord.log"), scanner.sock])
+        radio = E18Radio(conf, row)
+        results, entry = [], None
+        r.rec.update(input=antenna or "default", channels=results)
+        try:
+            entry = radio.read()
+            for name, hz, window in channels:
+                try:
+                    radio.tune(hz)
+                    sleep_beating(s, E18_SETTLE_S)
+                    off1 = e18_reading(e18_audio(s, conf, r.scratch))
+                    scanner.start(s, window)
+                    try:
+                        on = e18_reading(e18_audio(s, conf, r.scratch))
+                        if scanner.held(window) is None:
+                            raise Failed("the scanner left the window during the reading")
+                    finally:
+                        scanner.stop()
+                    sleep_beating(s, E18_SETTLE_S)
+                    off2 = e18_reading(e18_audio(s, conf, r.scratch))
+                except Failed as e:
+                    results.append({"channel": name, "measured": False, "why": str(e)})
+                    say(f"e18 channel {name}: not measured: {e}")
+                    if str(e).startswith("the RSP did not start"):
+                        break
+                    continue
+                d = e18_compare(off1, on, off2)
+                out = {"channel": name, "measured": True}
+                for key, reading in (("off_before", off1), ("on", on), ("off_after", off2)):
+                    out[key] = {k: round(reading[k], 1) for k in ("level_dbfs", "tone_hz", "tone_db")}
+                out["difference"] = {k: round(v, 1) if isinstance(v, float) else v for k, v in d.items()}
+                results.append(out)
+                made = (f"the RSP makes level {d['level_db']:+.1f} dB, tone at {d['tone_hz']:.0f} Hz "
+                        f"{d['tone_db']:+.1f} dB") if d["decided"] else \
+                    f"not decided: with the RSP off {d['why']} between the two readings"
+                say(f"e18 channel {name}: RSP off: {e18_words(off1)}; on: {e18_words(on)}; off: {e18_words(off2)}; "
+                    f"{made}")
+        finally:
+            scanner.stop()
+            try:
+                if entry is not None:
+                    radio.tune(entry[0])
+            except Failed as e:
+                say(f"e18: the dial was not set back: {e}")
+            finally:
+                radio.close()
+        done = [c for c in results if c["measured"]]
+        undecided = sum(not c["difference"]["decided"] for c in done)
+        text = f"{len(done)} of {len(channels)} channels measured, {undecided} not decided"
+        if len(done) < len(channels):
+            return EXIT_FAIL, f"could not measure: {text}"
+        return EXIT_OK, f"report only, no pass limit: {text}"
+    return measured("e18 RSP leakage", s, body, **kw)
+
+
 # ---- main -----------------------------------------------------------------------------------------
 
 CHOICES = {"e1": c_e1, "e2": c_e2, "e3": c_e3, "e4": c_e4, "e5": c_e5, "e6": c_e6, "e7": c_e7, "e8": c_e8,
-           "e9": c_e9, "e10": c_e10, "e11": c_e11, "e13": c_e13, "e14": c_e14, "e15": c_e15}
+           "e9": c_e9, "e10": c_e10, "e11": c_e11, "e13": c_e13, "e14": c_e14, "e15": c_e15, "e18": c_e18}
 
 
 def parse_args(argv):

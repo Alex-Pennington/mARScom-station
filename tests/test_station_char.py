@@ -145,7 +145,7 @@ class TestTemplate(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(len(ids), 15)  # the roadmap's five PC, four read-only and five keyed items, and the ALE scan
         choices = sc.menu_choices()
-        self.assertEqual(sorted(choices, key=lambda c: int(c[1:])), [f"e{n}" for n in range(1, 15)])
+        self.assertEqual(sorted(choices, key=lambda c: int(c[1:])), [f"e{n}" for n in range(1, 15)] + ["e18"])
         used = set()
         for it in self.checklist["items"]:
             self.assertIn(it["group"], self.checklist["groups"])
@@ -155,8 +155,9 @@ class TestTemplate(unittest.TestCase):
                     used.add(p["choice"])
                 else:
                     self.assertTrue(p.get("script") or p.get("no_script"), p["name"])
-        # every engineering kiosk choice measures a roadmap item, but e14 (the sweep leak check, issue #132)
-        self.assertEqual(set(choices) - used, {"e14"})
+        # every engineering kiosk choice measures a roadmap item, but e14 (the sweep leak check, issue #132) and e18
+        # (the RSP's leakage into the radio, Alex 2026-12-26): neither is a roadmap item
+        self.assertEqual(set(choices) - used, {"e14", "e18"})
 
     def test_every_path_named_exists(self):
         """Every repo path the checklist names, anywhere in its text, is in this checkout; the roadmap it cites lives

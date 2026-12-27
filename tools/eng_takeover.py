@@ -156,6 +156,7 @@ MARKER = os.path.join(RUN_DIR, "active")
 DROPIN = "50-greybeard-eng.conf"
 STATE_REL = ".local/state/greybeard-eng"  # under the station user's home
 STATE_NAME = "takeover.json"
+INSTALL_STATE_REL = ".local/state/marscom-install"  # under the station user's home: scripts/install.sh's STATE
 GUARD_UNIT = "greybeard-eng-guard.service"
 PTT_GROUP = "gale-ptt"
 TTY = "/dev/tty1"
@@ -232,6 +233,8 @@ PTT_STATIONS = ("gangleri",)  # the stations whose PTT line this host holds (Har
 # CODEC is root:scu17-audio 0660 and nobody is in the group (scripts/install_rx_root_gangleri.sh); gale-rx's and
 # gale-key's units take it by SupplementaryGroups=, and the take-over has stopped both.
 # Har's cards are root:audio 0660 with ACLs (ls -l /dev/snd on Har), so its take-over joins the audio group.
+# A station set up by scripts/install.sh has no scu17-audio group (its cards are root:audio), so on such a station,
+# and only there, the audio group stands in where the station's own is not there.
 AUDIO_GROUPS = {"gangleri": "scu17-audio", "har": "audio"}
 # The SDRplay API service (the RSP2's or the RSPdx's). ale-scan's launcher starts it and stops it (scripts/ale_scan_gangleri.sh, stop_sdrplay
 # and the start after the RSP2 lock); it is a system unit, never enabled, started by name. Stopping ale-scan stops
@@ -544,9 +547,15 @@ class Host:
                     raise Failed(f"no group {PTT_GROUP} on this host")
             audio = AUDIO_GROUPS.get(self.station)
             if audio:
-                try:
-                    groups.append(grp.getgrnam(audio).gr_gid)
-                except KeyError:
+                installed = any(os.path.exists(os.path.join(self.pw.pw_dir, INSTALL_STATE_REL, f))
+                                for f in ("installed.record", "owns-core"))
+                for name in dict.fromkeys((audio, "audio") if installed else (audio,)):
+                    try:
+                        groups.append(grp.getgrnam(name).gr_gid)
+                        break
+                    except KeyError:
+                        continue
+                else:
                     raise Failed(f"no group {audio} on this host")
             kw = {"user": self.pw.pw_uid, "group": self.pw.pw_gid, "extra_groups": sorted(set(groups))}
         cwd = os.path.join(self.pw.pw_dir, "greybeard-ale")

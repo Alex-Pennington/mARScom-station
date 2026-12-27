@@ -1033,13 +1033,14 @@ class Engineering(Menu):
         for line in ("e1   PC checks (scripts/m4_measure.sh --pc)", "e12  Bench key, then PTT line",
                      "e13  LDG tune walk (tools/ldg_tune_walk.py --take-over)", "e14  Sweep leak check, #132",
                      "e15  Har's sweep leak on Har's own SDR, else Gangleri's, #133", "takes the\n  station over from the appliance",
+                     "e18  RSP leakage into the radio's receive audio, keys nothing",
                      "e16  Every dev and tester station's ALE word logs compared over the last 24h "
                      "(tools/station_logs_compare.py)", '"e16 --since 6h" for another delta'):
             self.assertIn(line, r.stdout)
 
     def test_read_only_choices_run_inside_the_take_over(self):
         for choice, st in (("e1", "gangleri"), ("e2", "har"), ("e3", "gangleri"), ("e4", "har"), ("e5", "gangleri"),
-                           ("e6", "gangleri")):
+                           ("e6", "gangleri"), ("e18", "gangleri"), ("e18", "har")):
             r, lines = self.run_menu(choice, st)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertEqual(self.ran(lines), [f"eng {st} {ENTER} {choice}"])
@@ -1199,9 +1200,9 @@ class Engineering(Menu):
             self.assertEqual(self.ran(lines),[])
 
     def test_an_unknown_engineering_choice(self):
-        r, calls = self.menu("e18")
+        r, calls = self.menu("e19")
         self.assertEqual(r.returncode, 2)
-        self.assertIn("no choice e18", r.stdout)
+        self.assertIn("no choice e19", r.stdout)
 
     def test_the_interactive_menu_takes_the_choice_and_the_station_on_one_line(self):
         r = self.run_menu_process(["bash", os.path.join(self.repo, "scripts", "test-menu.sh")], input="e2 gangleri\nq\n",
