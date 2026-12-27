@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -431,6 +432,25 @@ class Shipped(unittest.TestCase):
                     self.assertEqual((e["src"], e["owner"], e["group"], e["mode"]),
                                      ("deploy/units/" + u, owner, owner, 0o644))
                 self.assertIn(("user", "greybeard-health.timer"), [(e["scope"], e["unit"]) for e in m["enabled"]])
+
+
+class TestUnits(unittest.TestCase):
+    """The "tests" activity source: the units of the station file's test_units."""
+
+    def activity(self, load, active="inactive", started=0):
+        reply = f"ActiveState={active}\nLoadState={load}\nInactiveExitTimestampMonotonic={started}\n"
+        with mock.patch.object(hs.subprocess, "check_output", return_value=reply):
+            return hs.system_test_activity(["station-test.service"])
+
+    def test_a_unit_that_is_not_installed_runs_no_test(self):
+        self.assertEqual(self.activity("not-found"),
+                         {"instance": 0, "active": [], "counts": {"station-test.service": 0}})
+
+    def test_a_running_or_unreadable_unit_still_counts(self):
+        self.assertEqual(self.activity("loaded", "activating", 7)["active"], ["station_test_run"])
+        self.assertEqual(self.activity("not-found", "active")["active"], ["station_test_run"])
+        for load in ("error", "bad-setting", "masked"):
+            self.assertIsNone(self.activity(load), load)
 
 
 class IdleCpuNotice(unittest.TestCase):

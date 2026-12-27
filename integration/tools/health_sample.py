@@ -432,7 +432,8 @@ def socket_activity(path):
 
 
 def system_test_activity(units):
-    """A start timestamp also catches a test that runs entirely between samples."""
+    """A start timestamp also catches a test that runs entirely between samples. A unit that systemd does
+    not know ("not-found") runs no test: a station file names the test units of its old install too."""
     active, counts = [], {}
     try:
         for unit in units:
@@ -442,7 +443,7 @@ def system_test_activity(units):
                 text=True, stderr=subprocess.DEVNULL, timeout=1,
             )
             fields = dict(line.split("=", 1) for line in out.splitlines())
-            if fields["LoadState"] != "loaded":
+            if fields["LoadState"] not in ("loaded", "not-found"):
                 return None
             if fields["ActiveState"] not in ("inactive", "failed"):
                 active.append("station_test_run")

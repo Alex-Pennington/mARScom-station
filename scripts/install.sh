@@ -1091,7 +1091,7 @@ except FileNotFoundError:
 except (OSError, ValueError) as e:
     sys.exit(print(f"the limits file is not valid: {e}"))
 why = {"controller": "the controller does not answer on controller_socket",
-       "tests": "a unit of test_units is not on this computer",
+       "tests": "systemd cannot give the state of a unit of test_units",
        "keyer": "gale-key does not answer on key_socket"}
 print(", ".join(why[k] for k, v in hs.read_activity(config).items() if v is None))' \
         "$TREE/tools" "$IDLE_LIMITS" 2>/dev/null) || return 0
