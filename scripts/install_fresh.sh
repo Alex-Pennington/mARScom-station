@@ -216,9 +216,9 @@ fresh_fetch() {
     # shellcheck source=/dev/null  # the index's Git retry helper
     . "$FRESH_DL/download-source.sh"
     # A transmitter on a Pi: stage 8 also takes the DRAWS helpers.
-    ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=(phoenix_nest_mars)
+    ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=("$DRAWS_REPO")
     for r in "${repos[@]}"; do
-        if [[ $r == phoenix_nest_mars ]]; then ref=$DRAWS_PIN
+        if [[ $r == "$DRAWS_REPO" ]]; then ref=$DRAWS_PIN
         else ref=$(git -C "$index" show "$sha:station-pins.txt" | awk -v r="$r" '$1 == r {print $2}'); fi
         fresh_mirror "$r" "$ref" download_source
     done
