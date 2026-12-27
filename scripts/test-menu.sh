@@ -1517,7 +1517,7 @@ c_logs_compare() {
 
 c_eng() {  # eN STATION [--since UTC, e4 only] [--input A|C, e3 only]; e15 takes both stations; e16 runs on saga
   local id=$1 st since= input=
-  case $id in e[1-9]|e1[0-7]) ;; *) echo "REFUSED: engineering: no choice $id: select e1 through e17"; return 2 ;; esac
+  case $id in e[1-9]|e1[0-8]) ;; *) echo "REFUSED: engineering: no choice $id: select e1 through e18"; return 2 ;; esac
   if [ "$id" = e17 ]; then
     shift
     [[ ${1:-} == --payload && $# -ge 4 ]] || return 2
@@ -1584,6 +1584,7 @@ c_eng() {  # eN STATION [--since UTC, e4 only] [--input A|C, e3 only]; e15 takes
     e12) eng_keyed "$st" "Bench key and PTT line" "python3 -I tools/bench_steps.py both" ;;
     e13) eng_direct_keyed "$st" "LDG tune walk" e13 ;;
     e14) eng_direct_keyed "$st" "Sweep leak (#132)" e14 ;;
+    e18) eng_direct "$st" "RSP leakage into the radio" e18 ;;
   esac
 }
 
@@ -1732,7 +1733,7 @@ c_steps() {  # NAME...: see "station steps" above
 engineering_preflight() {
   local id=$1 station=$2
   local -a flags=()
-  case $id in e[1-6]) flags+=(--read-only) ;; esac
+  case $id in e[1-6]|e18) flags+=(--read-only) ;; esac
   python3 -I "$REPO/tools/station_read.py" --ready "$id" --engineering "$station" "${flags[@]}" || return 2
   station_lock || return 2
   printf '%s' "${MENU_NOTES:-}"
@@ -1924,6 +1925,7 @@ menu() {
   e14  Sweep leak check, #132 (iq_leak, Gangleri)
   e15  Har's sweep leak on Har's own SDR, else Gangleri's, #133 (tools/eng_pair.py)
        "e15 --cross har" or "--cross gangleri": that station keys, the other station's SDR records (coupling)
+  e18  RSP leakage into the radio's receive audio, keys nothing (RSP off, on, off on each automatic channel)
   On saga, keying nothing and taking no station over:
   e17  Modem cross-capture into dummy load: e17 --payload 1200S C3200S D3S --count 1 [--cross har|gangleri]
   e16  Every dev and tester station's ALE word logs compared over the last 24h (tools/station_logs_compare.py);

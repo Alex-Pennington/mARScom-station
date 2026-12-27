@@ -758,6 +758,28 @@ from the one before:
     (`tools/eng_direct.py`).
 - The approver takes requests only from gale-key's unit.
 
+### e18: RSP leakage into the radio's receive audio
+
+The engineering kiosk's choice e18 (Alex, 2026-12-26) shows if the RSP puts a signal into the receive audio of the
+FT radio. It only receives. It never keys. Start it with `scripts/test-menu.sh e18 gangleri` or `e18 har`.
+
+For each automatic-control channel of the station's scan plan, e18 does these steps:
+
+1. It tunes the radio to the channel and reads the dial back.
+2. It reads 5 s of receive audio with the RSP off (the scanner stopped).
+3. It starts `build/ale-scan` with the station's scan plan and SDR input, and holds the window of the channel. It reads
+   5 s of receive audio with the RSP on. Then it stops the scanner.
+4. It reads 5 s of receive audio with the RSP off again.
+
+For each reading it shows the level and the strongest steady tone from 300 Hz to 2700 Hz (dB above the median of that
+band). It then shows the difference that the RSP makes. The two "off" readings must agree, within 3 dB of level and
+6 dB of the tone. If they do not, the channel is "not decided". There is no pass limit: the owner decides the limit.
+
+The exit status is 0 when all channels are measured. It is 1 when a channel is not measured: no audio, digital
+silence, a wrong dial read back, or an RSP that did not start. It is 2 when nothing can be measured, for example on a
+station with no RSP. No audio is written or sent. The output names channels by their labels only. At the end e18 sets
+the dial back.
+
 ### The approver
 
 `gale-key --approver`, run as `gale-key-approver.service` (`User=root`, `Group=gale-ptt`). It is the

@@ -1904,5 +1904,241 @@ class ModemBinLayouts(unittest.TestCase):
         self.assertEqual(os.path.basename(binary), "m110a_rx")
 
 
+# ---- e18: the RSP's leakage into the radio's receive audio ------------------------------------------
+
+FAKE_SCAN = r"""
+import json, os, signal, socket, sys
+cfg = json.load(open(CFG))
+if cfg.get("scan") == "dies":
+    sys.exit(1)
+path = sys.argv[sys.argv.index("--control") + 1]
+with open(ON + ".argv", "w") as f:
+    json.dump(sys.argv[1:], f)
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(path)
+srv.listen(4)
+
+
+def stop(*a):
+    for p in (ON, path):
+        if os.path.exists(p):
+            os.unlink(p)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGINT, stop)
+signal.signal(signal.SIGTERM, stop)
+window, at = 0, 1000.0
+while True:
+    c, _ = srv.accept()
+    words = c.recv(100).decode().split()
+    if words[0] == "hold":
+        window = int(words[1])
+        open(ON, "w").write(words[1])
+        rep = {"ok": True}
+    else:
+        at += 0.0 if cfg.get("scan") == "no-samples" else 1.0
+        rep = {"ok": True, "window": window, "hold": {"window": window} if window else None, "stream_unix": at}
+    c.sendall((json.dumps(rep) + "\n").encode())
+    c.close()
+"""
+
+# The radio's receive audio: noise, and the tones the test asks for: "off" with the scanner stopped ("after" for the
+# second "off" reading of a channel), "on" with it running.
+FAKE_AUDIO = r"""
+import json, os, sys
+import numpy as np
+cfg = json.load(open(CFG))
+n = int(open(COUNT).read()) if os.path.exists(COUNT) else 0
+open(COUNT, "w").write(str(n + 1))
+on = os.path.exists(ON)
+key = "on" if on else ("after" if n % 3 == 2 and "after" in cfg else "off")
+spec = cfg.get(key, {})
+rng = np.random.default_rng(n)
+t = np.arange(48000 * 3) / 48000
+x = rng.standard_normal(t.size) * spec.get("noise", 30.0)
+for hz, amp in spec.get("tones", []):
+    x = x + amp * np.sin(2 * np.pi * hz * t)
+if cfg.get("audio") == "silence":
+    x = x * 0
+b = np.clip(np.round(x), -32768, 32767).astype("<i2").tobytes()
+if cfg.get("audio") == "short":
+    b = b[:1000]
+try:
+    sys.stdout.buffer.write(b)
+    sys.stdout.buffer.flush()
+except BrokenPipeError:
+    pass
+"""
+
+E18_PLAN = """rate 8000000
+window 14071000 14070000 14072000
+window 7102000 7101000
+chan 14070000 TEST2B amateur auto
+chan 14072000 - amateur auto
+chan 7101000 TEST7A amateur
+"""
+
+
+class FakeDrv:
+    def __init__(self, t):
+        self.t, self.dials, self.closed = t, [], False
+
+    def read(self):
+        return 7_101_000, "DIG"
+
+    def tune(self, hz, mode):
+        self.dials.append(hz)
+        return (hz + 10 if hz in self.t.wrong else hz), mode
+
+    def close(self):
+        self.closed = True
+
+
+class E18(T):
+    def setUp(self):
+        super().setUp()
+        self.wrong = set()
+        self.drv = FakeDrv(self)
+        self.cfg_path, self.on = os.path.join(self.d, "cfg.json"), os.path.join(self.d, "scanning")
+        head = (f"#!{sys.executable} -I\nCFG, ON, COUNT = {self.cfg_path!r}, {self.on!r}, "
+                f"{os.path.join(self.d, 'reads')!r}\n")
+        for name, body in (("ale-scan", FAKE_SCAN), ("audio.py", FAKE_AUDIO)):
+            with open(os.path.join(self.d, name), "w") as f:
+                f.write(head + body)
+            os.chmod(os.path.join(self.d, name), 0o755)
+        self.plan = os.path.join(self.d, "scan.plan")
+        with open(self.plan, "w") as f:
+            f.write(E18_PLAN)
+        real = ed.E18Scanner
+        self.scanners = []
+
+        def scanner(*a):
+            self.scanners.append(real(*a, exe=os.path.join(self.d, "ale-scan")))
+            return self.scanners[-1]
+
+        def no_key(*a, **k):
+            raise AssertionError("a key was asked for")
+        import gale_rx
+        for target, name, value in (
+                (ed, "E18Scanner", scanner), (ed, "e18_has_rsp", lambda: True), (ed, "e18_sdr_input", lambda: "A"),
+                (ed, "e18_plan", lambda: (self.plan, "amateur")), (ed, "E18_AUDIO_S", 1.0), (ed, "E18_SETTLE_S", 0.0),
+                (ed, "E18_START_S", 5.0), (ed, "open_cat", lambda conf, row: self.drv), (ed, "keyed_capture", no_key),
+                (ed, "Key", no_key), (ed.eng_gates, "key", no_key),
+                (ed, "station_cat", lambda: ({"audio-card": "CODEC"}, {}, "r", {"driver": "ft897", "spec": {}})),
+                (gale_rx, "recorder_argv",
+                 lambda card, channels, source: [sys.executable, "-I", os.path.join(self.d, "audio.py")])):
+            p = unittest.mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def run_e18(self, **cfg):
+        with open(self.cfg_path, "w") as f:
+            json.dump(cfg, f)
+        rc = ed.main(["e18"], env=self.env)
+        self.assertFalse(os.path.exists(self.on), "the scanner was left running")
+        for sc in self.scanners:
+            self.assertIsNone(sc.proc)
+        return rc
+
+    def channels(self):
+        return self.records()[-1]["channels"]
+
+    def test_leakage_is_reported_as_the_difference_the_rsp_makes(self):
+        rc = self.run_e18(on={"tones": [[860, 8000]]})
+        self.assertEqual(rc, ed.EXIT_OK, self.text())
+        got = self.channels()
+        self.assertEqual([c["channel"] for c in got], ["TEST2B", "W1C2"], "automatic channels only")
+        for c in got:
+            self.assertTrue(c["difference"]["decided"], c)
+            self.assertAlmostEqual(c["difference"]["tone_hz"], 860, delta=6)
+            self.assertGreater(c["difference"]["tone_db"], 30)
+            self.assertGreater(c["difference"]["level_db"], 20)
+        self.assertIn("e18 channel TEST2B: RSP off: level ", self.text())
+        self.assertIn("the RSP makes level +", self.text())
+        self.assertIn("report only, no pass limit: 2 of 2 channels measured, 0 not decided", self.text())
+        self.assertEqual(self.drv.dials, [14_070_000, 14_072_000, 7_101_000], "each channel, then the dial set back")
+        self.assertTrue(self.drv.closed)
+        with open(self.on + ".argv") as f:
+            argv = json.load(f)
+        self.assertEqual(argv[argv.index("--plan") + 1], self.plan)
+        self.assertEqual(argv[argv.index("--antenna") + 1], "A")
+        self.assertIn("--no-wwv", argv)
+        self.assertEqual(self.keys, [])
+        self.assertEqual(self.captures_left(), [])
+        for hz in ("14070000", "14072000", "7101000"):
+            self.assertNotIn(hz, self.text() + json.dumps(self.records()))
+
+    def test_no_leakage(self):
+        self.assertEqual(self.run_e18(), ed.EXIT_OK, self.text())
+        for c in self.channels():
+            self.assertTrue(c["difference"]["decided"], c)
+            self.assertLess(abs(c["difference"]["level_db"]), 1)
+            self.assertLess(abs(c["difference"]["tone_db"]), 6)
+
+    def test_a_tone_that_is_there_with_the_rsp_off_too_is_not_the_rsp_s(self):
+        tones = {"tones": [[1000, 4000]]}
+        self.assertEqual(self.run_e18(off=tones, on=tones), ed.EXIT_OK, self.text())
+        for c in self.channels():
+            self.assertGreater(c["on"]["tone_db"], 30)
+            self.assertTrue(c["difference"]["decided"], c)
+            self.assertLess(abs(c["difference"]["tone_db"]), 3)
+
+    def test_two_off_readings_that_differ_leave_the_channel_not_decided(self):
+        self.assertEqual(self.run_e18(on={"tones": [[860, 8000]]}, after={"tones": [[860, 8000]]}), ed.EXIT_OK,
+                         self.text())
+        for c in self.channels():
+            self.assertFalse(c["difference"]["decided"])
+        self.assertIn("e18 channel TEST2B:", self.text())
+        self.assertIn("not decided: with the RSP off the level differs and the tone differs", self.text())
+        self.assertNotIn("the RSP makes level", self.text())
+        self.assertIn("2 not decided", self.text())
+
+    def test_a_dial_read_back_wrong_is_not_measured_and_exits_nonzero(self):
+        self.wrong = {14_070_000}
+        self.assertEqual(self.run_e18(), ed.EXIT_FAIL, self.text())
+        self.assertIn("e18 channel TEST2B: not measured: the dial read back differs", self.text())
+        self.assertEqual([c["measured"] for c in self.channels()], [False, True])
+        self.assertEqual(self.drv.dials[-1], 7_101_000, "set back after a failure")
+
+    def test_digital_silence_and_short_audio_exit_nonzero(self):
+        for kind, why in (("silence", "digital silence"), ("short", "no audio: 500 of 48000 samples")):
+            self.assertEqual(self.run_e18(audio=kind), ed.EXIT_FAIL, self.text())
+            self.assertIn(f"not measured: {why}", self.text())
+            self.assertEqual(self.drv.dials[-1], 7_101_000)
+
+    def test_an_rsp_that_does_not_start_stops_the_run_and_restores(self):
+        self.assertEqual(self.run_e18(scan="dies"), ed.EXIT_FAIL, self.text())
+        self.assertIn("not measured: the RSP did not start: ale-scan ended (exit 1)", self.text())
+        self.assertEqual(self.drv.dials, [14_070_000, 7_101_000], "no further channel, and the dial set back")
+        self.assertTrue(self.drv.closed)
+        self.assertEqual(self.records()[-1]["exit"], 1)
+
+    def test_a_held_window_with_no_samples_is_an_rsp_that_did_not_start(self):
+        with unittest.mock.patch.object(ed, "E18_START_S", 2.0):
+            self.assertEqual(self.run_e18(scan="no-samples"), ed.EXIT_FAIL, self.text())
+        self.assertIn("no held window with samples", self.text())
+
+    def test_a_station_with_no_rsp_says_so_and_is_not_a_pass(self):
+        with unittest.mock.patch.object(ed, "e18_has_rsp", lambda: False):
+            self.assertEqual(self.run_e18(), ed.EXIT_REFUSED)
+        self.assertIn("no RSP (SDRplay receiver): nothing was measured, not a pass", self.text())
+        self.assertEqual(self.drv.dials, [])
+        self.assertEqual(self.records()[-1]["status"], "refused")
+
+    def test_the_rsp_is_read_from_usb(self):
+        usb = os.path.join(self.d, "usb")
+        os.makedirs(os.path.join(usb, "1-1"))
+        with open(os.path.join(usb, "1-1", "idVendor"), "w") as f:
+            f.write("1df7\n")
+        real = E18_HAS_RSP
+        with unittest.mock.patch.object(ed, "has_own_sdr", lambda: False):
+            self.assertTrue(real(usb))
+            self.assertFalse(real(os.path.join(self.d, "none")))
+
+
+E18_HAS_RSP = ed.e18_has_rsp
+
+
 if __name__ == "__main__":
     unittest.main()
