@@ -112,7 +112,7 @@ Radio column: **none** = works without radio hardware. **R** = radio. **SDR** = 
 | 2 | `sudo -n` for the station user | M | `radio_install.py`, core and kiosk installers refuse without it (`B:scripts/install_core.sh:147`). | `sudo -n true` | none |
 | 3 | Mask ModemManager before a radio is plugged in. Its probe can key a transmitter. | A | `S:scripts/install.sh` does it, as does `S:examples/scripts/become_alpha.sh`. The udev rules ignore radio ports only (`S:tools/udev/99-greybeard-scu17.rules`). | `systemctl is-enabled ModemManager` says `masked` | R |
 | 4 | Build packages: `git build-essential cmake pkg-config python3 libsqlite3-dev libssl-dev zlib1g-dev libexpat1-dev` | A | `S:scripts/install.sh` does it. `A:appliance/CMakeLists.txt:21-25`; `S:tools/remote_t1_host.sh:8-9`. | `dpkg-query -W` | none |
-| 5 | Runtime packages: `python3-numpy python3-scipy python3-serial alsa-utils acl codec2` | A | `S:scripts/install.sh` does it. numpy and scipy build every burst (`S:scripts/install_rx_sched.sh:302`). serial drives CAT (`S:tools/radio_install.py:624`). `arecord` records (`S:tools/gale_rx.py:2822`). `setfacl` is in the udev rule (`S:tools/udev/99-greybeard-scu17-ports.rules`). `c2enc` and `c2dec` are for voice. | `dpkg-query -W`, `python3 -I -c 'import numpy, scipy, serial'` | none |
+| 5 | Runtime packages: `python3-numpy python3-scipy python3-serial alsa-utils acl codec2 libsndfile1` | A | `S:scripts/install.sh` does it. numpy and scipy build every burst (`S:scripts/install_rx_sched.sh:302`). serial drives CAT (`S:tools/radio_install.py:624`). `arecord` records (`S:tools/gale_rx.py:2822`). `setfacl` is in the udev rule (`S:tools/udev/99-greybeard-scu17-ports.rules`). `c2enc` and `c2dec` are for voice. `libsndfile1` writes FLAC recordings (`S:tools/gale_flac.py`). | `dpkg-query -W`, `python3 -I -c 'import numpy, scipy, serial'` | none |
 | 6 | Web build tools: `nodejs npm` | A | `S:scripts/install.sh` does it. `W:package.json` build line. Mint's base ships Node 18. `B:docs/deploy-station.md` says the build works on 18. `W:README.md` asks for Node 24 and npm 11. The browser tests need Node 20 or later. On the Mint 22.3 image, Node 18.19 and npm 9.2 build the web screen. npm warns that the browser test packages want a newer Node. | `node --version` | none |
 | 7 | Add the station user to `dialout` | M | `B:scripts/install_gps_unit.sh:62-66`. A new login is needed. | `id -nG` | R, GPS |
 | 8 | Turn on linger for the station user | A | `S:scripts/install.sh` does it. User units must run with nobody logged in (`A:appliance/docs/quick-start.md`, "Start it"). | `loginctl show-user` shows `Linger=yes` | none |
@@ -387,6 +387,7 @@ For Mint itself, a virtual machine made from the official Mint 22.3 image is the
 scripts/install.sh --dry-run    # print each command and file; change nothing
 scripts/install.sh
 scripts/install.sh --station-files DIR    # also set your own values (section 8)
+scripts/install.sh --station-files DIR --peer-station-files OTHER    # and build the 5066 peer map
 ```
 
 `--station-files DIR` gives the operator's values. `--verify` compares the installed files and
@@ -755,7 +756,7 @@ It notes, and does not refuse: extra files under `ram/`, `radios/`, `health/` an
 | `channels/<service>.json` | A channel table. A row's optional `ale_2g` and `ale_3g` (`true` or `false`, default `true`) allow 2G and 3G ALE link establishment on it | copy `plans/channels/amateur.json` |
 | `identity/<service>/own_address.txt` | The service's own calls, ALE addresses (no `-`) | `TESTA` |
 | `identity/<service>/own_5066_address.txt` | Your STANAG 5066 node address (Annex A: 28 bits) | `0x0000101` |
-| `peer/<service>/peer_5066_addresses.txt` | Peers: ALE address and node address | `TESTB 0x0000102` |
+| `peer/<service>/peer_5066_addresses.txt` | Peers: ALE address and node address. Or let the script build it (below) | `TESTB 0x0000102` |
 | `chrony/timesync.conf` | Your local time server, `server` lines only (stage 9) | `server 192.0.2.10 iburst prefer` |
 | `radios.json`, `radios/` | The radio table and radio data files of a transmitter on this computer. `sdrInput` (`H`, `A`, `B` or `C`; optional) on the receive-only `ale-scan` row selects the receiver's input | `"sdrInput": "A"` |
 | `gale-key.conf` | The PTT line, the sound card and the port names (`ptt-line`, `audio-card`, `cat-port`, `ptt-port`) | `ptt-line = rts` |
@@ -765,6 +766,18 @@ It notes, and does not refuse: extra files under `ram/`, `radios/`, `health/` an
 | other `chrony/` files | Not used by this version | |
 | `network/lan.conf`, `plans/*.plan`, `draws/upstream.env`, `draws/pi_known_hosts`, `pi/chrony-allow.conf` | Never installed: reported as manual | |
 | `core.argv`, `test/*.env` | Never used: reported | |
+
+The script also does two things that you do not type:
+
+- **Channel plan.** It adds the calling, data and voice rows of each worked service after your rows of
+  `core-channels.csv`, from the service channel tables. A row of yours with the same name stays.
+- **5066 peer map.** `--peer-station-files DIR` gives the station values of another station. Give it once for
+  each station. The script reads that station's `identity/` files and writes one peer line for each of its
+  addresses, in each service that runs ARQ on your station. It refuses before the first change if such a
+  service would get no peer, or if a directory holds a `peer/` file. Without the option your own `peer/`
+  file is used. A service that runs ARQ and has no peer map is named in a `manual:` line at the end.
+
+A setup from Saga (`tools/fresh_station.py`) uses the same two builders (`scripts/station_values.py`).
 
 An existing station folder can hold the files of the last two rows. `core.argv` must parse as a
 command line, an `.env` file must hold `KEY=VALUE` lines and `pi_known_hosts` must hold host keys.

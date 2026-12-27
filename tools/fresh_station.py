@@ -67,6 +67,14 @@ REPO = os.path.dirname(HERE)
 if "station_files" not in sys.modules:
     sys.path.insert(0, HERE)
 import station_files as sf
+if "station_values" not in sys.modules:  # the station side gets it before this file (BOOT)
+    sys.path.insert(0, os.path.join(REPO, "scripts"))
+# What the station files imply (the role channel rows, the 5066 peer map) has one implementation, which
+# scripts/install.sh uses too.
+from station_values import (CALL as CALL_RE, ROLES, S5066_OWN, S5066_PEERS, S5066_RE, Refused, add_peer_files,
+                            add_role_rows, arq_services, identities, identity_addresses, install_channel_plan,
+                            peer_lines, peer_maps, s5066_own, s5066_value, with_shipped_tables,
+                            worked_channel_tables)
 DEFAULT_BARE = os.path.expanduser("~/.local/share/greybeard-ale/station-bare-files")
 INSTALL_FILES_ENV = "GALE_INSTALL_STATION_FILES"   # an installed station's files for install.sh: a folder per station
 DEFAULT_INSTALL_FILES = "~/.local/share/greybeard-ale/install-station-files"
@@ -137,7 +145,6 @@ BUSY_STATES = ("active", "activating", "deactivating", "reloading")
 GALE_KEY_STATE = "/var/lib/gale-key"          # gale-key's markers, the DUMMY LOAD marker among them
 PI_GATE = "/etc/draws-station/tx-enabled"     # the 857Draws unit's DUMMY LOAD gate (har.map, remote pi)
 NOTE_SUFFIXES = (".orig", ".MISSING")         # a bare file that is a note to its reader, never installed
-CALL_RE = re.compile(r"[A-Z0-9-]{1,16}")
 BOOK_COLUMNS = ("name", "kind", "call", "ri", "ale", "members", "note", "service")  # core docs/api.md, book_import
 # core-channels.csv: what channel_put takes (core docs/api.md at ebb2e76, "The channel plan's other calls"); no frequency
 CHANNEL_COLUMNS = ("name", "label", "service", "ant_rx", "ant_tx")
@@ -172,7 +179,8 @@ HEALTH_UNIT = "deploy/units/greybeard-health.service"
 # (fast-forward except for the private-to-public switch) from a git bundle saga sends, since the station cannot fetch saga (#32); the deploy's checks run
 # against that commit first. Tracked deploy helpers must match HEAD. Station inputs come from the operator mirror.
 DEPLOY_REPO = "greybeard-ale"
-SENT_FILES = ("tools/station_files.py", "tools/deploy_station.py", "tools/fresh_station.py", "station_private/config.json")
+SENT_FILES = ("tools/station_files.py", "tools/deploy_station.py", "tools/fresh_station.py", "scripts/station_values.py",
+              "station_private/config.json")
 # The core --fresh deploys is what is merged: saga's CORE_BRANCH head, in saga's own repository. The station's checkout
 # of CORE_REPO moves to it as greybeard-ale's does (a bundle, fast-forward only, clean, just before the deploy), the
 # deploy builds it by the map's make line, and the core is restarted on that build.
@@ -663,10 +671,6 @@ API_WAIT_S = 60                              # a first start makes the station's
 UNIT_WAIT_S = 60
 
 
-class Refused(Exception):
-    """Refused before anything changed (exit 2)."""
-
-
 class Failed(Exception):
     """A step failed after a change (exit 1). The message names it; nothing is undone or deleted."""
 
@@ -731,17 +735,6 @@ def read_bare(source, stations=STATIONS):
                 if data is not None:
                     out[st][rel] = data
     return out
-
-
-def identity_addresses(data):
-    """Valid calls in order in an own-address file, as the core reads it (core.cpp:278-293): one per
-    line, # starts a comment, the first word upper-cased with @ dropped."""
-    for ln in data.decode(errors="replace").splitlines():
-        w = ln.split("#", 1)[0].split()
-        if w:
-            a = w[0].upper().replace("@", "")
-            if CALL_RE.fullmatch(a) and a != "ALL":
-                yield a
 
 
 def parse_argv(data):
@@ -838,136 +831,6 @@ def one_master_problem(rel, repo, src, master, bare):
     return None
 
 
-def identities(files):
-    """{service: (identity file relative to gale-dir, its addresses in file order)} for each worked table
-    that names an identity file; and the list of table problems."""
-    out, probs = {}, []
-    for rel, data in sorted(files.items()):
-        mt = re.fullmatch(r"services/([a-z0-9_-]+)\.json", rel)
-        if not mt:
-            continue
-        try:
-            t = json.loads(data)
-        except ValueError as ex:
-            probs.append(f"{rel} is not JSON: {ex}")
-            continue
-        if t.get("service") != mt.group(1):
-            probs.append(f"{rel}: its service is not its file's stem")
-            continue
-        idf = (t.get("keying") or {}).get("identity_file")
-        if t.get("worked") is True and idf:
-            data = files.get(os.path.join("identity", idf))
-            out[mt.group(1)] = (idf, list(identity_addresses(data or b"")))
-    return out, probs
-
-
-# ---- the 5066 node address (docs/deploy-station.md, "The 5066 node address") -------------------------------
-# One value per station per service, set in the bare files only: identity/<service>/own_5066_address.txt, beside
-# own_address.txt. STANAG 5066 node addresses are 28 bits (Annex A, A.2.2.28.1); 0 and 0x0FFFFFFF (all stations)
-# are not a node's. The peer map is never typed: --fresh builds peer/<service>/peer_5066_addresses.txt for each
-# station from the other station's identity address and 5066 address in that service. No value is ever printed.
-S5066_OWN = "own_5066_address.txt"
-S5066_PEERS = "peer_5066_addresses.txt"
-GALE_LOCAL = "greybeard-ale/local"  # under HOME: where the controller reads identity/ and peer/ (station_values.py)
-S5066_RE = re.compile(r"0x[0-9A-Fa-f]{1,7}")
-S5066_MAX = 0x0FFFFFFE
-
-
-def s5066_value(data):
-    """(the address as an int, None), (None, None) for a file with no value, or (None, why) for one that does not
-    parse. One value line; # starts a comment."""
-    vals = [ln.split("#", 1)[0].strip() for ln in data.decode(errors="replace").splitlines()]
-    vals = [v for v in vals if v]
-    if not vals:
-        return None, None
-    if len(vals) > 1 or not S5066_RE.fullmatch(vals[0]):
-        return None, "it is not one value, 0x and 1 to 7 hex digits (28 bits, STANAG 5066 Annex A)"
-    a = int(vals[0], 16)
-    if not 1 <= a <= S5066_MAX:
-        return None, "0 and 0x0FFFFFFF (all stations) are not a node's address"
-    return a, None
-
-
-def arq_services(files):
-    """The services a station runs ARQ in: each worked table that transmits and lists the ale waveform (the 5066
-    node rides an ALE link, docs/station-controller.md, "The 5066 node")."""
-    out = []
-    for rel, data in sorted(files.items()):
-        mt = re.fullmatch(r"services/([a-z0-9_-]+)\.json", rel)
-        if not mt:
-            continue
-        try:
-            t = json.loads(data)
-        except ValueError:
-            continue
-        if t.get("worked") is True and t.get("transmit") is True and ALE_MODE in ((t.get("radio") or {}).get("waveforms") or []):
-            out.append(mt.group(1))
-    return out
-
-
-def s5066_own(files, svc):
-    """(address or None, why or None) of a station's own 5066 node address in svc; why says what is missing."""
-    data = files.get(os.path.join("identity", svc, S5066_OWN))
-    if data is None:
-        return None, f"identity/{svc}/{S5066_OWN} is missing"
-    a, why = s5066_value(data)
-    if a is None:
-        return None, f"identity/{svc}/{S5066_OWN} " + (why or "holds no value")
-    return a, None
-
-
-def add_peer_files(sets):
-    """Each station's peer/<service>/peer_5066_addresses.txt, built from the other stations' identity address and
-    5066 address in each service it runs ARQ in: one line per self address (141B A.4.3.2), book call first.
-    A peer with either missing is left out (T2 names it). Refused when the bare files hold a peer/ file of their own,
-    as it is generated here."""
-    for st, files in sets.items():
-        if any(r.startswith("peer/") for r in files):
-            raise Refused(f"{st}'s bare files hold a peer/ file: --fresh builds the peer map, it is never typed")
-    for st, files in sets.items():
-        try:
-            book = list(csv.DictReader(io.StringIO(files.get("book.csv", b"").decode())))
-        except (UnicodeDecodeError, csv.Error):
-            raise Refused(f"{st}'s book.csv does not parse") from None
-        for svc in arq_services(files):
-            lines = []
-            for o, ofiles in sorted(sets.items()):
-                if o == st:
-                    continue
-                addresses = identities(ofiles)[0].get(svc, (None, []))[1]
-                a, _ = s5066_own(ofiles, svc)
-                if addresses and a is not None:
-                    # Only identity data establishes membership. The book chooses the display label.
-                    call = next((r["call"] for r in book if r.get("service") == svc
-                                 and r.get("call") in addresses), addresses[0])
-                    lines.extend(f"{addr} 0x{a:07X}" for addr in dict.fromkeys([call, *addresses]))
-            files[os.path.join("peer", svc, S5066_PEERS)] = (
-                "# built by --fresh from the other station's bare files: ALE-ADDRESS 5066-ADDRESS\n"
-                + "".join(x + "\n" for x in lines)).encode()
-    return sets
-
-
-def with_shipped_tables(files, shipped):
-    """files with each service table of shipped (a plans/services directory) that files does not replace: the tables
-    that an installed station runs."""
-    out = dict(files)
-    for fn in sorted(os.listdir(shipped)) if os.path.isdir(shipped) else ():
-        if fn.endswith(".json"):
-            with open(os.path.join(shipped, fn), "rb") as fh:
-                out.setdefault(f"services/{fn}", fh.read())
-    return out
-
-
-def peer_lines(data):
-    """The 'ALE-ADDRESS 5066-ADDRESS' lines of a peer map that the controller takes."""
-    out = []
-    for ln in data.decode(errors="replace").splitlines():
-        w = ln.split("#", 1)[0].split()
-        if len(w) == 2 and S5066_RE.fullmatch(w[1]) and 1 <= int(w[1], 16) <= S5066_MAX:
-            out.append(w)
-    return out
-
-
 def install_peer_files(files_root, station, files, shipped):
     """The peer maps of an installed station, {relative path: bytes}, built from the station files of all STATIONS
     under files_root. Refused when a folder holds a peer/ file, or when a service that the station runs ARQ in gets no
@@ -980,25 +843,10 @@ def install_peer_files(files_root, station, files, shipped):
         if any(r.startswith("peer/") for r in f):
             raise Refused(f"{st}'s station-files folder holds a peer/ file: --fresh builds the peer map, it is never "
                           "typed")
-    sets = {st: with_shipped_tables(f, shipped) for st, f in sets.items()}
-    maps = {r: d for r, d in add_peer_files(sets)[station].items() if r.startswith("peer/")}
-    for svc in arq_services(sets[station]):
-        if peer_lines(maps[os.path.join("peer", svc, S5066_PEERS)]):
-            continue
-        why = []
-        for o in STATIONS:
-            if o == station:
-                continue
-            if o not in sets:
-                why.append(f"there is no station-files folder for {o}")
-                continue
-            if not identities(sets[o])[0].get(svc, (None, []))[1]:
-                why.append(f"{o} has no identity address in {svc}")
-            missing = s5066_own(sets[o], svc)[1]
-            if missing:
-                why.append(f"{o}: {missing}")
-        raise Refused(f"{station} {svc}: the 5066 peer map would hold no peer: " + "; ".join(why))
-    return maps
+    return peer_maps(sets, station, STATIONS, shipped)
+
+
+GALE_LOCAL = "greybeard-ale/local"  # under HOME: where the controller reads identity/ and peer/
 
 
 def s5066_t2(sets, stations=STATIONS):
@@ -1115,86 +963,6 @@ def idle_cpu_argv_problems(m, argv, blob):
         return [f"core.argv's {IDLE_CPU_FLAG} is not {want}, the file {HEALTH_UNIT} writes: give "
                 f"`{IDLE_CPU_FLAG} {want}` once in core.argv"]
     return []
-
-
-ROLES = ("calling", "data", "voice")
-
-
-def add_role_rows(svc, table, planned, chan_rows, causes):
-    """The calling, data and voice rows of a service's channel table ({LABEL: channel}) that planned, {(service, NAME):
-    row}, lacks, added to both; each row of the plan that the table gives a role gets it. A row already there wins."""
-    # channels.follow_on selects traffic by ale_role. Keep the role local for readback.
-    for name, channel in table.items():
-        role = channel.get("ale_role")
-        if role not in ROLES:
-            continue
-        if not CALL_RE.fullmatch(name):
-            causes.append(f"the {svc} {role} channel is not a designator")
-            continue
-        if (svc, name) not in planned:
-            row = {"name": channel["label"], "service": svc}
-            planned[svc, name] = row
-            chan_rows.append(row)
-        planned[svc, name]["ale_role"] = role
-
-
-def worked_channel_tables(files, plans):
-    """{service: {LABEL: channel}} of each service that an installed station works: the station files' tables over
-    those shipped in plans (the checkout's plans directory)."""
-    out = {}
-    for rel, data in sorted(with_shipped_tables(files, os.path.join(plans, "services")).items()):
-        mt = re.fullmatch(r"services/([a-z0-9_-]+)\.json", rel)
-        if not mt:
-            continue
-        svc = mt.group(1)
-        try:
-            table = json.loads(data)
-        except ValueError:
-            continue  # install.sh refuses it
-        if not isinstance(table, dict) or table.get("worked") is not True:
-            continue
-        channels = files.get(f"channels/{svc}.json")
-        if channels is None:
-            path = os.path.join(plans, "channels", f"{svc}.json")
-            if not os.path.isfile(path):
-                continue
-            with open(path, "rb") as fh:
-                channels = fh.read()
-        try:
-            out[svc] = {c["label"].upper(): c for c in json.loads(channels)["channels"]}
-        except (ValueError, KeyError, TypeError, AttributeError):
-            raise Refused(f"channels/{svc}.json has no readable channel list") from None
-    return out
-
-
-def install_channel_plan(files, plans):
-    """(core-channels.csv of an installed station, rows added): the operator's file as typed, then the calling, data and
-    voice rows of each worked service that it lacks. With nothing to add, the operator's file as it is (or None)."""
-    data = files.get("core-channels.csv")
-    text, head, typed = "", ["name", "service"], []
-    if data is not None:
-        try:
-            text = data.decode()
-            reader = csv.DictReader(io.StringIO(text), strict=True)
-            head, typed = reader.fieldnames or [], list(reader)
-        except (UnicodeDecodeError, csv.Error):
-            raise Refused("core-channels.csv does not parse") from None
-        if not {"name", "service"} <= set(head):
-            raise Refused("core-channels.csv must have the columns name and service")
-    planned = {(r.get("service"), (r.get("name") or "").strip().upper()): {} for r in typed}
-    added, causes = [], []
-    for svc, table in worked_channel_tables(files, plans).items():
-        add_role_rows(svc, table, planned, added, causes)
-    if causes:
-        raise Refused("; ".join(causes))
-    if not added:
-        return data, 0
-    buf = io.StringIO(text or "name,service\n")
-    buf.seek(0, io.SEEK_END)
-    if text and not text.endswith("\n"):
-        buf.write("\n")
-    csv.DictWriter(buf, fieldnames=head, lineterminator="\n", extrasaction="ignore").writerows(added)
-    return buf.getvalue().encode(), len(added)
 
 
 def validate(station, m, sets, blob):
@@ -3328,14 +3096,14 @@ def station_main(stream, out=sys.stdout, ds=None, sysx=None, manifest=None):
     return rc
 
 
-# BOOT: the station runs `python3 -I -c BOOT`; stdin is deploy_station.py (including the resolver) and this file, each after its
-# length, then the payload line.
+# BOOT: the station runs `python3 -I -c BOOT`; stdin is deploy_station.py (including the resolver), station_values.py and
+# this file, each after its length, then the payload line.
 BOOT = ("import io,sys,types\nf=sys.stdin.buffer\n"
         "def m(name):\n"
         " n=int(f.readline());s=f.read(n);assert len(s)==n,name+': arrived short'\n"
         " mod=types.ModuleType(name);mod.__file__=name+'.py';sys.modules[name]=mod\n"
         " exec(compile(s,name+'.py','exec'),mod.__dict__);return mod\n"
-        "m('deploy_station');fs=m('fresh_station')\n"
+        "m('deploy_station');m('station_values');fs=m('fresh_station')\n"
         "sys.exit(fs.station_main(io.TextIOWrapper(f)))\n")
 
 
@@ -3418,8 +3186,11 @@ def send_station(log, station, p, repo, ssh_host=None):
     """Run the station side on station with payload p, its lines into the log: (exit code 0, 1 or 2, or None when ssh
     did not end; the marks the station side reported, or None)."""
     helper = sf.bundled_helper()
-    me = open(os.path.join(repo, "tools", "fresh_station.py"), "rb").read()
-    stream = (b"%d\n" % len(helper) + helper + b"%d\n" % len(me) + me + json.dumps(p).encode() + b"\n")
+    parts = [helper]
+    for rel in (("scripts", "station_values.py"), ("tools", "fresh_station.py")):  # BOOT's order
+        with open(os.path.join(repo, *rel), "rb") as fh:
+            parts.append(fh.read())
+    stream = b"".join(b"%d\n" % len(s) + s for s in parts) + json.dumps(p).encode() + b"\n"
     argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host or station, "python3 -I -c " + shlex.quote(BOOT)]
     proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     proc.stdin.write(stream)

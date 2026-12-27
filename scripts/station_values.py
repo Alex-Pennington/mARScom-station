@@ -2,11 +2,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The operator's station values for scripts/install.sh (--station-files DIR; docs/install-from-scratch.md).
 
-  station_values.py check  DIR          validate every file; change nothing
-  station_values.py tables DIR STATE    install the service and channel tables, the 5066 files and gale-dir
-  station_values.py core   DIR STATE    call, identity, book, channel plan and settings, through the core's calls
+  station_values.py check  DIR [PEER...]        validate every file; change nothing
+  station_values.py tables DIR STATE [PEER...]  install the service and channel tables, the 5066 files and gale-dir
+  station_values.py core   DIR STATE            call, identity, book, channel plan and settings, by the core's calls
+  station_values.py peer-notes                  name each service that runs ARQ and has no 5066 peer map
   station_values.py locked              read only: is a station with a radio still locked
   station_values.py head-table          exit 0 when the installed radio table's transmitter is on a Pi, else 3
+
+PEER is the station values directory of another station: the 5066 peer map is built from it. The channel plan gets
+the calling, data and voice rows of each worked service that it lacks. tools/fresh_station.py uses the same two
+builders.
 
 A setup tool calls read_values(DIR), then check(files): check returns the notes to show and raises Refused.
 A folder that passes is taken by the later steps; the loaders that read it at run time do the checking.
@@ -508,6 +513,314 @@ def check(files):
     return notes_of(files)
 
 
+# ---- what the station files imply: the role channel rows and the 5066 peer map --------------------------------
+# One implementation: tools/fresh_station.py (a setup from saga) and built() below (scripts/install.sh) both use it.
+# The files here are {relative path: bytes}.
+
+ALE_MODE = "ale"
+
+def identity_addresses(data):
+    """Valid calls in order in an own-address file, as the core reads it (core.cpp:278-293): one per
+    line, # starts a comment, the first word upper-cased with @ dropped."""
+    for ln in data.decode(errors="replace").splitlines():
+        w = ln.split("#", 1)[0].split()
+        if w:
+            a = w[0].upper().replace("@", "")
+            if CALL.fullmatch(a) and a != "ALL":
+                yield a
+
+
+def identities(files):
+    """{service: (identity file relative to gale-dir, its addresses in file order)} for each worked table
+    that names an identity file; and the list of table problems."""
+    out, probs = {}, []
+    for rel, data in sorted(files.items()):
+        mt = re.fullmatch(r"services/([a-z0-9_-]+)\.json", rel)
+        if not mt:
+            continue
+        try:
+            t = json.loads(data)
+        except ValueError as ex:
+            probs.append(f"{rel} is not JSON: {ex}")
+            continue
+        if t.get("service") != mt.group(1):
+            probs.append(f"{rel}: its service is not its file's stem")
+            continue
+        idf = (t.get("keying") or {}).get("identity_file")
+        if t.get("worked") is True and idf:
+            data = files.get(os.path.join("identity", idf))
+            out[mt.group(1)] = (idf, list(identity_addresses(data or b"")))
+    return out, probs
+
+
+# ---- the 5066 node address (docs/deploy-station.md, "The 5066 node address") -------------------------------
+# One value per station per service, set in the bare files only: identity/<service>/own_5066_address.txt, beside
+# own_address.txt. STANAG 5066 node addresses are 28 bits (Annex A, A.2.2.28.1); 0 and 0x0FFFFFFF (all stations)
+# are not a node's. The peer map is never typed: --fresh builds peer/<service>/peer_5066_addresses.txt for each
+# station from the other station's identity address and 5066 address in that service. No value is ever printed.
+S5066_OWN = "own_5066_address.txt"
+S5066_PEERS = "peer_5066_addresses.txt"
+S5066_RE = ADDR_5066
+S5066_MAX = 0x0FFFFFFE
+
+
+S5066_MAX = 0x0FFFFFFE
+
+
+def s5066_value(data):
+    """(the address as an int, None), (None, None) for a file with no value, or (None, why) for one that does not
+    parse. One value line; # starts a comment."""
+    vals = [ln.split("#", 1)[0].strip() for ln in data.decode(errors="replace").splitlines()]
+    vals = [v for v in vals if v]
+    if not vals:
+        return None, None
+    if len(vals) > 1 or not S5066_RE.fullmatch(vals[0]):
+        return None, "it is not one value, 0x and 1 to 7 hex digits (28 bits, STANAG 5066 Annex A)"
+    a = int(vals[0], 16)
+    if not 1 <= a <= S5066_MAX:
+        return None, "0 and 0x0FFFFFFF (all stations) are not a node's address"
+    return a, None
+
+
+def arq_services(files):
+    """The services a station runs ARQ in: each worked table that transmits and lists the ale waveform (the 5066
+    node rides an ALE link, docs/station-controller.md, "The 5066 node")."""
+    out = []
+    for rel, data in sorted(files.items()):
+        mt = re.fullmatch(r"services/([a-z0-9_-]+)\.json", rel)
+        if not mt:
+            continue
+        try:
+            t = json.loads(data)
+        except ValueError:
+            continue
+        if t.get("worked") is True and t.get("transmit") is True and ALE_MODE in ((t.get("radio") or {}).get("waveforms") or []):
+            out.append(mt.group(1))
+    return out
+
+
+def s5066_own(files, svc):
+    """(address or None, why or None) of a station's own 5066 node address in svc; why says what is missing."""
+    data = files.get(os.path.join("identity", svc, S5066_OWN))
+    if data is None:
+        return None, f"identity/{svc}/{S5066_OWN} is missing"
+    a, why = s5066_value(data)
+    if a is None:
+        return None, f"identity/{svc}/{S5066_OWN} " + (why or "holds no value")
+    return a, None
+
+
+def add_peer_files(sets, name=str):
+    """Each station's peer/<service>/peer_5066_addresses.txt, built from the other stations' identity address and
+    5066 address in each service it runs ARQ in: one line per self address (141B A.4.3.2), book call first.
+    A peer with either missing is left out (T2 names it). Refused when the bare files hold a peer/ file of their own,
+    as it is generated here."""
+    for st, files in sets.items():
+        if any(r.startswith("peer/") for r in files):
+            raise Refused(f"{name(st)}'s bare files hold a peer/ file: --fresh builds the peer map, it is never "
+                          "typed")
+    for st, files in sets.items():
+        try:
+            book = list(csv.DictReader(io.StringIO(files.get("book.csv", b"").decode())))
+        except (UnicodeDecodeError, csv.Error):
+            raise Refused(f"{name(st)}'s book.csv does not parse") from None
+        for svc in arq_services(files):
+            lines = []
+            for o, ofiles in sorted(sets.items()):
+                if o == st:
+                    continue
+                addresses = identities(ofiles)[0].get(svc, (None, []))[1]
+                a, _ = s5066_own(ofiles, svc)
+                if addresses and a is not None:
+                    # Only identity data establishes membership. The book chooses the display label.
+                    call = next((r["call"] for r in book if r.get("service") == svc
+                                 and r.get("call") in addresses), addresses[0])
+                    lines.extend(f"{addr} 0x{a:07X}" for addr in dict.fromkeys([call, *addresses]))
+            files[os.path.join("peer", svc, S5066_PEERS)] = (
+                "# built by --fresh from the other station's bare files: ALE-ADDRESS 5066-ADDRESS\n"
+                + "".join(x + "\n" for x in lines)).encode()
+    return sets
+
+
+def with_shipped_tables(files, shipped):
+    """files with each service table of shipped (a plans/services directory) that files does not replace: the tables
+    that an installed station runs."""
+    out = dict(files)
+    for fn in sorted(os.listdir(shipped)) if os.path.isdir(shipped) else ():
+        if fn.endswith(".json"):
+            with open(os.path.join(shipped, fn), "rb") as fh:
+                out.setdefault(f"services/{fn}", fh.read())
+    return out
+
+
+def peer_lines(data):
+    """The 'ALE-ADDRESS 5066-ADDRESS' lines of a peer map that the controller takes."""
+    out = []
+    for ln in data.decode(errors="replace").splitlines():
+        w = ln.split("#", 1)[0].split()
+        if len(w) == 2 and S5066_RE.fullmatch(w[1]) and 1 <= int(w[1], 16) <= S5066_MAX:
+            out.append(w)
+    return out
+
+
+def peer_maps(sets, station, stations, shipped, name=str):
+    """The peer maps of station, {relative path: bytes}, from the station files sets {station: files} of the stations
+    (none holds a peer/ file) and the service tables shipped. Refused when a service that the station runs ARQ in gets
+    no peer: the reason names stations (by name()), services and files, never a value."""
+    sets = {st: with_shipped_tables(f, shipped) for st, f in sets.items()}
+    maps = {r: d for r, d in add_peer_files(sets, name)[station].items() if r.startswith("peer/")}
+    for svc in arq_services(sets[station]):
+        if peer_lines(maps[os.path.join("peer", svc, S5066_PEERS)]):
+            continue
+        why = []
+        for o in stations:
+            if o == station:
+                continue
+            if o not in sets:
+                why.append(f"there is no station-files folder for {name(o)}")
+                continue
+            if not identities(sets[o])[0].get(svc, (None, []))[1]:
+                why.append(f"{name(o)} has no identity address in {svc}")
+            missing = s5066_own(sets[o], svc)[1]
+            if missing:
+                why.append(f"{name(o)}: {missing}")
+        raise Refused(f"{name(station)} {svc}: the 5066 peer map would hold no peer: " + "; ".join(why))
+    return maps
+
+
+ROLES = ("calling", "data", "voice")
+
+
+def add_role_rows(svc, table, planned, chan_rows, causes):
+    """The calling, data and voice rows of a service's channel table ({LABEL: channel}) that planned, {(service, NAME):
+    row}, lacks, added to both; each row of the plan that the table gives a role gets it. A row already there wins."""
+    # channels.follow_on selects traffic by ale_role. Keep the role local for readback.
+    for name, channel in table.items():
+        role = channel.get("ale_role")
+        if role not in ROLES:
+            continue
+        if not CALL.fullmatch(name):
+            causes.append(f"the {svc} {role} channel is not a designator")
+            continue
+        if (svc, name) not in planned:
+            row = {"name": channel["label"], "service": svc}
+            planned[svc, name] = row
+            chan_rows.append(row)
+        planned[svc, name]["ale_role"] = role
+
+
+def worked_channel_tables(files, plans):
+    """{service: {LABEL: channel}} of each service that an installed station works: the station files' tables over
+    those shipped in plans (the checkout's plans directory)."""
+    out = {}
+    for rel, data in sorted(with_shipped_tables(files, os.path.join(plans, "services")).items()):
+        mt = re.fullmatch(r"services/([a-z0-9_-]+)\.json", rel)
+        if not mt:
+            continue
+        svc = mt.group(1)
+        try:
+            table = json.loads(data)
+        except ValueError:
+            continue  # install.sh refuses it
+        if not isinstance(table, dict) or table.get("worked") is not True:
+            continue
+        channels = files.get(f"channels/{svc}.json")
+        if channels is None:
+            path = os.path.join(plans, "channels", f"{svc}.json")
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as fh:
+                channels = fh.read()
+        try:
+            out[svc] = {c["label"].upper(): c for c in json.loads(channels)["channels"]}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise Refused(f"channels/{svc}.json has no readable channel list") from None
+    return out
+
+
+def install_channel_plan(files, plans):
+    """(core-channels.csv of an installed station, rows added): the operator's file as typed, then the calling, data and
+    voice rows of each worked service that it lacks. With nothing to add, the operator's file as it is (or None)."""
+    data = files.get("core-channels.csv")
+    text, head, typed = "", ["name", "service"], []
+    if data is not None:
+        try:
+            text = data.decode()
+            reader = csv.DictReader(io.StringIO(text), strict=True)
+            head, typed = reader.fieldnames or [], list(reader)
+        except (UnicodeDecodeError, csv.Error):
+            raise Refused("core-channels.csv does not parse") from None
+        if not {"name", "service"} <= set(head):
+            raise Refused("core-channels.csv must have the columns name and service")
+    planned = {(r.get("service"), (r.get("name") or "").strip().upper()): {} for r in typed}
+    added, causes = [], []
+    for svc, table in worked_channel_tables(files, plans).items():
+        add_role_rows(svc, table, planned, added, causes)
+    if causes:
+        raise Refused("; ".join(causes))
+    if not added:
+        return data, 0
+    buf = io.StringIO(text or "name,service\n")
+    buf.seek(0, io.SEEK_END)
+    if text and not text.endswith("\n"):
+        buf.write("\n")
+    csv.DictWriter(buf, fieldnames=head, lineterminator="\n", extrasaction="ignore").writerows(added)
+    return buf.getvalue().encode(), len(added)
+
+
+def built(top, peers=()):
+    """The station values of the directory top, with what they imply: the 5066 peer map, from the other stations'
+    directories peers, and the calling, data and voice rows of each worked service after the operator's channel rows.
+    Every directory is checked first. Returns (files, rows added); raises Refused. A setup from saga gives files that
+    hold both already, and they are unchanged."""
+    files = read_values(top)
+    notes = check(files)
+    if peers:
+        if any(kind_of(r) == "peers" for r in files):
+            raise Refused("the station values hold a peer/ file: give it or --peer-station-files, not both")
+        # Keys sort as the folders' names do, as the stations sort in a setup from saga.
+        dirs = [os.path.realpath(d) for d in (top, *peers)]
+        if len(set(dirs)) != len(dirs):
+            raise Refused("--peer-station-files names a directory twice, or the --station-files directory")
+        keys = [f"{os.path.basename(d)}\0{i:03d}" for i, d in enumerate(dirs)]
+        label = lambda k: "this station" if k == keys[0] else f"peer folder {int(k[-3:])}"
+        sets = {}
+        for k, d in zip(keys, dirs):
+            try:
+                other = files if k == keys[0] else read_values(d)
+                if any(kind_of(r) == "peers" for r in other if k != keys[0]):
+                    raise Refused("it holds a peer/ file: the peer map is built from its identity/ files")
+            except Refused as e:
+                raise Refused(f"{label(k)}: {e}") from None
+            sets[k] = {r: t.encode() for r, t in other.items()}
+        maps = peer_maps(sets, keys[0], keys, os.path.join(REPO, "plans", "services"), label)
+        files = dict(files, **{r: d.decode() for r, d in maps.items()})
+    plan, added = install_channel_plan({r: t.encode() for r, t in files.items()}, os.path.join(REPO, "plans"))
+    if plan is not None:
+        files = dict(files, **{"core-channels.csv": plan.decode()})
+    return files, added, notes
+
+
+def peer_notes():
+    """One line for each installed service that runs ARQ and has no peer in the peer map that the controller reads."""
+    tables = {}
+    for d in (os.path.join(REPO, "plans", "services"), os.path.join(ETC, "services")):
+        for fn in sorted(os.listdir(d)) if os.path.isdir(d) else ():
+            if fn.endswith(".json"):
+                with open(os.path.join(d, fn), "rb") as f:
+                    tables[f"services/{fn}"] = f.read()
+    for svc in arq_services(tables):
+        try:
+            with open(os.path.join(GALE_DIR, svc, S5066_PEERS), "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            data = b""
+        if not peer_lines(data):
+            print(f"      manual: {svc} runs STANAG 5066 ARQ and has no 5066 peer map: ARQ to a linked station fails. "
+                  f"Give --peer-station-files DIR (the other station's files), or peer/{svc}/{S5066_PEERS} in the "
+                  "station values.")
+
+
 # ---- apply: never over a value that the operator changed later ----------------------------------------------
 
 class State:
@@ -866,18 +1179,25 @@ def main(argv):
             return 1 if why else 0
         if argv == ["head-table"]:
             return 0 if head_row(installed_table()) else 3
-        if len(argv) == 2 and argv[0] == "check":
-            for note in check(read_values(argv[1])):
+        if len(argv) >= 2 and argv[0] == "check":
+            for note in built(argv[1], argv[2:])[2]:
                 print(f"  note: {note}")
             return 0
         if len(argv) == 2 and argv[0] == "loaders":
             loaders(argv[1])
             return 0
-        if len(argv) == 3 and argv[0] in ("tables", "core"):
-            files = read_values(argv[1])
-            check(files)
-            return (tables if argv[0] == "tables" else core)(files, argv[2])
-        print("usage: station_values.py check DIR | tables DIR STATE | core DIR STATE | locked", file=sys.stderr)
+        if len(argv) >= 3 and argv[0] == "tables":
+            return tables(built(argv[1], argv[3:])[0], argv[2])
+        if len(argv) == 3 and argv[0] == "core":
+            files, added, _ = built(argv[1])
+            if added:
+                print(f"  channel rows from the service channel tables, after yours: {added}")
+            return core(files, argv[2])
+        if argv == ["peer-notes"]:
+            peer_notes()
+            return 0
+        print("usage: station_values.py check DIR [PEER...] | tables DIR STATE [PEER...] | core DIR STATE | "
+              "peer-notes | locked", file=sys.stderr)
         return 2
     except Refused as e:
         print(f"  {e}")
