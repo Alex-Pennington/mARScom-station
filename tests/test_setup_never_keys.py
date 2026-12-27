@@ -1,0 +1,762 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The installation, the setup and the recovery do not order a radio to key.
+
+  python3 -I tests/test_setup_never_keys.py       (in the assembled station tree)
+
+One counter (Keys) reads each key order that the stand can see: an RTS or DTR line that goes high on gale-key's fake
+PTT port, a CAT transmit command of each radio family of plans/radios, a `key` order to gale-key, a request to the
+message core's station controller (STANAG 5066 SIS) and a draws-send on the Pi head path. Each case reads zero. The
+controls read exactly one, so the counter counts. No radio, serial port, sound card, Pi or other host is reached.
+
+NOT SEEN, and no claim is made about it: the kernel raises RTS and DTR inside open(2) on a real serial port, before a
+program can lower them. A pty and the fake PTT port cannot show that. gale-key opens the PTT port when it starts.
+tools/radio_install.py without --no-keying-start and scripts/install_gale_key.sh enable gale-key and a start at
+plug-in, and scripts/install.sh --fresh restarts a gale-key that ran before (docs/gale-tx.md, "What the test of the
+installation does not see"). The fake PTT port only models that raise, by gale-key's own account of the kernel; the
+counter keeps it apart (Keys.open_raises) and does not count it as an order.
+
+The part with the message core needs appliance-core (GALE_REHEARSE_CORE, else GALE_REHEARSE_BUILD/appliance-core).
+Without it that part fails under the harness (HARNESS_UNIT_DIR) and is skipped when a person runs this file."""
+import contextlib
+import glob
+import io
+import json
+import os
+import pathlib
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path[:0] = [HERE, os.path.join(REPO, "tools"), os.path.join(REPO, "scripts")]
+
+# Imported as modules, so that their tests are not collected a second time.
+import test_gale_key as GK  # noqa: E402
+import test_gale_rx as GR  # noqa: E402
+import test_install_radio as IR  # noqa: E402
+import test_radio_head as RH  # noqa: E402
+import test_radio_install as RI  # noqa: E402
+
+import gale_key  # noqa: E402
+import radio_drivers  # noqa: E402
+import radio_sims  # noqa: E402
+import sis  # noqa: E402
+import station_radio as sr  # noqa: E402
+import station_values as sv  # noqa: E402
+from socket_scratch import socket_scratch  # noqa: E402
+
+SCRATCH = os.path.join(REPO, ".t", "tmp")
+
+
+def transmit_frame(family, f):
+    """True for a CAT frame of this family that keys the radio (or names the keying command)."""
+    if family == "yaesu-5byte":
+        return len(f) == 5 and f[4] == 0x08
+    if family == "icom-civ":
+        return len(f) > 4 and f[4] == 0x1C
+    if family in ("kenwood-ascii", "yaesu-ascii"):
+        return f[:2] in (b"TX", b"MX")
+    if family == "icom-pcr":
+        return False  # a receiver: it has no transmit command
+    raise AssertionError(f"no transmit command is known for the family {family}: add it here")
+
+
+class Keys:
+    """Counts each key order the stand can see. `seen` says what and from where."""
+
+    def __init__(self):
+        self.seen, self.open_raises = [], 0
+
+    def ptt(self, records):
+        """gale-key's fake PTT port log. The raise inside open(2) is kept apart: see the module's text."""
+        high = False
+        for r in records:
+            now = bool(r["rts"] or r["dtr"])
+            if r["ev"] == "open":
+                self.open_raises += now
+            elif now and not high:
+                self.seen.append(("ptt", r["ev"]))
+            high = now
+
+    def cat(self, family, frames):
+        self.seen += [("cat", family) for f in frames if transmit_frame(family, bytes(f))]
+
+    def orders(self, keyer):
+        self.seen += [("gale-key order", o.get("kind")) for o in keyer.orders("key")]
+
+    def requests(self, got):
+        self.seen += [("sis request", g) for g in got]
+
+    def head(self, sends):
+        self.seen += [("draws-send", "") for s in sends if s.get("dry") != "1"]
+
+
+class NoKey(unittest.TestCase):
+    def zero(self, keys):
+        self.assertEqual(keys.seen, [])
+
+
+class CounterCounts(NoKey):
+    """Each source of the counter counts one hand-made transmit of its kind."""
+
+    FRAMES = {"yaesu-5byte": b"\0\0\0\0\x08", "icom-civ": bytes.fromhex("fefe94e01c0001fd"),
+              "kenwood-ascii": b"TX;", "yaesu-ascii": b"TX1;"}
+
+    def test_every_family_of_the_radio_files_is_known(self):
+        families = set()
+        for path in glob.glob(os.path.join(REPO, "plans", "radios", "*.json")):
+            with open(path, "rb") as f:
+                families.add(radio_drivers.parse_radio_file(f.read(), os.path.basename(path))["family"])
+        self.assertEqual(families - {"icom-pcr"}, set(self.FRAMES))
+
+    def test_each_source_counts_one(self):
+        for family, frame in self.FRAMES.items():
+            k = Keys()
+            k.cat(family, [frame])
+            self.assertEqual(len(k.seen), 1, family)
+        k = Keys()
+        k.ptt([{"ev": "open", "rts": 1, "dtr": 1}, {"ev": "clear", "rts": 0, "dtr": 0},
+               {"ev": "assert-rts", "rts": 1, "dtr": 0}, {"ev": "clear", "rts": 0, "dtr": 0}])
+        self.assertEqual((len(k.seen), k.open_raises), (1, 1))
+        k = Keys()
+        k.head([{"dry": None}, {"dry": "1"}])
+        self.assertEqual(len(k.seen), 1)
+
+
+# ---- (a) scripts/install.sh for a station with a radio -----------------------------------------------------------
+
+class LoggedPort(IR.Port):
+    def __init__(self, frames):
+        super().__init__()
+        self.frames = frames
+
+    def write(self, b):
+        self.frames.append(bytes(b))
+        return super().write(b)
+
+
+class InstallRadio(IR.Base, NoKey):
+    """Stage 8 of install.sh: the radio step (scripts/station_radio.py) on a fake root."""
+
+    def logged(self, step="radio"):
+        frames = []
+        code, out = self.run_step(step, lambda: LoggedPort(frames))
+        keys = Keys()
+        keys.cat("yaesu-5byte", frames)
+        self.zero(keys)
+        return code, out, frames
+
+    def test_first_and_second_run(self):
+        code, out, frames = self.logged()
+        self.assertEqual(code, sr.RESTART, out)
+        self.assertTrue(frames, "the radio was not asked: the counter saw nothing to judge")
+        self.assertNotIn("SYSTEMD_WANTS", self.at("/etc/udev/rules.d/99-greybeard-radio-ports.rules"))
+        self.logged()
+        self.logged("tuner")
+
+    def test_radio_does_not_answer_and_ports_not_there(self):
+        frames = []
+
+        class Mute(LoggedPort):
+            def write(self, b):
+                self.frames.append(bytes(b))
+                return len(b)
+        code, out = self.run_step("radio", lambda: Mute(frames))
+        self.assertIn("DOES NOT ANSWER", out)
+        keys = Keys()
+        keys.cat("yaesu-5byte", frames)
+        self.zero(keys)
+
+
+def shell_function(path, name):
+    with open(path, encoding="utf-8") as f:
+        found = re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}[^\n]*\n|^{name}\(\) \{{[^\n]*\}}[^\n]*\n", f.read())
+    assert found, f"{name} is not in {path}"
+    return found.group(0)
+
+
+# install.sh's own functions with stand-ins: no command changes this computer. Each systemctl call is written down.
+STUBS = r'''
+set -uo pipefail
+STATE=$T/state BASE=$T/base SRC=$T/src CORE=$T/core WEB=$T/web TREE=$T/tree MODEM_BUILD=$T/mb RXLIB=$T/rx
+CORE_APP=core CONF=$T/conf BIN=$T/bin HOME=$T RECV=$T/recv CTL=$T/ctl DRY=0 VALUES=$T/values ONLY='' TO=10
+STATION_SRC=$T/station RADIO_PY=$T/radio.py DRAWS_PIN=0 TUNER_UNIT=$T/none MELPE_SRC='' TX_START='' RX_UNIT=$T/rx.unit
+say() { :; }
+die() { echo "die $*" >&2; exit 1; }
+record() { printf '%s\n' "$2" >"$1"; }
+log() { echo "$*" >>"$T/calls"; }
+must() { case $1 in sudo | systemctl) "$@" ;; *) log "must $*" ;; esac; }
+run() { must "$@"; }
+sudo() { [[ $1 == -n ]] && shift; case $1 in systemctl) "$@" ;; *) log "sudo $*" ;; esac; }
+systemctl() {
+    log "systemctl $*"
+    local a unit=${!#}
+    for a; do
+        case $a in
+            is-active) [[ " $ACTIVE " == *" $unit "* ]]; return ;;
+            is-enabled) if [[ " $ENABLED " == *" $unit "* ]]; then echo enabled; return 0; fi; echo disabled; return 1 ;;
+        esac
+    done
+}
+need_sudo() { :; }
+station_py() { case $2 in head) return 3 ;; radio | code) return 10 ;; *) return 0 ;; esac; }
+fetch() { :; }; at_pin() { :; }; build_tree() { :; }; radio_stamp() { echo new; }; radio_configured() { return 1; }
+radio_controller_answers() { :; }; core_unit_side() { return 0; }; modem_files() { :; }
+fresh_py() { :; }; save_record() { :; }; verify() { :; }
+'''
+
+
+class InstallShell(NoKey):
+    """install.sh's radio_side, radio_refresh and the --fresh run's own stop, restart and resume steps."""
+
+    INSTALL = os.path.join(REPO, "scripts", "install.sh")
+    FRESH = os.path.join(REPO, "scripts", "install_fresh.sh")
+
+    def run_shell(self, body, active="", enabled=""):
+        os.makedirs(SCRATCH, exist_ok=True)
+        t = tempfile.mkdtemp(prefix="sh.", dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, t, True)
+        os.makedirs(os.path.join(t, "state"))
+        script = STUBS + "".join(shell_function(self.INSTALL, n) for n in ("restart_rx", "radio_side",
+                                                                           "radio_refresh"))
+        script += f'. "{self.FRESH}"\nfresh_py() {{ :; }}\n' + body
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                           env={"T": t, "ACTIVE": active, "ENABLED": enabled, "PATH": "/usr/bin:/bin"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("command not found", r.stderr)
+        calls = pathlib.Path(t, "calls")
+        return calls.read_text().splitlines() if calls.exists() else []
+
+    @staticmethod
+    def changes(calls):
+        """The calls that can start a unit, or make one start later, and name gale-key."""
+        return [c for c in calls if "gale-key" in c
+                and re.search(r"\b(start|restart|try-restart|reload-or-restart|enable)\b", c)]
+
+    def test_first_run_and_second_run(self):
+        first = self.run_shell("radio_side; radio_refresh\n")
+        self.assertIn("systemctl restart gale-rx", first)  # the steps ran
+        self.assertEqual(self.changes(first), [])
+
+    def fresh(self, **state):
+        calls = self.run_shell("fresh_begin; fresh_end; fresh_finish 0\n", **state)
+        self.assertIn("systemctl cat gale-key.service", calls)  # the run looked at the keying units
+        return calls
+
+    def test_fresh_with_gale_key_neither_running_nor_enabled(self):
+        calls = self.fresh(active="gale-rx.service", enabled="gale-rx.service")
+        self.assertIn("systemctl start gale-rx.service", calls)  # what ran before runs again
+        self.assertEqual(self.changes(calls), [])
+
+    def test_fresh_with_gale_key_enabled_but_not_running(self):
+        self.assertEqual(self.changes(self.fresh(enabled="gale-key.service gale-key-approver.service")), [])
+
+    def test_known_point_fresh_restarts_a_gale_key_that_ran(self):
+        """KNOWN: the restart opens the PTT port again; what the kernel does inside that open is not seen here."""
+        calls = self.fresh(active="gale-key.service", enabled="gale-key.service")
+        self.assertEqual(self.changes(calls), ["systemctl try-restart gale-key.service"])
+        self.assertNotIn("systemctl stop gale-key.service", calls)
+
+
+# ---- (b) tools/radio_install.py ----------------------------------------------------------------------------------
+
+class GonePort(radio_sims.SimPort):
+    """The device goes away: after `writes` writes, each write and read fails."""
+
+    def __init__(self, sim, writes, root):
+        super().__init__(sim)
+        self.left, self.root = writes, root
+
+    def write(self, b):
+        if self.left <= 0:
+            shutil.rmtree(os.path.join(self.root, "dev/serial/by-id"), True)
+            raise OSError("the device is gone")
+        self.left -= 1
+        return super().write(b)
+
+    def read(self, n):
+        if self.left <= 0:
+            raise OSError("the device is gone")
+        return super().read(n)
+
+
+class RadioInstall(RI.Base, NoKey):
+    models = sorted(os.path.basename(p)[:-5] for p in glob.glob(os.path.join(REPO, "plans", "radios", "*.json")))
+
+    def spec(self, model):
+        with open(os.path.join(REPO, "plans", "radios", model + ".json"), "rb") as f:
+            return radio_drivers.parse_radio_file(f.read(), model + ".json")
+
+    def connected(self, family, port=radio_sims.SimPort, **sim):
+        """Hooks for a radio of this family on the cable, and its simulator."""
+        radio = radio_sims.SIMS[family](**sim)
+        return self.hooks(opener=lambda spec, p: radio_drivers.open_driver(spec, port=port(radio))), radio
+
+    def install(self, model, hooks, *extra):
+        code, res, _ = self.goj("--radio", model, "--ptt-line", "rts", "--audio-card", "CODEC", *extra, hooks=hooks)
+        return code, res
+
+    def judge(self, radio, family, res=None):
+        keys = Keys()
+        keys.cat(family, radio.frames)
+        self.zero(keys)
+        for c in (res or {}).get("changes", []):  # no unit is ever started
+            self.assertNotRegex(c["path"], r"systemctl .*\b(re)?start\b")
+
+    def test_dry_run_install_and_again_for_each_radio(self):
+        for model in self.models:
+            family = self.spec(model)["family"]
+            hooks, radio = self.connected(family)
+            code, res = self.install(model, hooks, "--dry-run")
+            self.assertEqual(code, 0, (model, res))
+            self.assertEqual(self.tree(), [], model)
+            self.judge(radio, family, res)
+            for _ in range(2):
+                code, res = self.install(model, hooks, "--no-keying-start")
+                self.assertEqual(code, 0, (model, res))
+                self.judge(radio, family, res)
+            self.assertNotIn(b"SYSTEMD_WANTS", RI.read(self.path("/etc/udev/rules.d/99-greybeard-radio-ports.rules")))
+            self.tearDown_root()
+
+    def tearDown_root(self):
+        for top in ("etc", "usr", "var", "home/member/.local"):
+            shutil.rmtree(os.path.join(self.root, top), True)
+
+    def test_wrong_model_whatever_radio_is_on_the_cable(self):
+        """Each model is named while a radio of another family answers: what that radio receives keys nothing."""
+        for model in self.models:
+            for family in radio_sims.SIMS:
+                if family == self.spec(model)["family"]:
+                    continue
+                hooks, radio = self.connected(family)
+                code, res = self.install(model, hooks)
+                if self.spec(model)["family"] != "icom-pcr":  # a set-only receiver is never asked
+                    self.assertEqual(code, 3, (model, family, res))
+                self.judge(radio, family, res)
+                self.tearDown_root()
+        code, res, _ = self.goj("--radio", "no-such-radio", "--ptt-line", "rts")
+        self.assertEqual(code, 2, res)
+
+    def test_wrong_port(self):
+        hooks, radio = self.connected("yaesu-5byte")
+        by_id = RI.ri.BY_ID
+        for extra in (["--cat-port", by_id + RI.PTT], ["--ptt-port", by_id + RI.CAT],
+                      ["--cat-port", by_id + "usb-Not_There-if00-port0"], ["--cat-port", "/dev/ttyUSB0"]):
+            code, res = self.install("ft897d", hooks, *extra)
+            self.assertIn(code, (2, 3), (extra, res))
+            self.assertEqual(self.tree(), [])
+        self.judge(radio, "yaesu-5byte")
+
+    def test_no_answer(self):
+        for model in self.models:
+            family = self.spec(model)["family"]
+            if family == "icom-pcr":
+                continue
+            hooks, radio = self.connected(family, mute=True)
+            code, res = self.install(model, hooks)
+            self.assertEqual(code, 3, (model, res))
+            self.judge(radio, family, res)
+
+    def test_device_gone_in_the_middle(self):
+        for model in self.models:
+            family = self.spec(model)["family"]
+            if family == "icom-pcr":
+                continue
+            for writes in (0, 1):
+                hooks, radio = self.connected(family, port=lambda s: GonePort(s, writes, self.root))
+                code, res = self.install(model, hooks)
+                self.assertIn(code, (0, 3), (model, writes, res))
+                self.judge(radio, family, res)
+                self.tearDown_root()
+                os.makedirs(self.byid, exist_ok=True)
+                for n in (RI.CAT, RI.PTT):
+                    RI.put(os.path.join(self.byid, n))
+
+    def test_known_point_keying_start_is_enabled_without_the_flag(self):
+        """KNOWN: without --no-keying-start, gale-key is enabled and the port rule starts it at a plug-in. It is
+        not started by the installer. Its open of the PTT port is not seen here."""
+        hooks, radio = self.connected("yaesu-5byte")
+        code, res = self.install("ft897d", hooks)
+        self.assertEqual(code, 0, res)
+        self.assertIn(b'SYSTEMD_WANTS}+="gale-key.service"',
+                      RI.read(self.path("/etc/udev/rules.d/99-greybeard-radio-ports.rules")))
+        self.assertIn("systemctl enable gale-key.service", [c["path"] for c in res["changes"]])
+        self.judge(radio, "yaesu-5byte", res)
+
+    def test_known_point_install_gale_key_enables_a_start_at_plug_in(self):
+        """KNOWN: scripts/install_gale_key.sh renders a rule that starts gale-key at a plug-in."""
+        r = subprocess.run(["bash", os.path.join(REPO, "scripts", "install_gale_key.sh"), "--ptt-line", "rts",
+                            "--audio-card", "CODEC", "--audio-group", "audio", "--scu17-serial", "TEST0000",
+                            "--user", "member", "--home", "/home/member", "--root", self.root, "--no-systemctl"],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(b"gale-key.service", RI.read(self.path("/etc/udev/rules.d/99-greybeard-scu17-ports.rules")))
+        self.assertIn("Not started now", r.stdout)
+
+
+# ---- (c) incorrect station values --------------------------------------------------------------------------------
+
+class BadValues(IR.Base, NoKey):
+    BAD = (("core-settings.conf", "ptt-line = CAT\n"), ("core-settings.conf", "tune = on\n"),
+           ("identity/amateur/own_address.txt", "TEST@\n"), ("radios.json", "{"),
+           ("chrony/timesync.conf", "allow all\n"), ("book.csv", "no,such,columns\n"))
+
+    def test_refused_before_anything_is_opened_or_written(self):
+        for rel, text in self.BAD:
+            with self.subTest(rel=rel, text=text):
+                path = os.path.join(self.values, rel)
+                old = IR.read(path) if os.path.exists(path) else None
+                self.put(rel, text)
+                frames = []
+                with self.assertRaises(sv.Refused):
+                    self.run_step("radio", lambda: LoggedPort(frames))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(sv.main(["check", self.values]), 2)
+                self.assertEqual((frames, self.installed()), ([], []))
+                os.remove(path)
+                if old is not None:
+                    self.put(rel, old)
+
+    def test_a_ptt_line_that_is_no_line_installs_nothing(self):
+        self.put("gale-key.conf", "ptt-line = cat\naudio-card = CODEC\n")
+        frames = []
+        try:
+            code, _ = self.run_step("radio", lambda: LoggedPort(frames))
+        except SystemExit as e:  # radio_install.py's own argument check
+            code = e.code
+        self.assertNotIn(code, (sr.DONE, sr.RESTART))
+        self.assertEqual((frames, self.installed()), ([], []))
+
+
+# ---- (d) start and restart of the services -----------------------------------------------------------------------
+
+class KeyService(GK.Fixture, NoKey):
+    """gale-key as a process on the fake PTT port, started, stopped and started again."""
+
+    start, stop_service, ctl, step_key = (GK.Service.start, GK.Service.stop_service, GK.Service.ctl,
+                                          GK.Service.step_key)
+
+    def setUp(self):
+        super().setUp()
+        self.fake_core = GK.FakeCore(self)
+        self.addCleanup(self.fake_core.close)
+        self.core_port = self.fake_core.port
+        self.fake_rx = GK.FakeRx(self)
+        self.addCleanup(self.fake_rx.close)
+        self.write_conf()
+
+    def count(self):
+        keys = Keys()
+        keys.ptt(self.ptt_log())
+        keys.cat("yaesu-5byte", self.radio.frames)
+        return keys
+
+    def start_and_restart(self):
+        self.start()
+        time.sleep(1.5)
+        self.assertTrue(self.ctl({"cmd": "status"})["ok"])
+        self.stop_service()
+        if os.path.exists(self.sock):
+            os.unlink(self.sock)
+        self.start()
+        time.sleep(1.5)
+        keys = self.count()
+        self.zero(keys)
+        # The fake port models one raise, inside the first open; the restart finds B0 saved and models none.
+        self.assertEqual(keys.open_raises, 1)
+        self.assertEqual(self.aplay_records(), [])
+
+    def test_no_step_records(self):
+        self.start_and_restart()
+
+    def test_a_dummy_load_record_only(self):
+        self.interlock()
+        self.start_and_restart()
+
+    def test_a_cancelled_step(self):
+        self.interlock()
+        self.start()
+        self.assertEqual(self.step_key(phrase="n")["exit"], 2)
+        self.assertTrue(self.ctl({"cmd": "prepare", "kind": "step:dummy_load"})["ok"])  # never answered
+        self.zero(self.count())
+        self.stop_service()
+        self.start_and_restart()
+
+    def test_old_permissions(self):
+        self.interlock(antenna="0" * 64)  # for another antenna setup
+        self.enable_air(ptt="dtr")        # for the other PTT line
+        self.start_and_restart()
+
+    def test_every_permission_and_an_old_order_in_the_outbox(self):
+        self.interlock()
+        self.enable_air()
+        for name in ("old.wav", "cut.wav"):
+            GK.write_wav(os.path.join(self.outbox, name), 0.5)
+        with open(os.path.join(self.state, gale_key.LOG_NAME), "a") as f:  # a key cut mid-way by a stop
+            f.write(json.dumps({"utc": gale_key.utc_text(GK.utc_now()), "event": "key-up", "burst": "cut.wav"}) + "\n")
+        self.start_and_restart()
+        with open(os.path.join(self.outbox, "cut.key.json")) as f:
+            self.assertEqual(json.load(f)["result"], "refused")
+
+    def test_control_one_permitted_bench_key_counts_one(self):
+        self.interlock()
+        self.start()
+        rep = self.step_key()
+        self.assertEqual(rep["exit"], 0, rep)
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
+
+class Controller(GR.Base, NoKey):
+    """gale-rx as a process, against the fake FT-897D, a fake gale-key and a fake gale-tx."""
+
+    cgroup, stop, ask, wait, table, start, client, status, ft897 = (
+        GR.Controller.cgroup, GR.Controller.stop, GR.Controller.ask, GR.Controller.wait, GR.Controller.table,
+        GR.Controller.start, GR.Controller.client, GR.Controller.status, GR.Controller.ft897)
+    setUp, tearDown = GR.Controller.__dict__["setUp"], GR.Controller.__dict__["tearDown"]
+
+    def count(self, radios=()):
+        keys = Keys()
+        keys.orders(self.keyer)
+        for r in radios or [self.radio]:
+            keys.cat("yaesu-5byte", r.frames)
+        return keys
+
+    def test_start_and_restart_with_an_old_order_in_the_outbox(self):
+        GK.write_wav(os.path.join(self.outbox, "sis-0000000000000000-1.wav"), 0.5)
+        for _ in range(2):
+            self.start()
+            time.sleep(3)
+            self.zero(self.count())
+            self.stop()
+
+    def test_restart_after_a_stop_in_the_middle_of_a_send(self):
+        self.start()
+        self.keyer.key_s = 20
+        self.client(13).send(b"one frame", ttl=60)
+        self.wait(lambda: self.keyer.orders("key"), "the order")
+        self.assertEqual(len(self.count().seen), 1)  # the permitted send, counted
+        self.proc.kill()
+        self.proc.communicate(timeout=30)
+        self.start()
+        time.sleep(5)
+        self.assertEqual(len(self.count().seen), 1, "the restart ordered a key")
+
+    def test_the_port_goes_away_and_comes_back(self):
+        self.start()
+        path, old = self.radio.path, self.radio
+        old.close()
+        time.sleep(3)  # the controller meets the closed port
+        spare = []
+        self.radio = GR.FakeFT897()
+        while self.radio.path != path and len(spare) < 64:  # the same name again, as a by-id link gives
+            spare.append(self.radio)
+            self.radio = GR.FakeFT897()
+        for r in spare:
+            self.addCleanup(r.close)
+        self.assertEqual(self.radio.path, path, "no pty with the old name could be made")
+        self.wait(lambda: self.radio.frames, "the controller asks the radio again")
+        time.sleep(3)
+        self.zero(self.count([old, self.radio]))
+
+
+class Head(GR.Base, NoKey):
+    """gale-rx with a radio head (the Pi keys): tests/test_radio_head.py's stand."""
+
+    cgroup, stop, ask, wait, client, status = (GR.Controller.cgroup, GR.Controller.stop, GR.Controller.ask,
+                                               GR.Controller.wait, GR.Controller.client, GR.Controller.status)
+    setUp, tearDown, antenna, interlock, start, unit_row, tunes, sends, on_net = (
+        RH.Run.__dict__[n] for n in ("setUp", "tearDown", "antenna", "interlock", "start", "unit_row", "tunes",
+                                     "sends", "on_net"))
+
+    def count(self):
+        keys = Keys()
+        keys.head(self.sends())
+        return keys
+
+    def restart_twice(self):
+        spool = os.path.join(self.priv, "unit-tx")
+        os.makedirs(spool, mode=0o700, exist_ok=True)
+        GK.write_wav(os.path.join(spool, "sis-0000000000000000-1.wav"), 0.5)  # an old burst
+        for _ in range(2):
+            self.start(until=self.on_net)
+            time.sleep(3)
+            self.zero(self.count())
+            self.stop()
+
+    def test_start_and_restart_with_no_step_record_on_the_pi(self):
+        os.remove(self.f.tx_file)
+        self.restart_twice()
+
+    def test_start_and_restart_with_the_dummy_load_record(self):
+        self.restart_twice()
+
+    def test_control_one_operator_send_counts_one(self):
+        self.start(until=self.on_net)
+        c = self.client(13)
+        c.send(b"one frame", ttl=30)
+        self.assertEqual(c.read(timeout=30)["type"], sis.S_MANAGEMENT_MSG_INDICATION)
+        time.sleep(2)
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
+
+# ---- (e) the practice exercise (TRAINING) ------------------------------------------------------------------------
+
+def core_binary():
+    build = os.environ.get("GALE_REHEARSE_BUILD") or os.path.expanduser("~/.cache/greybeard-ale/rehearse")
+    return os.environ.get("GALE_REHEARSE_CORE") or os.path.join(build, "appliance-core")
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Practice(NoKey):
+    """The message core with a stand-in station controller: a SIS server (tools/sis.py) and a control socket."""
+
+    def setUp(self):
+        core = core_binary()
+        if not os.access(core, os.X_OK):
+            if os.environ.get("HARNESS_UNIT_DIR"):
+                self.fail("appliance-core is not built (GALE_REHEARSE_CORE): the practice case is not proven")
+            self.skipTest("appliance-core is not built (GALE_REHEARSE_CORE)")
+        os.makedirs(SCRATCH, exist_ok=True)
+        d = tempfile.mkdtemp(prefix="pr.", dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, d, True)
+        short = socket_scratch(os.path.join(d, "sis-afmars.sock"))
+        if short:
+            self.addCleanup(short.cleanup)
+        run = short.name if short else d
+        services = os.path.join(d, "services")
+        shutil.copytree(os.path.join(HERE, "fixtures", "test-services", "plans", "services"), services)
+        os.chmod(services, 0o755)
+        for name in os.listdir(services):
+            os.chmod(os.path.join(services, name), 0o644)
+        table = os.path.join(services, "afmars.json")
+        t = json.loads(pathlib.Path(table).read_text())
+        t["messages"]["encryption"], t["keying"]["identity_file"] = True, None
+        pathlib.Path(table).write_text(json.dumps(t))
+
+        self.got = []
+        server = sis.Server("/system.slice/core.service", {13: "operator", 14: "automatic"},
+                            lambda cid, service, kind, req: self.got.append((service, kind)), lambda *a: None,
+                            lambda cid: None, lambda event, **kw: None, proc=os.path.join(d, "proc"))
+        for name in ("afmars", "amars", "ars"):
+            server.open(name, os.path.join(run, f"sis-{name}.sock"))
+        control = socket.socket(socket.AF_UNIX)
+        control.bind(os.path.join(run, "control.sock"))
+        control.listen(16)
+        control.settimeout(0.2)
+        stop = threading.Event()
+
+        def answer():
+            while not stop.is_set():
+                try:
+                    c, _ = control.accept()
+                    c.recv(65536)
+                    c.sendall(b'{"ok":true,"claim":null,"radios":[],"send_channel":{"afmars":"A"}}\n')
+                    c.close()
+                except OSError:
+                    continue
+
+        def serve():
+            while not stop.is_set():
+                r, w, _ = select.select(server.fds(), server.wfds(), [], 0.05)
+                server.handle(r, w)
+        threads = [threading.Thread(target=f, daemon=True) for f in (answer, serve)]
+        for th in threads:
+            th.start()
+
+        self.port = free_port()
+        argv = [core, "--db-dir", os.path.join(d, "db"), "--captures", os.path.join(d, "caps"),
+                "--outbox", os.path.join(d, "db", "outbox"), "--api-port", str(self.port), "--web-port",
+                str(free_port()), "--link", "controller", "--controller-socket", os.path.join(run, "control.sock"),
+                "--controller-sis-dir", run, "--station", "N0CALL", "--services-dir", services, "--services-unlocked"]
+        for name in ("amars", "ars"):
+            own = os.path.join(d, "own-" + name)
+            pathlib.Path(own).write_text("N0CALL\n")
+            argv += [f"--{name}-own-address", own]
+        with open(os.path.join(d, "core.log"), "w") as log:
+            proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, HOME=d))
+        os.makedirs(os.path.join(d, "proc", str(proc.pid)))
+        pathlib.Path(d, "proc", str(proc.pid), "cgroup").write_text("0::/system.slice/core.service\n")
+
+        def end():
+            proc.terminate()
+            proc.wait(60)
+            stop.set()
+            for th in threads:
+                th.join(5)
+            control.close()
+        self.addCleanup(end)
+        self.conn = None
+        deadline = time.time() + 60
+        while self.conn is None:
+            try:
+                self.conn = socket.create_connection(("127.0.0.1", self.port), timeout=90)
+            except OSError:
+                self.assertIsNone(proc.poll(), pathlib.Path(d, "core.log").read_text()[-2000:])
+                self.assertLess(time.time(), deadline, "the core does not answer")
+                time.sleep(0.1)
+        self.replies = self.conn.makefile()
+        self.addCleanup(self.conn.close)
+        self.addCleanup(self.replies.close)
+
+    def api(self, **req):
+        self.conn.sendall(json.dumps(req).encode() + b"\n")
+        return json.loads(self.replies.readline())
+
+    def ok(self, **req):
+        r = self.api(**req)
+        self.assertTrue(r.get("ok"), r)
+        return r
+
+    def send(self):
+        return self.ok(cmd="compose_send", service="afmars", template="FREE_FORM", procedure="ACP127_PLAINDRESS",
+                       prec="R", routing="N0CALL", originator="N0CALL", **{"from": "A"}, to="B", to_station="TEST1",
+                       text="HELLO")
+
+    def y(self, msg_id):
+        """The operator's y, as the screen gives it: prepare, then confirm after the dialog's least time."""
+        p = self.api(cmd="key_prepare", msg_id=msg_id)
+        if not p.get("ok"):
+            return p
+        time.sleep(1)
+        return self.api(cmd="key_confirm", prepare_id=p["prepare_id"], confirm="Y")
+
+    def test_a_practice_send_asks_nothing_and_the_same_send_outside_it_asks_once(self):
+        self.ok(cmd="channel_put", name="A", service="afmars")
+        self.ok(cmd="net_tape", net="TRAINING NET", members="N0CALL", days="31", send="Y", service="afmars")
+        self.ok(cmd="training", on="Y")
+        practice = self.send()
+        refused = self.y(practice["id"])
+        self.assertFalse(refused.get("ok"), refused)
+        self.assertIn("training", refused["error"])
+        time.sleep(4)
+        keys = Keys()
+        keys.requests(self.got)
+        self.zero(keys)
+
+        self.ok(cmd="training", on="N")
+        real = self.send()
+        answered = self.y(real["id"])
+        self.assertTrue(answered.get("ok"), answered)
+        time.sleep(4)
+        keys = Keys()
+        keys.requests(self.got)
+        self.assertEqual(len(keys.seen), 1, keys.seen)
+
+
+if __name__ == "__main__":
+    unittest.main()
