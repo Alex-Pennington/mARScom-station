@@ -14,7 +14,8 @@
 #   scripts/install.sh --undo-quiet    put back what stage 1 turned off, then stop
 #   scripts/install.sh --fresh --station-files DIR [--screen monitor|none]
 #                                   remove what the installation built and build every program again from
-#                                   source; records, tables and the old database are held. No terminal, no
+#                                   source; records, tables and the old database are held. Everything from
+#                                   the network is downloaded before the first stop or removal. No terminal, no
 #                                   questions. Exit 0 passed, 1 a step failed or RECORDS BREACH, 2 refused
 #                                   before any change. With --dry-run: print the plan
 #   scripts/install.sh --station-files DIR
@@ -112,6 +113,7 @@ NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=()
 FRESH=0
+APT_READY=0  # --fresh read the package lists and downloaded the packages before its removal
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 PEERS=()
 VALUES_PY=$STATION_SRC/scripts/station_values.py
@@ -190,6 +192,51 @@ record() {  # record FILE TEXT
     log "write $1"
     printf '%s\n' "$2" >"$1" || die "Cannot write $1"
 }
+
+# ---- Downloads ----
+
+# The lines that mean a network failure. A hash that does not agree is never one.
+NPM_NET='^npm (ERR!|error) code (ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EPIPE|ERR_SOCKET_TIMEOUT|EIDLETIMEOUT|E408|E429|E5[0-9][0-9])$'
+GIT_APT_NET='Could not resolve|Temporary failure resolving|Failed to connect|Could not connect|Unable to connect|Connection (reset|refused|timed out|failed)|Operation timed out|Network is unreachable|early EOF|RPC failed|hung up unexpectedly|GnuTLS recv error|returned error: 5[0-9][0-9]'
+network_fault() {  # network_fault PATTERN OUTPUT
+    ! grep -qE 'Hash Sum mismatch|EINTEGRITY' <<<"$2" && grep -qE "$1" <<<"$2"
+}
+# One try of a download. Its output goes to the log and stays in DOWNLOAD_OUT.
+download_try() {  # download_try COMMAND...
+    local rc
+    log "+ $*"
+    DOWNLOAD_OUT=$("$@" 2>&1)
+    rc=$?
+    [[ -z $DOWNLOAD_OUT ]] || printf '%s\n' "$DOWNLOAD_OUT" | mask >>"$LOG"
+    log "= exit $rc"
+    return "$rc"
+}
+# The end of a run whose download failed. Before the removal of a fresh run it is a refusal (exit 2). The old
+# installation is named only when this run and no earlier one that did not end well changed it.
+download_failed() {  # download_failed 1|0 (the network or not) WHAT
+    local text="The command for $2 failed. This is not a network failure. The log gives the cause."
+    (($1 == 0)) || text="The internet connection broke. The download of $2 did not finish. You can start the setup again."
+    tail -n 30 "$LOG" >&2
+    ((FRESH && !FRESH_BEGUN)) || die "$text"
+    [[ -e $FRESH_UNITS ]] || text+=" The old installation was not changed."
+    say "REFUSED: $text" >&2
+    say "The log is $LOG" >&2
+    exit 2
+}
+# npm ci with the versions and hashes of the lock file. A network failure: three tries in all.
+npm_ci() {  # npm_ci DIR [OPTION...]
+    local dir=$1 n
+    shift
+    if ((DRY)); then would "run: npm --prefix $dir ci --no-audit --no-fund"; return 0; fi
+    for n in 1 2 3; do
+        log "npm packages: try $n of 3"
+        download_try npm --prefix "$dir" ci --no-audit --no-fund "$@" && return 0
+        network_fault "$NPM_NET" "$DOWNLOAD_OUT" || download_failed 0 "the npm packages"
+        ((n == 3)) || { say "  The npm download failed. The next try starts in $((n * 10)) seconds."; sleep $((n * 10)); }
+    done
+    download_failed 1 "the npm packages"
+}
+apt_update() { ((APT_READY)) || must sudo apt-get -o DPkg::Lock::Timeout=600 update; }
 
 # ---- Stage 0: preflight ----
 
@@ -479,7 +526,7 @@ work_2() {
     local missing
     mapfile -t missing < <(missing_packages)
     ((${#missing[@]})) || die "The packages are installed, but python3 cannot import numpy, scipy and serial."
-    must sudo apt-get -o DPkg::Lock::Timeout=600 update
+    apt_update
     must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
 }
 
@@ -544,7 +591,7 @@ work_4() {
 check_5() { [[ $(cat "$STATE/web.pin" 2>/dev/null) == "$(pin mARScom-web)" && -f $WEB/index.html ]]; }
 work_5() {
     ((DRY)) || at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
-    must npm --prefix "$SRC/mARScom-web" ci --no-audit --no-fund
+    npm_ci "$SRC/mARScom-web"
     must npm --prefix "$SRC/mARScom-web" run build  # ends with scripts/check-offline.mjs
     must rm -rf "$WEB"
     must cp -r "$SRC/mARScom-web/dist" "$WEB"
@@ -682,14 +729,18 @@ screen_plan() {
     [[ ! -e $KIOSK_UNIT ]] || kiosk_ours || die "A kiosk that this script did not install is here. It is not changed."
 }
 installed() { [[ $(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null) == installed ]]; }
+kiosk_missing() {
+    local p
+    for p in cage chromium libpam-systemd; do installed "$p" || echo "$p"; done
+    command -v chvt >/dev/null || echo kbd
+    command -v ss >/dev/null || echo iproute2
+    command -v pgrep >/dev/null || echo procps
+}
 kiosk_packages() {
-    local p missing=() plan
-    for p in cage chromium libpam-systemd; do installed "$p" || missing+=("$p"); done
-    command -v chvt >/dev/null || missing+=(kbd)
-    command -v ss >/dev/null || missing+=(iproute2)
-    command -v pgrep >/dev/null || missing+=(procps)
+    local missing=() plan
+    mapfile -t missing < <(kiosk_missing)
     ((${#missing[@]})) || return 0
-    must sudo apt-get -o DPkg::Lock::Timeout=600 update
+    apt_update
     if ((!DRY)); then
         [[ " ${missing[*]} " != *" chromium "* || $(apt-cache policy chromium | awk '/Candidate:/ {print $2}') == *linuxmint* ]] ||
             die "apt has no chromium package of Linux Mint. The monitor screen needs it."
@@ -998,7 +1049,7 @@ install_packages() {
         [[ $(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null) == installed ]] || missing+=("$p")
     done
     ((${#missing[@]})) || return 0
-    must sudo apt-get -o DPkg::Lock::Timeout=600 update
+    apt_update
     must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
 }
 
@@ -1699,6 +1750,7 @@ fi
 # A dry run with --quiet reads no marker, so it shows what --quiet would turn off.
 ((!KEEP)) || say "The desktop is kept. To turn it off: scripts/install.sh --quiet"
 if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; fi
+((!FRESH)) || fresh_fetch  # every download, before the first stop or removal
 ((!FRESH)) || fresh_begin
 for n in {1..9}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi

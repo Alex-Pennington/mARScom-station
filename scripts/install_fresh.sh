@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # shellcheck shell=bash disable=SC2154  # the variables and helpers are those of scripts/install.sh
 # scripts/install.sh --fresh (docs/install-from-scratch.md, "A fresh run"): remove what the installation built and
-# build every program again from source. Sourced by install.sh. The order: refuse (exit 2, no change), note what
-# must be held, stop, set the core's database aside, remove, then the stages, then the proof.
+# build every program again from source. Sourced by install.sh. The order: refuse (exit 2, no change), download
+# everything (a failure ends here, exit 2), note what must be held, stop, set the core's database aside, remove, then
+# the stages, then the proof.
 #
 # Keying: nothing here keys, orders a transmission, writes a step marker or grants an ALE answer. gale-key and its
 # approver are not stopped. Where they run, they are restarted (try-restart) after the stages so that they run the
@@ -15,6 +16,7 @@ FRESH_BASELINE=$STATE/fresh.records
 FRESH_UNITS=$STATE/fresh.units      # what ran and what was enabled, until a run ends
 FRESH_TX=$STATE/fresh.tx
 FRESH_PROGRAMS=$STATE/fresh-programs.record
+FRESH_DL=$BASE/download            # what this run downloaded; the removal keeps it, each run makes it new
 FRESH_NEED_KB=5242880
 ENG_MARKER=/run/greybeard-eng/active
 CORE_BUILD=${XDG_CACHE_HOME:-$HOME/.cache}/$CORE_APP/build  # packaging/install.sh of the core
@@ -91,6 +93,7 @@ fresh_pins() {
 fresh_plan() {
     local p u
     echo "Plan of a fresh run:"
+    echo "  first downloads the sources, the npm packages and any missing packages; if that fails, it stops there"
     echo "  keeps: /srv/greybeard-store, recordings, the operator's tables and settings, gale-key's state and markers"
     echo "  stops: ${FRESH_SYSTEM[*]} $FRESH_SCREEN ${FRESH_USER[*]} (where they run)"
     echo "  moves the core's database into core-backups/<UTC>-fresh, with a verified copy; a new one is set up"
@@ -159,6 +162,78 @@ fresh_preflight() {
 
 fresh_db() { fresh_py database "$HOME"; }
 
+# The apt packages that stages 2, 7 and 9 would install: downloaded here, installed by the stages.
+fresh_packages() {
+    local p want=(libusb-1.0-0 chrony) need=() screen=()
+    case $(store_kind) in external | blocked:*) ;; *) want+=("${STORE_PACKAGES[@]}") ;; esac
+    mapfile -t need < <(missing_packages
+        for p in "${want[@]}"; do installed "$p" || echo "$p"; done)
+    [[ $SCREEN != monitor ]] || mapfile -t screen < <(kiosk_missing)
+    ((${#need[@]} + ${#screen[@]})) || return 0
+    local apt=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600) seen
+    download_try "${apt[@]}" update || network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" ||
+        download_failed 0 "the package lists"
+    seen=$DOWNLOAD_OUT
+    ((!${#need[@]})) || download_try "${apt[@]}" install --download-only -y --no-install-recommends "${need[@]}" ||
+        fresh_apt_failed "$seen"
+    ((!${#screen[@]})) || download_try "${apt[@]}" install --download-only -y --no-upgrade "${screen[@]}" ||
+        fresh_apt_failed "$seen"
+    # shellcheck disable=SC2034  # apt_update of install.sh reads it: the stages install from these lists and files
+    APT_READY=1
+    # The downloads below need git and npm.
+    command -v git >/dev/null && command -v npm >/dev/null || work_2
+}
+# "apt-get update" exits 0 with no network, so its lines count too.
+fresh_apt_failed() {  # fresh_apt_failed LINES_OF_UPDATE
+    local net=0
+    ! network_fault "$GIT_APT_NET" "$1"$'\n'"$DOWNLOAD_OUT" || net=1
+    download_failed "$net" "the packages"
+}
+
+fresh_mirror() {  # fresh_mirror REPO REF [download_source]: REF of REPO into the download folder
+    local at=$FRESH_DL/git/$1.git net=0
+    must git init -q --bare "$at"
+    must git -C "$at" config uploadpack.allowAnySHA1InWant true
+    if ! download_try "${3:-git}" -C "$at" fetch -q --depth=1 "$GIT_BASE/$1.git" "$2"; then
+        ! network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || net=1
+        download_failed "$net" "the sources of $1"
+    fi
+    must git -C "$at" update-ref refs/heads/pin FETCH_HEAD
+}
+
+# Everything that the stages take from the network, before anything is stopped or removed. The stages then take
+# the sources and the npm packages from the download folder. git checks each commit, npm each hash of the lock file.
+fresh_fetch() {
+    local r ref sha index repos=("${REPOS[@]}")
+    say "Fresh run: download (nothing is stopped or removed before this is done)"
+    must rm -rf "$FRESH_DL"  # nothing of an earlier run
+    must mkdir -p "$FRESH_DL/git"
+    fresh_packages
+    fresh_mirror mARScom "${MARSCOM_INDEX_REF:-main}"
+    index=$FRESH_DL/git/mARScom.git
+    sha=$(git -C "$index" rev-parse refs/heads/pin) || refuse "The pins cannot be read."
+    git -C "$index" show "$sha:download-source.sh" >"$FRESH_DL/download-source.sh" || refuse "The index has no download-source.sh."
+    # shellcheck source=/dev/null  # the index's Git retry helper
+    . "$FRESH_DL/download-source.sh"
+    # A transmitter on a Pi: stage 8 also takes the DRAWS helpers.
+    ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=(phoenix_nest_mars)
+    for r in "${repos[@]}"; do
+        if [[ $r == phoenix_nest_mars ]]; then ref=$DRAWS_PIN
+        else ref=$(git -C "$index" show "$sha:station-pins.txt" | awk -v r="$r" '$1 == r {print $2}'); fi
+        fresh_mirror "$r" "$ref" download_source
+    done
+    # A new npm cache, filled from the lock file of the pin. No script of a package runs here.
+    export npm_config_cache=$FRESH_DL/npm-cache npm_config_prefer_offline=true
+    must git init -q "$FRESH_DL/web"
+    must git -C "$FRESH_DL/web" fetch -q --depth=1 "$FRESH_DL/git/mARScom-web.git" refs/heads/pin
+    must git -C "$FRESH_DL/web" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+    npm_ci "$FRESH_DL/web" --ignore-scripts
+    must rm -rf "$FRESH_DL/web"
+    export MARSCOM_INDEX_REF=$sha
+    GIT_BASE=$FRESH_DL/git
+    fresh_busy  # the downloads take time: a test or a transmission can have started
+}
+
 # "scope unit active" and "scope unit enabled|disabled" lines; a unit that was not there has none.
 fresh_note_units() {
     local u
@@ -218,8 +293,6 @@ fresh_begin() {
         [[ -e $p || -L $p ]] || continue
         must rm -rf "$p"
     done < <(fresh_removals)
-    # No cache of an earlier build.
-    export npm_config_cache=$BASE/npm-cache
     FRESH_START=$(date +%s)
     # A test's stop or change in the middle of a run.
     [[ ${MARSCOM_DISPOSABLE-} != 1 || -z ${MARSCOM_TEST_AFTER_REMOVE-} ]] || bash -c "$MARSCOM_TEST_AFTER_REMOVE"
@@ -301,5 +374,6 @@ fresh_finish() {  # fresh_finish RC; returns the exit code
     rm -f "$FRESH_BASELINE"
     # After a failure the next run takes the state before this one with it.
     ((rc)) || rm -f "$FRESH_UNITS" "$FRESH_TX"
+    ((rc)) || rm -rf "$FRESH_DL"
     return "$rc"
 }
