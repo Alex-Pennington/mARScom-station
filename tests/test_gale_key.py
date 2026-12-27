@@ -1390,7 +1390,7 @@ class TableGates(InProcess):
         self.assertEqual((p["service"], p["call"], p["station_id"]), ("amateur", CALL, None))
         self.assertIsNone(self.s.recheck(p))
         self.set_call(None)  # listen_only_without_call still holds without a call
-        self.assertIn("no ID call for service amateur", self.refused(service="amateur", channel="TEST1A",
+        self.assertIn("no ID call for service ARS", self.refused(service="amateur", channel="TEST1A",
                                                                        control="local"))
 
     def test_test_svc_rules_come_from_its_table(self):
@@ -1405,10 +1405,10 @@ class TableGates(InProcess):
         self.assertIn("bands of service test-svc", self.refused(service="test-svc", channel="TESTOUT",
                                                                  control="local"))
         self.set_call(None, self.svc_identity)  # listen_only_without_call
-        self.assertIn("no ID call for service test-svc", self.refused(service="test-svc", channel="TEST1",
+        self.assertIn("no ID call for service Test service", self.refused(service="test-svc", channel="TEST1",
                                                                        control="local"))
         self.set_call("N0CALL", self.svc_identity)  # not test-svc's pattern
-        self.assertIn("no ID call for service test-svc", self.refused(service="test-svc", channel="TEST1",
+        self.assertIn("no ID call for service Test service", self.refused(service="test-svc", channel="TEST1",
                                                                        control="local"))
 
     def test_a_service_without_an_id_or_a_call_keys_with_neither(self):
@@ -1622,7 +1622,7 @@ class Gates(InProcess):
     def test_no_call_never_keys(self):
         for text in (None, "", "# none"):
             self.set_call(text)
-            self.assertIn("no ID call for service amateur", self.refused())
+            self.assertIn("no ID call for service ARS", self.refused())
             self.interlock()
             self.assertIn("no ID call", self.refused(kind="bench", tone=1000))
 
@@ -2532,7 +2532,7 @@ class Standing(InProcess):
         the automatic-control segments, or outside the service's table, is refused by gale-key."""
         frame = {"control": "automatic", "service": "amateur", "standing": "ale", "final": False,
                  "ale_answer": {"to": CALL, "peer": "QQ9BBB2"}}
-        self.assertIn("no standing grant for ale in service amateur", self.key("ale", channel="TEST1A", **frame)["reason"])
+        self.assertIn("no standing grant for ale in service ARS", self.key("ale", channel="TEST1A", **frame)["reason"])
         self.grant("ale", "amateur")
         self.assertEqual(self.s.status()["grants"], [{"service": "amateur", "mode": "ale"}])
         self.passed_grant(self.key("ale", channel="TEST1A", **frame))
@@ -2597,13 +2597,13 @@ class Standing(InProcess):
     def test_no_grant_refused(self):
         rep = self.key()
         self.assertEqual(rep["exit"], 2)
-        self.assertIn("no standing grant for machine in service auto-svc", rep["reason"])
+        self.assertIn("no standing grant for machine in service Auto test service", rep["reason"])
 
     def test_the_mode_must_be_in_the_services_table(self):
         """test-svc's automatic_modes is routing alone (amateur's lists every mode)."""
         rep = self.h({"cmd": "prepare", "kind": "standing:machine", "service": "test-svc"})
-        self.assertIn("service test-svc allows no machine sends", rep["reason"])
-        self.assertIn("service test-svc allows no auto_qsl sends",
+        self.assertIn("service Test service allows no machine sends", rep["reason"])
+        self.assertIn("service Test service allows no auto_qsl sends",
                       self.h({"cmd": "prepare", "kind": "standing:auto_qsl", "service": "test-svc"})["reason"])
         self.grant("routing", "test-svc")  # allowed, but test-svc's auto_segments_hz is []: never automatic
         self.assertIn("automatic-control segments of service test-svc",
@@ -2615,7 +2615,7 @@ class Standing(InProcess):
 
     def test_a_grant_is_for_one_service(self):
         self.grant("routing", "test-svc")
-        self.assertIn("no standing grant for routing in service auto-svc", self.key("routing")["reason"])
+        self.assertIn("no standing grant for routing in service Auto test service", self.key("routing")["reason"])
 
     def test_grant_needs_the_operators_y(self):
         self.assertIn("no operator confirmation",

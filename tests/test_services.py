@@ -482,6 +482,16 @@ class Helpers(Base):
         super().setUp()
         self.load()
 
+    def test_shown(self):
+        """A sentence for a person: the table's display_name when it is another word than the id."""
+        self.put("amateur.json", dict(fixture("amateur"), display_name="Amateur"))
+        self.load()
+        self.assertEqual(services.shown("amateur"), "amateur")
+        self.assertEqual(services.shown("nosuch"), "nosuch")
+        self.put("amateur.json", dict(fixture("amateur"), display_name="ARS"))
+        self.load()
+        self.assertEqual(services.shown("amateur"), "ARS")
+
     def test_passband(self):
         self.assertEqual(services.passband(1000, 300), (1000, 1300))
 
