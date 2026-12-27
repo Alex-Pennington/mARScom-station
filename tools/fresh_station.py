@@ -1117,6 +1117,86 @@ def idle_cpu_argv_problems(m, argv, blob):
     return []
 
 
+ROLES = ("calling", "data", "voice")
+
+
+def add_role_rows(svc, table, planned, chan_rows, causes):
+    """The calling, data and voice rows of a service's channel table ({LABEL: channel}) that planned, {(service, NAME):
+    row}, lacks, added to both; each row of the plan that the table gives a role gets it. A row already there wins."""
+    # channels.follow_on selects traffic by ale_role. Keep the role local for readback.
+    for name, channel in table.items():
+        role = channel.get("ale_role")
+        if role not in ROLES:
+            continue
+        if not CALL_RE.fullmatch(name):
+            causes.append(f"the {svc} {role} channel is not a designator")
+            continue
+        if (svc, name) not in planned:
+            row = {"name": channel["label"], "service": svc}
+            planned[svc, name] = row
+            chan_rows.append(row)
+        planned[svc, name]["ale_role"] = role
+
+
+def worked_channel_tables(files, plans):
+    """{service: {LABEL: channel}} of each service that an installed station works: the station files' tables over
+    those shipped in plans (the checkout's plans directory)."""
+    out = {}
+    for rel, data in sorted(with_shipped_tables(files, os.path.join(plans, "services")).items()):
+        mt = re.fullmatch(r"services/([a-z0-9_-]+)\.json", rel)
+        if not mt:
+            continue
+        svc = mt.group(1)
+        try:
+            table = json.loads(data)
+        except ValueError:
+            continue  # install.sh refuses it
+        if not isinstance(table, dict) or table.get("worked") is not True:
+            continue
+        channels = files.get(f"channels/{svc}.json")
+        if channels is None:
+            path = os.path.join(plans, "channels", f"{svc}.json")
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as fh:
+                channels = fh.read()
+        try:
+            out[svc] = {c["label"].upper(): c for c in json.loads(channels)["channels"]}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise Refused(f"channels/{svc}.json has no readable channel list") from None
+    return out
+
+
+def install_channel_plan(files, plans):
+    """(core-channels.csv of an installed station, rows added): the operator's file as typed, then the calling, data and
+    voice rows of each worked service that it lacks. With nothing to add, the operator's file as it is (or None)."""
+    data = files.get("core-channels.csv")
+    text, head, typed = "", ["name", "service"], []
+    if data is not None:
+        try:
+            text = data.decode()
+            reader = csv.DictReader(io.StringIO(text), strict=True)
+            head, typed = reader.fieldnames or [], list(reader)
+        except (UnicodeDecodeError, csv.Error):
+            raise Refused("core-channels.csv does not parse") from None
+        if not {"name", "service"} <= set(head):
+            raise Refused("core-channels.csv must have the columns name and service")
+    planned = {(r.get("service"), (r.get("name") or "").strip().upper()): {} for r in typed}
+    added, causes = [], []
+    for svc, table in worked_channel_tables(files, plans).items():
+        add_role_rows(svc, table, planned, added, causes)
+    if causes:
+        raise Refused("; ".join(causes))
+    if not added:
+        return data, 0
+    buf = io.StringIO(text or "name,service\n")
+    buf.seek(0, io.SEEK_END)
+    if text and not text.endswith("\n"):
+        buf.write("\n")
+    csv.DictWriter(buf, fieldnames=head, lineterminator="\n", extrasaction="ignore").writerows(added)
+    return buf.getvalue().encode(), len(added)
+
+
 def validate(station, m, sets, blob):
     """Check a station's bare files against the map and the other station's. Returns the facts the
     station side needs; raises Refused naming every cause. blob(repo, src) is the checkout's file at HEAD."""
@@ -1277,19 +1357,7 @@ def validate(station, m, sets, blob):
         for svc, t in service_tables.items():
             if t.get("worked") is not True:
                 continue
-            # channels.follow_on selects traffic by ale_role. Keep the role local for readback.
-            for name, channel in tables.get(svc, {}).items():
-                role = channel.get("ale_role")
-                if role not in ("calling", "data", "voice"):
-                    continue
-                if not CALL_RE.fullmatch(name):
-                    causes.append(f"the {svc} {role} channel is not a designator")
-                    continue
-                if (svc, name) not in planned:
-                    row = {"name": channel["label"], "service": svc}
-                    planned[svc, name] = row
-                    chan_rows.append(row)
-                planned[svc, name]["ale_role"] = role
+            add_role_rows(svc, tables.get(svc, {}), planned, chan_rows, causes)
             park = (t.get("receive") or {}).get("park_channel")
             if t.get("transmit") is True and park and (svc, park.upper()) not in planned:
                 causes.append(f"the plan lacks the {svc} park channel: every send would be refused")
@@ -3087,12 +3155,29 @@ class InstalledStation(Station):
                 raise Failed(f"service {svc}: the installed 5066 peer map holds no peer")
             self.say(f"PASS 5066 peer map {svc}")
 
+    def check_channel_plan(self, port):
+        """The core's plan holds the calling, data and voice rows of each service that this station works: a send on a
+        channel that the plan lacks is refused."""
+        reply = self.sys.api(port, {"cmd": "channels_list"})
+        held = {((x.get("name") or "").upper(), x.get("service")) for x in reply.get("channels") or []
+                if x.get("held") is not False}
+        missing = []
+        for svc, table in worked_channel_tables(self.files, os.path.join(self.checkout, "plans")).items():
+            roles = {c.get("ale_role") for c in table.values()}
+            lacks = {c.get("ale_role") for name, c in table.items() if (name, svc) not in held}
+            missing += [f"service {svc} {role}" for role in ROLES if role in lacks]
+            if roles & set(ROLES) and not lacks & set(ROLES):
+                self.say(f"PASS channel plan {svc}: {', '.join(r for r in ROLES if r in roles)}")
+        if missing:
+            raise Failed(f"the core's channel plan (channels_list) lacks a channel: {', '.join(missing)}")
+
     def post(self):
         """What --fresh does after its deploy: the guide runner, the controller and keyers, WWV and the scanner, DUMMY
         LOAD, ALE ANSWER; then the untouched units against the marks from before install.sh."""
         sx, port, marks = self.sys, self.p["port"], self.p["marks"]
         self.check_peer_maps()
         self.wait_api(port)
+        self.check_channel_plan(port)
         if sx.show("user", GUIDE_UNIT, "LoadState").get("LoadState") == "loaded":
             restart_unit(sx, "user", GUIDE_UNIT, self.say)
             self.wait_active("user", GUIDE_UNIT)
@@ -3429,13 +3514,18 @@ def run_installed(station, files_root, source, dry, screen=None, ssh_host=None, 
         sets = add_peer_files(read_bare(source))
         peers = install_peer_files(files_root, station, files, os.path.join(repo, "plans", "services"))
         files.update(peers)
+        typed = len(files) - len(peers)
+        plan, added = install_channel_plan(files, os.path.join(repo, "plans"))
+        if plan is not None:
+            files["core-channels.csv"] = plan
         for v, role in mask_pairs(sets, station) + install_mask_pairs(files, station):
             mask.add(v, role)
         env = t2_env(sets)
     except (Refused, OSError, ValueError, KeyError, csv.Error) as ex:
         return refused(f"{type(ex).__name__}: {ex}" if isinstance(ex, KeyError) else str(ex))
-    log(f"CHECKED the published index pins: mARScom-station {pin[:12]}; {len(files) - len(peers)} station file(s)")
+    log(f"CHECKED the published index pins: mARScom-station {pin[:12]}; {typed} station file(s)")
     log(f"BUILT {len(peers)} 5066 peer map(s) from the station files")
+    log(f"BUILT {added} core channel row(s) from the service channel tables, after the operator's")
     for st in STATIONS:
         rc_, txt = ssh_out(st, "systemctl is-active " + " ".join(ROUNDTRIP_UNITS) + "; true")
         if rc_ != 0:

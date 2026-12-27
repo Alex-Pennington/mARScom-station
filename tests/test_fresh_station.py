@@ -31,6 +31,8 @@ EXAMPLE = example_tree()
 
 import deploy_station as ds  # noqa: E402
 import fresh_station as fs  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "scripts"))
+import station_values  # noqa: E402
 
 
 # No unit test reaches a real station: from some computers Gangleri and Har answer ssh. A stand-in ssh and scp are
@@ -892,6 +894,12 @@ class FreshChannelPlan(StationFixture):
         self.assertIn("data channel after channel_put", out)
         self.assertNotIn("ITEM-B", out.upper())
 
+
+    def test_validate_keeps_the_typed_row_and_adds_the_role_rows(self):
+        self.assertEqual(self.channel_plan(), [
+            {"name": "ITEM-A", "service": "alpha", "ant_rx": "1", "ale_role": "calling"},
+            {"name": "ITEM-B", "service": "alpha", "ale_role": "data"},
+            {"name": "ITEM-C", "service": "alpha", "ale_role": "voice"}])
 
     def test_fresh_sends_no_tuner_port(self):
         """Only the station's channel table sets the tuner port (Alex, 2026-12-25): a core-channels.csv
@@ -2950,6 +2958,41 @@ class InstalledSide(unittest.TestCase):
         marks = {"before": before, "t0": time.time() if t0 is None else t0}
         return self.go(self.payload("post", files=files, marks=marks))
 
+    def ship_amateur(self):
+        """The shipped amateur tables in the stand-in checkout: {role: [NAME]} of its channel table."""
+        for rel in ("services/amateur.json", "channels/amateur.json"):
+            dest = os.path.join(self.co, "plans", rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy(os.path.join(os.path.dirname(HERE), "plans", rel), dest)
+        with open(os.path.join(self.co, "plans", "channels", "amateur.json"), "rb") as fh:
+            rows = json.load(fh)["channels"]
+        return {role: [c["label"].upper() for c in rows if c.get("ale_role") == role] for role in fs.ROLES}
+
+    def test_the_core_plan_holds_the_role_rows_of_each_worked_service(self):
+        roles = self.ship_amateur()
+        self.assertTrue(all(roles.values()))
+        peer = os.path.join(self.home, "greybeard-ale", "local", "amateur", "peer_5066_addresses.txt")
+        os.makedirs(os.path.dirname(peer))
+        put(peer, "w", "QQ9PEER 0x0000101\n")
+        full = [{"name": n, "service": "amateur"} for names in roles.values() for n in names]
+        self.host.chans = list(full)
+        rc, out = self.post()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("PASS channel plan amateur: calling, data, voice", out)
+        for role in fs.ROLES:
+            with self.subTest(missing=role):
+                gone = roles[role][0]
+                self.host.steps_taken.clear()
+                self.host.chans = [c for c in full if c["name"] != gone]
+                rc, out = self.post()
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"lacks a channel: service amateur {role}", out)
+                self.assertEqual(self.host.steps_taken, [])
+        self.host.chans = [dict(c, held=False) if c["name"] == roles["data"][0] else c for c in full]
+        rc, out = self.post()
+        self.assertEqual(rc, 1, out)
+        self.assertIn("service amateur data", out)
+
     def test_the_installed_peer_map_is_checked(self):
         with open(os.path.join(os.path.dirname(HERE), "plans", "services", "amateur.json"), "rb") as fh:
             files = {"services/amateur.json": fh.read()}
@@ -3064,10 +3107,41 @@ class InstalledSaga(unittest.TestCase):
         self.assertEqual(self.calls, ["install", "state", "post", ("t2", "har")])
         self.assertEqual(self.sent[0]["pin"], "c" * 40)
         self.assertEqual(sorted(self.sent[0]["files"]),
-                         ["book.csv", "identity/amateur/own_5066_address.txt", "identity/amateur/own_address.txt",
+                         ["book.csv", "core-channels.csv", "identity/amateur/own_5066_address.txt",
+                          "identity/amateur/own_address.txt",
                           "peer/amateur/peer_5066_addresses.txt"])
         self.assertNotIn("QQ9", log)
         self.assertIn("fresh har: PASS; T2 on har exit 0", log)
+
+    def role_names(self):
+        with open(os.path.join(os.path.dirname(HERE), "plans", "channels", "amateur.json"), "rb") as fh:
+            return [c["label"] for c in json.load(fh)["channels"] if c.get("ale_role") in fs.ROLES]
+
+    def sent_plan(self, payload):
+        text = base64.b64decode(payload["files"]["core-channels.csv"]).decode()
+        return text, station_values.rows(text, "core-channels.csv", station_values.CHANNEL_COLUMNS, ("name", "service"))
+
+    def test_the_payload_has_the_role_rows_of_the_service_channel_table(self):
+        rc, log = self.fresh()
+        self.assertEqual(rc, 0, log)
+        for p in self.sent:
+            self.assertEqual(self.sent_plan(p)[1], [{"name": n, "service": "amateur"} for n in self.role_names()])
+        self.assertIn(f"BUILT {len(self.role_names())} core channel row(s)", log)
+
+    def test_a_typed_channel_row_is_kept(self):
+        first, rest = self.role_names()[0], self.role_names()[1:]
+        typed = f"name,label,service,ant_rx\n{first.lower()},MINE,amateur,2\nOTHER,,amateur,"  # no last newline
+        put(os.path.join(self.values, "har", "core-channels.csv"), "w", typed)
+        rc, log = self.fresh()
+        self.assertEqual(rc, 0, log)
+        text, got = self.sent_plan(self.sent[0])
+        self.assertTrue(text.startswith(typed + "\n"), "the operator's lines are as typed")
+        self.assertEqual([r["name"] for r in got], [first.lower(), "OTHER"] + rest)
+        self.assertEqual({(r["label"], r["ant_rx"]) for r in got[2:]}, {("", "")})
+
+    def test_a_channel_plan_that_does_not_parse_is_refused(self):
+        put(os.path.join(self.values, "har", "core-channels.csv"), "w", 'name,service\n"QQ9X,amateur\n')
+        self.refused_before_sending("core-channels.csv does not parse")
 
     def peer_map(self, payload):
         data = base64.b64decode(payload["files"]["peer/amateur/peer_5066_addresses.txt"])
