@@ -724,13 +724,14 @@ class Practice(NoKey):
         argv = [core, "--db-dir", os.path.join(d, "db"), "--captures", os.path.join(d, "caps"),
                 "--outbox", os.path.join(d, "db", "outbox"), "--api-port", str(self.port), "--web-port",
                 str(free_port()), "--link", "controller", "--controller-socket", os.path.join(run, "control.sock"),
-                "--controller-sis-dir", run, "--station", "N0CALL", "--services-dir", services, "--services-unlocked"]
+                "--controller-sis-dir", run, "--station", "N0CALL", "--services-dir", services, "--services-unlocked",
+                "--gale-dir", d]  # the core writes its files there
         for name in ("amars", "ars"):
             own = os.path.join(d, "own-" + name)
             pathlib.Path(own).write_text("N0CALL\n")
             argv += [f"--{name}-own-address", own]
         with open(os.path.join(d, "core.log"), "w") as log:
-            proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, HOME=d))
+            proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, cwd=d, env=dict(os.environ, HOME=d))
         os.makedirs(os.path.join(d, "proc", str(proc.pid)))
         pathlib.Path(d, "proc", str(proc.pid), "cgroup").write_text("0::/system.slice/core.service\n")
 
