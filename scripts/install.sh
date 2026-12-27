@@ -86,6 +86,7 @@ PACKAGES=(ca-certificates git build-essential cmake pkg-config python3 libsqlite
 # The DRAWS helpers (the core repository's stations/draws-pi) for a transmitter on a Pi, at the index's pin of that
 # repository (I:station-tree.py).
 DRAWS_PIN=f1e2d4024907cf46389875acc77d6846b5e70cc2
+DRAWS_REPO=phoenix_nest_mars  # install_fresh.sh reads it
 KEYING_UNITS=('gale-key*' 'gale-rx*' 'gale-live*' 'gale-appa*' 'gale-rtp*')
 MARKERS=(DUMMY_LOAD_CONFIRMED PTT_CONFIRMED ON_AIR_ENABLED)
 QUIET_UNITS=(cups.service cups.socket cups.path cups-browsed.service bluetooth.service kerneloops.service
