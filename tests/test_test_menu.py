@@ -392,7 +392,7 @@ class Menu(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.env = dict(GIT_ENV, PATH=os.path.join(self.tmp, "bin") + os.pathsep + os.environ.get("PATH", ""),
                         HOME=self.tmp, GALE_STATION_FILES=os.environ["GALE_STATION_FILES"],
-                        CALLS=os.path.join(self.tmp, "calls"))
+                        CALLS=os.path.join(self.tmp, "calls"), MARSCOM_RESULTS="off")
         _write(os.path.join(self.tmp, "bin", "ssh"), FAKE_SSH, exe=True)
         open(self.env["CALLS"], "w").close()
         self.saga = os.path.join(self.tmp, "saga.git")
@@ -412,7 +412,7 @@ class Menu(unittest.TestCase):
             _write(os.path.join(self.src, "tools", tool), FAKE_WALK)
         _write(os.path.join(self.src, "tools", "eng_pair.py"), FAKE_PAIR)
         _write(os.path.join(self.src, "tools", "station_logs_compare.py"), FAKE_LOGS)
-        for real in ("station_read.py", "deploy_station.py", "station_files.py", "test_service.py", "test_slot.py", "leg_stop.py", "ale_off.py"):   # the real read, over the fake ssh (no station)
+        for real in ("station_read.py", "deploy_station.py", "station_files.py", "test_service.py", "test_slot.py", "leg_stop.py", "run_record.py", "ale_off.py"):   # the real read, over the fake ssh (no station)
             with open(os.path.join(ROOT, "tools", real)) as f:
                 source = f.read()
                 if real == "leg_stop.py":
