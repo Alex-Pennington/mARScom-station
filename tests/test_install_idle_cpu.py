@@ -138,6 +138,24 @@ class IdleInstall(unittest.TestCase):
                            f'"controller_socket": "{self.t}/no.sock"}}')
         self.assertIn("the controller does not answer", self.report())
 
+    def test_an_absent_test_unit_is_named_and_is_no_manual_step(self):
+        self.bash("work_idle")
+        fake = os.path.join(self.t, "bin", "systemctl")
+        self.write(fake, "#!/bin/sh\necho ActiveState=inactive\necho LoadState=not-found\n"
+                         "echo InactiveExitTimestampMonotonic=0\n")
+        os.chmod(fake, 0o755)
+        self.write(os.path.join(self.home, ".config/greybeard-ale/idle-cpu.json"),
+                   '{"quiet_cpu_pct": 30, "excess_cpu_pct": 8, "process_cpu_pct": 45, "hold_s": 180, "clear_s": 120, '
+                   '"expected_units": [], "test_units": ["station-test.service"], '
+                   f'"controller_socket": "{self.t}/no.sock"}}')
+        out = self.bash(f'PATH={self.t}/bin:$PATH; idle_report; printf "NOTE %s\\n" "${{NOTES[@]}}"')
+        line = "  idle CPU notice: the test unit station-test.service is not on this computer and counts as not running."
+        self.assertIn(line, out.splitlines())
+        notes = [x for x in out.splitlines() if x.startswith("NOTE ")]
+        self.assertEqual(len(notes), 1, out)
+        self.assertIn("the controller does not answer", notes[0])
+        self.assertNotIn("station-test", notes[0])
+
 
 class NoLimits(unittest.TestCase):
     """The sampler with no valid limits file writes a notice with no process: it has no default limits."""

@@ -573,7 +573,11 @@ Stage 9, station health and time:
   The sampler has no default limits. With no file, or a file that is not valid, it raises no notice.
   It also raises none while the controller's socket, `gale-key`'s socket (`key_socket`) or a unit of
   `test_units` cannot be read. A unit of `test_units` that is not on this computer runs no test, and
-  does not stop the notice. The run says which of these applies, as a `manual:` line.
+  does not stop the notice; the run and the sampler name it. The run says which of the others applies, as
+  a `manual:` line.
+- A unit in `expected_units` under its old name is also expected under the name it has now:
+  `appliance-core.service` as a user unit, `ale-health.service` as `marscom-health.service`, and
+  `gale-live-110a`, `gale-live-110d`, `gale-appa-tx` and `gale-rtp-send` without the radio's suffix.
 - To give an installed station the sampler, update the checkout, then run `scripts/install.sh
   --stage 9`. It does not run the radio setup and does not change a station record. To give new limits
   to an installed station, run `scripts/install.sh --stage 8 --station-files DIR`; a file that you

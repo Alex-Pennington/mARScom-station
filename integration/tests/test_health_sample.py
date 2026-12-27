@@ -444,7 +444,22 @@ class TestUnits(unittest.TestCase):
 
     def test_a_unit_that_is_not_installed_runs_no_test(self):
         self.assertEqual(self.activity("not-found"),
-                         {"instance": 0, "active": [], "counts": {"station-test.service": 0}})
+                         {"instance": 0, "active": [], "counts": {"station-test.service": 0},
+                          "absent": ["station-test.service"]})
+
+    def test_the_sample_names_an_absent_unit_once(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        tests = {"instance": 0, "active": [], "counts": {"station-test.service": 0},
+                 "absent": ["station-test.service"]}
+        config = dict(IdleCpuNotice.settings)
+        rec = {"interval_s": 60, "ncpu": 6, "cpu": 0, "procs": []}
+        state = {}
+        with mock.patch.object(hs, "take", side_effect=lambda r, prev, now: (dict(rec), dict(state))), \
+                mock.patch.object(sys, "stderr", new_callable=io.StringIO) as err:
+            for now in (1000, 1060):
+                hs.do_sample(None, d, 7, now, config=config, activity={"controller": None, "tests": tests})
+        self.assertEqual(err.getvalue().splitlines(), [hs.absent_line("station-test.service")])
 
     def test_a_running_or_unreadable_unit_still_counts(self):
         self.assertEqual(self.activity("loaded", "activating", 7)["active"], ["station_test_run"])
@@ -470,6 +485,19 @@ class IdleCpuNotice(unittest.TestCase):
             {"interval_s": 60, "ncpu": 6, "cpu": (120 + 32 + cpu_s) / 60, "procs": processes},
             state, config, activities, mover_cpu_s=32, mover_pids={27},
         )
+
+    def test_a_unit_is_expected_under_the_name_it_has_now(self):
+        for listed, now in (("appliance-core.service", "user:appliance-core.service"),
+                            ("user:ale-health.service", "user:marscom-health.service"),
+                            ("gale-live-110a-ft897d.service", "gale-live-110a.service"),
+                            ("gale-appa-tx-ft897d.service", "gale-appa-tx.service"),
+                            ("gale-rtp-send-ft897d.service", "gale-rtp-send.service")):
+            rec = {"interval_s": 60, "ncpu": 6, "cpu": 0.8,
+                   "procs": [{"name": "role", "unit": now, "cpu_s": 48}]}
+            for units, raised in (([listed], None), (["other.service"], "role")):
+                with self.subTest(listed=listed, units=units):
+                    config = dict(self.settings, expected_units=units, hold_s=60)
+                    self.assertEqual(hs.idle_cpu_notice(rec, {}, config, ())["process"], raised)
 
     def test_activity_seen_between_samples_and_across_restart(self):
         previous = {"instance": 1, "counts": {"send": 2, "recording_move": 4},

@@ -1077,25 +1077,35 @@ work_idle() {
     must systemctl --user enable greybeard-health.timer
     must systemctl --user restart greybeard-health.timer
 }
-# Why the installed sampler cannot raise a notice now, as a note. Read only; no value of the file is printed.
+# Why the installed sampler cannot raise a notice now, as a note, and the test units that are not on this
+# computer, as plain lines. Read only; of the file's values only those unit names are printed.
 idle_report() {
-    local why
+    local why out line
     [[ -f $TREE/tools/health_sample.py ]] || return 0
-    why=$(python3 -IB -c 'import sys
+    out=$(python3 -IB -c 'import sys
 sys.path.insert(0, sys.argv[1])
 import health_sample as hs
 try:
     config = hs.station_settings(sys.argv[2])
 except FileNotFoundError:
-    sys.exit(print("there is no limits file ~/.config/greybeard-ale/idle-cpu.json"))
+    sys.exit(print("why there is no limits file ~/.config/greybeard-ale/idle-cpu.json"))
 except (OSError, ValueError) as e:
-    sys.exit(print(f"the limits file is not valid: {e}"))
+    sys.exit(print(f"why the limits file is not valid: {e}"))
 why = {"controller": "the controller does not answer on controller_socket",
        "tests": "systemd cannot give the state of a unit of test_units",
        "keyer": "gale-key does not answer on key_socket"}
-print(", ".join(why[k] for k, v in hs.read_activity(config).items() if v is None))' \
+activity = hs.read_activity(config)
+for unit in (activity["tests"] or {}).get("absent", ()):
+    print(hs.absent_line(unit))
+print("why " + ", ".join(why[k] for k, v in activity.items() if v is None))' \
         "$TREE/tools" "$IDLE_LIMITS" 2>/dev/null) || return 0
-    [[ -z $why ]] || note "the idle CPU notice cannot be raised: $why"
+    while IFS= read -r line; do
+        case $line in
+            'why ') ;;
+            'why '*) why=${line#why }; note "the idle CPU notice cannot be raised: $why" ;;
+            ?*) say "  $line" ;;
+        esac
+    done <<<"$out"
 }
 
 # The operator's local time server: DIR/chrony/timesync.conf of the station values, checked by
