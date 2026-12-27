@@ -1,7 +1,7 @@
 {
   "version": 1,
   "service": "amateur",
-  "display_name": "Amateur",
+  "display_name": "ARS",
   "worked": true,
   "transmit": true,
   "radio": {
