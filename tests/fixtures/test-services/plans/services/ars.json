@@ -36,6 +36,7 @@
   },
   "messages": {
     "encryption": false,
+    "module": "ars",
     "key_source": null,
     "acks": "none",
     "automatic_modes": [],

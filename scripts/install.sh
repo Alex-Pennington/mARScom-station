@@ -924,8 +924,35 @@ build_tree() {
         [[ -f $TREE/tools/$name.py ]] || die "The controller's files are not complete."
     done
 }
+# messages.module names a service's message rules. An amateur table that this script installed before the
+# column gets "ars". No other table is changed; for each one with no column, the operator is told.
+table_has_module() {
+    python3 -I -c 'import json, sys; sys.exit(0 if "module" in json.load(open(sys.argv[1]))["messages"] else 1)' "$1"
+}
+name_modules() {  # name_modules 1|0: whether an earlier run installed the tables here
+    local t n new
+    for t in "$TABLES"/services/*.json; do
+        [[ -e $t ]] || continue
+        table_has_module "$t" && continue
+        n=$(basename "$t" .json)
+        if [[ $n == amateur && $1 == 1 ]]; then
+            new=$STATE/amateur.json
+            python3 -I -c 'import re, sys
+text, n = re.subn(r"(\n([ \t]*)\"encryption\": *(?:true|false),)", lambda m: m.group(1) + "\n" + m.group(2) + "\"module\": \"ars\",",
+                  open(sys.argv[1]).read(), count=1)
+if n != 1:
+    sys.exit("no messages.encryption line")
+open(sys.argv[2], "w").write(text)' "$t" "$new" || die "Cannot add messages.module to $t."
+            must sudo install -m 644 "$new" "$t"
+            record "$STATE/restart-needed" "The amateur table names its message rules."
+            say "  $t: messages.module is now \"ars\"."
+        else
+            say "  $t has no messages.module, so it keeps the MARS message rules. Set it: \"mars\", \"ars\" or null (ACP as written)."
+        fi
+    done
+}
 work_8() {
-    local i user group table names new_tables=0
+    local i user group table names new_tables=0 installed_before=0
     user=$(id -un) group=$(id -gn)
     if ((!DRY)); then
         at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
@@ -934,6 +961,7 @@ work_8() {
         [[ -e $STATE/owns-radio || ! -e $RX_UNIT ]] || die "A controller that this script did not install is here. It is not changed."
         [[ -x $BIN/appliance-core ]] || die "The message core is not installed. Run stage 4 first."
     fi
+    [[ ! -e $STATE/owns-radio ]] || installed_before=1
     record "$STATE/owns-radio" "The station controller on this computer was installed by scripts/install.sh."
     build_tree
     getent group gale-ptt >/dev/null || must sudo groupadd --system gale-ptt
@@ -947,6 +975,7 @@ work_8() {
         must sudo install -D -m 644 "$STATION_SRC/plans/$table" "$TABLES/$table"
         new_tables=1
     done
+    ((DRY)) || name_modules "$installed_before"
     if ! no_radio_conf; then
         record "$RX_CONF" "radio = none"
         must chmod 600 "$RX_CONF"

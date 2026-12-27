@@ -51,6 +51,7 @@
   "priority": {"radio": 10, "operator": 60, "automatic": 20},
   "messages": {
     "encryption": false,
+    "module": "ars",
     "key_source": "plans/amateur/keys/public-default",
     "acks": "none",
     "automatic_modes": ["ale", "routing", "machine", "auto_qsl"],

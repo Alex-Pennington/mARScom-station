@@ -68,7 +68,7 @@ VALUES = {
             },
             "priority": {"radio": 10, "operator": 60, "automatic": 20},
             "messages": {
-                "encryption": False, "key_source": None, "acks": "none",
+                "encryption": False, "module": "mars", "key_source": None, "acks": "none",
                 "automatic_modes": ["ale", "routing", "machine", "auto_qsl"],
                 "reference_old_s": 259200, "names_private": False,
             },
@@ -91,7 +91,7 @@ VALUES = {
             },
             "priority": {"radio": 20, "operator": 65, "automatic": 25},
             "messages": {
-                "encryption": False, "key_source": None, "acks": "none", "automatic_modes": [],
+                "encryption": False, "module": "mars", "key_source": None, "acks": "none", "automatic_modes": [],
                 "reference_old_s": 172800, "names_private": True,
             },
             "receive": {"schedule_source": None, "overflow_engine": True, "trim": None},
@@ -113,7 +113,7 @@ VALUES = {
             },
             "priority": {"radio": 15, "operator": 70, "automatic": 30},
             "messages": {
-                "encryption": False, "key_source": None, "acks": "none", "automatic_modes": [],
+                "encryption": False, "module": "ars", "key_source": None, "acks": "none", "automatic_modes": [],
                 "reference_old_s": 86400, "names_private": True,
             },
             "receive": {"schedule_source": None, "overflow_engine": True, "trim": None},
