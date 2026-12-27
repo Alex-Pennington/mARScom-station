@@ -98,6 +98,7 @@ run   greybeard-ale:tools/gale_flac.py
 run   greybeard-ale:tools/frontend_set.py
 run   greybeard-ale:tools/radio_frontend.py
 run   greybeard-ale:tools/eng_direct.py
+run   greybeard-ale:tools/jitc_scan.py
 run   greybeard-ale:tools/ldg_tuner_walk.py
 run   greybeard-ale:tools/ldg_tuner_sim.py
 run   greybeard-ale:tools/ldg_tune_target.py
