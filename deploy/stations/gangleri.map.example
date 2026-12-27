@@ -319,6 +319,7 @@ run   greybeard-ale:tools/prekey_check.py
 run   greybeard-ale:tools/test_service.py
 run   greybeard-ale:tools/test_slot.py
 run   greybeard-ale:tools/leg_stop.py
+run   greybeard-ale:tools/run_record.py
 run   greybeard-ale:tools/link_quality.py
 run   greybeard-ale:tools/mode_table.py
 run   greybeard-ale:tools/harness_paths.py
