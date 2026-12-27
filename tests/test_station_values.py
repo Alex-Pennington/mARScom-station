@@ -257,6 +257,7 @@ class Alone(AloneBase):
         self.assertEqual(installed[f"gale/amateur/{PEER_MAP}"], b"QQ9TYPED 0x0000103\n")
 
 
+@unittest.skipUnless(os.path.isfile(os.path.join(REPO, "tools", "agent_walk.py")), "not the assembled tree")
 class BothPaths(AloneBase):
     def saga_payload(self, station):
         """The station files that tools/fresh_station.py sends to scripts/install.sh."""
