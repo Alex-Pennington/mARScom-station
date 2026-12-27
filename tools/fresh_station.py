@@ -3017,6 +3017,9 @@ SCANNER_UNIT = "ale-scan.service"
 INSTALLED_API_PORT = 4100              # the core's line API on an installed station
 BREACH = "RECORDS BREACH:"
 MARKS = "MARKS "                       # the station side's untouched-unit marks, for its second half
+STATION_GIT_DIR = os.path.join(".local", "share", "marscom-git")  # the sources saga sends; --fresh never removes it
+PUBLIC_GIT = "https://github.com/Alex-Pennington/"
+DRAWS_SOURCE = "phoenix_nest_mars"     # the repository of install.sh's DRAWS_PIN
 
 
 class InstalledStation(Station):
@@ -3038,6 +3041,8 @@ class InstalledStation(Station):
         busy = [u for u in ROUNDTRIP_UNITS if sx.show("system", u, "ActiveState").get("ActiveState") in BUSY_STATES]
         if busy:
             raise Refused(f"a round trip is running here ({', '.join(busy)})")
+        if p.get("index"):
+            self.drop_redirects()
         screen = p.get("screen")
         if not screen and sx.show("system", KIOSK_UNIT, "UnitFileState").get("UnitFileState") == "enabled":
             screen = "monitor"  # the station had its screen on a monitor: the fresh setup keeps it
@@ -3060,6 +3065,37 @@ class InstalledStation(Station):
         self.say("installed.record written by this run")
         print(MARKS + json.dumps({"before": before, "t0": t0}), file=self.out, flush=True)
 
+    def git_base(self):
+        """Where this station holds the sources saga sent."""
+        return "file://" + os.path.join(self.home, STATION_GIT_DIR)
+
+    def drop_redirects(self):
+        """Removes the global git lines url.<a folder of STATION_GIT_DIR>.insteadOf <our GitHub repository>, and only
+        those: the source of this run is named to git directly. A ~/.gitconfig left empty goes too."""
+        r = subprocess.run(["git", "config", "--global", "--null", "--get-regexp", r"^url\..*\.insteadof$"],
+                           capture_output=True, text=True)
+        dropped = 0
+        for item in r.stdout.split("\0"):
+            key, _, value = item.partition("\n")
+            repo = value[len(PUBLIC_GIT):-len(".git")]
+            if not re.fullmatch(r"[A-Za-z0-9_-]+", repo) or value != f"{PUBLIC_GIT}{repo}.git" \
+                    or key != f"url.{self.git_base()}/{repo}.git.insteadof":
+                continue
+            r = subprocess.run(["git", "config", "--global", "--fixed-value", "--unset-all", key, value],
+                               capture_output=True, text=True)
+            if r.returncode:
+                raise Refused(f"the global git line of {repo}.insteadOf cannot be removed: {r.stderr.strip()}")
+            dropped += 1
+        if not dropped:
+            return
+        self.say(f"REMOVED {dropped} insteadOf line(s) of {STATION_GIT_DIR} from the global git settings")
+        conf = os.path.join(self.home, ".gitconfig")
+        if os.path.isfile(conf) and not os.path.islink(conf):
+            with open(conf, "rb") as fh:
+                empty = not fh.read().strip()
+            if empty:
+                os.remove(self.w(conf))
+
     def move_station(self):
         """The station's checkout at the index's mARScom-station pin. Returns what to check out to put it back."""
         p, co, pin = self.p, self.checkout, self.p["pin"]
@@ -3071,7 +3107,8 @@ class InstalledStation(Station):
             raise Refused(f"the {STATION_CHECKOUT} checkout has changes to tracked files or cannot be checked")
         branch = git_run(co, "symbolic-ref", "--quiet", "--short", "HEAD")[1]  # empty when detached
         if git_run(co, "cat-file", "-e", pin + "^{commit}")[0]:
-            git_run(co, "fetch", "--quiet", "--no-tags", p["url"], pin)
+            url = f"{self.git_base()}/mARScom-station.git" if p.get("index") else p["url"]
+            git_run(co, "fetch", "--quiet", "--no-tags", url, pin)
             if git_run(co, "cat-file", "-e", pin + "^{commit}")[0]:
                 raise Refused(f"the {STATION_CHECKOUT} checkout cannot fetch the index pin {pin[:12]}")
         rc, script, _ = git_run(co, "show", f"{pin}:scripts/install.sh")
@@ -3111,7 +3148,10 @@ class InstalledStation(Station):
                 argv += ["--screen", screen]
             self.say(f"RUN scripts/install.sh --fresh --station-files (private directory)"
                      f"{' --screen ' + screen if screen else ''}")
-            proc = subprocess.Popen(argv, cwd=self.home, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            env = None
+            if self.p.get("index"):  # the sources and the version list saga sent
+                env = dict(os.environ, MARSCOM_GIT_BASE=self.git_base(), MARSCOM_INDEX_REF=self.p["index"])
+            proc = subprocess.Popen(argv, cwd=self.home, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT)
             for ln in proc.stdout:
                 text = ln.decode(errors="replace").rstrip().replace(private, "<station files>")
@@ -3484,6 +3524,50 @@ def install_mask_pairs(files, station):
     return pairs
 
 
+def bare_sources(bare, index, pins):
+    """What a station needs from saga's bare repositories under bare for the version list of index commit index (pins:
+    repository -> commit): [(repository, commit)]. Refused when a repository does not hold a commit, or when the pinned
+    install.sh cannot take another source."""
+    def held(repo, sha):
+        if git_run(os.path.join(bare, repo + ".git"), "cat-file", "-e", sha + "^{commit}")[0]:
+            raise Refused(f"{repo}: the bare repository {os.path.join(bare, repo + '.git')} does not hold the pinned "
+                          f"commit {sha}")
+
+    for repo, sha in sorted(pins.items()):
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", repo) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise Refused("the version list has a line that is not a repository and a commit")
+        held(repo, sha)
+    held("mARScom", index)
+    station = pins["mARScom-station"]
+    rc, script, _ = git_run(os.path.join(bare, "mARScom-station.git"), "show", f"{station}:scripts/install.sh")
+    repos = re.search(r"(?m)^REPOS=\(([^)]*)\)", script)
+    draws = re.search(r"(?m)^DRAWS_PIN=([0-9a-f]{40})$", script)
+    if rc or "MARSCOM_GIT_BASE" not in script or not repos or not draws:
+        raise Refused(f"mARScom-station: scripts/install.sh at the pinned commit {station} cannot take saga's sources")
+    held(DRAWS_SOURCE, draws[1])
+    missing = [r for r in repos[1].split() if r not in pins]
+    if missing:
+        raise Refused(f"the version list pins no commit of {', '.join(missing)}")
+    return ([("mARScom", index), ("mARScom-station", station)]
+            + [(r, pins[r]) for r in repos[1].split() if r != "mARScom-station"] + [(DRAWS_SOURCE, draws[1])])
+
+
+def send_sources(log, host, bare, sources):
+    """Puts each (repository, commit) of sources into the station's folder STATION_GIT_DIR over ssh, from saga's bare
+    repositories. The station needs no login to saga."""
+    for repo, sha in sources:
+        there = f"{STATION_GIT_DIR}/{repo}.git"
+        rc, txt = ssh_out(host, f"git init -q --bare {shlex.quote(there)} && "
+                                f"git -C {shlex.quote(there)} config uploadpack.allowAnySHA1InWant true")
+        if rc:
+            raise Refused(f"{repo}: the station's folder {there} cannot be made: {txt.strip()[-200:]}")
+        rc, _, err = git_run(os.path.join(bare, repo + ".git"), "push", "--quiet", f"{host}:{there}",
+                             f"{sha}:refs/pins/{sha}")
+        if rc:
+            raise Refused(f"{repo}: commit {sha} cannot be sent to the station: {err[-200:]}")
+        log(f"SENT {repo} {sha[:12]} to the station's {STATION_GIT_DIR}")
+
+
 def run_installed(station, files_root, source, dry, screen=None, ssh_host=None, repo=REPO, t2=None, out_dir=None,
                   read=None):
     """A fresh setup of an installed station, from saga: (exit code 0/1/2/3, log path). read(host, command) is
@@ -3507,9 +3591,12 @@ def run_installed(station, files_root, source, dry, screen=None, ssh_host=None, 
     if os.getenv("GALE_DEPLOY_COMMIT"):
         return refused("a pinned deploy cannot apply to a station installed by scripts/install.sh")
     try:
-        pin = station_read.index_release()[1]["mARScom-station"]
+        pins = station_read.index_release()[1]
+        pin = pins["mARScom-station"]
         if not re.fullmatch(r"[0-9a-f]{40}", pin):
             raise ValueError("the index's mARScom-station pin is not a commit")
+        bare = station_read.bare_source()  # (saga's bare repositories, index commit), or None
+        sources = bare_sources(*bare, pins) if bare else []
         files = read_install_files(files_root, station)
         sets = add_peer_files(read_bare(source))
         peers = install_peer_files(files_root, station, files, os.path.join(repo, "plans", "services"))
@@ -3524,6 +3611,11 @@ def run_installed(station, files_root, source, dry, screen=None, ssh_host=None, 
     except (Refused, OSError, ValueError, KeyError, csv.Error) as ex:
         return refused(f"{type(ex).__name__}: {ex}" if isinstance(ex, KeyError) else str(ex))
     log(f"CHECKED the published index pins: mARScom-station {pin[:12]}; {typed} station file(s)")
+    if bare:
+        log(f"CHECKED the version list and {len(sources)} source commit(s) are those of the bare repositories in "
+            f"{bare[0]} (index {bare[1][:12]})")
+    else:
+        log("CHECKED the version list is GitHub's; the station takes its sources from GitHub")
     log(f"BUILT {len(peers)} 5066 peer map(s) from the station files")
     log(f"BUILT {added} core channel row(s) from the service channel tables, after the operator's")
     for st in STATIONS:
@@ -3547,6 +3639,14 @@ def run_installed(station, files_root, source, dry, screen=None, ssh_host=None, 
     p = {"station": station, "phase": "install", "utc": utc, "port": INSTALLED_API_PORT, "pin": pin,
          "url": STATION_GIT, "screen": screen, "mask": mask.pairs,
          "files": {r: base64.b64encode(d).decode() for r, d in files.items()}}
+    if bare:
+        try:
+            send_sources(log, host, bare[0], sources)
+        except (Refused, OSError) as ex:
+            log(f"REFUSED {ex}")
+            log(f"fresh {station}: refused on saga; the station's installation is unchanged; exit 2")
+            return 2, logpath
+        p["index"] = bare[1]
     rc, marks = send_station(log, station, p, repo, ssh_host)
     if rc == 0 and marks is None:
         log("FAILED the station side reported no untouched-unit marks")
@@ -3622,6 +3722,7 @@ def run(station, source, dry, ssh_host=None, repo=REPO, t2=None, out_dir=None, c
                 suite = suite_release.published()
                 core_saga = str(suite_release.check(repo, suite))
                 branch = suite_release.BRANCH
+                log(f"CHECKED the version list is that of {suite_release.source()}")
             except (ImportError, KeyError, ValueError, OSError, subprocess.SubprocessError) as exc:
                 raise Refused(f"mARScom pair: {exc}") from exc
             if CORE_REPO not in m["repos"] or pin:
