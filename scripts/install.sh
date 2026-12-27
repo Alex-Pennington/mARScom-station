@@ -858,9 +858,10 @@ build_tree() {
         must mkdir -p "$TREE/$(dirname "$target")"
         must cp "$SRC/mARScom-$owner/$name" "$TREE/$target"
     done < <(awk '(($1 == "modem" || $1 == "link") && $3 ~ /^(tools|plans|scripts)\//) ||
-                  ($1 == "web" && $3 == "tools/gale_msg.py")' "$SRC/mARScom/station-files.txt")
-    [[ -f $TREE/tools/content_check.py && -f $TREE/tools/sis.py && -f $TREE/tools/gale_msg.py ]] ||
-        die "The controller's files are not complete."
+                  ($1 == "web" && $3 ~ /^tools\/(agent_walk|gale_ctl|gale_msg|gale_sheet)\.py$/)' "$SRC/mARScom/station-files.txt")
+    for name in content_check sis gale_msg gale_ctl agent_walk gale_sheet; do
+        [[ -f $TREE/tools/$name.py ]] || die "The controller's files are not complete."
+    done
 }
 work_8() {
     local i user group table names new_tables=0
