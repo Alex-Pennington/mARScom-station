@@ -435,6 +435,70 @@ class StageEight(Base):
         self.assertEqual(core, 1, out)
 
 
+class InstalledCopy(unittest.TestCase):
+    """install.sh started from the tree that it installs, which stage 8 deletes and copies from its own source. Only the
+    part of the script before its first function runs here, then a line that says that the run would go on."""
+
+    def setUp(self):
+        os.makedirs(SCRATCH, exist_ok=True)
+        self.home = tempfile.mkdtemp(prefix="ic.", dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, self.home, True)
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            head, mark, _ = f.read().partition("\n# ---- Output and log ----\n")
+        self.assertTrue(mark)
+        self.head = head + "\necho GOES ON\n"
+        self.base = os.path.join(self.home, ".local/share/marscom-install")
+        self.tree = self.copy(os.path.join(self.base, "station"))
+
+    def copy(self, top):
+        for rel, text in (("scripts/install.sh", self.head), ("tools/gale_rx.py", "")):
+            path = os.path.join(top, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(text)
+        return top
+
+    def start(self, top, *argv, home=None):
+        r = subprocess.run(["bash", os.path.join(top, "scripts/install.sh"), *argv], capture_output=True, text=True,
+                           env={"HOME": home or self.home, "PATH": "/usr/bin:/bin"})
+        return r.returncode, r.stdout, r.stderr
+
+    def refused(self, *args, **kw):
+        code, out, err = self.start(*args, **kw)
+        self.assertEqual((code, out), (2, ""), err)
+        self.assertIn("installed copy", err)
+        self.assertIn("Start scripts/install.sh in", err)
+        return err
+
+    def test_an_installation_is_refused(self):
+        for argv in ((), ("--stage", "8"), ("--station-files", "x"), ("--fresh", "--station-files", "x")):
+            self.assertIn("folder that you installed from", self.refused(self.tree, *argv))
+
+    def test_a_symbolic_link_does_not_get_past(self):
+        link, home = os.path.join(self.home, "link"), os.path.join(self.home, "home")
+        os.symlink(self.tree, link)
+        self.refused(link)
+        os.symlink(self.home, home)
+        self.refused(self.tree, home=home)
+        checkout = self.copy(os.path.join(self.home, "checkout"))
+        shutil.rmtree(self.tree)
+        os.symlink(checkout, self.tree)
+        self.refused(checkout)
+
+    def test_it_names_the_fetched_sources_when_they_are_there(self):
+        source = self.copy(os.path.join(self.base, "src/mARScom-station"))
+        self.assertIn(source, self.refused(self.tree))
+        self.assertEqual(self.start(source)[:2], (0, "GOES ON\n"))
+
+    def test_what_does_not_touch_the_tree_goes_on(self):
+        for argv in (("--verify",), ("--dry-run",), ("--undo-quiet",)):
+            self.assertEqual(self.start(self.tree, *argv)[:2], (0, "GOES ON\n"), argv)
+
+    def test_a_checkout_goes_on(self):
+        checkout = self.copy(os.path.join(self.home, "station"))
+        self.assertEqual(self.start(checkout)[:2], (0, "GOES ON\n"))
+
+
 @unittest.skipUnless(os.path.isfile(os.path.join(REPO, "tools", "agent_walk.py")), "not the assembled tree")
 class StationTools(Base):
     """Every program that is run out of a station's tools folder, with every tools/ module it imports, is in the

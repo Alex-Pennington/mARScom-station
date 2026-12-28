@@ -217,6 +217,11 @@ def iface(path):
     return m.group(1) if m else None
 
 
+def cat_candidates(ports):
+    """The ports that can be the radio's CAT port: each interface 00, else each device with no interface number."""
+    return [p for p in ports if re.search(r"-if00-", p)] or [p for p in ports if not re.search(r"-if\d\d-", p)]
+
+
 def choose_ports(system, cat, ptt, need_ptt):
     """(cat_port, ptt_port or None, notes). Given ports are checked, others found. Never guesses between devices."""
     ports = system.by_id_ports()
@@ -234,8 +239,7 @@ def choose_ports(system, cat, ptt, need_ptt):
     if cat is None:
         if not ports:
             raise NotFound("no USB serial port found (nothing in /dev/serial/by-id): is the radio's cable plugged in?")
-        first = [p for p in ports if re.search(r"-if00-", p)]
-        cands = first or [p for p in ports if not re.search(r"-if\d\d-", p)]
+        cands = cat_candidates(ports)
         if len(cands) != 1:
             raise NotFound(f"{len(cands) or len(ports)} serial ports could be the radio's CAT port: give --cat-port "
                            f"(one of {', '.join(os.path.basename(p) for p in (cands or ports))})")

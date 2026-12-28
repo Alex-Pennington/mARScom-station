@@ -1,0 +1,111 @@
+# The guided setup of the station files
+
+`scripts/guided_setup.py` asks for the values of your station in plain words and writes the station files. It then
+offers to install them. You use only the keyboard. You do not edit a file.
+
+Run it as the station user, in the folder that you installed from:
+
+```
+python3 scripts/guided_setup.py [--dir DIR]
+```
+
+`DIR` is the station files folder. The default is `~/.config/marscom-station-files`. Keep it private. The setup
+refuses a folder in this checkout or in any git checkout, because a checkout can be public.
+
+**Radio:** the check of a radio needs the installed programs. On a new computer, select "No transmitter" and install.
+Then start the setup again and select your radio.
+
+## What it asks
+
+| Subject | What you need |
+| --- | --- |
+| Station call | The name of your station |
+| Service | A service of the list, or the service file of another service |
+| Encryption, for each service | On or off, and `Y` to confirm |
+| Your address and STANAG 5066 node address, for each service | The person who manages the network gives the node address |
+| STANAG 5066 node addresses of the other stations, for each service that uses ARQ | The person who manages the network gives them |
+| Channels, for each service | A channel file, or the list of the program |
+| Radio | The model, the control port, the PTT port, the sound card and the PTT line. Or "No transmitter" |
+| Address book | The name, address and service of each other station |
+
+- Enter keeps the present value. `stop` stops the setup. Each saved value stays.
+- A second run shows the values. Type the number of a value to change it.
+- If the setup finds more than one device, you select. The PTT line has no default.
+
+## Encryption
+
+The setup writes `messages.encryption` and `messages.module` in `services/<service>.json`. SETTINGS does not show
+them. The operator is responsible for the choice. The ARS key is published. It is not secret.
+
+A service file can name a module that the program does not have. The setup says so and does not install it: this
+version cannot copy a module.
+
+## Make the station ready to transmit
+
+After a restart of the computer, a station with a USB radio cannot transmit: the programs that transmit are off. The
+choice "Make the station ready to transmit" in the list of values starts them. Install your radio and restart the
+computer before you use it the first time.
+
+1. The setup asks if the radio is on a dummy load. It continues only with "The radio is on, and connected to a dummy
+   load".
+2. It shows the programs that it will start. Type `Y` to start them. The computer can ask for your password.
+3. It turns radio silence (EMCON) on and makes sure that it is on. If it cannot do this, it starts nothing.
+4. It starts the programs and examines them. If one does not run correctly, or if radio silence does not stay on, it
+   stops each program that it started and tells you what to do.
+5. It shows how many messages wait and which transmit steps are missing.
+6. Examine the messages that wait on the OUTBOX screen. Cancel each message that you do not want to send.
+7. Press F11 on the station screen and turn radio silence off. Only this act lets the station transmit again.
+8. Do the missing transmit steps on the STEPS screen.
+
+Radio silence stays on after a restart of the computer or of a program. It also stays on when the start fails. The setup
+never turns it off. The automatic modes go off with it: turn them on again when you need them. While the practice
+(TRAINING) is on, the setup starts nothing, because radio silence then applies to the practice only.
+
+| Order | Unit | Function |
+| --- | --- | --- |
+| Must run before | `gale-rx.service` | The station controller. The setup does not start it. `gale-key` looks for it only at its own start |
+| 1 | `gale-key.service` | Controls the PTT line |
+| 2 | `gale-key-approver.service` | Records the transmit steps. It must run after `gale-key` |
+| 3 | `gale-appa-tx.service`, if installed | Makes the audio of STANAG 5066 data. It keys nothing |
+
+- The command is one `sudo systemctl start` with these units. Nothing is enabled: after the next restart of the
+  computer the station again cannot transmit. If a unit was enabled before, the setup does not change it.
+- The setup writes no transmit marker and does no transmit step. The steps that were done before stay valid. Radio
+  silence holds the station, not the missing steps.
+- A second Ctrl+C or a closed terminal does not stop the rollback. If a program stays on, the setup tells you to switch
+  the radio off.
+- If a port rule of the computer starts `gale-key` when the USB cable is connected, or if a unit is enabled, the setup
+  names it. Then the station can transmit after a restart when radio silence is off.
+- A program that ran before is not started again and not stopped.
+- A station with its transmitter on a Raspberry Pi does not use this choice.
+
+## Safety
+
+- The setup looks for devices by name only. It opens no port during the search.
+- A radio can transmit for a moment when a program opens its port. Before each such step the setup asks if the radio is
+  on a dummy load or off. With another answer it opens no port and does not run the installation.
+- The setup enables no service and writes no transmit marker. It starts services only in the choice "Make the station
+  ready to transmit". The transmit steps are in `gale-tx.md`.
+
+## How it works
+
+- Checks: `scripts/station_values.py` (`check`, `built`) and `tools/radio_install.py --dry-run --json`. The setup has
+  no other rules for a value. When this checkout does not have all the files of the radio installer, the setup uses the
+  copy that `install.sh` made in `~/.local/share/marscom-install/station`.
+- Each save makes a new folder beside `DIR`, checks it, and exchanges the two in one step (`renameat2`). If the power
+  fails, the earlier files stay complete. The folders have mode 0700 and the files 0600.
+- `radios.json` with `{}` means "No transmitter".
+- The node addresses of the other stations are in `peer/<service>/peer_5066_addresses.txt`, one `ADDRESS 0xNODE` on each
+  line. The program has no address of another station. With this file, do not give `--peer-station-files` to
+  `install.sh`: it refuses the two together.
+- `install.sh` installs a radio one time only. After the installation, the setup compares the installed radio values
+  with your files. If they are different, or if the radio is not installed, it says so and ends with exit code 1.
+- While the station controller uses the control port, the setup cannot ask the radio. It says so and opens no port.
+- Exit codes: 0 complete, 1 a step failed, 2 refused, 3 stopped by the person.
+
+## Not included
+
+- The copy of a module from outside the program.
+- The transmit steps, and the start of the station controller.
+- The change or the removal of an installed radio.
+- A test with a real radio, a real sound card, real services or a real installation.
