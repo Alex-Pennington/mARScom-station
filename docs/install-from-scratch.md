@@ -84,7 +84,8 @@ It does these things:
 - Writes the bare files, mounts the RAM outbox and enables the mapped units.
 - Backs up the core data directory and starts the core on an empty one (`:2451`).
 - Loads the address book and channel plan.
-- **Confirms the DUMMY LOAD step and grants ALE ANSWER by itself** (`:2803-2837`).
+- **Confirms the DUMMY LOAD step by itself. It grants ALE ANSWER only when the core is not in EMCON** (`:2803-2837`).
+  Each start of the core is in EMCON, and the run never releases it.
 
 It does not do these things:
 

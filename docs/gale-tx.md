@@ -746,7 +746,7 @@ from the one before:
   "Steps"). No program starts a step by itself: no schedule, no automatic mode, no standing grant.
   Named programs take a step through the core's API, as the kiosk does (`step_prepare`, then
   `step_confirm` with the typed answer and confirm `Y`), each run by hand, once:
-  - `deploy_station.sh --fresh` takes DUMMY LOAD (and ALE ANSWER), on Alex's word of 2026-11-30
+  - `deploy_station.sh --fresh` takes DUMMY LOAD (and ALE ANSWER, only when the core is not in EMCON), on Alex's word of 2026-11-30
     (`tools/fresh_station.py`; `docs/deploy-station.md`).
   - `tools/ldg_tune_walk.py` takes one `bench` step for the amateur service, and tunes the LDG
     tuner on its carrier. Alex approved the design on 2026-12-03 (`docs/ldg-tuner.md`, "The tune

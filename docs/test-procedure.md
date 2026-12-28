@@ -77,6 +77,10 @@ it was installed is refused before anything is written.
   checkout moved to the index's `mARScom-station` pin (tracked edits refuse), `scripts/install.sh --fresh
   --station-files DIR`, `installed.record` and the station's verdict, the controller and keyers started, WWV and the
   scanner, DUMMY LOAD, ALE ANSWER, the untouched units, then T2 on that station alone.
+- **ALE ANSWER and EMCON.** Each start of the core is in EMCON, and only the operator releases it. So `--fresh` grants no
+  ALE answer then, says so, and goes on. It never releases EMCON. ALE answers stay off until the operator releases EMCON
+  (F11) and grants them in SETTINGS > STEPS. EMCON by another cause at this step fails the setup. T2 then proves that no
+  ALE answer and no standing grant is on. In choice 6 the ALE leg grants them by keys on both stations after the release.
 - **The screen.** `--screen monitor|none` passes to `install.sh`. Without it a station whose kiosk unit is enabled
   keeps its monitor screen.
 - **The records.** `install.sh --fresh` compares them. A `RECORDS BREACH:` line or an exit that is not 0 fails the run.

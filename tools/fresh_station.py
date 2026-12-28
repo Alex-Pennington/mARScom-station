@@ -24,7 +24,7 @@ the index's mARScom-station pin (refused on tracked edits); the operator's stati
 --station-files, else GALE_INSTALL_STATION_FILES, else ~/.local/share/greybeard-ale/install-station-files) travel on
 ssh stdin to a private directory that is removed on every path, with the 5066 peer map built from the station files
 of both stations (never typed); scripts/install.sh --fresh runs there with no terminal; installed.record and
-station_read.install_state are checked; then the installed peer maps, the guide runner, the controller and keyers, WWV, the scanner, DUMMY LOAD, ALE ANSWER, the untouched units, and T2 on that station alone.
+station_read.install_state are checked; then the installed peer maps, the guide runner, the controller and keyers, WWV, the scanner, DUMMY LOAD, ALE ANSWER (not granted while the core is in EMCON, as each start of the core is: this setup never releases EMCON), the untouched units, and T2 on that station alone.
 
 The station side is this file, sent over ssh on stdin with deploy_station.py (BOOT). docs/deploy-station.md,
 "A fresh station", says each step. The bare files hold the station's values (its call and addresses): they
@@ -152,7 +152,7 @@ CHANNEL_COLUMNS = ("name", "label", "service", "ant_rx", "ant_tx")
 CORE_SETTINGS = {"ptt-line": ("RTS", "DTR")}
 DUMMY_STEP = "dummy_load"  # the kiosk's SETTINGS > STEPS > DUMMY LOAD: step_prepare, then step_confirm
 # SETTINGS > STEPS > ALE ANSWER: grants ale (the called station's answer to an ALE call) as DUMMY LOAD is
-# confirmed (Alex, 2026-11-30: "it should grant ale like we grant dummy load"; docs/station-controller.md,
+# confirmed, when the core is not in EMCON (Alex, 2026-11-30: "it should grant ale like we grant dummy load"; docs/station-controller.md,
 # "Local requests: the steps"), for each service whose table lists it, where the station's radio keys ALE.
 ALE_STEP, ALE_MODE = "ale_answer", "ale"
 # The map's key line for gale-rx.conf's ale-link (docs/station-controller.md, "ALE link control"), and the start
@@ -2724,6 +2724,8 @@ class Station:
         self.say(f"DUMMY LOAD confirmed through the core's step (attested {dl.get('attested')}); steps reads it ok")
         # 11. ALE ANSWER, walked as DUMMY LOAD (Alex, 2026-11-30): the core's step for each service the row
         # names and has not granted; read back from steps. Where the radio keys no ALE, the row says so.
+        # Each start of the core is in EMCON (Alex, 2026-12-28), and only the operator releases it: in EMCON this
+        # grants nothing and says so. This setup never releases EMCON.
         row = ((sx.api(p["port"], {"cmd": "steps"}).get("steps") or {}).get(ALE_STEP)) or {}
         if row.get("applies") is False:
             if any(k["key"] == ALE_LINK_KEY for k in self.m.get("keys", [])) and ALE_LINK_UNSET in (row.get("why") or ""):
@@ -2733,6 +2735,16 @@ class Station:
             return 0
         if not row:
             raise Failed("the core's steps has no ALE ANSWER row: the controller or the core is older than the step")
+        st = sx.api(p["port"], {"cmd": "status"})
+        if st.get("ok") is not True or type(st.get("emcon")) is not bool:
+            raise Failed("the core's status gives no EMCON state: ALE ANSWER is not granted")
+        if st["emcon"]:
+            if st.get("emcon_cause") != "restart":
+                raise Failed(f"EMCON is on, and not by the start of the core (cause {st.get('emcon_cause') or 'not given'}): "
+                             f"this is not expected after an installation. ALE ANSWER is not granted")
+            self.say("ALE ANSWER not granted: EMCON is on since the core started. ALE answers stay off until the "
+                     "operator releases EMCON (F11) and grants them in SETTINGS > STEPS > ALE ANSWER")
+            return 0
         for svc in row.get("services") or []:
             if svc in (row.get("granted") or []):
                 continue
@@ -2981,7 +2993,7 @@ class InstalledStation(Station):
 
     def post(self):
         """What --fresh does after its deploy: the guide runner, the controller and keyers, WWV and the scanner, DUMMY
-        LOAD, ALE ANSWER; then the untouched units against the marks from before install.sh."""
+        LOAD, ALE ANSWER unless the core is in EMCON; then the untouched units against the marks from before install.sh."""
         sx, port, marks = self.sys, self.p["port"], self.p["marks"]
         self.check_peer_maps()
         self.wait_api(port)

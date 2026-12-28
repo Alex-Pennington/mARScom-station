@@ -337,8 +337,8 @@ c_fresh() {  # STATION...: in order, stopping at the first that is not 0
   return $rc
 }
 
-# c_fresh_end STATION...: choices 2, 3 and 4. --fresh grants ALE ANSWER as it confirms DUMMY LOAD (its T2), so every
-# station it deployed gets choice 6's end step (ale_off_all, for those stations): ALE answers and standing
+# c_fresh_end STATION...: choices 2, 3 and 4. A station that --fresh leaves in EMCON, as each start of the core does,
+# gets no ALE ANSWER grant; its T2 proves that no grant is on. Every station it deployed still gets choice 6's end step (ale_off_all, for those stations): ALE answers and standing
 # grants off, pass or fail, from the trap on every exit path. A station joins ALE_OFF_STATIONS as its --fresh starts;
 # one never started (the run stopped before it) is left alone. Alex, 2026-11-30: "The station is never left answering
 # calls after a test". It asks nothing. The last lines list each step and its exit.
@@ -582,7 +582,7 @@ go_on() {  # RC STEP [OUTCOME]: 0 when the run goes on after STEP's exit RC; els
 }
 
 # c_update_t3: choice 6. The stations are updated before every round trip, from this checkout: --fresh
-# Gangleri, then --fresh Har (each deploys, grants ALE ANSWER as it confirms DUMMY LOAD, and its T2 checks that
+# Gangleri, then --fresh Har (each deploys and confirms DUMMY LOAD, grants no ALE ANSWER in EMCON, and its T2 checks that
 # station alone), then T2 on both stations, then T3, then the ALE leg, then stage 5's station step (the station runs
 # itself), then stage 5's EMCON step (EMCON revokes every grant), then stage 6's RLSU step, then the station voice step (Alex, 2026-12-04: "Run 5 and 6 first").
 # Independent legs continue after a red if the stations still pass the in-run read.
@@ -693,7 +693,7 @@ c_t6_preflight() {
 c_t6_setup() {  # shared by choice 6 and the matrix; writes setup outcomes into the caller's got array
   local st rc=0 n=0
   c_station_read || { echo "REFUSED: station setup: state changed: check station_read.py and retry"; return 2; }
-  ale_trap   # --fresh grants ALE answers: from here, they go off however the run ends
+  ale_trap   # later steps grant ALE answers: from here, they go off however the run ends
   c_scan_cleanup; rc=$?   # first: a test service an earlier run's scan step left installed is taken out
   if [ "$rc" = 0 ]; then
     for st in gangleri har; do
@@ -1211,9 +1211,9 @@ c_tail_fresh() {
 }
 
 # ---- the ALE leg (choice 6 after T3, and choice 9 alone), and EMCON, ALE answers and grants off when the run ends ----
-# No question is asked anywhere (ROADMAP 4.1 rule 13, "No user gates"). --fresh grants ALE answers through
-# SETTINGS > STEPS > ALE ANSWER, as it confirms DUMMY LOAD (rule 8); the leg (tools/ale_leg.py) walks that step
-# itself where it is not granted. Alex, 2026-11-30: "The station is never left answering calls after a test":
+# No question is asked anywhere (ROADMAP 4.1 rule 13, "No user gates"). Each start of the core is in EMCON, so --fresh
+# grants no ALE answer there. After the release (emcon_ready) the leg (tools/ale_leg.py) walks SETTINGS > STEPS > ALE
+# ANSWER on each station where it is not granted. Alex, 2026-11-30: "The station is never left answering calls after a test":
 # the menu turns them off on both stations (standing_off) when its run ends, pass or fail, from one path
 # (ale_off_all: the run's last step, or the trap on EXIT, INT, TERM and HUP).
 # Har calls and Gangleri scans on its RSP2 (Alex, 2026-12-01: "make the test go the other way today"); the call
