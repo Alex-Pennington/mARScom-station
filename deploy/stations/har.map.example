@@ -81,6 +81,7 @@ run   greybeard-ale:tools/ldg_tuner_sim.py
 run   greybeard-ale:tools/gale_sheet.py
 run   greybeard-ale:tools/frontend_leg.py
 run   greybeard-ale:tools/emcon_leg.py
+run   greybeard-ale:tools/emcon_start.py
 run   greybeard-ale:tools/deploy_station.py
 run   greybeard-ale:tools/station_files.py
 run   greybeard-ale:tools/ale_leg.py

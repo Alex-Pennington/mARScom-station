@@ -617,12 +617,12 @@ class ShippedMaps(unittest.TestCase):
         rt = subprocess.run(["git", "-C", REPO, "ls-files", "apps/gale-web/e2e-roundtrip"], capture_output=True,
                             text=True, check=True).stdout.split()
         self.assertTrue(rt)
-        # agent_walk.py imports ale_leg.py, standing_leg.py, rlsu_leg.py (and its ale_off.py), emcon_leg.py, power_primitive.py, frontend_leg.py and frames_tap.py inside its functions, and
+        # agent_walk.py imports ale_leg.py, standing_leg.py, rlsu_leg.py (and its ale_off.py), emcon_leg.py, emcon_start.py, power_primitive.py, frontend_leg.py and frames_tap.py inside its functions, and
         # ale_leg.py imports fresh_station.py (#107)
         both = ["tools/agent_walk.py", "tools/harness_preflight.py", "tools/station_read.py", "tools/t1_inputs.py",
                 "tools/ale_leg.py", "tools/fresh_station.py", "tools/standing_leg.py",
-                "tools/rlsu_leg.py", "tools/ale_off.py", "tools/emcon_leg.py", "tools/power_primitive.py",
-                "tools/frontend_leg.py", "tools/load_guard.py", "tools/frames_tap.py",
+                "tools/rlsu_leg.py", "tools/ale_off.py", "tools/emcon_leg.py", "tools/emcon_start.py",
+                "tools/power_primitive.py", "tools/frontend_leg.py", "tools/load_guard.py", "tools/frames_tap.py",
                 "tools/link_quality.py", "tools/mode_table.py", "tools/test_slot.py", "scripts/deploy_station.sh", "tools/deploy_station.py"]
         sheets = subprocess.run(["git", "-C", REPO, "ls-files", "apps/gale-web/sheets", "apps/gale-web/lang"],
                                 capture_output=True, text=True, check=True).stdout.split()

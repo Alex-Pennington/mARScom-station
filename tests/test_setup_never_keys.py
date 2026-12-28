@@ -17,7 +17,8 @@ installation does not see"). scripts/guided_setup.py starts gale-key in its choi
 transmit", after the dummy load question and a Y, with radio silence (EMCON) on. The fake PTT port only models that raise, by gale-key's own account of
 the kernel; the counter keeps it apart (Keys.open_raises) and does not count it as an order.
 
-The part with the message core needs appliance-core (GALE_REHEARSE_CORE, else GALE_REHEARSE_BUILD/appliance-core).
+The part with the message core needs appliance-core (GALE_REHEARSE_CORE, else the build of this tree's core commit
+under GALE_REHEARSE_BUILD; core_binary below).
 Without it that part fails under the harness (HARNESS_UNIT_DIR) and is skipped when a person runs this file.
 The last part (RestartChain) runs the real core, station controller and gale-key together. It needs T1's inputs and
 T1's fixed ports, so it runs only with GALE_CHAIN_MODEM and GALE_CHAIN_WEB set, and never in a T0 unit."""
@@ -47,6 +48,7 @@ REPO = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(REPO, "tools"), os.path.join(REPO, "scripts")]
 
 # Imported as modules, so that their tests are not collected a second time.
+import ci  # noqa: E402
 import test_gale_key as GK  # noqa: E402
 import test_gale_rx as GR  # noqa: E402
 import test_install_radio as IR  # noqa: E402
@@ -951,8 +953,14 @@ class GuidedReady(GK.Fixture, NoKey):
 # ---- (f) the practice exercise (TRAINING) ------------------------------------------------------------------------
 
 def core_binary():
+    """GALE_REHEARSE_CORE, else the program that scripts/rehearse_sis.sh built from this tree's core commit. The copy at
+    the top of its build folder is the last core that any tree built there, so it proves nothing about this tree."""
+    if os.environ.get("GALE_REHEARSE_CORE"):
+        return os.environ["GALE_REHEARSE_CORE"]
     build = os.environ.get("GALE_REHEARSE_BUILD") or os.path.expanduser("~/.cache/greybeard-ale/rehearse")
-    return os.environ.get("GALE_REHEARSE_CORE") or os.path.join(build, "appliance-core")
+    sha = subprocess.run(["git", "-C", ci.CORE_REPO, "rev-parse", "--verify", "--quiet", ci.DEFAULT_CORE_REF + "^{commit}"],
+                         capture_output=True, text=True).stdout.strip()
+    return os.path.join(build, "core-build", sha[:12] or "unknown", "appliance-core")
 
 
 def free_port():
@@ -968,8 +976,8 @@ class Practice(NoKey):
         core = core_binary()
         if not os.access(core, os.X_OK):
             if os.environ.get("HARNESS_UNIT_DIR"):
-                self.fail("appliance-core is not built (GALE_REHEARSE_CORE): the practice case is not proven")
-            self.skipTest("appliance-core is not built (GALE_REHEARSE_CORE)")
+                self.fail(f"the core of this tree is not built at {core} (GALE_REHEARSE_CORE): the practice case is not proven")
+            self.skipTest(f"the core of this tree is not built at {core} (GALE_REHEARSE_CORE)")
         os.makedirs(SCRATCH, exist_ok=True)
         d = tempfile.mkdtemp(prefix="pr.", dir=SCRATCH)
         self.addCleanup(shutil.rmtree, d, True)

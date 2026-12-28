@@ -45,8 +45,10 @@ INSTALL = os.path.join(HERE, "install.sh")
 # The tree that install.sh makes (TREE there): this checkout with the files of the modem and link repositories, which
 # radio_install.py needs. install.sh deletes and copies this tree, so it must never run from it.
 TREE = os.path.expanduser("~/.local/share/marscom-install/station")
-# The message rules that the message core has now (docs/services.md, messages.module). null is ACP as written.
-MODULES = {None: "the ACP message forms as written", "ars": "the amateur rules", "mars": "the MARS rules"}
+# The message rules that the message core has now (docs/services.md, messages.module). null is ACP as written. The names
+# of the others are in the table plans/message-rules.json.
+with open(os.path.join(REPO, "plans", "message-rules.json"), encoding="utf-8") as _f:
+    MODULES = {None: "the ACP message forms as written", **json.load(_f)}
 LOAD, OFF = "load", "off"
 # What a station with a USB radio needs to transmit and does not start by itself, in the order of the units. gale-key
 # starts after gale-rx: it asks systemd for the controller's control group once, at its own start (docs/gale-tx.md).
