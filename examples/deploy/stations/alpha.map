@@ -307,7 +307,7 @@ copy  /etc/tmpfiles.d/gale-roundtrip.conf            greybeard-ale:deploy/units/
 enable system gale-roundtrip-start.path
 present /run/gale-roundtrip  {{alpha_user}}:{{alpha_user}} 0770
 # the harness the round trip runs, from the checkout (#39): the runner (agent_walk.py t3 and t2) and the
-# modules it imports (t1_inputs.py, ale_leg.py and its fresh_station.py, standing_leg.py, rlsu_leg.py, emcon_leg.py, power_primitive.py), the
+# modules it imports (t1_inputs.py, ale_leg.py and its fresh_station.py, standing_leg.py, rlsu_leg.py, emcon_leg.py, emcon_start.py, power_primitive.py), the
 # deploy check its preflight runs (deploy_station.sh --verify), and the Playwright round trip t3 runs
 # (playwright.roundtrip.config.ts over e2e-roundtrip/)
 run   greybeard-ale:tools/frontend_leg.py
@@ -335,6 +335,7 @@ run   greybeard-ale:tools/standing_leg.py
 run   greybeard-ale:tools/rlsu_leg.py
 run   greybeard-ale:tools/ale_off.py
 run   greybeard-ale:tools/emcon_leg.py
+run   greybeard-ale:tools/emcon_start.py
 run   greybeard-ale:tools/power_primitive.py
 run   greybeard-ale:tools/gale_sheet.py
 run   greybeard-ale:apps/gale-web/src/sheet.ts
@@ -360,6 +361,7 @@ run   greybeard-ale:scripts/deploy_station.sh
 run   greybeard-ale:tools/deploy_station.py
 run   greybeard-ale:tools/station_files.py
 run   greybeard-ale:apps/gale-web/playwright.roundtrip.config.ts
+run   greybeard-ale:apps/gale-web/e2e-roundtrip/emcon.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/logic.spec.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/payload-modes.spec.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/relay.ts
@@ -389,7 +391,7 @@ run   greybeard-ale:apps/gale-web/e2e-roundtrip/strip-fit.spec.ts
 job system gale-roundtrip.service  greybeard-ale:tools/harness_preflight.py greybeard-ale:tools/station_read.py greybeard-ale:tools/t1_inputs.py
 job system gale-roundtrip.service  greybeard-ale:tools/agent_walk.py greybeard-ale:tools/load_guard.py greybeard-ale:tools/frontend_leg.py greybeard-ale:scripts/deploy_station.sh greybeard-ale:tools/deploy_station.py /etc/systemd/system/gale-roundtrip.service /etc/greybeard-ale/gale-roundtrip.env
 job system gale-roundtrip.service  greybeard-ale:tools/ale_leg.py greybeard-ale:tools/fresh_station.py greybeard-ale:tools/link_quality.py greybeard-ale:tools/mode_table.py greybeard-ale:tools/test_slot.py
-job system gale-roundtrip.service  greybeard-ale:tools/standing_leg.py greybeard-ale:tools/rlsu_leg.py greybeard-ale:tools/ale_off.py greybeard-ale:tools/emcon_leg.py greybeard-ale:tools/power_primitive.py greybeard-ale:tools/frames_tap.py
+job system gale-roundtrip.service  greybeard-ale:tools/standing_leg.py greybeard-ale:tools/rlsu_leg.py greybeard-ale:tools/ale_off.py greybeard-ale:tools/emcon_leg.py greybeard-ale:tools/emcon_start.py greybeard-ale:tools/power_primitive.py greybeard-ale:tools/frames_tap.py
 job system gale-roundtrip.service  greybeard-ale:tools/gale_sheet.py greybeard-ale:apps/gale-web/src/sheet.ts
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/new/bbs.json
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/sheets/new/compose.json greybeard-ale:apps/gale-web/sheets/new/frame.json greybeard-ale:apps/gale-web/sheets/new/msg.json
@@ -401,7 +403,7 @@ job system gale-roundtrip.service  greybeard-ale:apps/gale-web/lang/ste/new/msg.
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/playwright.roundtrip.config.ts greybeard-ale:apps/gale-web/e2e-roundtrip/logic.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/relay.ts
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/payload-modes.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/voice.spec.ts
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/roundtrip.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/roundtrip.ts greybeard-ale:apps/gale-web/e2e-roundtrip/station.ts
-job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/standin.ts greybeard-ale:apps/gale-web/e2e-roundtrip/voice.ts
+job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/emcon.ts greybeard-ale:apps/gale-web/e2e-roundtrip/standin.ts greybeard-ale:apps/gale-web/e2e-roundtrip/voice.ts
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/standing.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/standing.ts
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/idle-cpu.spec.ts
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/audio.spec.ts
@@ -413,7 +415,7 @@ job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/scr
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/harness_preflight.py greybeard-ale:tools/station_read.py greybeard-ale:tools/t1_inputs.py
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/agent_walk.py greybeard-ale:tools/load_guard.py greybeard-ale:tools/frontend_leg.py greybeard-ale:scripts/deploy_station.sh greybeard-ale:tools/deploy_station.py /etc/systemd/system/gale-roundtrip-preflight.service /etc/greybeard-ale/gale-roundtrip.env
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/ale_leg.py greybeard-ale:tools/fresh_station.py greybeard-ale:tools/link_quality.py greybeard-ale:tools/mode_table.py greybeard-ale:tools/test_slot.py
-job system gale-roundtrip-preflight.service  greybeard-ale:tools/standing_leg.py greybeard-ale:tools/rlsu_leg.py greybeard-ale:tools/ale_off.py greybeard-ale:tools/emcon_leg.py greybeard-ale:tools/power_primitive.py greybeard-ale:tools/frames_tap.py
+job system gale-roundtrip-preflight.service  greybeard-ale:tools/standing_leg.py greybeard-ale:tools/rlsu_leg.py greybeard-ale:tools/ale_off.py greybeard-ale:tools/emcon_leg.py greybeard-ale:tools/emcon_start.py greybeard-ale:tools/power_primitive.py greybeard-ale:tools/frames_tap.py
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/gale_sheet.py greybeard-ale:apps/gale-web/src/sheet.ts
 job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/new/bbs.json
 job system gale-roundtrip-preflight.service  greybeard-ale:apps/gale-web/sheets/new/compose.json greybeard-ale:apps/gale-web/sheets/new/frame.json greybeard-ale:apps/gale-web/sheets/new/msg.json
