@@ -371,12 +371,12 @@ class Setup:
     def call(self):
         now, runs = sv.station_of(self.files), self.running_call()
         if runs:
-            self.screen.say("", "STATION CALL", f"The station on this computer has the call {runs}.",
-                            "You cannot change it in this setup. To change it: open SETTINGS on the station screen, select",
-                            "Station call and type the new call. Then restart the computer. The station makes new keys.",
-                            "The old messages are kept, but the station does not show them with the new call.")
+            self.screen.say("", "STATION CALL")
             if now and now != runs:
-                self.screen.say(f"Your files name another call: {now}. The station does not use it.")
+                self.screen.say(*sv.call_is_kept(runs, now)[:2])
+            else:
+                self.screen.say(f"The station on this computer has the call {runs}. It keeps this call.",
+                                "This setup does not change it.")
             if not now or now != runs and self.screen.confirm(f"Write {runs} in your files?"):
                 self.save({"appliance.conf": set_line(self.files.get("appliance.conf", ""), "station", runs)})
             return
@@ -1046,9 +1046,7 @@ class Setup:
         fault, runs, call = self.radio_not_installed(), self.running_call(), sv.station_of(self.files)
         kept = [k for k in sv.read_kept(os.path.join(self.state, sv.KEPT)) if k != "station call"]
         if runs and call and runs != call:
-            s.refused(f"the station keeps the call {runs}. The call of your files, {call}, is not in use.",
-                      "to use it, open SETTINGS on the station screen, select Station call and type it. Then restart the "
-                      f"computer. To keep {runs}, start this setup again: it can write {runs} in your files.")
+            s.say("", "NOT COMPLETE: YOUR FILES DO NOT AGREE WITH THE STATION", *sv.call_is_kept(runs, call))
         if kept:
             s.refused(f"these values were changed on the station, and it keeps them: {', '.join(kept)}. Those of your files "
                       "are not in use.", "change them on the station screen, or correct your files.")

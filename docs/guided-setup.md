@@ -30,9 +30,11 @@ Then start the setup again and select your radio.
 
 - Enter keeps the present value. `stop` stops the setup. Each saved value stays. After one Ctrl+C the setup asks the same
   question again. A second Ctrl+C stops it.
-- A station that runs keeps its call: the setup reads it and does not ask. To change it, use SETTINGS, Station call, on
-  the station screen. Then restart the computer. The station makes new keys and starts a new message store. The old store
-  is kept.
+- A station in use keeps its call. The setup reads the call and does not ask for it. It never changes it. If your files
+  name another call, let the setup write the call of the station in your files.
+- Only for a wrong call: SETTINGS, Station call, on the station screen sets a new one. This is not a normal step. After
+  the next restart the station makes new keys and starts a new, empty message store. The old store is kept, but the
+  station does not show its messages.
 - An ALE call on a channel that you select needs that channel in the channel plan. The installer adds only the channels
   that have an `ale_role`. A normal message does not need the plan: the station controller selects its channel.
 - A second run shows the values. Type the number of a value to change it.

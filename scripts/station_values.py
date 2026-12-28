@@ -900,6 +900,16 @@ def read_kept(path):
         return {}
 
 
+def call_is_kept(now, want):
+    """What a person must know when the files name another call than the station has."""
+    return [f"The station keeps its call, {now}. This is correct: a station in use does not change its call.",
+            f"Your files name another call, {want}. It is not in use.",
+            f"WHAT TO DO: start the guided setup again and let it write {now} in your files.",
+            f"Only if {now} is a wrong call: SETTINGS, Station call, on the station screen sets a new call. This is not a",
+            "normal step. After the next restart the station makes new keys and starts a new, empty message store. The old",
+            "store is kept, but the station does not show its messages."]
+
+
 def not_in_use(state_dir):
     """(the station has another call than the files gave, lines for a person): what the last installation left out.
     The call is asked again now. The lines hold calls: they go to the terminal, not to a log."""
@@ -911,10 +921,10 @@ def not_in_use(state_dir):
         except (OSError, ValueError, Refused):
             now = None
         other = now != want
-        if other:
-            out += [f"Station call: the station {f'keeps {now}' if now else 'does not answer'}. Your files name {want}.",
-                    "  To use the call of your files: open SETTINGS on the station screen, select Station call and type it.",
-                    "  Then restart the computer. The station makes new keys. The old messages are kept, but not shown."]
+        if now is None:
+            out += ["The station does not answer, so its call was not compared with your files."]
+        elif other:
+            out += call_is_kept(now or "(empty)", want)
     for kind, names in sorted(kept.items()):
         out += [f"{kind[:1].upper()}{kind[1:]}, {n}: the station keeps the value that was changed on it." for n in names]
     return other, out

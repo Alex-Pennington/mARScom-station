@@ -79,7 +79,12 @@ class Calls(Base):
                     sv.core({"appliance.conf": f"station = {call}\n"}, d)
                     got, text = sv.not_in_use(d)
                     self.assertEqual(got, other)
-                    self.assertEqual("the station keeps TEST-A. Your files name TEST-B." in " ".join(text), other)
+                    self.assertEqual("The station keeps its call, TEST-A." in " ".join(text), other)
+                    self.assertEqual("Your files name another call, TEST-B." in " ".join(text), other)
+            sv.core({"appliance.conf": "station = TEST-B\n"}, d)
+            with mock.patch.object(sv, "api", mock.Mock(side_effect=ConnectionRefusedError)):
+                got, text = sv.not_in_use(d)
+                self.assertTrue(got and "does not answer" in " ".join(text))
 
     def test_an_address_matches_the_call_pattern(self):
         self.refused({"identity/amateur/own_address.txt": "TEST@\n"}, "1 to 15 letters or digits", hide=("TEST@",))

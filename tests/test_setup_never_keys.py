@@ -684,11 +684,11 @@ class GuidedSetup(RI.Base, NoKey):
 
     connected, address, judge, spec = (RadioInstall.connected, RadioInstall.address, RadioInstall.judge,
                                        RadioInstall.spec)
-    # The call; ARS, encryption off, Y, address, node, no other station, the program's channels.
-    START = ["test-a", "1", "1", "Y", "testa", "0x0000101", "", ""]
+    # The call; ARS, encryption off, Y, address, node.
+    START = ["test-a", "1", "1", "Y", "testa", "0x0000101"]
     # One control port and one sound card, RTS, the radio is on a dummy load; no address book.
     RADIO = ["Y", "Y", "1", "1"]
-    END = ["", "", "Y", "1"]
+    END = ["", "", "1"]
 
     def number(self, model):
         return str(1 + [m["radio"] for m in ri_models()].index(model))
@@ -709,6 +709,10 @@ class GuidedSetup(RI.Base, NoKey):
         shutil.rmtree(os.path.join(self.root, "values"), True)
         del PTT_OPENS[:]
 
+        def core(req):  # the one question that the setup can ask here: does a station run? No.
+            self.assertEqual(req, {"cmd": "setup_status"}, "the message core was asked")
+            raise ConnectionRefusedError
+
         def value(name):  # what the stand-in of the installer installed
             path = pathlib.Path(self.root, "values", name)
             return path.read_text() if self.installs and path.exists() else ""
@@ -716,7 +720,7 @@ class GuidedSetup(RI.Base, NoKey):
                             install=lambda argv: self.installs.append(argv) or 0, tool=lambda: "radio_install.py",
                             systemctl=systemctl, ask=lambda path: self.fail("gale-key was asked"),
                             installed=lambda: value("radios.json"), key_conf=lambda: value("gale-key.conf"),
-                            core=lambda req: self.fail("the message core was asked"))
+                            core=core, state=self.root)
         self.judge(self.radio, family)
         self.assertEqual((self.units, self.tree()), ([], []))  # no unit is changed, nothing is installed
         return code, text
@@ -739,9 +743,9 @@ class GuidedSetup(RI.Base, NoKey):
 
     def test_wrong_values(self):
         unsupported = next(m["radio"] for m in ri_models() if not m["transmit"])
-        code, text = self.play(["not a call!", "test-a", "9", "1", "1", "Y", "TEST-A", "testa", "101", "0x0000101", "1",
-                                "testb", "0x0", "", "", "/dev/null", "", self.number(unsupported), self.number("ft897d"),
-                                "Y", "Y", "3", "1", "1", *self.END])
+        code, text = self.play(["not a call!", "test-a", "9", "1", "1", "Y", "TEST-A", "testa", "101", "0x0000101",
+                                self.number(unsupported), self.number("ft897d"), "Y", "Y", "3", "1", "1", "",
+                                "5", "1", "testb", "0x0", "", "", "6", "/dev/null", "", "", "1"])
         self.assertEqual(code, 0, text)
         self.assertGreaterEqual(text.count("NOT ACCEPTED"), 8, text)
 
@@ -805,8 +809,8 @@ class GuidedReady(GK.Fixture, NoKey):
         self.radio = GK.FakeFT897()
         self.write_conf(outbox=self.outbox)
         self.values, self.approver, self.changes = os.path.join(self.d, "values"), None, []
-        code, text = guided(self.values, [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "n"],
-                            systemctl=self.systemctl, installed=lambda: "{}")
+        code, text = guided(self.values, [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "3"],
+                            systemctl=self.systemctl, installed=lambda: "{}", core=self.core_api, state=self.d)
         self.assertEqual((code, self.changes), (0, []), text)
 
     def systemctl(self, verb, *names, root=False):
@@ -897,7 +901,7 @@ class GuidedReady(GK.Fixture, NoKey):
     def ready(self, *answers):
         with mock.patch.object(gs, "SETTLE_S", 1):
             text = guided(self.values, ["", "10", *answers], systemctl=self.systemctl, installed=lambda: "{}",
-                          ask=lambda path: self.ctl({"cmd": "status"}), core=self.core_api)[1]
+                          ask=lambda path: self.ctl({"cmd": "status"}), core=self.core_api, state=self.d)[1]
         self.assertIn("MAKE THE STATION READY TO TRANSMIT", text)
         self.assertEqual(self.aplay_records(), [])
         return text

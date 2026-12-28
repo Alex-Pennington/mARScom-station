@@ -387,7 +387,8 @@ class RunningCall(Base):
         self.core.call = "TEST-A"
         _, text = self.play()
         self.assertEqual(self.files()["appliance.conf"], "station = TEST-A\n")
-        self.assertIn("open SETTINGS on the station screen", text)
+        self.assertIn("It keeps this call.", text)
+        self.assertNotIn("SETTINGS", text)  # no text gives the change of a call as a normal step
         self.assertNotIn("Type the station call", text)
 
     def test_another_call_in_the_files_is_never_complete(self):
@@ -396,8 +397,10 @@ class RunningCall(Base):
         self.core.call = "TEST-Z"
         code, text = self.play("n", "", "2")
         self.assertEqual(code, 1, text)
-        self.assertIn("Your files name another call: TEST-A. The station does not use it.", text)
-        self.assertIn("the station keeps the call TEST-Z. The call of your files, TEST-A, is not in use.", text)
+        self.assertIn("The station keeps its call, TEST-Z. This is correct", text)
+        self.assertIn("Your files name another call, TEST-A. It is not in use.", text)
+        for what in ("Only if TEST-Z is a wrong call", "not a", "new keys", "new, empty message store", "store is kept"):
+            self.assertIn(what, text[text.index("NOT COMPLETE"):])
         self.assertNotIn("The installation is complete", text)
         code, text = self.play("Y", "", "2")
         self.assertEqual((code, self.files()["appliance.conf"]), (0, "station = TEST-Z\n"), text)
