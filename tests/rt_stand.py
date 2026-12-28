@@ -1014,8 +1014,22 @@ class Stand:
             # The far station's air reaches this station's live decoder: multicast loops back on this host.
             x.wait(lambda x=x: x.live_status().get("received", 0) > 0,
                    f"RTP from the air on {x.s['group']}:{x.s['rtp']} (multicast on this host, TTL 0)", timeout=30)
+        self.release_emcon()
         self.out(f"stand up: {self.calls[0]} web {self.specs[0]['web']} api {self.specs[0]['api']}, "
                  f"{self.calls[1]} web {self.specs[1]['web']} api {self.specs[1]['api']}; units {self.units.prefix}*")
+
+    def release_emcon(self):
+        """Each start of a core is in EMCON. Proved on each station, then released by the two API calls, as the stand has
+        no screen yet: the log names the count and the modes that it accepts (tools/emcon_start.py)."""
+        import emcon_start
+        for x in self.participants():
+            st = x.api(cmd="status")
+            if st.get("emcon") is not True or st.get("emcon_cause") != "restart":
+                raise StandError(f"{x.call}: its core started and is not in EMCON")
+            try:
+                emcon_start.release(lambda req, x=x: x.api(**req), self.out, x.call)
+            except emcon_start.NotReleased as e:
+                raise StandError(f"{x.call}: {e}") from None
 
     def set_noise(self, labels, peak, service=SERVICE):
         """The channels `labels` of service made noisy on the stand's air (rt_air.py --noise-file): every burst keyed
