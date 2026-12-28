@@ -40,12 +40,39 @@ them. The operator is responsible for the choice. The ARS key is published. It i
 A service file can name a module that the program does not have. The setup says so and does not install it: this
 version cannot copy a module.
 
+## Make the station ready to transmit
+
+After a restart of the computer, a station with a USB radio cannot transmit: the programs that transmit are off. The
+choice "Make the station ready to transmit" in the list of values starts them. Install your radio and restart the
+computer before you use it the first time.
+
+1. The setup asks if the radio is on a dummy load. It continues only with "The radio is on, and connected to a dummy
+   load".
+2. It shows the programs that it will start. Type `Y` to start them. The computer can ask for your password.
+3. It examines them. If one does not run correctly, it stops each program that it started and tells you what to do.
+4. It shows if the station can transmit now, or which steps are missing. Do the missing steps on the STEPS screen.
+
+| Order | Unit | Function |
+| --- | --- | --- |
+| Must run before | `gale-rx.service` | The station controller. The setup does not start it. `gale-key` looks for it only at its own start |
+| 1 | `gale-key.service` | Controls the PTT line |
+| 2 | `gale-key-approver.service` | Records the transmit steps. It must run after `gale-key` |
+| 3 | `gale-appa-tx.service`, if installed | Makes the audio of STANAG 5066 data. It keys nothing |
+
+- The command is one `sudo systemctl start` with these units. Nothing is enabled: after the next restart of the
+  computer the station again cannot transmit. If a unit was enabled before, the setup tells you and does not change it.
+- The setup writes no transmit marker and does no transmit step. If the steps were done before, the station can transmit
+  immediately after the start, also a message that waits.
+- A program that ran before is not started again and not stopped.
+- A station with its transmitter on a Raspberry Pi does not use this choice.
+
 ## Safety
 
 - The setup looks for devices by name only. It opens no port during the search.
 - A radio can transmit for a moment when a program opens its port. Before each such step the setup asks if the radio is
   on a dummy load or off. With another answer it opens no port and does not run the installation.
-- The setup starts no service, enables none and writes no transmit marker. The transmit steps are in `gale-tx.md`.
+- The setup enables no service and writes no transmit marker. It starts services only in the choice "Make the station
+  ready to transmit". The transmit steps are in `gale-tx.md`.
 
 ## How it works
 
@@ -63,5 +90,5 @@ version cannot copy a module.
 ## Not included
 
 - The copy of a module from outside the program.
-- The start of the keying services after a restart.
-- A test with a real radio, a real sound card or a real installation.
+- The transmit steps, and the start of the station controller.
+- A test with a real radio, a real sound card, real services or a real installation.

@@ -9,8 +9,8 @@ run scripts/install.sh --station-files DIR. Run it as the station user.
 
 The checks are those of the installer: station_values.py (read_values, check, built) and radio_install.py --dry-run
 --json. It has none of its own. It looks for the radio by reading names only. It opens the radio's control port only
-through radio_install.py, and only after the person says that the radio is on a dummy load. It starts no service,
-enables none and writes no transmit marker.
+through radio_install.py, and only after the person says that the radio is on a dummy load. It enables no service and
+writes no transmit marker. It starts services in one choice only, "Make the station ready to transmit" (Setup.ready).
 
 Exit: 0 complete, 1 a step failed, 2 refused, 3 the person stopped. Each saved value stays whole in each case."""
 import argparse
@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -44,6 +45,14 @@ TREE = os.path.expanduser("~/.local/share/marscom-install/station")
 # The message rules that the message core has now (docs/services.md, messages.module). null is ACP as written.
 MODULES = {None: "the ACP message forms as written", "ars": "the amateur rules", "mars": "the MARS rules"}
 LOAD, OFF = "load", "off"
+# What a station with a USB radio needs to transmit and does not start by itself, in the order of the units. gale-key
+# starts after gale-rx: it asks systemd for the controller's control group once, at its own start (docs/gale-tx.md).
+CONTROLLER, KEYER, APPA = "gale-rx.service", "gale-key.service", "gale-appa-tx.service"
+KEYING = {KEYER: "controls the transmit line of the radio",
+          "gale-key-approver.service": "records the transmit steps that you do on the station screen",
+          APPA: "makes the audio of STANAG 5066 data"}
+ENG_MARKER = "/run/greybeard-eng/active"  # the engineering take-over holds the radio (scripts/install_fresh.sh)
+ANSWER_TRIES, SETTLE_S = 60, 3
 
 
 class Stop(Exception):
@@ -197,6 +206,12 @@ def run_install(argv):
     return subprocess.run(argv).returncode
 
 
+def systemctl(*args, root=False):
+    """The one call of systemctl: (exit code, its output). The tests replace it. sudo asks at the terminal."""
+    p = subprocess.run([*(["sudo"] if root else []), "systemctl", *args], stdout=subprocess.PIPE, text=True)
+    return p.returncode, p.stdout
+
+
 def radio_tool():
     """radio_install.py with all its files: that of this checkout, else that of the installed tree, else None."""
     return next((os.path.join(d, "tools", "radio_install.py") for d in (REPO, TREE)
@@ -216,8 +231,10 @@ def radio_check(argv):
 # ---- the subjects --------------------------------------------------------------------------------------------
 
 class Setup:
-    def __init__(self, folder, screen, install=run_install, system=None, check=radio_check, tool=radio_tool):
+    def __init__(self, folder, screen, install=run_install, system=None, check=radio_check, tool=radio_tool,
+                 systemctl=systemctl, ask=sv.controller_status, installed=sv.installed_table):
         self.folder, self.screen, self.install = folder, screen, install
+        self.systemctl, self.ask, self.installed = systemctl, ask, installed
         self.system, self.check, self.tool = system or ri.System(), check, tool
         self.files = folder.files()
         sv.check(self.files)
@@ -616,6 +633,118 @@ class Setup:
             self.screen.say("The setup does not open a port of the radio.")
         return (LOAD, OFF, None)[n]
 
+    # -- the start of the transmit programs, after a restart of the computer
+
+    def ready(self):
+        """Start the units of KEYING until the next restart of the computer, or leave them as they were. It enables
+        none, writes no marker and does no transmit step: gale-key and its approver keep each of their own checks."""
+        s = self.screen
+        s.say("", "MAKE THE STATION READY TO TRANSMIT",
+              "The programs that transmit are off after a restart of the computer. This choice starts them.")
+        if self.safe() != LOAD:
+            s.say("Nothing was started. Connect the radio to a dummy load. Then select this again.")
+            return
+        refusal = self.cannot_start()
+        if refusal:
+            s.refused(*refusal)
+            return
+        units = [u for u in KEYING if self.unit(u)["LoadState"] == "loaded"]
+        if APPA not in units:
+            s.say("The transmitter for STANAG 5066 data is not installed. The station does not send this data.")
+        off = [u for u in units if self.unit(u)["ActiveState"] != "active"]
+        if off:
+            s.say("", "The setup will start these programs, in this order:", *(f"  {u}: {KEYING[u]}" for u in off),
+                  "They run until the next restart of the computer.",
+                  "The radio can transmit for a moment when gale-key starts.",
+                  "If you did the transmit steps before, the station can then transmit at once, also a message",
+                  "that waits. This setup does no transmit step. The computer can ask for your password.")
+            if not s.confirm("Start them now?"):
+                s.say("Nothing was started.")
+                return
+        else:
+            s.say("The programs run already.")
+        try:
+            code = self.systemctl("start", *off, root=True)[0] if off else 0
+            why, status = (f"the start failed (exit {code})", {}) if code else self.fault(units)
+        except BaseException:  # also Ctrl+C: a start can still be in progress, so each one is stopped
+            self.undo(off, off)
+            raise
+        if why:
+            self.undo(off, [u for u in off if self.runs(u)])
+            s.refused(f"{why}.", "examine the USB cable and the power of the radio. If you installed the radio after the "
+                                 "last restart of the computer, restart the computer. Then select this again.")
+            return
+        s.say("", "The programs that transmit are on.")
+        if status.get("ready") is True:
+            s.say("THE STATION CAN TRANSMIT NOW.")
+        else:
+            s.say("The station cannot transmit yet:", *(f"  {w}" for w in status.get("why_not") or []),
+                  "Do the transmit steps on the STEPS screen of the station (docs/gale-tx.md).")
+        enabled = [u for u in units if self.unit(u)["UnitFileState"].startswith("enabled")]
+        if enabled:
+            s.say("These programs also start at a restart of the computer. This setup did not set that:",
+                  *(f"  {u}" for u in enabled))
+        else:
+            s.say("After a restart of the computer they are off. Then select this again.")
+
+    def unit(self, name):
+        keys = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
+        out = self.systemctl("show", *(f"--property={k}" for k in keys), name)[1]
+        return {**dict.fromkeys(keys, ""), **dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)}
+
+    def runs(self, name):
+        return self.unit(name)["ActiveState"] not in ("inactive", "failed")
+
+    def cannot_start(self):
+        """Why the units must not be started and what to do, or None. Reads only."""
+        if sv.head_row(self.installed()):
+            return ("the transmitter of this station is on a Raspberry Pi.",
+                    "do the steps for the Raspberry Pi in docs/gale-tx.md.")
+        if os.path.exists(ENG_MARKER):
+            return "a test uses the radio now.", "wait for the end of the test. Then select this again."
+        if any(self.unit(u)["LoadState"] != "loaded" for u in KEYING if u != APPA):
+            return ("the programs that transmit are not installed.",
+                    "select your radio and install. Restart the computer. Then select this again.")
+        if self.unit(CONTROLLER)["ActiveState"] != "active":
+            return ("the station controller (gale-rx) does not run.",
+                    "restart the computer. If the message stays, install again.")
+        return None
+
+    def fault(self, units):
+        """(why the units do not run correctly or None, gale-key's own status). A unit that starts and ends again gets
+        a new process: the process must be the same one after SETTLE_S."""
+        first = {u: self.unit(u)["MainPID"] for u in units}
+        status = None
+        for _ in range(ANSWER_TRIES):
+            try:
+                status = self.ask(sv.KEY_SOCKET)
+                break
+            except (OSError, ValueError):
+                time.sleep(1)
+        if not isinstance(status, dict) or status.get("ok") is not True or status.get("service") != "gale-key":
+            return "gale-key does not answer", {}
+        if status.get("ptt_port") != "held":
+            return "gale-key cannot open the PTT port of the radio", status
+        if status.get("controller_cgroup") != "resolved":
+            return "gale-key does not find the station controller", status
+        time.sleep(SETTLE_S)
+        for u in units:
+            now = self.unit(u)
+            if now["ActiveState"] != "active" or now["MainPID"] != first[u]:
+                return f"{u} does not stay on", status
+        return None, status
+
+    def undo(self, started, stop):
+        """Stop what this choice started. A program that ran before stays."""
+        if stop:
+            self.systemctl("stop", *stop, root=True)
+        left = [u for u in started if self.runs(u)]
+        if left:
+            self.screen.say("", "SWITCH THE RADIO OFF. These programs did not stop:", *(f"  {u}" for u in left),
+                            "Restart the computer.")
+        elif started:
+            self.screen.say("", "The programs that this choice started are off again.")
+
     # -- the run
 
     def items(self):
@@ -637,7 +766,8 @@ class Setup:
                      lambda s=s: self.channels(s))]
         n = len(list(csv.DictReader(io.StringIO(self.files.get("book.csv", "")))))
         return out + [("Add a service", "", self.add_service), ("Radio", self.radio_state(), self.radio),
-                      ("Address book", f"{n} stations", self.book)]
+                      ("Address book", f"{n} stations", self.book),
+                      ("Make the station ready to transmit", "", self.ready)]
 
     def run(self):
         s = self.screen
@@ -653,7 +783,7 @@ class Setup:
             self.book()
         while True:
             items = self.items()
-            n = s.choose("YOUR VALUES. Select a value to change it.",
+            n = s.choose("YOUR VALUES. Select a value to change it, or a task.",
                          [f"{label}: {state}" if state else label for label, state, _ in items], keep="finish")
             if n is None:
                 break
@@ -687,6 +817,9 @@ class Setup:
                       "read the lines above and correct what they name. Then start this setup again.")
             return 1
         s.say("The installation is complete. This setup gave no permission to transmit.")
+        if self.table()[1] is not None and not sv.head_row(self.files["radios.json"]):
+            s.say("To transmit: restart the computer. Start this setup again and select \"Make the station ready to "
+                  "transmit\".")
         return 0
 
 

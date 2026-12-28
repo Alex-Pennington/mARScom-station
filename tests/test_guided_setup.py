@@ -5,7 +5,7 @@
   python3 -I tests/test_guided_setup.py
 
 The devices are a fake root (by-id links, /proc/asound) and a fake CAT port. The installer is never run. Every value
-is invented. An audit hook sees each file that this process opens: no name under a dev/ folder may be opened, and the
+is invented. systemctl is a stand-in (Units): no unit of this computer is asked, started or stopped. An audit hook sees each file that this process opens: no name under a dev/ folder may be opened, and the
 fake CAT port may be opened only after the answer to the dummy load question.
 
 radio_install.py needs files of the modem repository (gale_msg.py and others), which this checkout alone does not
@@ -71,6 +71,46 @@ class Drv:
         pass
 
 
+class Units:
+    """The stand-in of systemctl and of gale-key's status. A start gives each unit a process."""
+
+    def __init__(self, events):
+        self.events, self.pid = events, 100
+        self.state = {u: {"LoadState": "loaded", "ActiveState": "inactive", "UnitFileState": "disabled", "MainPID": "0"}
+                      for u in gs.KEYING}
+        self.state[gs.CONTROLLER] = dict(self.state[gs.KEYER], ActiveState="active", UnitFileState="enabled")
+        self.status = {"ok": True, "service": "gale-key", "ptt_port": "held", "controller_cgroup": "resolved",
+                       "ready": False, "why_not": ["the first on-air key is not recorded"]}
+        self.start_code, self.at_start, self.stops, self.loops = 0, None, True, ()
+
+    def __call__(self, verb, *names, root=False):
+        if verb == "show":
+            state = self.state.get(names[-1], {"LoadState": "not-found", "ActiveState": "inactive"})
+            if names[-1] in self.loops:  # it ends and starts again: another process at each look
+                self.pid += 1
+                state = dict(state, MainPID=str(self.pid))
+            return 0, "".join(f"{k}={v}\n" for k, v in state.items())
+        self.events.append((verb, names, root))
+        if verb == "start" and self.at_start:
+            raise self.at_start
+        for u in names:
+            if verb == "start" and not self.start_code:
+                self.pid += 1
+                self.state[u].update(ActiveState="active", MainPID=str(self.pid))
+            elif verb == "stop" and self.stops:
+                self.state[u].update(ActiveState="inactive", MainPID="0")
+        return self.start_code if verb == "start" else 0, ""
+
+    def ask(self, path):
+        assert path == sv.KEY_SOCKET
+        if self.status is None:
+            raise ConnectionRefusedError
+        return self.status
+
+    def on(self):
+        return [u for u in gs.KEYING if self.state[u]["ActiveState"] == "active"]
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         os.makedirs(SCRATCH, exist_ok=True)
@@ -83,6 +123,7 @@ class Base(unittest.TestCase):
         os.makedirs(os.path.join(self.fake, "home/member"))
         self.events, self.shown, self.installs, self.answers_cat = [], [], [], True
         self.install_code, self.tool = 0, "radio_install.py"
+        self.units, self.installed = Units(self.events), "{}"
 
     def port(self, *names):
         for n in names:
@@ -143,19 +184,31 @@ class Base(unittest.TestCase):
         system = ri.System(self.fake)
         OPENED.clear()
         # REPO + "/.": the scratch folder is in this checkout, which main() refuses (class Start proves that).
-        with mock.patch.object(gs, "REPO", REPO + "/."), mock.patch.dict(os.environ, {"TMPDIR": self.root}):
+        with mock.patch.object(gs, "REPO", REPO + "/."), mock.patch.dict(os.environ, {"TMPDIR": self.root}), \
+                mock.patch.object(gs.time, "sleep"), \
+                mock.patch.object(gs, "ENG_MARKER", os.path.join(self.root, "eng")):
             code = gs.main(["--dir", self.dir], gs.Screen(read, shown.append), install=install,
-                           system=system, check=lambda argv: self.check(system, argv), tool=lambda: self.tool)
+                           system=system, check=lambda argv: self.check(system, argv), tool=lambda: self.tool,
+                           systemctl=self.units, ask=self.units.ask, installed=lambda: self.installed)
         self.left, text = left, "\n".join(shown)
         self.safety(text)
         return code, text
 
     def safety(self, text):
         """On every path: no device file is opened, the CAT port only after "dummy load", an install only after an
-        answer that the radio is safe, and nothing of a keying unit or a marker is written."""
+        answer that the radio is safe, and nothing of a keying unit or a marker is written. A unit is started only
+        after "dummy load" and then Y, only units of gs.KEYING are started or stopped, and none is enabled."""
         self.assertEqual([p for p in OPENED if "/dev/serial" in p or p.startswith(("/dev/tty", "/dev/snd"))], [])
-        safe = None
-        for kind, what in self.events:
+        safe = answer = None
+        for kind, what, *root in self.events:
+            if kind in ("start", "stop"):
+                self.assertEqual(root, [True])
+                self.assertLessEqual(set(what), set(gs.KEYING))
+                self.assertEqual((safe, answer), ("1", "Y"), "a unit was changed without the two answers")
+                continue
+            self.assertIn(kind, ("safe", "answer", "open", "install"))
+            if kind in ("safe", "answer"):
+                answer = what
             if kind == "safe":
                 safe = what
             elif kind == "open":
@@ -192,7 +245,7 @@ class Complete(Base):
         self.assertEqual(files["core-settings.conf"], "ptt-line = RTS\n")
         self.assertIn("TESTB", files["book.csv"])
         self.assertEqual(self.installs, [["bash", gs.INSTALL, "--station-files", self.dir]])
-        self.assertIn(("open", ri.BY_ID + CAT), [(k, w) for k, w in self.events if k == "open"])
+        self.assertIn(("open", ri.BY_ID + CAT), [e for e in self.events if e[0] == "open"])
         p = subprocess.run([sys.executable, "-I", os.path.join(REPO, "scripts/station_values.py"), "check", self.dir],
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout)
@@ -365,7 +418,7 @@ class Devices(Base):
         row = json.loads(self.files()["radios.json"])["radios"][0]
         self.assertEqual((row["cat_port"], row["ptt_port"]), tuple(ri.BY_ID + n for n in other))
         self.assertEqual(self.files()["gale-key.conf"], "ptt-line = dtr\naudio-card = OTHER\n")
-        self.assertNotIn("open", [k for k, _ in self.events])  # "The radio is off": it is not asked
+        self.assertNotIn("open", [e[0] for e in self.events])  # "The radio is off": it is not asked
 
     def test_a_ptt_port_that_is_not_beside_the_control_port(self):
         self.port("usb-Test_One_A-port0", "usb-Test_One_B-port0")
@@ -395,7 +448,7 @@ class Devices(Base):
             shutil.rmtree(self.dir, True)
             self.events.clear()
             self.play(*self.START, *self.radio(*([answer] if answer else [])))
-            self.assertEqual([k for k, _ in self.events].count("open"), opens, answer)
+            self.assertEqual([e[0] for e in self.events].count("open"), opens, answer)
             self.assertEqual("radios.json" in self.files(), answer is not None)
 
 
@@ -425,6 +478,109 @@ class RealRadioCheck(Base):
         code, text = self.play(CALL, *SERVICE, *self.radio("1"), "", "", "n")
         self.assertEqual((code, self.left), (0, []), text)
         self.assertIn("radios.json", self.files())
+
+
+class Ready(Base):
+    """The choice "Make the station ready to transmit"."""
+
+    ALL = tuple(gs.KEYING)
+
+    def setUp(self):
+        super().setUp()
+        self.play(CALL, *SERVICE, str(len(models()) + 1), *BOOK)
+        self.events.clear()
+        self.before = self.files()
+
+    def tearDown(self):
+        self.assertEqual(self.files(), self.before)  # it changes no station file
+
+    def ready(self, *answers):
+        return self.play("10", *answers)[1]
+
+    def changes(self):
+        return [e[:2] for e in self.events if e[0] in ("start", "stop")]
+
+    def test_the_units_and_their_order(self):
+        text = self.ready("1", "Y")
+        self.assertIn("10  Make the station ready to transmit", text)
+        self.assertEqual(self.ALL, ("gale-key.service", "gale-key-approver.service", "gale-appa-tx.service"))
+        self.assertEqual(self.changes(), [("start", self.ALL)])
+        self.assertLess(text.index("IS THE RADIO SAFE?"), text.index("The setup will start these programs"))
+        self.assertIn("The station cannot transmit yet:\n  the first on-air key is not recorded", text)
+        self.assertIn("After a restart of the computer they are off.", text)
+
+    def test_a_station_whose_steps_are_done(self):
+        self.units.status.update(ready=True, why_not=[])
+        self.assertIn("THE STATION CAN TRANSMIT NOW.", self.ready("1", "Y"))
+
+    def test_only_the_dummy_load_and_y_start_it(self):
+        for answers in (("2",), ("3",), ("1", ""), ("1", "n"), ("1", "stop"), ("stop",), ()):
+            self.events.clear()
+            self.assertIn("IS THE RADIO SAFE?", self.ready(*answers))
+            self.assertEqual((self.changes(), self.units.on()), ([], []), answers)
+
+    def test_what_must_be_there_first(self):
+        def state(unit, **kw):
+            return lambda: self.units.state[unit].update(kw)
+        for change, says in (
+                (state(gs.KEYER, LoadState="not-found"), "are not installed"),
+                (state("gale-key-approver.service", LoadState="masked"), "are not installed"),
+                (state(gs.CONTROLLER, ActiveState="failed"), "the station controller (gale-rx) does not run"),
+                (lambda: setattr(self, "installed", json.dumps({"radios": [
+                    {"radio": "x", "driver": "draws-unit", "ptt": "draws-send", "transmit": True}]})), "Raspberry Pi"),
+                (lambda: put(os.path.join(self.root, "eng")), "a test uses the radio")):
+            self.units, self.installed = Units(self.events), "{}"
+            change()
+            text = self.ready("1", "Y")
+            self.assertIn(says, text)
+            self.assertIn("WHAT TO DO", text)
+            self.assertEqual(self.changes(), [], says)
+
+    def test_no_5066_transmitter(self):
+        del self.units.state[gs.APPA]
+        self.assertIn("STANAG 5066 data is not installed", self.ready("1", "Y"))
+        self.assertEqual(self.changes(), [("start", self.ALL[:2])])
+
+    def test_a_failure_leaves_nothing_on(self):
+        for change, says in ((dict(status=None), "gale-key does not answer"),
+                             (dict(status={"ok": True, "service": "gale-key", "ptt_port": "not held"}), "PTT port"),
+                             (dict(status={"ok": True, "service": "gale-key", "ptt_port": "held",
+                                           "controller_cgroup": "unresolved"}), "does not find the station controller"),
+                             (dict(loops=(gs.APPA,)), "gale-appa-tx.service does not stay on")):
+            self.units = Units(self.events)
+            self.events.clear()
+            vars(self.units).update(change)
+            text = self.ready("1", "Y")
+            self.assertIn(says, text)
+            self.assertIn("are off again", text)
+            self.assertEqual(self.changes(), [("start", self.ALL), ("stop", self.ALL)])
+            self.assertEqual(self.units.on(), [])
+            self.assertNotIn("The programs that transmit are on.", text)
+
+    def test_a_start_that_systemd_or_sudo_refuses(self):
+        self.units.start_code = 1
+        self.assertIn("the start failed (exit 1)", self.ready("1", "Y"))
+        self.assertEqual(self.changes(), [("start", self.ALL)])
+
+    def test_a_stop_by_the_person_during_the_start(self):
+        self.units.at_start = KeyboardInterrupt()
+        self.ready("1", "Y")
+        self.assertEqual(self.changes(), [("start", self.ALL), ("stop", self.ALL)])
+
+    def test_a_program_that_does_not_stop_is_named(self):
+        self.units.status, self.units.stops = None, False
+        self.assertIn("SWITCH THE RADIO OFF. These programs did not stop:\n  gale-key.service", self.ready("1", "Y"))
+
+    def test_a_program_that_ran_before_is_neither_started_nor_stopped(self):
+        self.units.state[gs.KEYER].update(ActiveState="active", MainPID="9", UnitFileState="enabled")
+        self.assertIn("This setup did not set that:\n  gale-key.service", self.ready("1", "Y"))
+        self.assertEqual(self.changes(), [("start", self.ALL[1:])])
+        self.events.clear()
+        self.assertIn("The programs run already.", self.ready("1"))
+        self.assertEqual(self.changes(), [])
+        self.units.status = None
+        self.ready("1")
+        self.assertEqual((self.changes(), self.units.on()), ([], list(self.ALL)))
 
 
 class Again(Base):
@@ -507,6 +663,16 @@ class Again(Base):
 
 
 class Start(unittest.TestCase):
+    def test_the_one_call_of_systemctl(self):
+        with mock.patch.object(gs.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "x")
+            self.assertEqual(gs.systemctl("show", "a"), (0, "x"))
+            gs.systemctl("start", "a", root=True)
+        self.assertEqual([c[0][0] for c in run.call_args_list], [["systemctl", "show", "a"],
+                                                                ["sudo", "systemctl", "start", "a"]])
+        with open(os.path.join(REPO, "scripts/guided_setup.py"), encoding="utf-8") as f:
+            self.assertEqual(f.read().count('"systemctl"'), 1)
+
     def test_the_installed_copy_does_not_run_the_installer(self):
         shown = []
         with mock.patch.object(gs, "TREE", REPO):
