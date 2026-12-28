@@ -338,7 +338,7 @@ c_fresh() {  # STATION...: in order, stopping at the first that is not 0
 }
 
 # c_fresh_end STATION...: choices 2, 3 and 4. --fresh grants ALE ANSWER as it confirms DUMMY LOAD (its T2), so every
-# station it deployed gets choice 6's end step (ale_off_all, for those stations): EMCON, ALE answers and standing
+# station it deployed gets choice 6's end step (ale_off_all, for those stations): ALE answers and standing
 # grants off, pass or fail, from the trap on every exit path. A station joins ALE_OFF_STATIONS as its --fresh starts;
 # one never started (the run stopped before it) is left alone. Alex, 2026-11-30: "The station is never left answering
 # calls after a test". It asks nothing. The last lines list each step and its exit.
@@ -362,7 +362,7 @@ c_fresh_end() {
   echo "== steps"
   i=0
   for st in "$@"; do echo "--fresh $st: ${got[$i]:-not run}"; i=$((i + 1)); done
-  echo "EMCON off on $where: ${EMCON_OFF:-not run}"
+  echo "EMCON left as the start set it on $where (F11 on the screen, then y, releases it): ${EMCON_OFF:-not run}"
   echo "ALE answers off on $where: ${ALE_OFF:-not run}"
   echo "Standing grants off on $where: ${GRANTS_OFF:-not run}"
   return $rc
@@ -717,6 +717,10 @@ c_t6_setup() {  # shared by choice 6 and the matrix; writes setup outcomes into 
   fi
   if [ "$rc" = 0 ]; then   # the radio front end, set by BC on both stations before anything keys (c_frontend)
     c_frontend; rc=$?
+  fi
+  if [ "$rc" = 0 ]; then   # the fresh setups restarted both cores: each is in EMCON until this releases it
+    emcon_ready; rc=$?
+    [ "$rc" = 0 ] || got[3]="not run: EMCON after the restart: $EMCON_START"
   fi
   if [ "$rc" = 0 ]; then
     c_t3; rc=$?
@@ -1236,13 +1240,6 @@ ale_off_all() {  # once per run, whichever path comes first; 0 when every statio
     T2_STOP=
   fi
   where=$(ale_off_where)
-  echo "== EMCON off on $where (the run's end: never left in radio silence)"
-  for st in $ALE_OFF_STATIONS; do
-    out=$(emcon_off "$st"); one=$?
-    echo "$st: ${out:-the core did not answer}"
-    [ $one = 0 ] || { e=1; echo "EMCON MAY STILL BE ON at $st: turn radio silence off on its kiosk (SETTINGS, e)"; }
-  done
-  EMCON_OFF="exit $e"
   echo "== ALE answers off on $where (the run's end: never left answering calls)"
   for st in $ALE_OFF_STATIONS; do
     out=$(ale_off "$st"); one=$?
@@ -1257,45 +1254,52 @@ ale_off_all() {  # once per run, whichever path comes first; 0 when every statio
     [ $one = 0 ] || { g=1; echo "STANDING GRANTS MAY STILL BE ON at $st: turn them off on its kiosk (BBS-SETUP)"; }
   done
   GRANTS_OFF="exit $g"
+  # Last, with the automatic modes off: only a station that this run released is taken out of EMCON (emcon_off).
+  echo "== EMCON at the run's end on $where (never left in a radio silence that this run turned on)"
+  for st in $ALE_OFF_STATIONS; do
+    out=$(emcon_off "$st"); one=$?
+    echo "$st: ${out:-the core did not answer}"
+    [ $one = 0 ] || { e=1; echo "EMCON MAY STILL BE ON at $st: press F11 on its screen, read the question, then y"; }
+  done
+  EMCON_OFF="exit $e"
   [ $g = 0 ] || rc=1
   [ $e = 0 ] || rc=1
   [ $unkey_rc = 0 ] || rc=1
   return $rc
 }
 
-# emcon_off STATION: emcon {on: N} through the station's core (127.0.0.1:4100), then status read back through the same
-# core. One line out. Exit 0 when status.emcon reads false, 1 when the core refused or gave no status, 2 when it still
-# reads on. The port is the script's argument, as ale_off's.
+# emcon_off STATION: the run's end step for EMCON (tools/emcon_start.py end, on the station). Each restart starts the
+# station in EMCON (Alex, 2026-12-28), and only the operator, or a test step that transmits, releases it. So a station
+# that this run released is out of EMCON at the end (0), and a station that it did not release stays as it is (0, and
+# the line says EMCON ON). 1: the core refused, gave no status, or started again after this run released it. 2: EMCON
+# still reads on after the release.
 EMCON_OFF_STEP="EMCON off on both stations"
 EMCON_OFF=   # the EMCON off step's outcome
+EMCON_READY=   # the stations that this run found or put out of EMCON (emcon_ready)
+EMCON_START=   # emcon_ready's outcome: "exit N", or "refused (exit 2): <why>"
+EMCON_START_STEP="EMCON on after the restart, nothing keyed, then released on both screens (F11, y)"
 emcon_off() {
-  on "$1" python3 -I - emcon 4100 2>/dev/null <<'EOF'
-import json, socket, sys
-port = int(sys.argv[2]) if len(sys.argv) > 2 else 4100
+  local own=left
+  case " $EMCON_READY " in *" $1 "*) own=own ;; esac
+  on "$1" python3 -I - emcon 4100 "$own" 2>/dev/null < "$REPO/tools/emcon_start.py"
+}
 
-
-def ask(req):
-    f = socket.create_connection(("127.0.0.1", port), 15).makefile("rwb")
-    f.write(json.dumps(req).encode() + b"\n")
-    f.flush()
-    line = f.readline()
-    return json.loads(line) if line else {"ok": False, "error": "the core closed the connection"}
-
-
-r = ask({"cmd": "emcon", "on": "N"})
-if r.get("ok") is not True:
-    print("not turned off: %s" % r.get("error"))
-    sys.exit(1)
-s = ask({"cmd": "status"})
-if s.get("ok") is not True:
-    print("not read back: status did not answer ok")
-    sys.exit(1)
-if s.get("emcon") is not False:
-    print("EMCON still on after emcon N")
-    sys.exit(2)
-print("EMCON OFF")
-sys.exit(0)
-EOF
+# emcon_ready: before the first step that transmits, once per run. tools/emcon_start.py proves on each station that a
+# core started in this run is in EMCON and keyed nothing, then releases it on the screen as the operator does.
+emcon_ready() {
+  local out rc why
+  [ -z "$EMCON_START" ] || { [ "$EMCON_START" = "exit 0" ]; return; }
+  echo "== $EMCON_START_STEP"
+  out=$(python3 -I "$REPO/tools/emcon_start.py" --since "${RUN_T0:-$(date +%s)}"); rc=$?
+  echo "$out"
+  EMCON_READY=$(printf '%s\n' "$out" | sed -n 's/^EMCON READY //p' | paste -sd ' ' -)
+  EMCON_START="exit $rc"
+  if [ $rc = 2 ]; then
+    why=$(printf '%s\n' "$out" | grep -m1 '^refused: ' | sed 's/^refused: //')
+    EMCON_START="refused (exit 2)${why:+: $why}"
+  fi
+  echo "$EMCON_START_STEP: $EMCON_START"
+  return $rc
 }
 
 # grants_off STATION: standing_off for machine, auto_qsl and routing through the station's core (127.0.0.1:4100),
@@ -1378,7 +1382,8 @@ c_ale_leg() {  # the step; exit 4 from the leg (an ALE ANSWER row does not apply
 c_ale() {  # choice 9: the ALE leg alone, then EMCON, ALE answers and standing grants off on both stations
   local rc
   ale_trap
-  c_ale_leg; rc=$?
+  emcon_ready; rc=$?
+  if [ $rc = 0 ]; then c_ale_leg; rc=$?; else ALE_LEG="not run: EMCON: $EMCON_START"; fi
   ale_off_all || { [ $rc != 0 ] || rc=1; }
   ale_untrap
   lq_list
@@ -1619,8 +1624,12 @@ c_e19() {
   fi
   if [ -n "$caller" ]; then
     ale_trap
-    python3 -I "$REPO/tools/jitc_call.py" --caller "$caller" --called "$st" 2>&1 | tee -a "$dir/report.txt"
-    call_rc=${PIPESTATUS[0]}
+    emcon_ready > "$dir/emcon.txt" 2>&1; call_rc=$?   # the take-over's end started the core again: it is in EMCON
+    tee -a "$dir/report.txt" < "$dir/emcon.txt"
+    if [ "$call_rc" = 0 ]; then
+      python3 -I "$REPO/tools/jitc_call.py" --caller "$caller" --called "$st" 2>&1 | tee -a "$dir/report.txt"
+      call_rc=${PIPESTATUS[0]}
+    fi
     ale_off_all || { [ "$call_rc" != 0 ] || call_rc=1; }
     ale_untrap
     if ! grep -q '^e19 call RESULT: ' "$dir/report.txt"; then
@@ -1670,6 +1679,9 @@ step_run() {
     for st in gangleri har; do
       wwv_hold "$st" if-needed || { STEP_OUT="WWV hold failed on $st"; return 1; }
     done
+  fi
+  if ! step_setup "$1"; then   # the first step that can transmit, after any fresh setup of this list
+    emcon_ready || { rc=$?; STEP_OUT="not run: EMCON: $EMCON_START"; return $rc; }
   fi
   case $1 in
     prekey)
@@ -1940,7 +1952,8 @@ menu() {
   2  Fresh: Gangleri, then Har (stops if Gangleri is not 0)
   3  Fresh Gangleri only
   4  Fresh Har only
-     2 to 4 end with EMCON, ALE answers and standing grants off on each station deployed, pass or fail
+     2 to 4 end with ALE answers and standing grants off on each station deployed, pass or fail, and leave it in
+     EMCON (radio silence), as each restart does. To release it: F11 on its screen, read the question, then y
   5  T2 only (the preflight unit on Gangleri)
   6  T3: fresh Gangleri, fresh Har, T2 on both, gale-roundtrip, the ALE leg and collective calls, the station runs itself (stage 5),
      EMCON revokes every grant (stage 5), RLSU (stage 6), follow-on, the station voice step; continues independent legs after a red; then EMCON, ALE answers and standing grants off on

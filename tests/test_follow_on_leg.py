@@ -73,6 +73,8 @@ class FollowOn(unittest.TestCase):
         self.mock(leg.LinkSend, "close", lambda _: None)
         self.mock(leg.LinkSend, "go", lambda _: self.send())
         self.mock(leg.LinkSend, "result", lambda _: ({"ok": True}, 0, None))
+        self.released = self.mock(leg.emcon_start, "station_released")   # each install restarts the core
+        self.released.return_value = 0
         import rt_stand
         self.mock(rt_stand.time, "sleep", lambda _: None)
         self.mock(rt_stand, "Line", self.line)

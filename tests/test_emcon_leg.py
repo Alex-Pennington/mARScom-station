@@ -78,6 +78,9 @@ class Station:
                     self.bbs[k] = req[k]
             return {"ok": True}
         if cmd == "emcon":
+            if req["on"] == "N" and self.emcon and req.get("confirm") != "Y":   # the core asks first
+                return {"ok": True, "emcon": True, "released": False, "prepare_id": "p1",
+                        "confirm": {"waiting": 0, "queued": 0, "written": 0, "answers": 0, "timed": 0, "automatic": []}}
             self.emcon = req["on"] == "Y"
             if self.emcon:
                 self.core &= self.core_keeps
@@ -128,12 +131,12 @@ class Walks:
 
     def settings_emcon(self, on):
         self._go(f"settings {on}")
-        self.st.api({"cmd": "emcon", "on": "Y" if on else "N"})
+        self.st.api({"cmd": "emcon", "on": "Y"} if on else {"cmd": "emcon", "on": "N", "prepare_id": "p1", "confirm": "Y"})
         return "SETTINGS e, y"
 
     def emcon(self, on):
         self._go(f"emcon {'on' if on else 'off'}")
-        self.st.api({"cmd": "emcon", "on": "Y" if on else "N"})
+        self.st.api({"cmd": "emcon", "on": "Y"} if on else {"cmd": "emcon", "on": "N", "prepare_id": "p1", "confirm": "Y"})
         return f"radio silence {'ON' if on else 'off'}"
 
     def screen(self, cap_s):

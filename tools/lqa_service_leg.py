@@ -353,6 +353,8 @@ def lent_check(io, sc, run_service, peer_addr, svc, lent, pick, before_worked, o
     if answers is None:
         out(f"FAIL {st}: no way to grant its ALE ANSWER: the call would not be answered")
         return 1
+    if sc.emcon_released(out):   # the core restarted for the service: no grant is possible in EMCON
+        return 1
     was_on, grc = answers.grant()
     if grc:
         out(f"FAIL {st}: ALE ANSWER not granted: the {run_service} call would not be answered")

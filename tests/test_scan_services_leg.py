@@ -291,6 +291,11 @@ class FakeStation:
             "plan": self.plan, "state": "scan", "services": list(self.scanned), "service_channels": counts}}],
             "services": {n: {"worked": t["worked"]} for n, t in self.tables.items()}}
 
+    def emcon_released(self, out):
+        """The step's own restart of the core left the station in EMCON (tests/test_emcon_start.py has the proof)."""
+        self.emcon_releases = getattr(self, "emcon_releases", 0) + 1
+        return getattr(self, "emcon_rc", 0)
+
     def worked(self):
         return set(self.on)
 
