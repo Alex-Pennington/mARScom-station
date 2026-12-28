@@ -5,8 +5,9 @@
   python3 -I tests/test_guided_setup.py
 
 The devices are a fake root (by-id links, /proc/asound) and a fake CAT port. The installer is never run. Every value
-is invented. systemctl is a stand-in (Units): no unit of this computer is asked, started or stopped. An audit hook sees each file that this process opens: no name under a dev/ folder may be opened, and the
-fake CAT port may be opened only after the answer to the dummy load question.
+is invented. systemctl is a stand-in (Units): no unit of this computer is asked, started or stopped. An audit hook sees
+each file that this process opens: no name under a dev/ folder may be opened, and the fake CAT port may be opened
+only after the answer to the dummy load question.
 
 radio_install.py needs files of the modem repository (gale_msg.py and others), which this checkout alone does not
 have. Here a stand-in takes the place of its dry run: the same device functions, and the same read of the radio. The

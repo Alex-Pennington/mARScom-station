@@ -13,8 +13,9 @@ NOT SEEN, and no claim is made about it: the kernel raises RTS and DTR inside op
 program can lower them. A pty and the fake PTT port cannot show that. gale-key opens the PTT port when it starts.
 tools/radio_install.py without --no-keying-start and scripts/install_gale_key.sh enable gale-key and a start at
 plug-in, and scripts/install.sh --fresh restarts a gale-key that ran before (docs/gale-tx.md, "What the test of the
-installation does not see"). The fake PTT port only models that raise, by gale-key's own account of the kernel; the
-counter keeps it apart (Keys.open_raises) and does not count it as an order.
+installation does not see"). scripts/guided_setup.py starts gale-key in its choice "Make the station ready to
+transmit", after the dummy load question and a Y. The fake PTT port only models that raise, by gale-key's own account of
+the kernel; the counter keeps it apart (Keys.open_raises) and does not count it as an order.
 
 The part with the message core needs appliance-core (GALE_REHEARSE_CORE, else GALE_REHEARSE_BUILD/appliance-core).
 Without it that part fails under the harness (HARNESS_UNIT_DIR) and is skipped when a person runs this file."""
@@ -35,6 +36,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -48,6 +50,7 @@ import test_radio_head as RH  # noqa: E402
 import test_radio_install as RI  # noqa: E402
 
 import gale_key  # noqa: E402
+import guided_setup as gs  # noqa: E402
 import radio_drivers  # noqa: E402
 import radio_sims  # noqa: E402
 import sis  # noqa: E402
@@ -651,7 +654,226 @@ class Head(GR.Base, NoKey):
         self.assertEqual(len(self.count().seen), 1, self.count().seen)
 
 
-# ---- (e) the practice exercise (TRAINING) ------------------------------------------------------------------------
+# ---- (e) the guided setup of the station files (scripts/guided_setup.py) -------------------------------------------
+
+def guided(folder, answers, **parts):
+    """(exit code, the text of the screen) of the guided setup with typed answers. An answer that is a function is
+    called, and what it gives is typed. No answer left is a stop."""
+    left, shown = list(answers), []
+
+    def read(prompt):
+        shown.append(prompt)
+        if not left:
+            raise EOFError
+        a = left.pop(0)
+        return a() if callable(a) else a
+    # REPO + "/.": the scratch folder can be in this tree, where main() refuses a folder of station files.
+    with mock.patch.object(gs, "REPO", REPO + "/."):
+        code = gs.main(["--dir", folder], gs.Screen(read, shown.append), **parts)
+    return code, "\n".join(shown)
+
+
+class GuidedSetup(RI.Base, NoKey):
+    """The questions and the files, with radio_install.py's own dry run and a simulated radio on the cable."""
+
+    connected, address, judge, spec = (RadioInstall.connected, RadioInstall.address, RadioInstall.judge,
+                                       RadioInstall.spec)
+    # The call; ARS, encryption off, Y, address, node, no other station, the program's channels.
+    START = ["test-a", "1", "1", "Y", "testa", "0x0000101", "", ""]
+    # One control port and one sound card, RTS, the radio is on a dummy load; no address book.
+    RADIO = ["Y", "Y", "1", "1"]
+    END = ["", "", "Y", "1"]
+
+    def number(self, model):
+        return str(1 + [m["radio"] for m in ri_models()].index(model))
+
+    def play(self, answers, port=radio_sims.SimPort, model="ft897d", **sim):
+        family = self.spec(model)["family"]
+        hooks, self.radio = self.connected(family, port=port, **self.address(model), **sim)
+        self.installs, self.units = [], []
+
+        def check(argv):
+            code, res, _ = self.goj(*argv, "--dry-run", "--no-keying-start", hooks=hooks)
+            return code, res
+
+        def systemctl(verb, *names, root=False):
+            if verb != "show":
+                self.units.append((verb, names))
+            return 0, "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\nMainPID=1\n"
+        shutil.rmtree(os.path.join(self.root, "values"), True)
+        del PTT_OPENS[:]
+        code, text = guided(os.path.join(self.root, "values"), answers, system=RI.ri.System(self.root), check=check,
+                            install=lambda argv: self.installs.append(argv) or 0, tool=lambda: "radio_install.py",
+                            systemctl=systemctl, ask=lambda path: self.fail("gale-key was asked"),
+                            installed=lambda: "{}")
+        self.judge(self.radio, family)
+        self.assertEqual((self.units, self.tree()), ([], []))  # no unit is changed, nothing is installed
+        return code, text
+
+    def full(self, model="ft897d"):
+        return [*self.START, self.number(model), *self.RADIO, *self.END]
+
+    def test_a_complete_run_for_each_radio_that_transmits(self):
+        for m in ri_models():
+            if m["transmit"]:
+                code, text = self.play(self.full(m["radio"]), model=m["radio"])
+                self.assertEqual((code, len(self.installs)), (0, 1), text)
+                self.assertTrue(self.radio.frames, "the radio was not asked: the counter saw nothing to judge")
+
+    def test_a_stop_at_each_question(self):
+        full = self.full()
+        for n in range(len(full)):
+            self.assertEqual(self.play([*full[:n], "stop"])[0], 3, n)
+            self.assertEqual(self.installs, [])
+
+    def test_wrong_values(self):
+        unsupported = next(m["radio"] for m in ri_models() if not m["transmit"])
+        code, text = self.play(["not a call!", "test-a", "9", "1", "1", "Y", "TEST-A", "testa", "101", "0x0000101", "1",
+                                "testb", "0x0", "", "", "/dev/null", "", self.number(unsupported), self.number("ft897d"),
+                                "Y", "Y", "3", "1", "1", *self.END])
+        self.assertEqual(code, 0, text)
+        self.assertGreaterEqual(text.count("NOT ACCEPTED"), 8, text)
+
+    def test_a_radio_that_does_not_answer(self):
+        _, text = self.play([*self.START, self.number("ft897d"), *self.RADIO, "1", "1", "3", ""], mute=True)
+        self.assertEqual(text.count("The radio was not read."), 2, text)
+        self.assertTrue(self.radio.frames)
+        self.assertEqual(self.installs, [])
+
+    def test_an_unplugged_cable(self):
+        def unplug(answer):
+            def act():
+                for n in (RI.CAT, RI.PTT):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.remove(os.path.join(self.byid, n))
+                return answer
+            return act
+
+        def plug():
+            os.makedirs(self.byid, exist_ok=True)
+            for n in (RI.CAT, RI.PTT):
+                RI.put(os.path.join(self.byid, n))
+        steps = [self.number("ft897d"), *self.RADIO]
+        for n, answer in enumerate(steps):  # at each question of the radio
+            plug()
+            self.play([*self.START, *steps[:n], unplug(answer)])
+            self.assertEqual(self.installs, [])
+        for writes in (0, 1):  # while the radio is asked
+            plug()
+            _, text = self.play([*self.START, *steps, "3", ""], port=lambda sim: GonePort(sim, writes, self.root))
+            self.assertIn("IS THE RADIO SAFE?", text)
+            self.assertEqual(self.installs, [])
+
+    def test_control_a_transmit_command_to_this_radio_counts(self):
+        self.play(self.full())
+        radio_sims.SimPort(self.radio).write(b"\0\0\0\0\x08")
+        keys = Keys()
+        keys.cat("yaesu-5byte", self.radio.frames)
+        self.assertEqual(len(keys.seen), 1)
+
+
+def ri_models():
+    return RI.ri.load_models()
+
+
+class GuidedReady(GK.Fixture, NoKey):
+    """The choice "Make the station ready to transmit": systemctl is a stand-in that starts and stops the real gale-key
+    and its approver as processes, on the fake PTT port."""
+
+    start, stop_service, start_approver, ctl, step_key = (
+        GK.Service.start, GK.Service.stop_service, GK.Service.start_approver, GK.Service.ctl, GK.Service.step_key)
+    count = KeyService.count
+
+    def setUp(self):
+        super().setUp()
+        self.fake_core = GK.FakeCore(self)
+        self.addCleanup(self.fake_core.close)
+        self.core_port = self.fake_core.port
+        self.fake_rx = GK.FakeRx(self)
+        self.addCleanup(self.fake_rx.close)
+        self.radio = GK.FakeFT897()
+        self.write_conf(outbox=self.outbox)
+        self.values, self.approver, self.changes = os.path.join(self.d, "values"), None, []
+        code, text = guided(self.values, [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "n"],
+                            systemctl=self.systemctl, installed=lambda: "{}")
+        self.assertEqual((code, self.changes), (0, []), text)
+
+    def systemctl(self, verb, *names, root=False):
+        procs = {gs.KEYER: self.svc, "gale-key-approver.service": self.approver}
+        if verb == "show":
+            on = names[-1] == gs.CONTROLLER or (procs.get(names[-1]) and procs[names[-1]].poll() is None)
+            there = names[-1] == gs.CONTROLLER or names[-1] in procs
+            pid = getattr(procs.get(names[-1]), "pid", 0)
+            return 0, (f"LoadState={'loaded' if there else 'not-found'}\nActiveState={'active' if on else 'inactive'}\n"
+                       f"UnitFileState=disabled\nMainPID={pid}\n")
+        self.changes.append((verb, names))
+        if verb == "start":
+            self.start()
+            self.start_approver()
+        elif verb == "stop":
+            self.approver.send_signal(signal.SIGTERM)
+            self.approver.wait(timeout=10)
+            self.stop_service()
+        return 0, ""
+
+    UNITS = ("gale-key.service", "gale-key-approver.service")
+
+    def ready(self, *answers):
+        with mock.patch.object(gs, "SETTLE_S", 1):
+            text = guided(self.values, ["", "10", *answers], systemctl=self.systemctl, installed=lambda: "{}",
+                          ask=lambda path: self.ctl({"cmd": "status"}))[1]
+        self.assertIn("MAKE THE STATION READY TO TRANSMIT", text)
+        self.assertEqual(self.aplay_records(), [])
+        return text
+
+    def markers_there(self):
+        return sorted(n for n in os.listdir(self.state) if n in (gale_key.INTERLOCK_NAME, gale_key.PTT_CONFIRMED_NAME,
+                                                                 gale_key.ON_AIR_NAME))
+
+    def test_the_start_keys_nothing_and_writes_no_marker(self):
+        text = self.ready("1", "Y")
+        self.assertIn("The station cannot transmit yet:", text)
+        self.assertEqual(self.changes, [("start", self.UNITS)])
+        self.assertEqual(self.markers_there(), [])
+        keys = self.count()
+        self.zero(keys)
+        self.assertEqual(keys.open_raises, 1)  # the fake port's model of the kernel, after the dummy load answer
+
+    def test_every_permission_and_an_old_order_in_the_outbox(self):
+        self.interlock()
+        self.enable_air()
+        GK.write_wav(os.path.join(self.outbox, "old.wav"), 0.5)
+        before = self.markers_there()
+        self.assertIn("The programs that transmit are on.", self.ready("1", "Y"))
+        time.sleep(1.5)
+        self.assertEqual(self.markers_there(), before)
+        self.zero(self.count())
+
+    def test_no_start_without_the_two_answers(self):
+        for answers in (("2",), ("3",), ("stop",), ("1", "n"), ("1", "stop"), ("1",)):
+            self.ready(*answers)
+            keys = self.count()
+            self.zero(keys)
+            self.assertEqual((self.changes, keys.open_raises), ([], 0), answers)
+
+    def test_an_unplugged_cable(self):
+        self.write_conf(outbox=self.outbox, ptt_port=os.path.join(self.d, "not-there"))
+        self.assertIn("gale-key cannot open the PTT port", self.ready("1", "Y"))
+        self.assertEqual(self.changes, [("start", self.UNITS), ("stop", self.UNITS)])
+        self.assertIsNotNone(self.svc.poll())
+        keys = self.count()
+        self.zero(keys)
+        self.assertEqual(keys.open_raises, 0)
+
+    def test_control_one_permitted_bench_key_counts_one(self):
+        self.interlock()
+        self.ready("1", "Y")
+        rep = self.step_key()
+        self.assertEqual(rep["exit"], 0, rep)
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
+
+# ---- (f) the practice exercise (TRAINING) ------------------------------------------------------------------------
 
 def core_binary():
     build = os.environ.get("GALE_REHEARSE_BUILD") or os.path.expanduser("~/.cache/greybeard-ale/rehearse")
