@@ -81,7 +81,9 @@ class Calls(Base):
                     self.assertEqual(got, other)
                     self.assertEqual("The station keeps its call, TEST-A." in " ".join(text), other)
                     self.assertEqual("Your files name another call, TEST-B." in " ".join(text), other)
-            sv.core({"appliance.conf": "station = TEST-B\n"}, d)
+            sv.core({"appliance.conf": "station = TEST-A\n"}, d)
+            with mock.patch.object(sv, "api", lambda req: {"ok": True, "call": "TEST-Z"}):
+                self.assertTrue(sv.not_in_use(d)[0])  # the station got another call after the installation
             with mock.patch.object(sv, "api", mock.Mock(side_effect=ConnectionRefusedError)):
                 got, text = sv.not_in_use(d)
                 self.assertTrue(got and "does not answer" in " ".join(text))

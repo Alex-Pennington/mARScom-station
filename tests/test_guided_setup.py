@@ -399,6 +399,7 @@ class RunningCall(Base):
         self.assertEqual(code, 1, text)
         self.assertIn("The station keeps its call, TEST-Z. This is correct", text)
         self.assertIn("Your files name another call, TEST-A. It is not in use.", text)
+        self.assertIn("Station call: TEST-A (not in use: the station keeps TEST-Z)", text)
         for what in ("Only if TEST-Z is a wrong call", "not a normal step", "new keys", "new, empty message store", "store is kept"):
             self.assertIn(what, text[text.index("NOT COMPLETE"):])
         self.assertNotIn("The installation is complete", text)

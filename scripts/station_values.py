@@ -889,7 +889,8 @@ def peer_notes():
 
 # ---- apply: never over a value that the operator changed later ----------------------------------------------
 
-KEPT = "kept.json"  # the values of the station files that are not in use: {kind: [names]}. "station call": the call
+# The values of the station files that are not in use: {kind: [names]}. "station call": the call that the files gave.
+KEPT = "kept.json"
 
 
 def read_kept(path):
@@ -907,7 +908,8 @@ def call_is_kept(now, want):
             f"WHAT TO DO: start the guided setup again and let it write {now} in your files.",
             f"Only if {now} is a wrong call: SETTINGS, Station call, on the station screen sets a new call.",
             "This is not a normal step. The station then makes new keys. After the next restart it uses the new call",
-            "with a new, empty message store. The old store is kept, but the station does not show its messages."]
+            "with a new, empty message store. The old store is kept, but the station does not show its messages.",
+            "Then start the guided setup again and install: the new store needs your address book and channels."]
 
 
 def not_in_use(state_dir):
@@ -1148,6 +1150,7 @@ def core(files, state_dir):
     if not call:
         print("  the station call is missing from the station values: put 'station = CALL' in appliance.conf in that\n"
               "  folder (core.argv is not read), or give it on the screen")
+    state.kept["station call"] = [call] if call else []  # not_in_use() compares it each time
     if call and status.get("setup_needed"):
         api({"cmd": "setup_station", "call": call})
         wait_station()
@@ -1157,7 +1160,6 @@ def core(files, state_dir):
         return 0
     elif call:  # a call is never replaced
         same = str(status.get("call", "")).upper() == call
-        state.kept["station call"] = [] if same else [call]
         print("  station call: " + ("already there" if same else "the station keeps its call. Your files name another "
                                                                  "one, and it is not in use"))
     for rel, text in sorted(files.items()):

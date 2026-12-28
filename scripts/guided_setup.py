@@ -980,7 +980,9 @@ class Setup:
     # -- the run
 
     def items(self):
-        out = [("Station call", sv.station_of(self.files) or "(empty)", self.call)]
+        call, runs = sv.station_of(self.files), self.running_call()
+        out = [("Station call", (call or "(empty)") + (f" (not in use: the station keeps {runs})"
+                                                       if call and runs and call != runs else ""), self.call)]
         arq = self.arq()
         for s in self.chosen():
             def read(rel):

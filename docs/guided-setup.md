@@ -35,7 +35,8 @@ Then start the setup again and select your radio.
   name another call, let the setup write the call of the station in your files.
 - Only for a wrong call: SETTINGS, Station call, on the station screen sets a new one. This is not a normal step.
   The station then makes new keys. After the next restart it uses the new call with a new, empty message store. The old
-  store is kept, but the station does not show its messages.
+  store is kept, but the station does not show its messages. Then start the setup again and install: the new store needs
+  your address book and channels.
 - The installer adds only the channels that have an `ale_role` to the channel plan of the message core. A normal message
   names no channel, so it does not need the plan: the station controller selects the channel. If a message names a channel
   that is not in the plan, the core refuses it: `refused: no channel NAME in the channel plan`.
