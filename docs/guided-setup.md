@@ -28,7 +28,13 @@ Then start the setup again and select your radio.
 | Radio | The model, the control port, the PTT port, the sound card and the PTT line. Or "No transmitter" |
 | Address book | The name, address and service of each other station |
 
-- Enter keeps the present value. `stop` stops the setup. Each saved value stays.
+- Enter keeps the present value. `stop` stops the setup. Each saved value stays. After one Ctrl+C the setup asks the same
+  question again. A second Ctrl+C stops it.
+- A station that runs keeps its call: the setup reads it and does not ask. To change it, use SETTINGS, Station call, on
+  the station screen. Then restart the computer. The station makes new keys and starts a new message store. The old store
+  is kept.
+- An ALE call on a channel that you select needs that channel in the channel plan. The installer adds only the channels
+  that have an `ale_role`. A normal message does not need the plan: the station controller selects its channel.
 - A second run shows the values. Type the number of a value to change it.
 - If the setup finds more than one device, you select. The PTT line has no default.
 
@@ -103,6 +109,8 @@ cannot then turn on the radio silence of the real station.
   `install.sh`: it refuses the two together.
 - `install.sh` installs a radio one time only. After the installation, the setup compares the installed radio values
   with your files. If they are different, or if the radio is not installed, it says so and ends with exit code 1.
+- If the station keeps another call or another value than your files give, the setup names it and ends with exit code 1.
+  `install.sh --verify` names it also, and ends with exit code 1 for another call.
 - While the station controller uses the control port, the setup cannot ask the radio. It says so and opens no port.
 - Exit codes: 0 complete, 1 a step failed, 2 refused, 3 stopped by the person.
 

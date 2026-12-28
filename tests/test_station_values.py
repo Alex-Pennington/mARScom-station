@@ -61,8 +61,28 @@ class Calls(Base):
         self.refused({"identity/amateur/own_address.txt": "TEST-A\n"}, "own_address.txt", hide=("TEST-A",))
         self.refused({"peer/amateur/peer_5066_addresses.txt": "TEST-B 0x0000102\n"}, "peer_5066", hide=("TEST-B",))
 
+    def test_the_form_of_an_address(self):
+        import re
+        for pattern, words in (("^[A-Z0-9]{1,15}$", "1 to 15 letters or digits"),
+                               ("^QQM[A-Z]{2}[0-9]$", "QQM, then 2 letters, then 1 digit"),
+                               ("^QQ[0-9][A-Z]{3}[0-9]$", "QQ, then 1 digit, then 3 letters, then 1 digit"),
+                               ("[A-Z]+", "1 to 15 letters")):
+            form, example = sv.address_form(pattern)
+            self.assertEqual(form, words)
+            self.assertTrue(re.fullmatch(pattern, example), example)
+        self.assertIsNone(sv.address_form("^(QA|QB)[0-9]$")[1])
+
+    def test_the_call_that_is_not_in_use(self):
+        with tempfile.TemporaryDirectory(dir=REPO) as d, mock.patch.object(sv, "wait_core", lambda: {"call": "TEST-A"}):
+            with mock.patch.object(sv, "api", lambda req: {"ok": True, "call": "TEST-A"}):
+                for call, other in (("TEST-B", True), ("TEST-A", False)):
+                    sv.core({"appliance.conf": f"station = {call}\n"}, d)
+                    got, text = sv.not_in_use(d)
+                    self.assertEqual(got, other)
+                    self.assertEqual("the station keeps TEST-A. Your files name TEST-B." in " ".join(text), other)
+
     def test_an_address_matches_the_call_pattern(self):
-        self.refused({"identity/amateur/own_address.txt": "TEST@\n"}, "call_pattern", hide=("TEST@",))
+        self.refused({"identity/amateur/own_address.txt": "TEST@\n"}, "1 to 15 letters or digits", hide=("TEST@",))
 
 
 class Services(Base):
@@ -127,7 +147,7 @@ class Radio(Base):
         self.refused({"radios.json": '{"x": 1}'}, "radios.json")
 
     def test_an_empty_object_is_no_table(self):
-        self.assertIn("no radio table", " ".join(sv.check({"radios.json": "{}"})))
+        self.assertIn("no transmitter", " ".join(sv.check({"radios.json": "{}"})))
 
     def test_the_receivers_row_alone(self):
         row = {"driver": "ale-scan", "receive": True, "transmit": False, "sdrInput": "C"}

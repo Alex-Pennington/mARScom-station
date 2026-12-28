@@ -93,6 +93,7 @@ QUIET_UNITS=(cups.service cups.socket cups.path cups-browsed.service bluetooth.s
              switcheroo-control.service accounts-daemon.service networkd-dispatcher.service anacron.timer
              fwupd-refresh.timer man-db.timer motd-news.timer plocate-updatedb.timer)
 QUIET_RECORD=$STATE/quiet.record    # what stage 1 turned off, for --undo-quiet
+NO_MONITOR=$STATE/no-monitor       # the answer "no monitor", for later runs
 KEEP_MARK=$STATE/keep-desktop      # the choice to keep the desktop, for later runs
 KEY_STATE=/var/lib/gale-key
 URL=http://127.0.0.1:4101/
@@ -729,12 +730,14 @@ mint_chromium() {
 screen_plan() {
     local answer
     if [[ -z $SCREEN ]] && kiosk_ours; then SCREEN=monitor; fi
-    if [[ -z $SCREEN && -t 0 ]] && ((!FRESH)); then
+    if [[ -z $SCREEN && -t 0 && ! -e $NO_MONITOR ]] && ((!FRESH)); then
         printf '%s\n' "A monitor shows the station screen only, from the start of the computer." \
             "Ctrl+Alt+F2 gives a login."
         read -rp "Does this station have a monitor? [y/n] " answer
         [[ $answer != [yY]* ]] || SCREEN=monitor
+        ((DRY)) || [[ $answer != [nN]* ]] || record "$NO_MONITOR" "no monitor"
     fi
+    ((DRY)) || [[ $SCREEN != monitor ]] || rm -f "$NO_MONITOR"
     [[ $SCREEN == monitor ]] || return 0
     mint_chromium ||
         die "The monitor screen needs the chromium package of Linux Mint. Ubuntu's chromium is a snap stub."
@@ -901,9 +904,23 @@ shipped_services() {
 # Every one of them has both its tables installed. No name at all is a missing table.
 # A service's name for a person, from its table.
 service_label() {
-    python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["display_name"])' \
-        "$STATION_SRC/plans/services/$1.json" 2>/dev/null || echo "$1"
+    local d
+    for d in ${VALUES:+"$VALUES/services"} "$TABLES/services" "$STATION_SRC/plans/services"; do
+        [[ ! -f $d/$1.json ]] || { python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["display_name"])' \
+            "$d/$1.json" 2>/dev/null && return; }
+    done
+    echo "$1"
 }
+# Also the services that the operator added.
+all_services() {
+    local f
+    { shipped_services
+      for f in "$TABLES"/services/*.json ${VALUES:+"$VALUES"/services/*.json}; do
+          [[ ! -e $f ]] || basename "$f" .json
+      done; } | sort -u
+}
+# What the station files give and the station does not use. It holds calls: to the terminal only, never to the log.
+not_in_use() { [[ ! -f $VALUES_PY ]] || python3 -IB "$VALUES_PY" not-in-use "$STATE"; }
 tables_there() {
     local s names
     names=$(shipped_services)
@@ -1394,10 +1411,12 @@ save_record() {
     log "write $STATE/installed.record"
 }
 verify() {
+    local bad=0
     [[ -f $STATE/installed.record ]] || { echo "No record of an install. Run scripts/install.sh first." >&2; return 2; }
+    not_in_use || bad=1
     if diff <(cat "$STATE/installed.record") <(installed_record) >"$STATE/verify.diff"; then
         echo "Verify: the installed files and units match the record."
-        return 0
+        return "$bad"
     fi
     echo "Verify: differences (< recorded, > now):"
     grep '^[<>]' "$STATE/verify.diff"
@@ -1660,6 +1679,7 @@ stage() {
         RESULT[0]="done"
     elif ((n == 7)) && [[ -z $SCREEN ]]; then
         RESULT[7]="not chosen"
+        [[ ! -e $NO_MONITOR ]] || RESULT[7]="no monitor, as you answered (to change it: --screen monitor)"
     elif "check_$n"; then
         RESULT[n]="already there"
     elif ((DRY)); then
@@ -1720,9 +1740,13 @@ finish() {
     fi
     say ""
     say "$( ((DRY)) && echo 'Dry run: nothing was changed.' || echo 'Result:')"
-    for n in {0..10}; do
-        say "$(printf '  %2d  %-22s %s' "$n" "${NAMES[n]}" "${RESULT[n]:-not run}")"
-    done
+    # On a terminal a good result stays short enough for one screen: the log has the list.
+    if ((!DRY && !rc)) && [[ -t 1 && -n $LOG ]]; then
+        for n in {0..10}; do printf '  %2d  %-22s %s\n' "$n" "${NAMES[n]}" "${RESULT[n]:-not run}"; done >>"$LOG"
+        say "  Each stage of this run passed. The log has the list."
+    else
+        for n in {0..10}; do say "$(printf '  %2d  %-22s %s' "$n" "${NAMES[n]}" "${RESULT[n]:-not run}")"; done
+    fi
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
     local side="manual"
@@ -1730,14 +1754,19 @@ finish() {
     say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
     local own chans=manual
     ((!APPLIED)) || chans="plan from the station values and the service channel tables; check your licence"
-    for n in $(shipped_services); do
+    for n in $(all_services); do
         own="manual (sends are refused without it)"
         ((!APPLIED)) || [[ ! -f $VALUES/identity/$n/own_address.txt ]] || own="from the station values"
         say "$(printf '      %-22s %s' "$(service_label "$n") own address" "$own")"
     done
     say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     ((DRY)) || [[ ! -d $TABLES/services || ! -f $VALUES_PY ]] || ! command -v python3 >/dev/null || values peer-notes
-    [[ $call != manual ]] || say "Open $URL in a browser on this computer and give the station call in the form."
+    if [[ $call == manual ]]; then
+        say "This station has no call yet. Start the guided setup. It asks for each value of your station:"
+        say "python3 $STATION_SRC/scripts/guided_setup.py"
+        say "Or give only the call in a browser on this computer: $URL"
+    fi
+    ((DRY || !APPLIED)) || not_in_use || true
     if [[ $SCREEN == monitor && ${RESULT[7]-} =~ ^(done|already) ]]; then
         say "The monitor shows the station screen. Ctrl+Alt+F2 gives a login."
         say "Every chromium on this computer now opens the station screen only."

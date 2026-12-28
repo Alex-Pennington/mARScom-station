@@ -626,7 +626,8 @@ scripts/install.sh --stage 7 --screen none     # remove it
 ```
 
 With no option and a terminal, the script asks `Does this station have a monitor?`. With no
-terminal and no option it says `not chosen`, or it keeps the screen that is installed.
+terminal and no option it says `not chosen`, or it keeps the screen that is installed. After the
+answer `n` it does not ask again: `--screen monitor` changes that.
 
 The stage needs Linux Mint. Ubuntu's chromium is a snap stub, and the script refuses it. It stops
 if `apt` would remove a package. It installs:
