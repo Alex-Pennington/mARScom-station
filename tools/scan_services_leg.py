@@ -359,11 +359,12 @@ def with_test_service(io, run_service, v0, before_worked, out, sleep, clock):
     return rc
 
 
-def remove_test(io, svc, v0, before_worked, out, sleep, clock):
+def remove_test(io, svc, v0, before_worked, out, sleep, clock, release=True):
     """The test service out, and the station read back as the step found it: the services worked (turned back on its
     kiosk first, while the core still lists the service), the scanner on the plan and services it ran (when known),
     and the station's service tables, channel tables and scan folder byte for byte as before (the station compares
-    each file's sha256 with the snapshot it kept before the install). 0 or 1."""
+    each file's sha256 with the snapshot it kept before the install). 0 or 1. release False: the station stays in the
+    EMCON that the restart of its core set."""
     said, why = [], []
     try:
         now = io.worked()
@@ -401,6 +402,9 @@ def remove_test(io, svc, v0, before_worked, out, sleep, clock):
     s = io.test_service("settle")
     if not s.get("ok"):
         why.append(f"the station's tables and scan folder are not as before: {s.get('why')}")
+    # The core restarted, so the station is in EMCON. The next step transmits.
+    if release and io.emcon_released(out):
+        why.append("EMCON after the restart is not proved and released")
     extra = f" ({'; '.join(said)})" if said else ""
     if why:
         out(f"FAIL {io.station}: test service {svc} not cleanly removed: {'; '.join(why)}{extra}; the step removes "
@@ -410,7 +414,7 @@ def remove_test(io, svc, v0, before_worked, out, sleep, clock):
     return 0
 
 
-def cleanup(ios, out=print, sleep=time.sleep, clock=time.monotonic):
+def cleanup(ios, out=print, sleep=time.sleep, clock=time.monotonic, release=True):
     """A test service an earlier run left installed (a run killed past its restore) taken out first, on each station.
     {station: 0 or 1} for each station that had one."""
     done = {}
@@ -427,7 +431,7 @@ def cleanup(ios, out=print, sleep=time.sleep, clock=time.monotonic):
             continue
         svc = r.get("service") or "(none installed)"
         out(f"{st}: a test service from an earlier run is left ({svc}): removed first")
-        done[st] = remove_test(io, svc, None, None, out, sleep, clock)
+        done[st] = remove_test(io, svc, None, None, out, sleep, clock, release)
     return done
 
 
@@ -474,6 +478,11 @@ class StationScan:
         import agent_walk as aw
         self.io.open()
         return aw.line_call(self.io.ctl, {"cmd": "scan_status"})
+
+    def emcon_released(self, out):
+        """After the step's own restart of the core: EMCON proved on, then released on the screen. 0 or 1."""
+        import emcon_start
+        return emcon_start.station_released(self.io, out)
 
     def worked(self):
         import agent_walk as aw
@@ -523,7 +532,7 @@ def main(argv=None):
         scans = {st: StationScan(io) for st, io in ios.items()}
         if a.cleanup:
             out(f"== a test service left by an earlier scan step: {PAIR[0]}, then {PAIR[1]}")
-            left = cleanup(scans, out=out)
+            left = cleanup(scans, out=out, release=False)   # before the deploys: nothing transmits
             if not left:
                 out("no station had a test service left")
             rc = 1 if any(left.values()) else 0

@@ -23,6 +23,7 @@ import ale_leg
 import arq_ctl
 import channels
 import deploy_station
+import emcon_start
 import link_quality as lq
 import mode_table
 import radio_mode
@@ -313,6 +314,8 @@ def walk(ios, service, base, out):
             with finish_change():
                 install(io, path, temporary)
             case.ready(io, calling, True)
+            if emcon_start.station_released(io, out):   # install restarts the core
+                raise RuntimeError(f"{k}: EMCON after the restart is not proved and released")
             out(f"PASS {k}: AQC on for {service}, on {calling}")
         for pair in (PAIR, PAIR[::-1]):
             if not mode_table.selected("ale_follow_on", pair[0]):
@@ -325,6 +328,8 @@ def walk(ios, service, base, out):
                 try:
                     install(io, path, saved[k])
                     case.ready(io, calling, False)
+                    if emcon_start.station_released(io, out):
+                        raise RuntimeError("EMCON after the restart is not proved and released")
                 except Exception as e:
                     out(f"FAIL {k}: check {path}, restore failed: {type(e).__name__}: {e}")
                     rc = 1

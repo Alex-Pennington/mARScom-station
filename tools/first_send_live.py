@@ -16,14 +16,20 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import agent_walk as walk
+import emcon_start
 import station_read
 from power_primitive import ROOT_DISK
 
 LABELS = {'gangleri': 'A', 'har': 'B'}
 MAX_AGE = 300
+# Alex, 2026-12-28: after a restart the release of EMCON (F11 and y) counts, and the send takes at most 11 keys.
+# With EMCON released already it takes fewer than 10.
+AFTER_RESTART, RELEASED = 11, 9
 # appliance-core serves gale-web. Monotonic activation times are microseconds since
 # boot, immune to the wall clock stepping when the terminal synchronizes.
+# The core is a unit of the station's user (station_read.py reads it so too), the kiosk a unit of the system.
 UNITS = ('appliance-core.service', 'gale-kiosk.service')
+MANAGER = {'appliance-core.service': '--user', 'gale-kiosk.service': '--system'}
 PROBE = f"""disk=$(
 {ROOT_DISK}
 ) || exit 1
@@ -33,9 +39,7 @@ if [ "$disk" = encrypted ]; then
 else
   echo plain
 fi
-for unit in {' '.join(UNITS)}; do
-  systemctl show "$unit" -p ActiveState -p ActiveEnterTimestampMonotonic
-done
+{chr(10).join(f'systemctl {MANAGER[u]} show {u} -p ActiveState -p ActiveEnterTimestampMonotonic' for u in UNITS)}
 cut -d' ' -f1 /proc/uptime"""
 
 
@@ -85,12 +89,33 @@ def boot(station):
     return age, ''
 
 
+class NotInEmcon(RuntimeError):
+    """The station does not follow the rule that each start is in EMCON."""
+
+
+def in_emcon(station, ask, read=None):
+    """Before the operator's keys: EMCON is on by the restart, and nothing was keyed since the core started."""
+    s = ask({'cmd': 'status'})
+    if s.get('emcon') is not True or s.get('emcon_cause') != 'restart':
+        raise NotInEmcon('the station is not in EMCON after the restart')
+    bad = emcon_start.key_problems((read or emcon_start.ssh_read(station))())
+    if bad:
+        raise NotInEmcon('; '.join(bad))
+
+
+def within(audit):
+    """The count of keydowns is in the limit of its case. A file that does not name its case is not."""
+    after = audit.get('after_restart')
+    return type(after) is bool and 0 < len(audit.get('keydowns', [])) <= (AFTER_RESTART if after else RELEASED)
+
+
 def browser(station):
     with tempfile.TemporaryDirectory() as scratch:
         evidence = Path(scratch) / 'audit.json'
         port = walk._free_port()
         tunnel = walk.open_tunnel(station, True, port, None, scratch)
         try:
+            in_emcon(station, emcon_start.line_ask(port))
             env = dict(os.environ, GALE_WEB_URL=f'http://127.0.0.1:{walk.WEB_PORT}/',
                        GALE_API=str(port), GALE_FIRST_SEND_EVIDENCE=str(evidence),
                        GALE_FIRST_SEND_OUTPUT=str(Path(scratch) / 'output'))
@@ -120,10 +145,16 @@ def run(station, results=ROOT / 'local/test-results', out=print):
                 reason = 'browser did not report a start screen'
             elif audit.get('cold') is not True:
                 reason = 'start screen was not cold MAIN in OPERATE'
-            elif status or audit.get('confirmed') is not True or not 0 < count < 10:
-                rc, reason = 1, 'first send not confirmed in fewer than ten keydowns'
+            elif type(after := audit.get('after_restart')) is not bool:
+                reason = 'browser did not report after_restart'
+            elif not after:
+                reason = 'the live step is the case after a restart'
+            elif status or audit.get('confirmed') is not True or not within(audit):
+                rc, reason = 1, f'first send not confirmed in at most {AFTER_RESTART} keydowns, EMCON release included'
             else:
                 rc = 0
+        except NotInEmcon as e:
+            rc, count, reason = 1, 0, str(e)
         except (OSError, subprocess.SubprocessError, walk.DriverError, ValueError, AttributeError):
             count, reason = 0, 'tunnel, browser or audit read failed'
     result = 'FAIL' if rc else 'PASS'

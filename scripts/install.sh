@@ -150,6 +150,17 @@ for n in "$TO" "${ONLY:-0}"; do
     [[ $n =~ ^([0-9]|10)$ ]] || { echo "A stage is a number from 0 to 10." >&2; exit 2; }
 done
 
+# Stage 8 removes TREE and copies it again from STATION_SRC. Started from the installed copy, the two are one folder,
+# and the run would delete its own source. --verify, --dry-run and --undo-quiet do not touch TREE.
+if ((!VERIFY && !DRY && !UNDO)) && [[ $(realpath -m -- "$STATION_SRC")/ == "$(realpath -m -- "$TREE")"/* ]]; then
+    again="the mARScom-station folder that you installed from"
+    [[ ! -f $SRC/mARScom-station/scripts/install.sh ]] || again=$SRC/mARScom-station
+    echo "REFUSED: This is the installed copy of the program. An installation from it deletes its own files." >&2
+    echo "Nothing was changed. Start scripts/install.sh in $again." >&2
+    echo "If you do not have that folder: git clone $GIT_BASE/mARScom-station.git" >&2
+    exit 2
+fi
+
 # ---- Output and log ----
 
 # The log holds no address and no home path (the user name can be a call).
@@ -1733,6 +1744,9 @@ finish() {
         [[ $(systemctl get-default 2>/dev/null) != graphical.target ]] ||
             say "The desktop still starts with the computer and can take the monitor."
     fi
+    say "Each start of the station is in EMCON (radio silence), also after this installation: it sends nothing."
+    say "To release it: press F11 on the station screen. Read how many messages wait and which automatic modes are on."
+    say "Then press y. This script never releases it."
     if [[ -e $STATE/radio-head ]] && ((!DRY)); then
         say "The transmitter is on a Pi. Transmit needs the Pi's tx-enabled file; this script does not make it."
         station_py "$RADIO_PY" pi - "$STATE" "$TREE"
@@ -1742,8 +1756,9 @@ finish() {
         say "This station cannot transmit: gale-key is installed and not enabled. Until gale-key is started, the radio"
         say "stays on the frequency set by hand: the controller defers every tune."
         say "The first start of gale-key can raise the PTT line for a moment: switch the radio off or connect it to a"
-        say "dummy load. Then restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', and"
-        say "follow docs/gale-tx.md."
+        say "dummy load. Then restart the computer, start the guided setup and select 'Make the station ready to"
+        say "transmit'. It starts gale-key until the next restart of the computer only (docs/guided-setup.md):"
+        say "python3 $STATION_SRC/scripts/guided_setup.py${VALUES:+ --dir $VALUES}"
     fi
     if [[ -e /etc/systemd/system/gale-appa-tx.service ]] && ! systemctl is-enabled -q gale-appa-tx 2>/dev/null; then
         say "gale-appa-tx (the 5066 node's transmitter) is installed and not enabled. Enable it when transmit is set up:"

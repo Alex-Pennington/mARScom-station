@@ -78,6 +78,9 @@ class Station:
                     self.bbs[k] = req[k]
             return {"ok": True}
         if cmd == "emcon":
+            if req["on"] == "N" and self.emcon and req.get("confirm") != "Y":   # the core asks first
+                return {"ok": True, "emcon": True, "released": False, "prepare_id": "p1",
+                        "confirm": {"waiting": 0, "queued": 0, "written": 0, "answers": 0, "timed": 0, "automatic": []}}
             self.emcon = req["on"] == "Y"
             if self.emcon:
                 self.core &= self.core_keeps
@@ -128,12 +131,12 @@ class Walks:
 
     def settings_emcon(self, on):
         self._go(f"settings {on}")
-        self.st.api({"cmd": "emcon", "on": "Y" if on else "N"})
+        self.st.api({"cmd": "emcon", "on": "Y"} if on else {"cmd": "emcon", "on": "N", "prepare_id": "p1", "confirm": "Y"})
         return "SETTINGS e, y"
 
     def emcon(self, on):
         self._go(f"emcon {'on' if on else 'off'}")
-        self.st.api({"cmd": "emcon", "on": "Y" if on else "N"})
+        self.st.api({"cmd": "emcon", "on": "Y"} if on else {"cmd": "emcon", "on": "N", "prepare_id": "p1", "confirm": "Y"})
         return f"radio silence {'ON' if on else 'off'}"
 
     def screen(self, cap_s):
@@ -562,6 +565,170 @@ class ControllerRead(unittest.TestCase):
         self.assertIsNone(el.controller_grants(Io({"ok": True, "keying": {"standing": []}})), "no grants: not read")
         self.assertEqual(el.core_grants({"keying": {"standing": ["machine"], "grants": [{"service": SVC, "mode": "ale"}]}}),
                          {"machine": ""}, "the core's own modes are standing only")
+
+
+# ---- tools/emcon_start.py, against a core with the two-step release of appliance/docs/api.md ----
+
+import emcon_start as es  # noqa: E402
+
+CORE_START = 1_000 * 10**9
+
+
+class StartCore:
+    """The emcon and status calls; every start is in EMCON."""
+    station = "gangleri"
+
+    def __init__(self, cause="restart", waiting=2, modes=("machine",)):
+        self.emcon, self.cause = bool(cause), cause
+        self.sent, self.waiting, self.modes = 5, waiting, list(modes)
+        self.n, self.change, self.reqs, self.grants = 0, 0, [], []
+        self.one_step = self.leak = False
+
+    def ask_again(self, **extra):
+        self.n += 1
+        return dict({"ok": True, "emcon": True, "emcon_cause": self.cause, "released": False, "prepare_id": f"p{self.n}",
+                     "confirm": {"waiting": self.waiting, "queued": self.waiting, "written": 0, "answers": 0, "timed": 0,
+                                 "automatic": [{"mode": m, "source": "setting", "service": ""} for m in self.modes]}},
+                    **extra)
+
+    def api(self, req):
+        self.reqs.append(req)
+        if req["cmd"] == "status":
+            if self.leak:
+                self.sent, self.waiting = self.sent + 1, self.waiting - 1
+            return {"ok": True, "emcon": self.emcon, "emcon_cause": self.cause, "sent": self.sent, "queued": self.waiting,
+                    "written": 0, "sending": "", "keying": {"grants": self.grants, "standing": []}}
+        assert req["cmd"] == "emcon" and req["on"] == "N"
+        if not self.emcon or self.one_step:
+            self.emcon, self.cause = False, ""
+            return {"ok": True, "emcon": False, "emcon_cause": ""}
+        if req.get("confirm") != "Y":
+            return self.ask_again()
+        if self.change or req.get("prepare_id") != f"p{self.n}":
+            self.change -= 1
+            self.waiting += 1
+            return self.ask_again(changed=True)
+        self.emcon, self.cause = False, ""
+        return {"ok": True, "emcon": False, "emcon_cause": ""}
+
+    def f11_y(self):
+        r = self.api({"cmd": "emcon", "on": "N"})
+        self.api({"cmd": "emcon", "on": "N", "prepare_id": r["prepare_id"], "confirm": "Y"})
+        return "F11, y"
+
+
+def key_record(**kw):
+    return dict({"core_start_ns": CORE_START, "fitted": True, "ok": True, "keyed": False, "last_key_ns": CORE_START - 1,
+                 "grants": []}, **kw)
+
+
+def go_ready(core, r=None, since=999, walk=None):
+    lines, t = [], [0.0]
+
+    def sleep(s):
+        t[0] += s
+    rc = es.ready(core, lambda: r if r is not None else key_record(), walk or core.f11_y, since, lines.append, sleep,
+                  lambda: t[0])
+    return rc, "\n".join(lines)
+
+
+class Release(unittest.TestCase):
+    def test_two_calls_and_the_log_names_the_count_and_the_modes(self):
+        c, log = StartCore(), []
+        es.release(c.api, log.append, "A")
+        self.assertFalse(c.emcon)
+        self.assertEqual([r.get("confirm") for r in c.reqs], [None, "Y"])
+        self.assertIn("2 message(s) wait", log[0])
+        self.assertIn("machine", log[0])
+
+    def test_changed_facts_are_logged_and_accepted_again(self):
+        c, log = StartCore(), []
+        c.change = 1
+        es.release(c.api, log.append, "A")
+        self.assertFalse(c.emcon)
+        self.assertIn("3 message(s) wait", log[1])
+
+    def test_facts_that_never_settle_are_not_released(self):
+        c = StartCore()
+        c.change = 99
+        with self.assertRaises(es.NotReleased):
+            es.release(c.api, lambda _s: None, "A")
+        self.assertTrue(c.emcon)
+
+    def test_a_question_without_its_facts_gets_no_y(self):
+        for reply in ({"ok": True, "emcon": True, "prepare_id": "p"}, {"ok": True, "emcon": True}, {"ok": False}):
+            asked = []
+            with self.assertRaises(es.NotReleased):
+                es.release(lambda r, a=asked, x=reply: a.append(r) or x, lambda _s: None, "A")
+            self.assertEqual(len(asked), 1)
+
+
+class AfterRestart(unittest.TestCase):
+    def test_on_after_the_restart_then_released_on_the_screen(self):
+        c = StartCore()
+        rc, said = go_ready(c)
+        self.assertEqual((rc, c.emcon), (0, False), said)
+        for w in ("EMCON is on after the restart", "2 message(s) wait", "EMCON READY gangleri"):
+            self.assertIn(w, said)
+
+    def test_a_radio_head_is_proved_by_the_core_s_counts(self):
+        rc, said = go_ready(StartCore(), key_record(fitted=False))
+        self.assertEqual(rc, 0, said)
+        self.assertIn("radio head", said)
+
+    def test_what_breaks_the_rule_fails_and_releases_nothing(self):
+        for name, r in (("key", key_record(last_key_ns=CORE_START)), ("keyed", key_record(keyed=True)), ("grant", key_record(grants=[{"mode": "ale"}])),
+                        ("no gale-key", key_record(ok=False))):
+            c = StartCore()
+            rc, said = go_ready(c, r)
+            self.assertEqual((rc, c.emcon), (1, True), name + said)
+        c = StartCore()
+        c.leak = True
+        self.assertEqual(go_ready(c)[0], 1)
+        self.assertTrue(c.emcon)
+        c = StartCore()
+        c.grants = [{"service": "amateur", "mode": "ale"}]
+        self.assertEqual(go_ready(c)[0], 1)
+        c = StartCore()
+        c.cause = ""      # a core that does not say why
+        self.assertEqual(go_ready(c)[0], 1)
+
+    def test_a_core_that_releases_with_one_call_fails(self):
+        c = StartCore()
+        c.one_step = True
+        rc, said = go_ready(c)
+        self.assertEqual(rc, 1)
+        self.assertIn("did not ask", said)
+
+    def test_off_is_accepted_only_from_a_core_older_than_the_run(self):
+        self.assertEqual(go_ready(StartCore(cause=""), since=1001)[0], 0)
+        rc, said = go_ready(StartCore(cause=""), since=1000)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("READY", said)
+
+    def test_the_operator_s_emcon_is_not_released(self):
+        c = StartCore(cause="operator")
+        with self.assertRaises(es.Refused):
+            go_ready(c)
+        self.assertTrue(c.emcon)
+
+    def test_a_walk_that_does_not_release_fails(self):
+        self.assertEqual(go_ready(StartCore(), walk=lambda: "nothing")[0], 1)
+
+
+class End(unittest.TestCase):
+    def end(self, core, own):
+        lines = []
+        return es.end(core.api, own, lines.append), lines[0]
+
+    def test_each_state_at_the_end_of_a_run(self):
+        for cause, own, rc, word, on in (("", True, 0, "EMCON OFF", False), ("restart", False, 0, "EMCON ON", True),
+                                         ("restart", True, 1, "started again", True), ("operator", False, 0, "left on", True),
+                                         ("operator", True, 0, "EMCON OFF", False)):
+            c = StartCore(cause=cause)
+            got, line = self.end(c, own)
+            self.assertEqual((got, c.emcon), (rc, on), (cause, own, line))
+            self.assertIn(word, line)
 
 
 if __name__ == "__main__":

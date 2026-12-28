@@ -73,6 +73,8 @@ class FollowOn(unittest.TestCase):
         self.mock(leg.LinkSend, "close", lambda _: None)
         self.mock(leg.LinkSend, "go", lambda _: self.send())
         self.mock(leg.LinkSend, "result", lambda _: ({"ok": True}, 0, None))
+        self.released = self.mock(leg.emcon_start, "station_released")   # each install restarts the core
+        self.released.return_value = 0
         import rt_stand
         self.mock(rt_stand.time, "sleep", lambda _: None)
         self.mock(rt_stand, "Line", self.line)
@@ -496,6 +498,32 @@ class FollowOn(unittest.TestCase):
         step["error"] = "B: MSG-INBOX row id shows the core's state: not within 100 ms"
         self.assertIsNone(leg.air_miss(result, leg.PAIR))
         judge.assert_called_once()
+
+
+class StandEmcon(unittest.TestCase):
+    def test_a_stand_releases_only_a_core_that_started_in_emcon(self):
+        import types
+        import rt_stand
+        for first, ok in (({"emcon": True, "emcon_cause": "restart"}, True), ({"emcon": False, "emcon_cause": ""}, False)):
+            asked, said = [], []
+
+            def api(**req):
+                asked.append(req)
+                if req["cmd"] == "status":
+                    return dict({"ok": True}, **first)
+                if req.get("confirm") == "Y":
+                    return {"ok": True, "emcon": False}
+                return {"ok": True, "emcon": True, "prepare_id": "p", "confirm": {
+                    "waiting": 0, "queued": 0, "written": 0, "answers": 0, "timed": 0, "automatic": []}}
+            stand = types.SimpleNamespace(out=said.append, participants=lambda: [types.SimpleNamespace(call="A", api=api)])
+            if ok:
+                rt_stand.Stand.release_emcon(stand)
+                self.assertEqual(len(asked), 3)
+                self.assertIn("0 message(s) wait", said[0])
+            else:
+                with self.assertRaises(rt_stand.StandError):
+                    rt_stand.Stand.release_emcon(stand)
+                self.assertEqual(len(asked), 1)
 
 
 if __name__ == "__main__":

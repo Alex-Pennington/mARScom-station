@@ -79,6 +79,15 @@ if os.environ.get("VOICE_OUT"):
 sys.exit(int(os.environ.get("VOICE_RC") or 0))
 """
 
+FAKE_EMCON_START = '''import os, sys
+if sys.argv[1:2] not in (["own"], ["left"]):
+    with open(os.environ["CALLS"] + ".emcon", "a") as f:
+        f.write(" ".join(sys.argv[1:]) + "\\n")
+    rc = int(os.environ.get("EMCON_START_RC") or 0)
+    print({0: "EMCON READY gangleri\\nEMCON READY har", 2: "refused: gangleri: the operator turned EMCON on"}.get(
+        rc, "EMCON READY gangleri\\nFAIL har: after the restart: gale-key keyed after the core started"))
+    sys.exit(rc)
+'''
 FAKE_STEP = """# fake __NAME___leg.py: record the call; print __UP___OUT; exit with __UP___RC
 import os, sys
 class Refused(Exception):
@@ -291,8 +300,10 @@ case $cmd in
     # FAKE_CORE_PORT: run the menu's own script here, against the test's fake core on that port
     if [ -n "${FAKE_CORE_PORT:-}" ]; then exec python3 -I - off "$FAKE_CORE_PORT"; fi
     cat > /dev/null; [ "${ALE_OFF_RC:-0}" = 0 ] && echo "ALE answers OFF" || echo "not turned off: no answer"; exit "${ALE_OFF_RC:-0}" ;;
-  "python3 -I - emcon 4100")
-    if [ -n "${FAKE_CORE_PORT:-}" ]; then exec python3 -I - emcon "$FAKE_CORE_PORT"; fi
+  "python3 -I - own emcon 4100"|"python3 -I - left emcon 4100")
+    if [ -n "${FAKE_CORE_PORT:-}" ]; then
+      case "$*" in *" left emcon"*) own=left ;; *) own=own ;; esac
+      exec python3 -I - "$own" emcon "$FAKE_CORE_PORT"; fi
     cat > /dev/null; [ "${EMCON_OFF_RC:-0}" = 0 ] && echo "EMCON OFF" || echo "not turned off: no answer"; exit "${EMCON_OFF_RC:-0}" ;;
   "python3 -I - grants 4100")
     if [ -n "${FAKE_CORE_PORT:-}" ]; then exec python3 -I - grants "$FAKE_CORE_PORT"; fi
@@ -426,6 +437,10 @@ class Menu(unittest.TestCase):
         for name in ("standing", "emcon", "rlsu", "follow_on", "idle_cpu", "key_order", "air_steps", "frontend", *UNATTENDED, LQA):
             _write(os.path.join(self.src, "tools", f"{name}_leg.py"),
                    FAKE_STEP.replace("__NAME__", name).replace("__UP__", name.upper()))
+        # The menu runs emcon_start.py before the first step that transmits: faked. At a run's end it sends the same
+        # file to the station: the real code.
+        with open(os.path.join(ROOT, "tools", "emcon_start.py")) as f:
+            _write(os.path.join(self.src, "tools", "emcon_start.py"), FAKE_EMCON_START + f.read())
         _write(os.path.join(self.src, "tools", "first_send_live.py"),
                FAKE_STEP.replace("__NAME__", "first-send-live").replace("__UP__", "FIRST_SEND"))
         _write(os.path.join(self.src, "tools", "scan_services_leg.py"), FAKE_SCAN)
@@ -914,7 +929,7 @@ if sys.argv[1:2] == ['--arq-only'] or ({flag!r} in sys.argv and os.environ.get('
         self.assertIn("ARQ 2400L har to gangleri: PASS", summary)
         with open(self.env["CALLS"]) as f:
             all_calls = f.read().splitlines()
-        self.assertIn("ssh har python3 -I - emcon 4100", all_calls[all_calls.index("matrix ARQ 2400L"):])
+        self.assertIn("ssh har python3 -I - own emcon 4100", all_calls[all_calls.index("matrix ARQ 2400L"):])
 
     def check_matrix(self, payload, arq, expected):
         r, calls = self.menu("mode-matrix", MATRIX_FAKE="1", T6_MATRIX_PAYLOAD=payload, T6_MATRIX_ARQ=arq)
@@ -930,7 +945,7 @@ if sys.argv[1:2] == ['--arq-only'] or ({flag!r} in sys.argv and os.environ.get('
         self.assertIn("skipping scan cleanup, --fresh, T2, front end and T3", r.stdout)
         with open(self.env["CALLS"]) as f:
             all_calls = f.read().splitlines()
-        self.assertIn("ssh har python3 -I - emcon 4100", all_calls[all_calls.index("matrix Payload 600S"):])
+        self.assertIn("ssh har python3 -I - own emcon 4100", all_calls[all_calls.index("matrix Payload 600S"):])
 
     def test_matrix_no_setup_refuses_before_setup_or_modes(self):
         head = self.head()[:12]
@@ -999,7 +1014,7 @@ if sys.argv[1:2] == ['--arq-only'] or ({flag!r} in sys.argv and os.environ.get('
         self.assertEqual(r.returncode, 7, r.stdout + r.stderr)
         self.assertFalse(any(line.startswith("matrix ") for line in calls))
         with open(self.env["CALLS"]) as f:
-            self.assertIn("ssh har python3 -I - emcon 4100", f.read().splitlines())
+            self.assertIn("ssh har python3 -I - left emcon 4100", f.read().splitlines())
 
 
 class StandingGrantsReadyStep(Menu):
@@ -1253,7 +1268,7 @@ class Engineering(Menu):
                                  JITC_KILL="1", GALE_CHROME="/bin/true")
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(self.env["CALLS"]) as f:
-            self.assertIn("ssh har python3 -I - emcon 4100", f.read().splitlines())
+            self.assertIn("ssh har python3 -I - own emcon 4100", f.read().splitlines())
 
     def test_e19_takes_only_har_as_the_caller_and_only_on_gangleri(self):
         for args in (("e19", "har", "--with-call", "har"), ("e19", "gangleri", "--with-call", "gangleri"),
@@ -1967,10 +1982,10 @@ class AleLeg(Menu):
                     state["off"] = True
                     state["clear_at"] = time.monotonic() + delay
                     rep = {"ok": True, "on": False}
-                elif req["cmd"] == "emcon":   # the run's end: EMCON off first
+                elif req["cmd"] == "emcon":   # the run's end
                     rep = {"ok": True, "emcon": False}
-                elif req["cmd"] == "status" and not test.asked.count("standing_off"):
-                    rep = {"ok": True, "emcon": False}
+                elif req["cmd"] == "status":
+                    rep = {"ok": True, "emcon": False, "keying": {"standing": []}}
                 else:
                     row = row_after if state["off"] and time.monotonic() >= state["clear_at"] else {"ok": True, "applies": True, "granted": ["svc"]}
                     rep = {"ok": True, "steps": {"ale_answer": row}}
@@ -1988,9 +2003,9 @@ class AleLeg(Menu):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("gangleri: ALE answers OFF", r.stdout)
         self.assertIn("har: ALE answers OFF", r.stdout)
-        self.assertEqual(self.asked[:4], ["emcon", "status"] * 2, "each station: EMCON off first, read back")
-        self.assertEqual(self.asked[4:8], ["standing_off", "steps"] * 2, "each station: off, then the row read back")
-        self.assertEqual(self.asked[8:], (["standing_off"] * 3 + ["status"]) * 2, "then the standing grants' off")
+        self.assertEqual(self.asked[:4], ["standing_off", "steps"] * 2, "each station: off, then the row read back")
+        self.assertEqual(self.asked[4:12], (["standing_off"] * 3 + ["status"]) * 2, "then the standing grants' off")
+        self.assertEqual(self.asked[12:], ["status"] * 2, "then EMCON read: off already, so nothing is released")
 
     def test_off_waits_for_delayed_controller_readback(self):
         port = self.core({"ok": False, "applies": True, "granted": []}, delay=0.3)
@@ -2060,9 +2075,9 @@ class FreshEnd(Menu):
 
     @staticmethod
     def end(*stations):
-        return ([f"ssh {st} python3 -I - emcon 4100" for st in stations]
-                + [f"ssh {st} python3 -I - off 4100" for st in stations]
-                + [f"ssh {st} python3 -I - grants 4100" for st in stations])
+        return ([f"ssh {st} python3 -I - off 4100" for st in stations]
+                + [f"ssh {st} python3 -I - grants 4100" for st in stations]
+                + [f"ssh {st} python3 -I - left emcon 4100" for st in stations])   # not released by a fresh setup
 
     def run_(self, choice, **env):
         open(self.env["CALLS"], "w").close()
@@ -2082,7 +2097,7 @@ class FreshEnd(Menu):
             self.assertEqual(r.returncode, 0, (choice, r.stdout + r.stderr))
             self.assertEqual(calls, [f"deploy --fresh --host {st}" for st in sts] + self.end(*sts), choice)
             self.assertEqual(self.steps(r), [f"--fresh {st}: exit 0" for st in sts]
-                             + [f"EMCON off on {where}: exit 0", f"ALE answers off on {where}: exit 0",
+                             + [f"EMCON left as the start set it on {where} (F11 on the screen, then y, releases it): exit 0", f"ALE answers off on {where}: exit 0",
                                 f"Standing grants off on {where}: exit 0"], choice)
             self.assertIn(f"== ALE answers off on {where} (the run's end", r.stdout)
 
@@ -2098,7 +2113,7 @@ class FreshEnd(Menu):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(calls, ["deploy --fresh --host gangleri"] + self.end("gangleri"))
         self.assertEqual(self.steps(r)[:3], ["--fresh gangleri: exit 1", "--fresh har: not run",
-                                             "EMCON off on gangleri: exit 0"])
+                                             "EMCON left as the start set it on gangleri (F11 on the screen, then y, releases it): exit 0"])
 
     def test_choice_2_har_failed_turns_both_off(self):
         r, calls = self.run_("2", FRESH_RC_har="4")
@@ -2123,7 +2138,7 @@ class FreshEnd(Menu):
     def test_the_menu_says_so(self):
         with open(os.path.join(ROOT, "scripts", "test-menu.sh")) as f:
             menu = f.read()
-        self.assertIn("2 to 4 end with EMCON, ALE answers and standing grants off on each station deployed", menu)
+        self.assertIn("2 to 4 end with ALE answers and standing grants off on each station deployed", menu)
         for line in ("2) c_fresh_end gangleri har ;;", "3) c_fresh_end gangleri ;;", "4) c_fresh_end har ;;"):
             self.assertIn(line, menu)
 
@@ -2349,7 +2364,7 @@ class StationSteps(Menu):
                 test.asked.append(req.get("mode") or req["cmd"])
                 if req["cmd"] == "standing_off":
                     rep = {"ok": True, "on": False, "mode": req["mode"]}
-                elif req["cmd"] == "emcon":   # the run's end: EMCON off first
+                elif req["cmd"] == "emcon":   # the run's end
                     rep = {"ok": True, "emcon": False}
                 elif req["cmd"] == "status":
                     rep = {"ok": True, "emcon": False, "keying": {"standing": left}}
@@ -2369,8 +2384,8 @@ class StationSteps(Menu):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("har: standing grants OFF (machine mode, auto-QSL, routing)", r.stdout)
         grants = [x for x in self.asked if x in ("machine", "auto_qsl", "routing", "status")]
-        self.assertEqual(grants, ["status"] * 2 + ["machine", "auto_qsl", "routing", "status"] * 2,
-                         "EMCON off read back on both, then each mode off and status on both")
+        self.assertEqual(grants, ["machine", "auto_qsl", "routing", "status"] * 2 + ["status"] * 2,
+                         "each mode off and status on both, then EMCON read on both")
 
     def test_a_mode_still_on_after_the_off_script_fails(self):
         port = self.core(["auto_qsl"])
@@ -2399,7 +2414,7 @@ class EmconStep(Menu):
     is refused with its reason; and EMCON goes off on both stations at the run's end, pass or fail."""
 
     STEP = "Stage 5 EMCON revokes every grant, both stations (SETTINGS e)"
-    EMCON_OFF = ["ssh gangleri python3 -I - emcon 4100", "ssh har python3 -I - emcon 4100"]
+    EMCON_OFF = ["ssh gangleri python3 -I - own emcon 4100", "ssh har python3 -I - own emcon 4100"]
 
     def run_(self, **env):
         r, _ = self.menu("6", **env)
@@ -2447,19 +2462,25 @@ class EmconStep(Menu):
         self.assertEqual(calls, self.EMCON_OFF, "off once, from the trap")
 
     def core(self, emcon_after):
-        """A fake core for the EMCON off script: emcon N answers ok; status then reads emcon `emcon_after`."""
+        """A fake core that the run's EMCON step left in EMCON: it asks first, then takes the y; status then reads
+        emcon `emcon_after`."""
         import socketserver
         self.asked = []
+        state = {}
         test = self
 
         class H(socketserver.StreamRequestHandler):
             def handle(self):
                 req = json.loads(self.rfile.readline())
-                test.asked.append(f"{req['cmd']} {req.get('on') or req.get('mode') or ''}".strip())
+                test.asked.append(f"{req['cmd']} {req.get('on') or req.get('mode') or ''} {req.get('confirm') or ''}".strip())
                 if req["cmd"] == "emcon":
-                    rep = {"ok": True, "emcon": emcon_after}
+                    rep = {"ok": True, "emcon": True, "released": False, "prepare_id": "p1", "confirm": {
+                        "waiting": 1, "queued": 1, "written": 0, "answers": 0, "timed": 0, "automatic": []}}
+                    if req.get("confirm") == "Y" and req.get("prepare_id") == "p1":
+                        rep, state["released"] = {"ok": True, "emcon": False}, 1
                 elif req["cmd"] == "status":
-                    rep = {"ok": True, "emcon": emcon_after, "keying": {"standing": []}}
+                    now = emcon_after if state.pop("released", 0) else True
+                    rep = {"ok": True, "emcon": now, "emcon_cause": "operator", "keying": {"standing": []}}
                 elif req["cmd"] == "standing_off":
                     rep = {"ok": True, "on": False}
                 else:
@@ -2476,14 +2497,35 @@ class EmconStep(Menu):
         port = self.core(False)
         r, _ = self.run_(FAKE_CORE_PORT=str(port))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("gangleri: EMCON OFF", r.stdout)
-        self.assertEqual(self.asked[:4], ["emcon N", "status"] * 2)
+        self.assertIn("gangleri: EMCON OFF; ", r.stdout)
+        self.assertIn("1 message(s) wait", r.stdout, "the release logs what it accepted")
+        self.assertEqual(self.asked[-8:], ["status", "emcon N", "emcon N Y", "status"] * 2)
 
     def test_emcon_still_on_after_the_off_script_fails(self):
         port = self.core(True)
         r, _ = self.run_(FAKE_CORE_PORT=str(port))
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("har: EMCON still on after emcon N", r.stdout)
+        self.assertIn("har: EMCON still on after the release", r.stdout)
+
+    def test_a_transmitting_step_waits_for_the_proof_and_the_release(self):
+        """Each restart starts in EMCON: a run whose proof or release fails keys nothing. Only a released station is
+        taken out of EMCON at the end."""
+        for rc, word, own in (("1", "exit 1", "own"), ("2", "refused (exit 2): gangleri: the operator turned EMCON on", "left")):
+            open(self.env["CALLS"], "w").close()
+            r, _ = self.menu("9", EMCON_START_RC=rc)
+            self.assertEqual(r.returncode, int(rc), r.stdout + r.stderr)
+            self.assertIn(f"ALE leg: not run: EMCON: {word}", r.stdout)
+            with open(self.env["CALLS"]) as f:
+                calls = f.read().splitlines()
+            self.assertIn("ssh har python3 -I - left emcon 4100", calls)
+            self.assertIn(f"ssh gangleri python3 -I - {own} emcon 4100", calls)
+
+    def test_the_proof_runs_once_in_choice_6_and_knows_the_run_s_start(self):
+        r, _ = self.menu("6")
+        with open(self.env["CALLS"] + ".emcon") as f:
+            asked = f.read().splitlines()
+        self.assertEqual(len(asked), 1, r.stdout)
+        self.assertRegex(asked[0], r"^--since [0-9]{9,}$")
 
     def test_choice_9_turns_emcon_off_too_and_says_so(self):
         """Choice 9 ends through the same path as choice 6: EMCON, ALE answers and the standing grants off on both."""
@@ -2491,8 +2533,8 @@ class EmconStep(Menu):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         with open(self.env["CALLS"]) as f:
             ends = [ln for ln in f.read().splitlines() if ln.endswith((" emcon 4100", " off 4100", " grants 4100"))]
-        self.assertEqual(ends, self.EMCON_OFF + ["ssh gangleri python3 -I - off 4100", "ssh har python3 -I - off 4100",
-                                                "ssh gangleri python3 -I - grants 4100", "ssh har python3 -I - grants 4100"])
+        self.assertEqual(ends, ["ssh gangleri python3 -I - off 4100", "ssh har python3 -I - off 4100",
+                                                "ssh gangleri python3 -I - grants 4100", "ssh har python3 -I - grants 4100"] + self.EMCON_OFF)
         steps = r.stdout[r.stdout.index("== steps"):].splitlines()[1:5]
         self.assertEqual(steps, ["ALE leg: exit 0", "EMCON off on both stations: exit 0",
                                  "ALE answers off on both stations: exit 0", "Standing grants off on both stations: exit 0"])
@@ -2516,7 +2558,7 @@ class TxPathSteps(Menu):
 
     KEY_ORDER = "gale-key refuses an order not from the station controller, both stations (keys nothing)"
     AIR_STEPS = "Bench key, PTT line and first on-air step into the dummy load (Step 0 service)"
-    ENDS = ("ssh gangleri python3 -I - emcon 4100", "ssh har python3 -I - emcon 4100")
+    ENDS = ("ssh gangleri python3 -I - own emcon 4100", "ssh har python3 -I - own emcon 4100")
 
     def run_(self, **env):
         r, _ = self.menu("6", **env)
@@ -2573,7 +2615,7 @@ class UnattendedSteps(Menu):
              "word_label": "Received ALE word rows carry their channel's label, both stations (read only)",
              "payload_modes": "Payload modes both directions, decoded and content checked (Step 0 service, into the dummy loads)",
              "tx_read": "The radio's TX state and meters read on receive through gale-rx (opcodes 10, F7, BD; read only)"}
-    ENDS = ("ssh gangleri python3 -I - emcon 4100", "ssh har python3 -I - emcon 4100")
+    ENDS = ("ssh gangleri python3 -I - own emcon 4100", "ssh har python3 -I - own emcon 4100")
 
     def run_(self, **env):
         r, _ = self.menu("6", **env)
@@ -2644,13 +2686,13 @@ class FrontendStep(Menu):
     before T3, and the end steps still run. It keys nothing, so it asks for no DUMMY LOAD confirmation."""
 
     TITLE = "Radio front end read, set by BC and read again, both stations (keys nothing)"
-    ENDS = ("ssh gangleri python3 -I - emcon 4100", "ssh har python3 -I - emcon 4100")
+    ENDS = ("ssh gangleri python3 -I - own emcon 4100", "ssh har python3 -I - own emcon 4100")
 
     def run_(self, **env):
         r, _ = self.menu("6", **env)
         with open(self.env["CALLS"]) as f:
             calls = [ln for ln in f.read().splitlines()
-                     if ln.startswith(("fresh", "frontend", "voice")) or ("gale-roundtrip" in ln and "is-active" not in ln) or ln.endswith(self.ENDS)]
+                     if ln.startswith(("fresh", "frontend", "voice")) or ("gale-roundtrip" in ln and "is-active" not in ln) or ln.replace("- left ", "- own ").endswith(self.ENDS)]
         listed = r.stdout[r.stdout.rindex("== steps\n") + 9:].splitlines()
         step = next((ln[len(self.TITLE) + 2:] for ln in listed if ln.startswith(self.TITLE + ": ")), None)
         return r, calls, step
@@ -2665,7 +2707,7 @@ class FrontendStep(Menu):
     def test_a_failure_stops_the_run_before_t3_and_the_ends_still_run(self):
         r, calls, step = self.run_(FRONTEND_RC="1", FRONTEND_OUT="FAIL gangleri: a pair still differs after its write")
         self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertEqual(calls, ["fresh t2", "frontend ", *self.ENDS])
+        self.assertEqual(calls, ["fresh t2", "frontend ", *[e.replace("- own ", "- left ") for e in self.ENDS]])
         self.assertEqual(step, "exit 1")
         self.assertIn("T3 round trip: not run", r.stdout)
 
@@ -2709,7 +2751,7 @@ class LqaStepLast(Menu):
     """Choice 6's LQA step runs last, after the transmit-path steps (Tyr, 2026-12-08: the other new steps get their run
     even when it fails): its exit is its step line and the run's, a refusal names its reason, it needs the ALE call, and the end steps still run."""
 
-    ENDS = ("ssh gangleri python3 -I - emcon 4100", "ssh har python3 -I - emcon 4100")
+    ENDS = ("ssh gangleri python3 -I - own emcon 4100", "ssh har python3 -I - own emcon 4100")
 
     def run_(self, **env):
         r, _ = self.menu("6", **env)
@@ -2918,8 +2960,8 @@ class InstalledStations(Menu):
             self.every = f.read()
         return r, calls
 
-    def assert_ended(self):
-        for off in ("python3 -I - emcon 4100", "python3 -I - off 4100", "python3 -I - grants 4100"):
+    def assert_ended(self, emcon="own"):   # "left": the run stopped before it released EMCON
+        for off in (f"python3 -I - {emcon} emcon 4100", "python3 -I - off 4100", "python3 -I - grants 4100"):
             for st in BOTH.split():
                 self.assertIn(f"ssh {st} {off}", self.every)
 
@@ -2969,7 +3011,7 @@ class InstalledStations(Menu):
         self.assertIn("stopped: T2 gate FAIL (--fresh gangleri including T2, exit 1); no further keyed steps", r.stdout)
         self.assertNotIn("fresh t2", calls)
         self.assertFalse(any(c.startswith((T3_WALK, "leg ")) for c in calls), calls)
-        self.assert_ended()
+        self.assert_ended("left")
 
     def test_choices_two_three_four_take_the_route(self):
         for choice, want in (("2", self.FRESH), ("3", self.FRESH[:1]), ("4", self.FRESH[1:])):

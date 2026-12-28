@@ -465,6 +465,8 @@ Stage 8, first part:
   the script), with the `modem` and `link` files that `I:station-files.txt` names, at their pins. They
   are in `~/.local/share/marscom-install/station/`. No base repository is needed. A script copied
   alone takes `station` at the index's pin, and stops if that controller has no no-radio mode.
+- Stage 8 deletes and copies that folder. So `install.sh` refuses, with no change, when it is started from
+  it. Start the one in the folder that you installed from. `--verify`, `--dry-run` and `--undo-quiet` work.
 - `install.sh` alone, downloaded into any folder, is enough. It takes `install_receiver.sh` and
   `install_modems.sh` from the `station` sources that stage 3 fetches. Where the pin has no such file,
   that part is not installed and the result says so. `--sdrplay-run` is then refused. On its first run,
@@ -817,10 +819,16 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
 - `S:tools/radio_install.py` installs `gale-rx`, `gale-key` and its approver. The radio table is
   file is installed as it is, the receive-only SDR row too. A PTT port that its transmitting row does
   not name goes into `gale-key.conf` as a `/dev/serial/by-id/` link.
+- **The station is in EMCON (radio silence) after an installation and after each restart.** It sends nothing, and it
+  never goes back to automatic transmission by itself. To release it, press F11 on the station screen. The question
+  tells how many messages wait and which automatic modes are on. Press `y` to release, or `n` to stay in EMCON. The
+  installer never releases it.
 - **The station cannot transmit after the install.** `gale-key` and its approver are not enabled and
   not started, and the port rule does not start `gale-key` at a plug-in. The first open of the PTT
-  port raises both lines for a moment. With the radio off or on a dummy load: restart the computer, run
-  `sudo systemctl enable --now gale-key gale-key-approver`, then follow `docs/gale-tx.md`.
+  port raises both lines for a moment. Connect the radio to a dummy load and restart the computer. Then start
+  `python3 scripts/guided_setup.py` and select "Make the station ready to transmit" (`docs/guided-setup.md`). It
+  starts the two services until the next restart of the computer only, with radio silence (EMCON) on. Then
+  follow `docs/gale-tx.md`.
 - Until `gale-key` is started, the controller defers every tune (the keyed guard), so the radio stays on
   the frequency set by hand.
 - While the message core runs, `gale-rx.conf` gets `core-unit = appliance-core.service`, under the lock

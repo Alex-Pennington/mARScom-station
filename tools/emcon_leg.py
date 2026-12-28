@@ -402,8 +402,11 @@ def restore(io, before, modes, out, gk=None, sleep=time.sleep, clock=time.monoto
     said = []
     try:
         if io.api({"cmd": "status"}).get("emcon") is not False:
-            r = io.api({"cmd": "emcon", "on": "N"})
-            said.append(f"EMCON off through the core ({'ok' if r.get('emcon') is False else r.get('error') or 'not off'})")
+            import emcon_start
+            try:
+                emcon_start.release(io.api, said.append, "through the core")
+            except emcon_start.NotReleased as e:
+                said.append(f"EMCON not released: {e}")
         for m in ORDER:
             r = io.api({"cmd": "standing_off", "mode": m})
             if not (r.get("ok") is True and r.get("on") is False):
