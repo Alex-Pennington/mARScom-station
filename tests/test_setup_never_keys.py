@@ -14,13 +14,14 @@ program can lower them. A pty and the fake PTT port cannot show that. gale-key o
 tools/radio_install.py without --no-keying-start and scripts/install_gale_key.sh enable gale-key and a start at
 plug-in, and scripts/install.sh --fresh restarts a gale-key that ran before (docs/gale-tx.md, "What the test of the
 installation does not see"). scripts/guided_setup.py starts gale-key in its choice "Make the station ready to
-transmit", after the dummy load question and a Y. The fake PTT port only models that raise, by gale-key's own account of
+transmit", after the dummy load question and a Y, with radio silence (EMCON) on. The fake PTT port only models that raise, by gale-key's own account of
 the kernel; the counter keeps it apart (Keys.open_raises) and does not count it as an order.
 
 The part with the message core needs appliance-core (GALE_REHEARSE_CORE, else GALE_REHEARSE_BUILD/appliance-core).
 Without it that part fails under the harness (HARNESS_UNIT_DIR) and is skipped when a person runs this file."""
 import contextlib
 import glob
+import hashlib
 import io
 import json
 import os
@@ -667,8 +668,8 @@ def guided(folder, answers, **parts):
             raise EOFError
         a = left.pop(0)
         return a() if callable(a) else a
-    # REPO + "/.": the scratch folder can be in this tree, where main() refuses a folder of station files.
-    with mock.patch.object(gs, "REPO", REPO + "/."):
+    # The scratch folder can be in this tree, where main() refuses a folder of station files.
+    with mock.patch.object(gs, "public_folder", lambda top: False), mock.patch.object(gs, "UDEV_RULES", ()):
         code = gs.main(["--dir", folder], gs.Screen(read, shown.append), **parts)
     return code, "\n".join(shown)
 
@@ -702,10 +703,15 @@ class GuidedSetup(RI.Base, NoKey):
             return 0, "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\nMainPID=1\n"
         shutil.rmtree(os.path.join(self.root, "values"), True)
         del PTT_OPENS[:]
+
+        def value(name):  # what the stand-in of the installer installed
+            path = pathlib.Path(self.root, "values", name)
+            return path.read_text() if self.installs and path.exists() else ""
         code, text = guided(os.path.join(self.root, "values"), answers, system=RI.ri.System(self.root), check=check,
                             install=lambda argv: self.installs.append(argv) or 0, tool=lambda: "radio_install.py",
                             systemctl=systemctl, ask=lambda path: self.fail("gale-key was asked"),
-                            installed=lambda: "{}")
+                            installed=lambda: value("radios.json"), key_conf=lambda: value("gale-key.conf"),
+                            core=lambda req: self.fail("the message core was asked"))
         self.judge(self.radio, family)
         self.assertEqual((self.units, self.tree()), ([], []))  # no unit is changed, nothing is installed
         return code, text
@@ -818,10 +824,74 @@ class GuidedReady(GK.Fixture, NoKey):
 
     UNITS = ("gale-key.service", "gale-key-approver.service")
 
+    def core_api(self, req):
+        """The message core's API. The real gale-key reads the same answer, from GK.FakeCore."""
+        if req["cmd"] == "emcon":
+            self.core["emcon"] = req["on"] == "Y"
+        return dict(self.core)
+
+    def restart(self):
+        """The restart of the computer: the two services end, the message core keeps EMCON, nothing starts again."""
+        self.systemctl("stop", *self.UNITS)
+        for path in (self.sock, self.asock):
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+        self.changes.clear()
+
+    def message_that_waits(self):
+        """The order that the station controller gives for a message that the operator permitted before."""
+        with open(self.wav, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        return self.ctl({"cmd": "key", "kind": "air", "control": "local", "final": True, "wav": self.wav,
+                         "wav_sha256": digest, "service": "amateur", "channel": "TEST1A", "claim": GK.CLAIM})
+
+    def after_a_restart(self, steps, message):
+        """The key count after: a start, a restart, a start in the choice, and a gale-key that starts once more."""
+        if steps:
+            self.interlock()
+            self.enable_air()
+        self.ready("1", "Y")
+        self.core["emcon"] = False  # the operator used the station before the restart
+        self.restart()
+        text = self.ready("1", "Y")
+        self.assertIn("RADIO SILENCE (EMCON) IS ON", text)
+        self.assertNotIn("CAN TRANSMIT NOW", text)
+        for again in (False, True):
+            if again:
+                self.stop_service()
+                self.start()
+            if message:
+                self.assertIn("EMCON is on", self.message_that_waits()["reason"])
+            time.sleep(1.5)
+        self.assertTrue(self.core["emcon"])
+        self.zero(self.count())
+
+    def test_after_a_restart_old_transmit_steps(self):
+        self.after_a_restart(steps=True, message=False)
+
+    def test_after_a_restart_a_message_that_waits(self):
+        self.after_a_restart(steps=False, message=True)
+
+    def test_after_a_restart_old_transmit_steps_and_a_message_that_waits(self):
+        self.after_a_restart(steps=True, message=True)
+        # The operator's own act on the station screen, then the same message: the one key.
+        self.core["emcon"] = False
+        self.assertEqual(self.message_that_waits()["exit"], 0)
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
+    def test_control_without_the_hold_the_message_counts_one(self):
+        self.interlock()
+        self.enable_air()
+        with mock.patch.object(gs.Setup, "silent", lambda self, turn_on=False: True), \
+                mock.patch.object(gs.Setup, "fault", lambda self, units, held: (None, {})):
+            self.ready("1", "Y")
+        self.assertEqual(self.message_that_waits()["exit"], 0)
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
     def ready(self, *answers):
         with mock.patch.object(gs, "SETTLE_S", 1):
             text = guided(self.values, ["", "10", *answers], systemctl=self.systemctl, installed=lambda: "{}",
-                          ask=lambda path: self.ctl({"cmd": "status"}))[1]
+                          ask=lambda path: self.ctl({"cmd": "status"}), core=self.core_api)[1]
         self.assertIn("MAKE THE STATION READY TO TRANSMIT", text)
         self.assertEqual(self.aplay_records(), [])
         return text
@@ -832,7 +902,7 @@ class GuidedReady(GK.Fixture, NoKey):
 
     def test_the_start_keys_nothing_and_writes_no_marker(self):
         text = self.ready("1", "Y")
-        self.assertIn("The station cannot transmit yet:", text)
+        self.assertIn("These steps are missing:", text)
         self.assertEqual(self.changes, [("start", self.UNITS)])
         self.assertEqual(self.markers_there(), [])
         keys = self.count()
@@ -868,6 +938,7 @@ class GuidedReady(GK.Fixture, NoKey):
     def test_control_one_permitted_bench_key_counts_one(self):
         self.interlock()
         self.ready("1", "Y")
+        self.core["emcon"] = False
         rep = self.step_key()
         self.assertEqual(rep["exit"], 0, rep)
         self.assertEqual(len(self.count().seen), 1, self.count().seen)
@@ -952,27 +1023,36 @@ class Practice(NoKey):
             own = os.path.join(d, "own-" + name)
             pathlib.Path(own).write_text("N0CALL\n")
             argv += [f"--{name}-own-address", own]
-        with open(os.path.join(d, "core.log"), "w") as log:
-            proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, cwd=d, env=dict(os.environ, HOME=d))
-        os.makedirs(os.path.join(d, "proc", str(proc.pid)))
-        pathlib.Path(d, "proc", str(proc.pid), "cgroup").write_text("0::/system.slice/core.service\n")
+        self.d, self.argv = d, argv
+        self.launch()
 
         def end():
-            proc.terminate()
-            proc.wait(60)
+            self.proc.terminate()
+            self.proc.wait(60)
             stop.set()
             for th in threads:
                 th.join(5)
             server.close_all()
             control.close()
         self.addCleanup(end)
+        self.connect()
+
+    def launch(self):
+        with open(os.path.join(self.d, "core.log"), "a") as log:
+            self.proc = subprocess.Popen(self.argv, stdout=log, stderr=subprocess.STDOUT, cwd=self.d,
+                                         env=dict(os.environ, HOME=self.d))
+        proc = os.path.join(self.d, "proc", str(self.proc.pid))
+        os.makedirs(proc)
+        pathlib.Path(proc, "cgroup").write_text("0::/system.slice/core.service\n")
+
+    def connect(self):
         self.conn = None
         deadline = time.time() + 60
         while self.conn is None:
             try:
                 self.conn = socket.create_connection(("127.0.0.1", self.port), timeout=90)
             except OSError:
-                self.assertIsNone(proc.poll(), pathlib.Path(d, "core.log").read_text()[-2000:])
+                self.assertIsNone(self.proc.poll(), pathlib.Path(self.d, "core.log").read_text()[-2000:])
                 self.assertLess(time.time(), deadline, "the core does not answer")
                 time.sleep(0.1)
         self.replies = self.conn.makefile()
@@ -1004,6 +1084,31 @@ class Practice(NoKey):
             return p
         time.sleep(1)
         return self.api(cmd="key_confirm", prepare_id=p["prepare_id"], confirm="Y")
+
+    def test_a_message_that_waits_stays_under_radio_silence_after_a_restart(self):
+        """The real message core: EMCON is in its database, and it hands nothing to the station controller."""
+        self.ok(cmd="channel_put", name="A", service="afmars")
+        self.ok(cmd="net_tape", net="TEST NET", members="N0CALL", days="31", send="Y", service="afmars")
+        waits = self.send()
+        self.assertIs(self.ok(cmd="emcon", on="Y")["emcon"], True)
+        self.assertFalse(self.y(waits["id"]).get("ok"))
+        for signum in (signal.SIGTERM, signal.SIGKILL):  # a restart, and a loss of power
+            self.proc.send_signal(signum)
+            self.proc.wait(60)
+            self.launch()
+            self.connect()
+            self.assertIs(self.ok(cmd="status")["emcon"], True)
+            self.assertFalse(self.y(waits["id"]).get("ok"))
+            time.sleep(4)
+            keys = Keys()
+            keys.requests(self.got)
+            self.zero(keys)
+        self.ok(cmd="emcon", on="N")  # the operator's own act; then the same message asks once, after its y
+        self.assertTrue(self.y(waits["id"]).get("ok"))
+        time.sleep(4)
+        keys = Keys()
+        keys.requests(self.got)
+        self.assertEqual(len(keys.seen), 1, keys.seen)
 
     def test_a_practice_send_asks_nothing_and_the_same_send_outside_it_asks_once(self):
         self.ok(cmd="channel_put", name="A", service="afmars")

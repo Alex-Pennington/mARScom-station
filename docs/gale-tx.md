@@ -944,7 +944,7 @@ let it start:
 - `scripts/install_gale_key.sh` does the same.
 - `scripts/install.sh --fresh` restarts a `gale-key` that ran before the run.
 - `scripts/guided_setup.py` starts it in the choice "Make the station ready to transmit", after the dummy load question
-  and a `Y` (`docs/guided-setup.md`).
+  and a `Y` (`docs/guided-setup.md`). It turns radio silence (EMCON) on first, and the operator turns it off.
 
 With one of these, have the radio off or on a dummy load. The test runs no `install.sh` on a real
 computer: it runs the radio step on a fake root, and the radio side's and the fresh run's own shell
