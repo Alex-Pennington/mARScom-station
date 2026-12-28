@@ -821,8 +821,10 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
   not name goes into `gale-key.conf` as a `/dev/serial/by-id/` link.
 - **The station cannot transmit after the install.** `gale-key` and its approver are not enabled and
   not started, and the port rule does not start `gale-key` at a plug-in. The first open of the PTT
-  port raises both lines for a moment. With the radio off or on a dummy load: restart the computer, run
-  `sudo systemctl enable --now gale-key gale-key-approver`, then follow `docs/gale-tx.md`.
+  port raises both lines for a moment. Connect the radio to a dummy load and restart the computer. Then start
+  `python3 scripts/guided_setup.py` and select "Make the station ready to transmit" (`docs/guided-setup.md`). It
+  starts the two services until the next restart of the computer only, with radio silence (EMCON) on. Then
+  follow `docs/gale-tx.md`.
 - Until `gale-key` is started, the controller defers every tune (the keyed guard), so the radio stays on
   the frequency set by hand.
 - While the message core runs, `gale-rx.conf` gets `core-unit = appliance-core.service`, under the lock

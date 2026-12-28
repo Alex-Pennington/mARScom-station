@@ -11,6 +11,7 @@ The checks are those of the installer: station_values.py (read_values, check, bu
 --json. It has none of its own. It looks for the radio by reading names only. It opens the radio's control port only
 through radio_install.py, and only after the person says that the radio is on a dummy load. It enables no service and
 writes no transmit marker. It starts services in one choice only, "Make the station ready to transmit" (Setup.ready).
+Before that start it turns radio silence (EMCON) on, and it never turns it off: that is the operator's own act.
 
 Exit: 0 complete, 1 a step failed, 2 refused, 3 the person stopped. Each saved value stays whole in each case."""
 import argparse
@@ -18,11 +19,13 @@ import contextlib
 import csv
 import ctypes
 import fcntl
+import glob
 import io
 import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,7 +55,9 @@ KEYING = {KEYER: "controls the transmit line of the radio",
           "gale-key-approver.service": "records the transmit steps that you do on the station screen",
           APPA: "makes the audio of STANAG 5066 data"}
 ENG_MARKER = "/run/greybeard-eng/active"  # the engineering take-over holds the radio (scripts/install_fresh.sh)
-ANSWER_TRIES, SETTLE_S = 60, 3
+ANSWER_TRIES, SETTLE_S, STOP_TRIES = 60, 3, 3
+STOP_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
+UDEV_RULES = ("/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d")
 
 
 class Stop(Exception):
@@ -61,6 +66,10 @@ class Stop(Exception):
 
 class Leave(Exception):
     """The person leaves one subject with no change."""
+
+
+class Unconfirmed(Exception):
+    """The new files are in place, but the disk did not confirm them."""
 
 
 class Screen:
@@ -112,6 +121,28 @@ def exchange(a, b):
         raise OSError(n, os.strerror(n))
 
 
+@contextlib.contextmanager
+def private():
+    """New files and folders are for this user only, from their first moment. Not for a child process that installs."""
+    old = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+@contextlib.contextmanager
+def signals_noted():
+    """SIGINT, SIGHUP and SIGTERM are put in the list that this gives, and stop nothing here."""
+    caught = []
+    old = {s: signal.signal(s, lambda n, _frame: caught.append(n)) for s in STOP_SIGNALS}
+    try:
+        yield caught
+    finally:
+        for s, handler in old.items():
+            signal.signal(s, handler)
+
+
 def fsync(path):
     fd = os.open(path, os.O_RDONLY)
     try:
@@ -131,7 +162,8 @@ class Folder:
         self._lock = None
 
     def lock(self):
-        os.makedirs(self.parent, mode=0o700, exist_ok=True)
+        with private():
+            os.makedirs(self.parent, exist_ok=True)
         self._lock = os.open(self.lock_file, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
             fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -147,7 +179,12 @@ class Folder:
         return sv.read_values(self.top) if os.path.lexists(self.top) else {}
 
     def save(self, changes):
-        """Write {relative path: text, or None to remove}. Raises Refused or OSError with the folder unchanged."""
+        """Write {relative path: text, or None to remove}. Raises Refused or OSError with the folder unchanged, or
+        Unconfirmed with the new folder in place."""
+        with private():
+            self._save(changes)
+
+    def _save(self, changes):
         shutil.rmtree(self.new, ignore_errors=True)
         try:
             if os.path.isdir(self.top):
@@ -176,7 +213,10 @@ class Folder:
                 exchange(self.new, self.top)
             else:
                 os.rename(self.new, self.top)
-            fsync(self.parent)
+            try:
+                fsync(self.parent)
+            except OSError as e:
+                raise Unconfirmed(e.strerror or type(e).__name__) from None
         finally:
             shutil.rmtree(self.new, ignore_errors=True)
 
@@ -212,6 +252,33 @@ def systemctl(*args, root=False):
     return p.returncode, p.stdout
 
 
+def installed_key_conf():
+    return sv.read_text(os.path.join(sv.ETC, "gale-key.conf")) or ""
+
+
+def plug_in_rules():
+    """The port rules that start gale-key when the cable is connected, thus also at a restart of the computer."""
+    out = []
+    for path in sorted(p for d in UDEV_RULES for p in glob.glob(os.path.join(d, "*.rules"))):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read().replace("\\\n", " ")
+        lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
+        if any("SYSTEMD_WANTS" in ln and "gale-key" in ln for ln in lines):
+            out.append(os.path.basename(path))
+    return out
+
+
+def public_folder(top):
+    """True for a folder in this program's folder or in any git checkout: both can be published. top is resolved."""
+    repo = os.path.realpath(REPO)
+    while True:
+        if top == repo or os.path.lexists(os.path.join(top, ".git")):
+            return True
+        if top == os.path.dirname(top):
+            return False
+        top = os.path.dirname(top)
+
+
 def radio_tool():
     """radio_install.py with all its files: that of this checkout, else that of the installed tree, else None."""
     return next((os.path.join(d, "tools", "radio_install.py") for d in (REPO, TREE)
@@ -232,9 +299,11 @@ def radio_check(argv):
 
 class Setup:
     def __init__(self, folder, screen, install=run_install, system=None, check=radio_check, tool=radio_tool,
-                 systemctl=systemctl, ask=sv.controller_status, installed=sv.installed_table):
+                 systemctl=systemctl, ask=sv.controller_status, installed=sv.installed_table,
+                 key_conf=installed_key_conf, core=sv.api):
         self.folder, self.screen, self.install = folder, screen, install
         self.systemctl, self.ask, self.installed = systemctl, ask, installed
+        self.key_conf, self.core = key_conf, core
         self.system, self.check, self.tool = system or ri.System(), check, tool
         self.files = folder.files()
         sv.check(self.files)
@@ -282,8 +351,11 @@ class Setup:
         self.screen.say("", "STATION CALL", "This is the name of your station on the screen and in its records.",
                         "The program keeps the first call that you install. Examine it carefully.",
                         f"Now: {now or '(empty)'}")
-        self.value("Type the station call. Enter: no change.",
-                   lambda a: {"appliance.conf": set_line(self.files.get("appliance.conf", ""), "station", a.upper())},
+        def make(a):
+            if "#" in a:  # in appliance.conf the text after a '#' is a comment: a part of the call is lost
+                raise sv.Refused("a station call has no '#'")
+            return {"appliance.conf": set_line(self.files.get("appliance.conf", ""), "station", a.upper())}
+        self.value("Type the station call. Enter: no change.", make,
                    "type 1 to 16 letters, digits or '-', for example TEST-A.")
 
     # -- the services
@@ -503,7 +575,8 @@ class Setup:
         try:
             self.save({"book.csv": out.getvalue()})
         except sv.Refused as e:
-            self.screen.refused(e, "type the name, the address and the service again.")
+            self.screen.refused(e, "add the station again. The name has letters, digits, spaces, '-', '/' or '.', "
+                                   "at most 64. The address has 2 to 12 letters, digits or '-'.")
 
     # -- the radio
 
@@ -575,7 +648,12 @@ class Setup:
         if not self.dry_run(argv + ["--no-radio-check"], changes):
             raise Leave
         self.screen.say("", "The radio values are correct in form. The setup can now ask the radio for its frequency.")
-        while self.safe() == LOAD and not self.dry_run(argv, changes):
+        while True:
+            if self.port_in_use(cat):
+                self.screen.say("The station controller (gale-rx) uses the control port now. The setup cannot ask the",
+                                "radio. This is not a fault of the radio or of the cable.")
+            elif self.safe() != LOAD or self.dry_run(argv, changes):
+                break
             n = self.screen.choose("The radio was not read.", ["Try again", "Save the values without this check",
                                                                "Go back. Change nothing"])
             if n == 1:
@@ -586,6 +664,20 @@ class Setup:
             self.save(changes)
         except sv.Refused as e:
             self.screen.refused(e, "select the radio again. If the message stays, examine your radio files.")
+
+    def port_in_use(self, cat):
+        """True when the running controller has this control port: it holds the port for itself (radio_drivers.py)."""
+        row = next((r for r in self.installed_rows() if r.get("transmit")), None)
+        if row is None or self.unit(CONTROLLER)["ActiveState"] != "active":
+            return False
+        port = row.get("cat_port")
+        return port is None or os.path.realpath(port) == os.path.realpath(cat)
+
+    def installed_rows(self):
+        try:
+            return json.loads(self.installed() or "{}").get("radios") or []
+        except (ValueError, AttributeError):
+            return []
 
     def radio_files(self, model, cat, ptt, card, line):
         rows, row = self.table()
@@ -654,38 +746,83 @@ class Setup:
         off = [u for u in units if self.unit(u)["ActiveState"] != "active"]
         if off:
             s.say("", "The setup will start these programs, in this order:", *(f"  {u}: {KEYING[u]}" for u in off),
-                  "They run until the next restart of the computer.",
                   "The radio can transmit for a moment when gale-key starts.",
-                  "If you did the transmit steps before, the station can then transmit at once, also a message",
-                  "that waits. This setup does no transmit step. The computer can ask for your password.")
+                  "First the setup turns radio silence (EMCON) on. Then the station sends nothing, also no message",
+                  "that waits, until you turn radio silence off on the station screen. The automatic modes go off.",
+                  "This setup does no transmit step. The computer can ask for your password.")
             if not s.confirm("Start them now?"):
                 s.say("Nothing was started.")
                 return
+            if not self.silent(turn_on=True):
+                s.refused("radio silence (EMCON) could not be turned on. Nothing was started.",
+                          "turn radio silence on with F11 on the station screen. Then select this again.")
+                return
         else:
             s.say("The programs run already.")
-        try:
-            code = self.systemctl("start", *off, root=True)[0] if off else 0
-            why, status = (f"the start failed (exit {code})", {}) if code else self.fault(units)
-        except BaseException:  # also Ctrl+C: a start can still be in progress, so each one is stopped
-            self.undo(off, off)
-            raise
+        done, why = False, None
+        with signals_noted() as caught:  # a second Ctrl+C must not end the rollback
+            try:
+                code = self.systemctl("start", *off, root=True)[0] if off else 0
+                why, status = (f"the start failed (exit {code})", {}) if code else self.fault(units, bool(off))
+                if not why and not caught:
+                    self.started(units, status)
+                done = not why and not caught
+            finally:
+                if not done:
+                    for n in STOP_SIGNALS:  # ignored, so that the stop command inherits it
+                        signal.signal(n, signal.SIG_IGN)
+                    # After an interruption a start can still be in progress, so each one is stopped.
+                    self.undo(off, [u for u in off if caught or not why or self.runs(u)])
+        if caught:
+            raise KeyboardInterrupt
         if why:
-            self.undo(off, [u for u in off if self.runs(u)])
-            s.refused(f"{why}.", "examine the USB cable and the power of the radio. If you installed the radio after the "
-                                 "last restart of the computer, restart the computer. Then select this again.")
-            return
+            s.refused(f"{why}.", "examine the USB cable and the power of the radio. If you installed the radio after "
+                                 "the last restart of the computer, restart the computer. Then select this again.")
+
+    def started(self, units, status):
+        """What is true after the start: what holds the station, what is missing, and what a restart does."""
+        s, core = self.screen, self.core_status() or {}
         s.say("", "The programs that transmit are on.")
-        if status.get("ready") is True:
+        silent = core.get("emcon") is not False
+        missing = [w for w in status.get("why_not") or [] if w != "EMCON is on"]
+        if silent:
+            s.say("RADIO SILENCE (EMCON) IS ON. The station sends nothing until you turn it off.")
+        elif status.get("ready") is True:
             s.say("THE STATION CAN TRANSMIT NOW.")
-        else:
-            s.say("The station cannot transmit yet:", *(f"  {w}" for w in status.get("why_not") or []),
+        if missing:
+            s.say("These steps are missing:", *(f"  {w}" for w in missing),
                   "Do the transmit steps on the STEPS screen of the station (docs/gale-tx.md).")
-        enabled = [u for u in units if self.unit(u)["UnitFileState"].startswith("enabled")]
-        if enabled:
-            s.say("These programs also start at a restart of the computer. This setup did not set that:",
-                  *(f"  {u}" for u in enabled))
+        if silent:
+            n = core.get("queued")
+            s.say(*([f"Messages that wait: {n}."] if n else []),
+                  "Examine the OUTBOX screen of the station. A message that waits can go out when you turn radio",
+                  "silence off. Cancel each message that you do not want to send.",
+                  "To transmit, or to do a transmit step: press F11 on the station screen and turn radio silence off.")
+        enabled, rules = [u for u in units if self.unit(u)["UnitFileState"].startswith("enabled")], plug_in_rules()
+        if enabled or rules:
+            s.say("These also start the programs at a restart of the computer. This setup did not set that:",
+                  *(f"  {u}" for u in enabled), *(f"  {r} (when the USB cable is connected)" for r in rules),
+                  "With radio silence off, the station can then transmit after a restart.")
         else:
             s.say("After a restart of the computer they are off. Then select this again.")
+
+    def core_status(self):
+        """The status of the station from the message core, or None. In practice another station answers."""
+        try:
+            r = self.core({"cmd": "status"})
+        except (OSError, ValueError, sv.Refused):
+            return None
+        return None if r.get("training") else r
+
+    def silent(self, turn_on=False):
+        """True when the message core says that radio silence (EMCON) is on. The core keeps it at a restart, and
+        gale-key reads it before each key. Nothing here turns it off."""
+        if turn_on:
+            try:
+                self.core({"cmd": "emcon", "on": "Y"})
+            except (OSError, ValueError, sv.Refused):
+                return False
+        return (self.core_status() or {}).get("emcon") is True
 
     def unit(self, name):
         keys = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
@@ -693,7 +830,10 @@ class Setup:
         return {**dict.fromkeys(keys, ""), **dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)}
 
     def runs(self, name):
-        return self.unit(name)["ActiveState"] not in ("inactive", "failed")
+        try:
+            return self.unit(name)["ActiveState"] not in ("inactive", "failed")
+        except (OSError, subprocess.SubprocessError):
+            return True
 
     def cannot_start(self):
         """Why the units must not be started and what to do, or None. Reads only."""
@@ -708,11 +848,16 @@ class Setup:
         if self.unit(CONTROLLER)["ActiveState"] != "active":
             return ("the station controller (gale-rx) does not run.",
                     "restart the computer. If the message stays, install again.")
+        core = self.core_status()
+        if core is None or not isinstance(core.get("emcon"), bool):
+            return ("the message core does not answer, or the practice (TRAINING) is on. The setup cannot turn radio "
+                    "silence on.", "end the practice on the TRAINING screen. If it is off, restart the computer.")
         return None
 
-    def fault(self, units):
+    def fault(self, units, held):
         """(why the units do not run correctly or None, gale-key's own status). A unit that starts and ends again gets
-        a new process: the process must be the same one after SETTLE_S."""
+        a new process: the process must be the same one after SETTLE_S. held: radio silence must be on, for the core
+        and for gale-key. With no readable keying file gale-key reports no EMCON, and keys nothing."""
         first = {u: self.unit(u)["MainPID"] for u in units}
         status = None
         for _ in range(ANSWER_TRIES):
@@ -732,18 +877,29 @@ class Setup:
             now = self.unit(u)
             if now["ActiveState"] != "active" or now["MainPID"] != first[u]:
                 return f"{u} does not stay on", status
+        if held and not (status.get("emcon", True) is True and self.silent()):
+            return "radio silence (EMCON) does not stay on", status
         return None, status
 
     def undo(self, started, stop):
-        """Stop what this choice started. A program that ran before stays."""
-        if stop:
-            self.systemctl("stop", *stop, root=True)
-        left = [u for u in started if self.runs(u)]
-        if left:
-            self.screen.say("", "SWITCH THE RADIO OFF. These programs did not stop:", *(f"  {u}" for u in left),
-                            "Restart the computer.")
-        elif started:
-            self.screen.say("", "The programs that this choice started are off again.")
+        """Stop what this choice started. A program that ran before stays. The last look is always taken, and shown
+        when there is a screen. A program whose state cannot be read counts as one that runs."""
+        left = []
+        for _ in range(STOP_TRIES):
+            if stop:
+                with contextlib.suppress(OSError, subprocess.SubprocessError):
+                    self.systemctl("stop", *stop, root=True)
+            left = stop = [u for u in started if self.runs(u)]
+            if not left:
+                break
+        with contextlib.suppress(OSError):  # the terminal can be gone
+            if left:
+                self.screen.say("", "SWITCH THE RADIO OFF. These programs did not stop:", *(f"  {u}" for u in left),
+                                "Restart the computer.")
+            elif started:
+                self.screen.say("", "The programs that this choice started are off again.")
+            if started:
+                self.screen.say("Radio silence (EMCON) stays on. You can turn it off with F11 on the station screen.")
 
     # -- the run
 
@@ -816,11 +972,45 @@ class Setup:
             s.refused(f"the installation stopped (exit {code}).",
                       "read the lines above and correct what they name. Then start this setup again.")
             return 1
+        fault = self.radio_not_installed()
+        if fault:
+            s.say("", "The other values are installed. This setup gave no permission to transmit.")
+            s.refused(*fault)
+            return 1
         s.say("The installation is complete. This setup gave no permission to transmit.")
         if self.table()[1] is not None and not sv.head_row(self.files["radios.json"]):
             s.say("To transmit: restart the computer. Start this setup again and select \"Make the station ready to "
                   "transmit\".")
         return 0
+
+    def radio_not_installed(self):
+        """What is not true of the installed radio after an installation, and what to do, or None. install.sh installs
+        a radio one time only, and ends without an error when the USB devices are not there."""
+        if sv.head_row(self.files.get("radios.json", "{}")):
+            return None
+        mine, change = self.table()[1], "This version of the installation cannot change or remove an installed radio."
+        ask = "ask the person who supports your station. Until then, do not transmit with this station."
+        if mine is None:
+            if any(r.get("transmit") for r in self.installed_rows()):
+                return f"a radio stays installed, but your files name no transmitter. {change}", ask
+            return None
+        if any(self.unit(u)["LoadState"] != "loaded" for u in KEYING if u != APPA):
+            return ("the radio is not installed. Usually, the computer did not find its USB devices.",
+                    "connect the USB cable of the radio. Then start this setup again and install again.")
+        try:
+            conf = sv.key_values(self.key_conf(), "the installed gale-key.conf")
+            table = json.loads(self.installed())
+        except (OSError, ValueError, sv.Refused):
+            return "the setup cannot read the installed radio values.", ask
+        want = sv.key_values(self.files.get("gale-key.conf", ""), "gale-key.conf")
+        want.setdefault("ptt-line", sv.key_values(self.files.get("core-settings.conf", ""),
+                                                  "core-settings.conf").get("ptt-line", ""))
+        if (table != json.loads(self.files["radios.json"])
+                or conf.get("ptt-line", "").lower() != want["ptt-line"].lower()
+                or want.get("audio-card", conf.get("audio-card")) != conf.get("audio-card")):
+            return (f"your radio values are not installed. The station uses the earlier radio values. {change}",
+                    f"to keep the installed radio, select it again in this setup. To use the new radio, {ask}")
+        return None
 
 
 def main(argv=None, screen=None, **parts):
@@ -836,8 +1026,9 @@ def main(argv=None, screen=None, **parts):
         screen.refused("this is the installed copy of the setup. It cannot run the installation.",
                        "start scripts/guided_setup.py in the folder that you installed from.")
         return 2
-    if os.path.commonpath([folder.top, REPO]) == REPO:
-        screen.refused("the folder is in the program's own folder, which is public.", "use a folder in your home folder.")
+    if public_folder(folder.top):
+        screen.refused("the folder is in the program's own folder or in a git checkout, which can be public.",
+                       "use a folder in your home folder.")
         return 2
     try:
         folder.lock()
@@ -848,6 +1039,10 @@ def main(argv=None, screen=None, **parts):
     except sv.Refused as e:
         screen.refused(e, "close the other window, or correct the file that the message names. Then start again.")
         return 2
+    except Unconfirmed as e:
+        screen.refused(f"the new values are saved, but the disk did not confirm them: {e}.",
+                       "examine the disk. Then start the setup again and make sure that the values are correct.")
+        return 1
     except (OSError, subprocess.SubprocessError) as e:
         why = getattr(e, "strerror", None) or type(e).__name__
         screen.refused(f"a step failed: {why}. The earlier files are not changed.",

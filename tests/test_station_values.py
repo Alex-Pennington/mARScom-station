@@ -73,6 +73,23 @@ class Services(Base):
         self.refused({"peer/invented/peer_5066_addresses.txt": "TESTB 0x0000102\n"}, "peer/", "no table")
         self.refused({"channels/invented.json": channel_file()}, "channels/", "no table")
 
+    def test_the_address_book_rule_of_the_message_core(self):
+        """Ops::book_put (mARScom-network host/addresses.inc): what it refuses is refused before the installation."""
+        head = "name,kind,call,ri,ale,members,note,service\n"
+        ok = ["Test  b/1.a-c,,testb,,,,,", "TB,station,,ABC,T@?,,note \u00e9,", "NET,,,,,TB;TC,,", "N,collective,,,,N1|N2,,",
+              f"{'N' * 64},,{'C' * 12},{'R' * 12},{'A' * 15},,{'x' * 80},"]
+        for row in ok:
+            sv.check({"book.csv": f"{head}{row}amateur\n"})
+        for row, says in (("TEST_B,,TESTB,,,,,", "name"), ("T\u00c9ST,,TESTB,,,,,", "simple signs"),
+                          (f"{'N' * 65},,TESTB,,,,,", "name"), ("TB,,T,,,,,", "call"), ("TB,,TEST B,,,,,", "call"),
+                          (f"TB,,{'C' * 13},,,,,", "call"), ("TEST B,,,,,,,", "call"), ("TB,,TESTB,AB,,,,", "ri"),
+                          ("TB,,TESTB,,A-B,,,", "ale"), (f"TB,,TESTB,,{'A' * 16},,,", "ale"),
+                          (f"TB,,TESTB,,,,{'x' * 81},", "note"), ("TB,net,TESTB,,,,,", "kind"),
+                          ("TB,station,TESTB,,,TC,,", "members"), ("TB,collective,,,,,,", "member"),
+                          ("TB,,,,,TB;TC,,", "member")):
+            with self.subTest(row=row):
+                self.refused({"book.csv": f"{head}{ok[0]}amateur\n{row}amateur\n"}, "book.csv row 2: ", says)
+
     def test_a_table_of_the_folder_counts(self):
         table = json.loads(public("plans/services/amateur.json"))
         table["service"] = "invented"

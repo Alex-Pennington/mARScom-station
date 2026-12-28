@@ -1753,8 +1753,9 @@ finish() {
         say "This station cannot transmit: gale-key is installed and not enabled. Until gale-key is started, the radio"
         say "stays on the frequency set by hand: the controller defers every tune."
         say "The first start of gale-key can raise the PTT line for a moment: switch the radio off or connect it to a"
-        say "dummy load. Then restart the computer, run 'sudo systemctl enable --now gale-key gale-key-approver', and"
-        say "follow docs/gale-tx.md."
+        say "dummy load. Then restart the computer, start the guided setup and select 'Make the station ready to"
+        say "transmit'. It starts gale-key until the next restart of the computer only (docs/guided-setup.md):"
+        say "python3 $STATION_SRC/scripts/guided_setup.py${VALUES:+ --dir $VALUES}"
     fi
     if [[ -e /etc/systemd/system/gale-appa-tx.service ]] && ! systemctl is-enabled -q gale-appa-tx 2>/dev/null; then
         say "gale-appa-tx (the 5066 node's transmitter) is installed and not enabled. Enable it when transmit is set up:"

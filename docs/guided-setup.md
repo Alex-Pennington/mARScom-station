@@ -10,7 +10,7 @@ python3 scripts/guided_setup.py [--dir DIR]
 ```
 
 `DIR` is the station files folder. The default is `~/.config/marscom-station-files`. Keep it private. The setup
-refuses a folder in this checkout, because the checkout is public.
+refuses a folder in this checkout or in any git checkout, because a checkout can be public.
 
 **Radio:** the check of a radio needs the installed programs. On a new computer, select "No transmitter" and install.
 Then start the setup again and select your radio.
@@ -49,8 +49,17 @@ computer before you use it the first time.
 1. The setup asks if the radio is on a dummy load. It continues only with "The radio is on, and connected to a dummy
    load".
 2. It shows the programs that it will start. Type `Y` to start them. The computer can ask for your password.
-3. It examines them. If one does not run correctly, it stops each program that it started and tells you what to do.
-4. It shows if the station can transmit now, or which steps are missing. Do the missing steps on the STEPS screen.
+3. It turns radio silence (EMCON) on and makes sure that it is on. If it cannot do this, it starts nothing.
+4. It starts the programs and examines them. If one does not run correctly, or if radio silence does not stay on, it
+   stops each program that it started and tells you what to do.
+5. It shows how many messages wait and which transmit steps are missing.
+6. Examine the messages that wait on the OUTBOX screen. Cancel each message that you do not want to send.
+7. Press F11 on the station screen and turn radio silence off. Only this act lets the station transmit again.
+8. Do the missing transmit steps on the STEPS screen.
+
+Radio silence stays on after a restart of the computer or of a program. It also stays on when the start fails. The setup
+never turns it off. The automatic modes go off with it: turn them on again when you need them. While the practice
+(TRAINING) is on, the setup starts nothing, because radio silence then applies to the practice only.
 
 | Order | Unit | Function |
 | --- | --- | --- |
@@ -60,9 +69,13 @@ computer before you use it the first time.
 | 3 | `gale-appa-tx.service`, if installed | Makes the audio of STANAG 5066 data. It keys nothing |
 
 - The command is one `sudo systemctl start` with these units. Nothing is enabled: after the next restart of the
-  computer the station again cannot transmit. If a unit was enabled before, the setup tells you and does not change it.
-- The setup writes no transmit marker and does no transmit step. If the steps were done before, the station can transmit
-  immediately after the start, also a message that waits.
+  computer the station again cannot transmit. If a unit was enabled before, the setup does not change it.
+- The setup writes no transmit marker and does no transmit step. The steps that were done before stay valid. Radio
+  silence holds the station, not the missing steps.
+- A second Ctrl+C or a closed terminal does not stop the rollback. If a program stays on, the setup tells you to switch
+  the radio off.
+- If a port rule of the computer starts `gale-key` when the USB cable is connected, or if a unit is enabled, the setup
+  names it. Then the station can transmit after a restart when radio silence is off.
 - A program that ran before is not started again and not stopped.
 - A station with its transmitter on a Raspberry Pi does not use this choice.
 
@@ -85,10 +98,14 @@ computer before you use it the first time.
 - The node addresses of the other stations are in `peer/<service>/peer_5066_addresses.txt`, one `ADDRESS 0xNODE` on each
   line. The program has no address of another station. With this file, do not give `--peer-station-files` to
   `install.sh`: it refuses the two together.
+- `install.sh` installs a radio one time only. After the installation, the setup compares the installed radio values
+  with your files. If they are different, or if the radio is not installed, it says so and ends with exit code 1.
+- While the station controller uses the control port, the setup cannot ask the radio. It says so and opens no port.
 - Exit codes: 0 complete, 1 a step failed, 2 refused, 3 stopped by the person.
 
 ## Not included
 
 - The copy of a module from outside the program.
 - The transmit steps, and the start of the station controller.
+- The change or the removal of an installed radio.
 - A test with a real radio, a real sound card, real services or a real installation.

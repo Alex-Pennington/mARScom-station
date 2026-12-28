@@ -160,6 +160,35 @@ def rows(text, name, columns, need):
     return out
 
 
+def book_row(row, where):
+    """Refuse a row that the message core refuses: the rule is Ops::book_put, mARScom-network host/addresses.inc."""
+    def key(text):  # the core's book_key: white space becomes one space, capitals
+        return re.sub(r"[ \t\n\v\f\r]+", " ", text).strip(" ").upper()
+    if any(not (row.get(k) or "").isascii() for k in ("name", "kind", "call", "ri", "ale")):
+        raise Refused(f"{where}: only the note and the members can have other than A-Z, 0-9 and simple signs")
+    name, kind, call, ri, ale = (key(row.get(k) or "") for k in ("name", "kind", "call", "ri", "ale"))
+    members = [m for m in map(key, re.split("[;|]", row.get("members") or "")) if m]
+    kind = kind.lower() or ("collective" if members else "station")
+    if not re.fullmatch(r"[A-Z0-9 /.-]{1,64}", name):
+        raise Refused(f"{where}: name has letters, digits, spaces, '-', '/' or '.', at most 64")
+    if len((row.get("note") or "").encode()) > 80:
+        raise Refused(f"{where}: note has at most 80 characters")
+    if kind == "station":
+        if not re.fullmatch(r"[A-Z0-9-]{2,12}", call or name):
+            raise Refused(f"{where}: call has 2 to 12 letters, digits or '-' (with no call, the name is the call)")
+        if members:
+            raise Refused(f"{where}: only a collective has members")
+    elif kind == "collective":
+        if not members or name in members:
+            raise Refused(f"{where}: a collective needs one member or more, and not itself")
+    else:
+        raise Refused(f"{where}: kind is station or collective")
+    if ri and not re.fullmatch(r"[A-Z0-9-]{3,12}", ri):
+        raise Refused(f"{where}: ri has 3 to 12 letters, digits or '-'")
+    if ale and not re.fullmatch(r"[A-Z0-9@?]{1,15}", ale):
+        raise Refused(f"{where}: ale has at most 15 letters, digits, '@' or '?'")
+
+
 def station_of(files):
     if "appliance.conf" not in files:
         return None
@@ -501,6 +530,7 @@ def check(files):
     if "book.csv" in files:
         for i, r in enumerate(rows(files["book.csv"], "book.csv", BOOK_COLUMNS, ("name", "service")), 1):
             need_table(r["service"], tables, f"book.csv row {i}")
+            book_row(r, f"book.csv row {i}")
     if "core-channels.csv" in files:
         plan = rows(files["core-channels.csv"], "core-channels.csv", CHANNEL_COLUMNS, ("name", "service"))
         for i, r in enumerate(plan, 1):
