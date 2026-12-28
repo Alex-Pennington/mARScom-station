@@ -50,7 +50,12 @@ refused. On an encrypted station a reboot needs a person at the host to enter th
 
 The step must start within 300 seconds of boot. On an encrypted root the time counts from systemd's activation of the
 root mount (`-.mount`), so the passphrase wait is not in it. On a plain root it is the kernel's uptime. The core and
-the kiosk units must both be active. It passes when the first send is confirmed in fewer than ten key presses.
+the kiosk units must both be active.
+
+**The first send after a restart is in EMCON.** The operator first presses F11, reads the question and presses y. These
+two keys count: the first send must be confirmed in at most 11 key presses. This step is always that case. With EMCON
+released already the limit is fewer than 10, and the keyboard test on the stub core proves it. Both questions stay. The
+evidence file names its case in `after_restart`. A file without it is refused.
 
 ## Installed stations
 

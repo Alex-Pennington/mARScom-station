@@ -49,17 +49,19 @@ computer before you use it the first time.
 1. The setup asks if the radio is on a dummy load. It continues only with "The radio is on, and connected to a dummy
    load".
 2. It shows the programs that it will start. Type `Y` to start them. The computer can ask for your password.
-3. It turns radio silence (EMCON) on and makes sure that it is on. If it cannot do this, it starts nothing.
+3. It makes sure that radio silence (EMCON) is on, and turns it on if it is off. If it cannot do this, it starts nothing.
 4. It starts the programs and examines them. If one does not run correctly, or if radio silence does not stay on, it
    stops each program that it started and tells you what to do.
 5. It shows how many messages wait and which transmit steps are missing.
 6. Examine the messages that wait on the OUTBOX screen. Cancel each message that you do not want to send.
-7. Press F11 on the station screen and turn radio silence off. Only this act lets the station transmit again.
+7. Press F11 on the station screen. The question tells how many messages wait and which automatic modes are on. Press
+   `y` to turn radio silence off, or `n` to keep it on. Only this `y` lets the station transmit again.
 8. Do the missing transmit steps on the STEPS screen.
 
-Radio silence stays on after a restart of the computer or of a program. It also stays on when the start fails. The setup
-never turns it off. The automatic modes go off with it: turn them on again when you need them. While the practice
-(TRAINING) is on, the setup starts nothing, because radio silence then applies to the practice only.
+Each start of the message core turns radio silence on, also when it was off before. It stays on when the start of the
+programs fails. The setup never turns it off. The automatic permissions go off with it: give them again when you need
+them. Messages and settings do not change. While the practice (TRAINING) is on, the setup starts nothing, because it
+cannot then turn on the radio silence of the real station.
 
 | Order | Unit | Function |
 | --- | --- | --- |
@@ -75,7 +77,7 @@ never turns it off. The automatic modes go off with it: turn them on again when 
 - A second Ctrl+C or a closed terminal does not stop the rollback. If a program stays on, the setup tells you to switch
   the radio off.
 - If a port rule of the computer starts `gale-key` when the USB cable is connected, or if a unit is enabled, the setup
-  names it. Then the station can transmit after a restart when radio silence is off.
+  names it. After a restart the station then transmits only when you turn radio silence off with F11 and `y`.
 - A program that ran before is not started again and not stopped.
 - A station with its transmitter on a Raspberry Pi does not use this choice.
 

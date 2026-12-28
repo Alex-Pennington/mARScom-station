@@ -11,7 +11,7 @@ The checks are those of the installer: station_values.py (read_values, check, bu
 --json. It has none of its own. It looks for the radio by reading names only. It opens the radio's control port only
 through radio_install.py, and only after the person says that the radio is on a dummy load. It enables no service and
 writes no transmit marker. It starts services in one choice only, "Make the station ready to transmit" (Setup.ready).
-Before that start it turns radio silence (EMCON) on, and it never turns it off: that is the operator's own act.
+Before that start it makes sure that radio silence (EMCON) is on, and it never turns it off: that is the operator's own act.
 
 Exit: 0 complete, 1 a step failed, 2 refused, 3 the person stopped. Each saved value stays whole in each case."""
 import argparse
@@ -747,8 +747,9 @@ class Setup:
         if off:
             s.say("", "The setup will start these programs, in this order:", *(f"  {u}: {KEYING[u]}" for u in off),
                   "The radio can transmit for a moment when gale-key starts.",
-                  "First the setup turns radio silence (EMCON) on. Then the station sends nothing, also no message",
-                  "that waits, until you turn radio silence off on the station screen. The automatic modes go off.",
+                  "First the setup makes sure that radio silence (EMCON) is on. The station then sends nothing, also no",
+                  "message that waits, until you turn radio silence off on the station screen. The automatic permissions",
+                  "go off. The settings do not change.",
                   "This setup does no transmit step. The computer can ask for your password.")
             if not s.confirm("Start them now?"):
                 s.say("Nothing was started.")
@@ -793,16 +794,17 @@ class Setup:
             s.say("These steps are missing:", *(f"  {w}" for w in missing),
                   "Do the transmit steps on the STEPS screen of the station (docs/gale-tx.md).")
         if silent:
-            n = core.get("queued")
+            n = sum(core.get(k) or 0 for k in ("queued", "written"))  # as the question of F11 counts them
             s.say(*([f"Messages that wait: {n}."] if n else []),
                   "Examine the OUTBOX screen of the station. A message that waits can go out when you turn radio",
                   "silence off. Cancel each message that you do not want to send.",
-                  "To transmit, or to do a transmit step: press F11 on the station screen and turn radio silence off.")
+                  "To transmit, or to do a transmit step: press F11 on the station screen. It tells how many messages wait",
+                  "and which automatic modes are on. Press y to turn radio silence off, or n to keep it on.")
         enabled, rules = [u for u in units if self.unit(u)["UnitFileState"].startswith("enabled")], plug_in_rules()
         if enabled or rules:
             s.say("These also start the programs at a restart of the computer. This setup did not set that:",
                   *(f"  {u}" for u in enabled), *(f"  {r} (when the USB cable is connected)" for r in rules),
-                  "With radio silence off, the station can then transmit after a restart.")
+                  "Each restart turns radio silence (EMCON) on. The station sends nothing until you turn it off.")
         else:
             s.say("After a restart of the computer they are off. Then select this again.")
 
@@ -815,7 +817,7 @@ class Setup:
         return None if r.get("training") else r
 
     def silent(self, turn_on=False):
-        """True when the message core says that radio silence (EMCON) is on. The core keeps it at a restart, and
+        """True when the message core says that radio silence (EMCON) is on. Each start of the core turns it on, and
         gale-key reads it before each key. Nothing here turns it off."""
         if turn_on:
             try:
@@ -899,7 +901,7 @@ class Setup:
             elif started:
                 self.screen.say("", "The programs that this choice started are off again.")
             if started:
-                self.screen.say("Radio silence (EMCON) stays on. You can turn it off with F11 on the station screen.")
+                self.screen.say("Radio silence (EMCON) stays on. To turn it off, press F11 on the station screen and answer the question.")
 
     # -- the run
 

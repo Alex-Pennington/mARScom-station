@@ -123,6 +123,7 @@ class Core:
 
     def __init__(self, events):
         self.events, self.emcon, self.training, self.queued, self.answers, self.takes = events, False, False, 0, True, True
+        self.written = 0
 
     def __call__(self, req):
         if not self.answers:
@@ -133,7 +134,7 @@ class Core:
             self.emcon = self.takes
         else:
             assert req == {"cmd": "status"}, req
-        return {"ok": True, "emcon": self.emcon, "queued": self.queued, **({"training": True} if self.training else {})}
+        return {"ok": True, "emcon": self.emcon, "queued": self.queued, "written": self.written, **({"training": True} if self.training else {})}
 
 
 class Base(unittest.TestCase):
@@ -589,12 +590,18 @@ class Ready(Base):
 
     def test_a_station_whose_steps_are_done_and_a_message_that_waits(self):
         self.units.status.update(why_not=["EMCON is on"])
-        self.core.queued = 2
+        self.core.queued, self.core.written = 2, 1
         text = self.ready("1", "Y")
         self.assertNotIn("CAN TRANSMIT NOW", text)
         self.assertIn("RADIO SILENCE (EMCON) IS ON. The station sends nothing until you turn it off.", text)
-        self.assertIn("Messages that wait: 2.", text)
+        self.assertIn("Messages that wait: 3.", text)
+        self.assertIn("Press y to turn radio silence off, or n to keep it on.", text)
         self.assertNotIn("These steps are missing", text)
+        self.assertTrue(self.core.emcon)
+
+    def test_radio_silence_of_the_restart_stays_on(self):
+        self.core.emcon = True  # each start of the message core is in EMCON
+        self.assertIn("RADIO SILENCE (EMCON) IS ON.", self.ready("1", "Y"))
         self.assertTrue(self.core.emcon)
 
     def test_no_start_without_radio_silence(self):
