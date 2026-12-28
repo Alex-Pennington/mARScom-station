@@ -1019,17 +1019,27 @@ class Stand:
                  f"{self.calls[1]} web {self.specs[1]['web']} api {self.specs[1]['api']}; units {self.units.prefix}*")
 
     def release_emcon(self):
-        """Each start of a core is in EMCON. Proved on each station, then released by the two API calls, as the stand has
-        no screen yet: the log names the count and the modes that it accepts (tools/emcon_start.py)."""
-        import emcon_start
+        """Every station's core has started: each one proved in EMCON, then released (release_station)."""
         for x in self.participants():
-            st = x.api(cmd="status")
-            if st.get("emcon") is not True or st.get("emcon_cause") != "restart":
-                raise StandError(f"{x.call}: its core started and is not in EMCON")
-            try:
-                emcon_start.release(lambda req, x=x: x.api(**req), self.out, x.call)
-            except emcon_start.NotReleased as e:
-                raise StandError(f"{x.call}: {e}") from None
+            self.release_station(x)
+
+    def prove_emcon(self, x):
+        """Each start of a core is in EMCON, with the cause "restart". It releases nothing. A case that starts a core
+        again calls this after each start."""
+        st = x.api(cmd="status")
+        if st.get("emcon") is not True or st.get("emcon_cause") != "restart":
+            raise StandError(f"{x.call}: its core started and is not in EMCON")
+
+    def release_station(self, x):
+        """Station x proved in EMCON since its start, then released by the two API calls, as the stand has no screen
+        yet: the log names the count and the modes that it accepts (tools/emcon_start.py). A case that started a core
+        again calls this directly before the part that must send, never as part of the start."""
+        import emcon_start
+        self.prove_emcon(x)
+        try:
+            emcon_start.release(lambda req: x.api(**req), self.out, x.call)
+        except emcon_start.NotReleased as e:
+            raise StandError(f"{x.call}: {e}") from None
 
     def set_noise(self, labels, peak, service=SERVICE):
         """The channels `labels` of service made noisy on the stand's air (rt_air.py --noise-file): every burst keyed
