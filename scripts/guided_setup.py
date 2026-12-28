@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The guided setup of a member's station files, for a text terminal and a keyboard (docs/guided-setup.md).
+
+  scripts/guided_setup.py [--dir DIR]
+
+It asks for each value, writes the station files folder DIR (default ~/.config/marscom-station-files) and offers to
+run scripts/install.sh --station-files DIR. Run it as the station user.
+
+The checks are those of the installer: station_values.py (read_values, check, built) and radio_install.py --dry-run
+--json. It has none of its own. It looks for the radio by reading names only. It opens the radio's control port only
+through radio_install.py, and only after the person says that the radio is on a dummy load. It starts no service,
+enables none and writes no transmit marker.
+
+Exit: 0 complete, 1 a step failed, 2 refused, 3 the person stopped. Each saved value stays whole in each case."""
+import argparse
+import contextlib
+import csv
+import ctypes
+import fcntl
+import io
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+for _p in (os.path.join(REPO, "tools"), HERE):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import radio_install as ri  # noqa: E402
+import station_values as sv  # noqa: E402
+
+DEFAULT_DIR = "~/.config/marscom-station-files"
+INSTALL = os.path.join(HERE, "install.sh")
+# The tree that install.sh makes (TREE there): this checkout with the files of the modem and link repositories, which
+# radio_install.py needs. install.sh deletes and copies this tree, so it must never run from it.
+TREE = os.path.expanduser("~/.local/share/marscom-install/station")
+# The message rules that the message core has now (docs/services.md, messages.module). null is ACP as written.
+MODULES = {None: "the ACP message forms as written", "ars": "the amateur rules", "mars": "the MARS rules"}
+LOAD, OFF = "load", "off"
+
+
+class Stop(Exception):
+    """The person stops the setup."""
+
+
+class Leave(Exception):
+    """The person leaves one subject with no change."""
+
+
+class Screen:
+    """The text terminal. A test replaces read and write."""
+
+    def __init__(self, read=input, write=print):
+        self.read, self.write = read, write
+
+    def say(self, *text):
+        for t in text:
+            self.write(t)
+
+    def ask(self, prompt):
+        try:
+            answer = self.read(f"{prompt}\n> ").strip()
+        except EOFError:
+            raise Stop from None
+        if answer == "stop":
+            raise Stop
+        return answer
+
+    def refused(self, why, do):
+        self.say("", f"NOT ACCEPTED: {why}", f"WHAT TO DO: {do}", "")
+
+    def choose(self, prompt, items, keep=""):
+        """The index of the item that the person selects, or None for Enter when keep says what Enter does.
+        Nothing is preselected."""
+        while True:
+            self.say("", prompt, *(f"  {i}  {t}" for i, t in enumerate(items, 1)))
+            a = self.ask("Type the number." + (f" Enter: {keep}." if keep else ""))
+            if keep and not a:
+                return None
+            if a.isascii() and a.isdigit() and 1 <= int(a) <= len(items):
+                return int(a) - 1
+            self.refused("that is not a number in the list.", f"type a number from 1 to {len(items)}, then Enter.")
+
+    def confirm(self, prompt):
+        """True only for Y."""
+        return self.ask(f"{prompt} Type Y for yes. Another answer is no.").upper() == "Y"
+
+
+# ---- the folder ----------------------------------------------------------------------------------------------
+
+def exchange(a, b):
+    """Exchange two names in one step (renameat2(2), RENAME_EXCHANGE)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(a), -100, os.fsencode(b), 2) != 0:
+        n = ctypes.get_errno()
+        raise OSError(n, os.strerror(n))
+
+
+def fsync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class Folder:
+    """The station files folder. A save makes a complete new folder beside it, checks that, then exchanges the two."""
+
+    def __init__(self, top):
+        self.top = os.path.realpath(os.path.expanduser(top))
+        self.parent, name = os.path.split(self.top)
+        self.new = os.path.join(self.parent, f".{name}.new")
+        self.lock_file = os.path.join(self.parent, f".{name}.lock")
+        self._lock = None
+
+    def lock(self):
+        os.makedirs(self.parent, mode=0o700, exist_ok=True)
+        self._lock = os.open(self.lock_file, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise sv.Refused("the setup is open in another window") from None
+
+    def close(self):
+        if self._lock is not None:
+            os.close(self._lock)
+            self._lock = None
+
+    def files(self):
+        return sv.read_values(self.top) if os.path.lexists(self.top) else {}
+
+    def save(self, changes):
+        """Write {relative path: text, or None to remove}. Raises Refused or OSError with the folder unchanged."""
+        shutil.rmtree(self.new, ignore_errors=True)
+        try:
+            if os.path.isdir(self.top):
+                shutil.copytree(self.top, self.new, symlinks=True)
+            else:
+                os.mkdir(self.new)
+            for rel, text in changes.items():
+                path = os.path.join(self.new, rel)
+                if text is None:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)
+                    continue
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(text)
+            for dp, dns, fns in os.walk(self.new, topdown=False):
+                for n in fns:
+                    path = os.path.join(dp, n)
+                    if not os.path.islink(path):
+                        os.chmod(path, 0o600)
+                        fsync(path)
+                os.chmod(dp, 0o700)
+                fsync(dp)
+            sv.built(self.new)  # what `station_values.py check` runs
+            if os.path.isdir(self.top):
+                exchange(self.new, self.top)
+            else:
+                os.rename(self.new, self.top)
+            fsync(self.parent)
+        finally:
+            shutil.rmtree(self.new, ignore_errors=True)
+
+
+def read_file(path):
+    """The text of a file that the person names. Only a plain file is opened: a serial port has a name too."""
+    path = os.path.expanduser(path)
+    if not os.path.isfile(path):
+        raise sv.Refused("there is no plain file with that name")
+    if os.path.getsize(path) > sv.MAX_BYTES:
+        raise sv.Refused("the file is too large")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        raise sv.Refused("the file cannot be read as text") from None
+
+
+def set_line(text, key, value):
+    """A key = value file with the key set (None: removed). Each other line stays."""
+    keep = [ln for ln in text.splitlines() if ln.split("#", 1)[0].partition("=")[0].strip().lower() != key]
+    return "".join(f"{ln}\n" for ln in keep + ([f"{key} = {value}"] if value is not None else []))
+
+
+def run_install(argv):
+    """The one call of the installer. The tests replace it."""
+    return subprocess.run(argv).returncode
+
+
+def radio_tool():
+    """radio_install.py with all its files: that of this checkout, else that of the installed tree, else None."""
+    return next((os.path.join(d, "tools", "radio_install.py") for d in (REPO, TREE)
+                 if all(os.path.isfile(os.path.join(d, "tools", m)) for m in ("radio_install.py", *ri.RX_MODULES))), None)
+
+
+def radio_check(argv):
+    """(exit code, result) of the radio installer, for a dry run only."""
+    p = subprocess.run([sys.executable, "-I", radio_tool(), "--dry-run", "--no-keying-start", "--json", *argv],
+                       capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=120)
+    try:
+        return p.returncode, json.loads(p.stdout)
+    except ValueError:
+        return p.returncode or 1, {}
+
+
+# ---- the subjects --------------------------------------------------------------------------------------------
+
+class Setup:
+    def __init__(self, folder, screen, install=run_install, system=None, check=radio_check, tool=radio_tool):
+        self.folder, self.screen, self.install = folder, screen, install
+        self.system, self.check, self.tool = system or ri.System(), check, tool
+        self.files = folder.files()
+        sv.check(self.files)
+
+    def save(self, changes):
+        self.folder.save(changes)
+        self.files = self.folder.files()
+        self.screen.say("Saved.")
+
+    def value(self, prompt, make, do):
+        """Ask until the value passes the installer's checks, then save it. Enter: no change."""
+        while True:
+            answer = self.screen.ask(prompt)
+            if not answer:
+                return False
+            try:
+                self.save(make(answer))
+                return True
+            except sv.Refused as e:
+                self.screen.refused(e, do)
+
+    def pick(self, what, find, missing):
+        """One of the devices that find() gives. The person confirms one and selects from more."""
+        while True:
+            found = find()
+            if len(found) == 1:
+                self.screen.say("", f"Found one {what}:", f"  {os.path.basename(found[0])}")
+                if self.screen.confirm("Use it?"):
+                    return found[0]
+                n = 0
+            elif found:
+                n = self.screen.choose(f"Found {len(found)} for the {what}. Select the one of the radio.",
+                                       [os.path.basename(f) for f in found] + ["None of these"])
+                if n < len(found):
+                    return found[n]
+            else:
+                self.screen.refused(f"no {what} was found.", missing)
+            if self.screen.choose(f"The {what} is not selected.", ["Look again", "Go back. Change nothing"]):
+                raise Leave
+
+    # -- the station call
+
+    def call(self):
+        now = sv.station_of(self.files)
+        self.screen.say("", "STATION CALL", "This is the name of your station on the screen and in its records.",
+                        "The program keeps the first call that you install. Examine it carefully.",
+                        f"Now: {now or '(empty)'}")
+        self.value("Type the station call. Enter: no change.",
+                   lambda a: {"appliance.conf": set_line(self.files.get("appliance.conf", ""), "station", a.upper())},
+                   "type 1 to 16 letters, digits or '-', for example TEST-A.")
+
+    # -- the services
+
+    def tables(self):
+        return sv.check_services(self.files)
+
+    def chosen(self):
+        """The services whose file is in the folder: the person confirmed their encryption."""
+        return sorted(r[9:-5] for r in self.files if sv.kind_of(r) == "service")
+
+    def title(self, name):
+        return self.tables()[name].get("display_name") or name
+
+    def add_service(self):
+        tables, chosen = self.tables(), self.chosen()
+        spare = [n for n in sorted(tables) if n not in chosen]
+        n = self.screen.choose("SERVICE\nA service is one group of stations with its own addresses and rules.\n"
+                               "Select a service that you use.",
+                               [tables[s].get("display_name") or s for s in spare]
+                               + ["Another service: I have its service file"], keep="no change")
+        if n is None:
+            return
+        if n < len(spare):
+            name = spare[n]
+            with open(os.path.join(REPO, "plans", "services", f"{name}.json"), encoding="utf-8") as f:
+                text = f.read()
+        else:
+            got = self.service_file()
+            if got is None:
+                return
+            name, text = got
+        self.encryption(name, text)
+        self.address(name)
+        self.node(name)
+        self.channels(name)
+
+    def service_file(self):
+        while True:
+            path = self.screen.ask("Type the full name of the service file, for example /media/stick/name.json.\n"
+                                   "Enter: go back.")
+            if not path:
+                return None
+            try:
+                text = read_file(path)
+                try:
+                    name = json.loads(text)["service"]
+                except (ValueError, KeyError, TypeError):
+                    raise sv.Refused("the file is not a service file") from None
+                sv.service_name(str(name), "the service file")
+                sv.check({**self.files, f"services/{name}.json": text})
+                return name, text
+            except sv.Refused as e:
+                self.screen.refused(e, "get a correct service file from the person who manages the service.")
+
+    def encryption(self, name, text=None):
+        """Encryption and the module name, in the service file only. Without a Y nothing is written."""
+        rel, fresh = f"services/{name}.json", text is not None
+        text = text if fresh else self.files[rel]
+        table = json.loads(text)
+        messages, title = table["messages"], table.get("display_name") or name
+        module = messages.get("module")
+        if "module" not in messages:
+            names = list(MODULES)
+            module = names[self.screen.choose(f"MESSAGE RULES of {title}\nThe service file does not name its message "
+                                              "rules. Ask the person\nwho manages the service. Select the rules.",
+                                              [MODULES[m] for m in names])]
+        self.screen.say("", f"ENCRYPTION of {title}", f"Message rules: {MODULES.get(module, module)}")
+        self.module_note(module)
+        self.screen.say("Off: each person who receives your signal can read the text.",
+                        "On: the text is encrypted before it is transmitted. The other station must have the",
+                        "same key.")
+        if module == "ars":
+            self.screen.say("The ARS key is published. It is not secret. With this key each person can read",
+                            "the text, also when encryption is on.")
+        self.screen.say("You are the operator. You are responsible for this choice: make sure that you are",
+                        "permitted to use it on your channels. You cannot change it during operation.")
+        if not fresh:
+            self.screen.say(f"Now: {'ON' if messages['encryption'] else 'OFF'}")
+        while True:
+            n = self.screen.choose("Select the encryption.", ["Off", "On"], keep="" if fresh else "no change")
+            on = messages["encryption"] if n is None else n == 1
+            if self.screen.confirm(f"Encryption {'ON' if on else 'OFF'} for {title}. I am responsible for this "
+                                   "choice."):
+                break
+            if not fresh:
+                self.screen.say("No change.")
+                return
+            self.screen.say("The setup needs your confirmation. Select again, or type stop.")
+        if (messages["encryption"], messages.get("module", "")) != (on, module):
+            messages.update(encryption=on, module=module)
+            text = json.dumps(table, indent=2, ensure_ascii=False) + "\n"
+        self.save({rel: text})
+
+    def module_note(self, module):
+        if module not in MODULES:
+            self.screen.say(f"The module {module} is not in this program, and this version of the setup cannot",
+                            "install it. Until it is installed, the station composes no message for this service.")
+
+    def address(self, name):
+        rel = f"identity/{name}/own_address.txt"
+        if self.tables()[name]["keying"]["identity_file"] is None:
+            return
+        now = " ".join(sv.lines(self.files.get(rel, "")))
+        self.screen.say("", f"YOUR ADDRESS in {self.title(name)}",
+                        "Other stations call you by this address. Without it, the station only listens.",
+                        "If you have more than one, type a space between them.", f"Now: {now or '(empty)'}")
+        self.value("Type your address. Enter: no change. Type - to remove it.",
+                   lambda a: {rel: None if a == "-" else "".join(f"{w}\n" for w in a.upper().split())},
+                   "type 1 to 15 letters and digits, with no '-', for example TESTA.")
+
+    def node(self, name):
+        rel = f"identity/{name}/own_5066_address.txt"
+        self.screen.say("", f"STANAG 5066 NODE ADDRESS in {self.title(name)}",
+                        "The station uses this number to confirm messages. Each station has a different one.",
+                        "The person who manages the network gives it. If you do not have it, press Enter.",
+                        f"Now: {' '.join(sv.lines(self.files.get(rel, ''))) or '(empty)'}")
+        self.value("Type the node address. Enter: no change. Type - to remove it.",
+                   lambda a: {rel: None if a == "-" else f"{a}\n"},
+                   "type 0x and 1 to 7 digits (0-9, A-F), for example 0x0000101.")
+
+    def channels(self, name):
+        rel = f"channels/{name}.json"
+        shipped = os.path.isfile(os.path.join(REPO, "plans", rel))
+        now = "your file" if rel in self.files else "the list of the program" if shipped else "(empty)"
+        self.screen.say("", f"CHANNELS of {self.title(name)}", "The station uses only the channels in this list.",
+                        "Make sure that you are permitted to use each channel.", f"Now: {now}")
+        self.value("Type the full name of a channel file. Enter: no change. Type - to remove your file.",
+                   lambda a: {rel: None if a == "-" else read_file(a)},
+                   "examine the file, or get a correct one from the person who manages the service.")
+
+    # -- the address book
+
+    def book(self):
+        while True:
+            text = self.files.get("book.csv", "")
+            rows = list(csv.DictReader(io.StringIO(text)))
+            self.screen.say("", "ADDRESS BOOK", "These are the stations that you send messages to.",
+                            *(f"  {r['name']}  {r.get('call') or ''}  {r['service']}" for r in rows))
+            n = self.screen.choose("Address book:", ["Add a station", "Remove a station", "Use a book file (book.csv)"],
+                                   keep="no change")
+            if n is None:
+                return
+            if n == 2:
+                self.value("Type the full name of the file. Enter: go back.", lambda a: {"book.csv": read_file(a)},
+                           "correct the file. docs/install-from-scratch.md section 8 shows its form.")
+                continue
+            if n == 1:
+                if rows:
+                    k = self.screen.choose("Select the station to remove.", [r["name"] for r in rows], keep="no change")
+                    if k is not None:
+                        self.save_book(text, rows[:k] + rows[k + 1:])
+                continue
+            name = self.screen.ask("Type the name of the other station. Enter: go back.")
+            if not name:
+                continue
+            call = self.screen.ask("Type its address in the service, for example TESTB.").upper()
+            services = self.chosen() or sorted(self.tables())
+            svc = services[self.screen.choose("Select the service.", [self.title(s) for s in services])]
+            self.save_book(text, rows + [{"name": name, "kind": "station", "call": call, "service": svc}])
+
+    def save_book(self, text, rows):
+        head = next(csv.reader(io.StringIO(text)), [])
+        head += [c for c in ("name", "kind", "call", "service") if c not in head]
+        out = io.StringIO()
+        w = csv.DictWriter(out, head, restval="", lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+        try:
+            self.save({"book.csv": out.getvalue()})
+        except sv.Refused as e:
+            self.screen.refused(e, "type the name, the address and the service again.")
+
+    # -- the radio
+
+    def table(self):
+        try:
+            rows = json.loads(self.files.get("radios.json", "{}")).get("radios") or []
+        except (ValueError, AttributeError):
+            rows = []
+        return rows, next((r for r in rows if r.get("transmit")), None)
+
+    def radio_state(self):
+        if "radios.json" not in self.files:
+            return "(empty)"
+        row = self.table()[1]
+        if row is None:
+            return "no transmitter"
+        return next((m["model"] for m in ri.load_models() if m["file"] == row.get("driver_file")), "from your files")
+
+    def radio(self):
+        if sv.head_row(self.files.get("radios.json", "{}")):
+            self.screen.say("", "Your files name a transmitter on a Raspberry Pi. This setup does not change it.")
+            return
+        models = ri.load_models()
+        while True:
+            n = self.screen.choose(f"RADIO\nNow: {self.radio_state()}\nSelect your radio.",
+                                   [m["model"] + ("" if m["transmit"] else "  (not supported to transmit)")
+                                    for m in models] + ["No transmitter: the station only receives"], keep="no change")
+            if n is None:
+                return
+            if n == len(models):
+                return self.no_transmitter()
+            if models[n]["transmit"]:
+                break
+            self.screen.refused(f"this version cannot transmit with the {models[n]['model']}.",
+                                "select another radio, or select \"No transmitter\".")
+        try:
+            self.transmitter(models[n])
+        except Leave:
+            self.screen.say("The radio values are not changed.")
+
+    def no_transmitter(self):
+        # The receiver's row stays when it names its input. {} is the installer's form for "no radio table".
+        keep = [r for r in self.table()[0] if r.get("driver") == "ale-scan" and r.get("sdrInput")]
+        self.save({"radios.json": json.dumps({"radios": keep} if keep else {}) + "\n", "gale-key.conf": None,
+                   "core-settings.conf": None})
+        self.screen.say("The files name no transmitter. If a radio is installed now, this does not remove it.")
+
+    def transmitter(self, model):
+        if self.tool() is None:
+            self.screen.refused("the programs that examine a radio are not installed on this computer.",
+                                "select \"No transmitter\" now and install. Then start this setup again and select "
+                                "your radio.")
+            return self.radio()
+        cable = "connect the USB cable of the radio or its interface to this computer. Then look again."
+        cat = self.pick("control port", lambda: ri.cat_candidates(self.system.by_id_ports()), cable)
+        try:
+            ptt = ri.choose_ports(self.system, cat, None, True)[1]
+            self.screen.say(f"The PTT port is on the same device: {os.path.basename(ptt)}")
+        except ri.NotFound:
+            ptt = self.pick("PTT port", lambda: [p for p in self.system.by_id_ports()
+                                                 if p != cat and ri.iface(p) != "00"], cable)
+        card = self.pick("sound card", self.system.audio_cards, cable)
+        line = ("rts", "dtr")[self.screen.choose(
+            "PTT LINE\nThis line tells the radio to transmit. An incorrect line can keep the radio in transmit.\n"
+            "Read it in the manual of your interface. The setup cannot find it for you.", ["RTS", "DTR"])]
+        changes = self.radio_files(model, cat, ptt, card, line)
+        argv = ["--radio", model["radio"], "--ptt-line", line, "--cat-port", cat, "--ptt-port", ptt,
+                "--audio-card", card]
+        if not self.dry_run(argv + ["--no-radio-check"], changes):
+            raise Leave
+        self.screen.say("", "The radio values are correct in form. The setup can now ask the radio for its frequency.")
+        while self.safe() == LOAD and not self.dry_run(argv, changes):
+            n = self.screen.choose("The radio was not read.", ["Try again", "Save the values without this check",
+                                                               "Go back. Change nothing"])
+            if n == 1:
+                break
+            if n == 2:
+                raise Leave
+        try:
+            self.save(changes)
+        except sv.Refused as e:
+            self.screen.refused(e, "select the radio again. If the message stays, examine your radio files.")
+
+    def radio_files(self, model, cat, ptt, card, line):
+        rows, row = self.table()
+        if row is not None and row.get("driver_file") == model["file"]:
+            table = json.loads(self.files["radios.json"])  # the person's own table: only the devices change
+            row = next(r for r in table["radios"] if r.get("transmit"))
+            row.update(cat_port=cat, ptt_port=ptt)
+            for p in table.get("patchConnectionsTable") or []:
+                if p.get("patchPortA") == f"{row['radio']}:data":
+                    p["patchPortB"] = f"audio:{card}"
+        else:
+            old = next((r for r in rows if r.get("driver") == "ale-scan"), None)
+            table = ri.build_table(model, model["radio"], cat, ptt, True, bool(old) or self.system.sdrplay_device(),
+                                   (old or {}).get("sdrInput"), card)
+        conf = self.files.get("gale-key.conf", "")
+        for key, v in (("cat-port", None), ("ptt-port", None), ("ptt-line", line), ("audio-card", card)):
+            conf = set_line(conf, key, v)  # the ports are in the radio table
+        return {"radios.json": ri.jdump(table).decode(), "gale-key.conf": conf,
+                "core-settings.conf": f"ptt-line = {line.upper()}\n"}
+
+    def dry_run(self, argv, changes):
+        """The radio installer's own check of these values. It changes nothing."""
+        with tempfile.TemporaryDirectory(prefix=".radio-check.", dir=self.folder.parent) as d:
+            os.mkdir(os.path.join(d, "radios"))
+            for rel, text in {**self.files, **changes}.items():
+                if rel == "radios.json" or rel.startswith("radios/"):
+                    with open(os.path.join(d, rel), "w", encoding="utf-8") as f:
+                        f.write(text)
+            code, result = self.check([*argv, "--table", os.path.join(d, "radios.json")])
+        if code == ri.EXIT_OK:
+            return True
+        do = {ri.EXIT_NOTFOUND: "examine the cable, the power of the radio, and the CAT speed in the radio menu.",
+              ri.EXIT_REFUSED: "correct what the message names. If it names a missing package, install with "
+                               "\"No transmitter\" first."}.get(code, "start the setup again. If the message stays, "
+                                                               "report it.")
+        self.screen.refused(result.get("error", "the radio check failed"), do)
+        return False
+
+    def safe(self):
+        """LOAD, OFF, or None. Asked before each step that can open a port of the radio."""
+        n = self.screen.choose("IS THE RADIO SAFE?\nThe radio can transmit for a moment when a program opens its port.",
+                               ["The radio is on, and connected to a dummy load", "The radio is off, or not connected",
+                                "No, or I am not sure"])
+        if n == 2:
+            self.screen.say("The setup does not open a port of the radio.")
+        return (LOAD, OFF, None)[n]
+
+    # -- the run
+
+    def items(self):
+        out = [("Station call", sv.station_of(self.files) or "(empty)", self.call)]
+        for s in self.chosen():
+            def read(rel):
+                return " ".join(sv.lines(self.files.get(rel, ""))) or "(empty)"
+            t, table = self.title(s), self.tables()[s]
+            out += [(f"{t}: encryption", "ON" if table["messages"]["encryption"] else "OFF",
+                     lambda s=s: self.encryption(s)),
+                    (f"{t}: your address", read(f"identity/{s}/own_address.txt"), lambda s=s: self.address(s)),
+                    (f"{t}: node address", read(f"identity/{s}/own_5066_address.txt"), lambda s=s: self.node(s)),
+                    (f"{t}: channels", "your file" if f"channels/{s}.json" in self.files else "no file of your own",
+                     lambda s=s: self.channels(s))]
+        n = len(list(csv.DictReader(io.StringIO(self.files.get("book.csv", "")))))
+        return out + [("Add a service", "", self.add_service), ("Radio", self.radio_state(), self.radio),
+                      ("Address book", f"{n} stations", self.book)]
+
+    def run(self):
+        s = self.screen
+        s.say("STATION SETUP", "This setup writes your station files. It does not transmit.",
+              "Type stop at any question to stop. The saved values stay.", f"Folder: {self.folder.top}")
+        if not sv.station_of(self.files):
+            self.call()
+        if not self.chosen():
+            self.add_service()
+        if "radios.json" not in self.files:
+            self.radio()
+        if "book.csv" not in self.files:
+            self.book()
+        while True:
+            items = self.items()
+            n = s.choose("YOUR VALUES. Select a value to change it.",
+                         [f"{label}: {state}" if state else label for label, state, _ in items], keep="finish")
+            if n is None:
+                break
+            items[n][2]()
+        return self.finish()
+
+    def finish(self):
+        s = self.screen
+        if not self.files:
+            s.say("There are no values. Nothing was written.")
+            return 0
+        for note in sv.built(self.folder.top)[2]:
+            s.say(f"Note: {note}")
+        for name in self.chosen():
+            self.module_note(self.tables()[name]["messages"].get("module"))
+        empty = [label for label, state, _ in self.items() if state == "(empty)"]
+        if empty:
+            s.say("", "These values are empty:", *(f"  {label}" for label in empty))
+        argv = ["bash", INSTALL, "--station-files", self.folder.top]
+        s.say("", "The station files pass the checks. This command installs them:",
+              f"  {shlex.join(argv)}")
+        if not s.confirm("Run it now?"):
+            s.say("Not installed. Start this setup again when you are ready.")
+            return 0
+        if self.safe() is None:
+            s.say("Not installed. Connect a dummy load or switch the radio off. Then start this setup again.")
+            return 0
+        code = self.install(argv)
+        if code:
+            s.refused(f"the installation stopped (exit {code}).",
+                      "read the lines above and correct what they name. Then start this setup again.")
+            return 1
+        s.say("The installation is complete. This setup gave no permission to transmit.")
+        return 0
+
+
+def main(argv=None, screen=None, **parts):
+    p = argparse.ArgumentParser(description="Guided setup of the station files (docs/guided-setup.md).")
+    p.add_argument("--dir", default=DEFAULT_DIR, help=f"the station files folder (default {DEFAULT_DIR})")
+    args = p.parse_args(argv)
+    screen = screen or Screen()
+    folder = Folder(args.dir)
+    if os.geteuid() == 0:
+        screen.refused("this is the root account.", "start the setup again as the station user.")
+        return 2
+    if os.path.realpath(REPO) == os.path.realpath(TREE):
+        screen.refused("this is the installed copy of the setup. It cannot run the installation.",
+                       "start scripts/guided_setup.py in the folder that you installed from.")
+        return 2
+    if os.path.commonpath([folder.top, REPO]) == REPO:
+        screen.refused("the folder is in the program's own folder, which is public.", "use a folder in your home folder.")
+        return 2
+    try:
+        folder.lock()
+        return Setup(folder, screen, **parts).run()
+    except (Stop, KeyboardInterrupt):
+        screen.say("", "Stopped. The saved values are complete. Start the setup again to continue.")
+        return 3
+    except sv.Refused as e:
+        screen.refused(e, "close the other window, or correct the file that the message names. Then start again.")
+        return 2
+    except (OSError, subprocess.SubprocessError) as e:
+        why = getattr(e, "strerror", None) or type(e).__name__
+        screen.refused(f"a step failed: {why}. The earlier files are not changed.",
+                       "examine the free space and the rights of the folder. Then start again.")
+        return 1
+    finally:
+        folder.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

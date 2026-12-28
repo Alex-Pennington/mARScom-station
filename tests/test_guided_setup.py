@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Tests for the guided setup of the station files (scripts/guided_setup.py), with typed answers.
+
+  python3 -I tests/test_guided_setup.py
+
+The devices are a fake root (by-id links, /proc/asound) and a fake CAT port. The installer is never run. Every value
+is invented. An audit hook sees each file that this process opens: no name under a dev/ folder may be opened, and the
+fake CAT port may be opened only after the answer to the dummy load question.
+
+radio_install.py needs files of the modem repository (gale_msg.py and others), which this checkout alone does not
+have. Here a stand-in takes the place of its dry run: the same device functions, and the same read of the radio. The
+class RealRadioCheck uses the real dry run and runs only in the assembled station tree."""
+import contextlib
+import glob
+import io
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path[:0] = [os.path.join(REPO, "scripts"), os.path.join(REPO, "tools")]
+SCRATCH = os.path.join(REPO, ".t")
+
+import guided_setup as gs  # noqa: E402
+import radio_drivers  # noqa: E402
+import radio_install as ri  # noqa: E402
+import station_values as sv  # noqa: E402
+
+CAT, PTT = "usb-Test_Dual_UART_TEST0000-if00-port0", "usb-Test_Dual_UART_TEST0000-if01-port0"
+OPENED = []
+sys.addaudithook(lambda event, args: OPENED.append(str(args[0])) if event == "open" else None)
+
+CALL, NONE = "test-a", ""
+SERVICE = ["1", "1", "Y", "testa", "0x0000101", ""]  # ARS, off, Y, address, node, the program's channels
+BOOK = ["1", "Far", "testb", "1", ""]
+
+
+def models():
+    return ri.load_models()
+
+
+def number(radio):
+    return str(1 + [m["radio"] for m in models()].index(radio))
+
+
+def put(path, text=""):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text)
+
+
+class Drv:
+    def __init__(self, answers=True):
+        self.answers = answers
+
+    def read(self):
+        if not self.answers:
+            raise radio_drivers.CatError("no answer")
+        return 7_000_000, "DIG"
+
+    def close(self):
+        pass
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        os.makedirs(SCRATCH, exist_ok=True)
+        self.root = tempfile.mkdtemp(prefix="guided.", dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.dir = os.path.join(self.root, "values")
+        self.fake = os.path.join(self.root, "fake")
+        self.byid = os.path.join(self.fake, "dev/serial/by-id")
+        os.makedirs(self.byid)
+        os.makedirs(os.path.join(self.fake, "home/member"))
+        self.events, self.shown, self.installs, self.answers_cat = [], [], [], True
+        self.install_code, self.tool = 0, "radio_install.py"
+
+    def port(self, *names):
+        for n in names:
+            put(os.path.join(self.byid, n))
+
+    def card(self, index, name):
+        card = os.path.join(self.fake, f"proc/asound/card{index}")
+        for sub in ("pcm0c", "pcm0p"):
+            os.makedirs(os.path.join(card, sub))
+        put(os.path.join(card, "id"), f"{name}\n")
+        put(os.path.join(card, "usbid"), "0000:0000\n")
+        os.symlink(card, os.path.join(self.fake, "proc/asound", name))
+
+    def devices(self):
+        self.port(CAT, PTT)
+        self.card(1, "CODEC")
+
+    def opener(self, spec, port):
+        self.events.append(("open", port))
+        return Drv(self.answers_cat)
+
+    def check(self, system, argv):
+        """The stand-in of radio_install.py --dry-run --json."""
+        a = ri.parser().parse_args(argv)
+        model = ri.pick_model(models(), a.radio)
+        try:
+            ri.choose_ports(system, a.cat_port, a.ptt_port, True)
+            ri.choose_card(system, a.audio_card)
+            ri.load_table(a.table, model)
+            if not a.no_radio_check:
+                ri.check_radio(model, a.cat_port, self.opener)
+        except ri.NotFound as e:
+            return ri.EXIT_NOTFOUND, {"error": str(e)}
+        except ri.Refused as e:
+            return ri.EXIT_REFUSED, {"error": str(e)}
+        return ri.EXIT_OK, {"ok": True}
+
+    def play(self, *answers):
+        """(exit code, text of the screen). An answer that is an exception is raised; no answer left is a stop."""
+        left, shown = list(answers), []
+
+        def read(prompt):
+            shown.append(prompt)
+            if not left:
+                raise EOFError
+            a = left.pop(0)
+            if isinstance(a, BaseException):
+                raise a
+            asked = next((i for i in range(len(shown) - 1, -1, -1) if "IS THE RADIO SAFE?" in shown[i]), None)
+            self.events.append(("safe" if asked is not None and asked >= len(shown) - 5 else "answer", a))
+            return a
+
+        def install(argv):
+            self.events.append(("install", argv))
+            self.installs.append(argv)
+            return self.install_code
+
+        system = ri.System(self.fake)
+        OPENED.clear()
+        # REPO + "/.": the scratch folder is in this checkout, which main() refuses (class Start proves that).
+        with mock.patch.object(gs, "REPO", REPO + "/."), mock.patch.dict(os.environ, {"TMPDIR": self.root}):
+            code = gs.main(["--dir", self.dir], gs.Screen(read, shown.append), install=install,
+                           system=system, check=lambda argv: self.check(system, argv), tool=lambda: self.tool)
+        self.left, text = left, "\n".join(shown)
+        self.safety(text)
+        return code, text
+
+    def safety(self, text):
+        """On every path: no device file is opened, the CAT port only after "dummy load", an install only after an
+        answer that the radio is safe, and nothing of a keying unit or a marker is written."""
+        self.assertEqual([p for p in OPENED if "/dev/serial" in p or p.startswith(("/dev/tty", "/dev/snd"))], [])
+        safe = None
+        for kind, what in self.events:
+            if kind == "safe":
+                safe = what
+            elif kind == "open":
+                self.assertEqual(safe, "1", "a port was opened with no dummy load answer")
+                self.assertTrue(what.endswith("-if00-port0") or "if0" not in what, what)
+            elif kind == "install":
+                self.assertIn(safe, ("1", "2"))
+        self.assertEqual(glob.glob(os.path.join(self.fake, "etc", "**"), recursive=True), [])
+        self.assertEqual(glob.glob(os.path.join(self.fake, "var", "**"), recursive=True), [])
+        for w in ("DUMMY_LOAD_CONFIRMED", "PTT_CONFIRMED", "ON_AIR_ENABLED"):
+            self.assertEqual(glob.glob(os.path.join(self.root, "**", w), recursive=True), [])
+
+    def files(self):
+        return sv.read_values(self.dir)
+
+    def radio(self, *more, model="ft897d"):
+        """Select the model, the one control port and the one sound card, RTS; then more."""
+        return [number(model), "Y", "Y", "1", *more]
+
+
+class Complete(Base):
+    def test_a_station_with_a_radio(self):
+        self.devices()
+        code, text = self.play(CALL, *SERVICE, *self.radio("1"), *BOOK, "", "Y", "1")
+        self.assertEqual((code, self.left), (0, []), text)
+        files = self.files()
+        sv.check(files)
+        self.assertEqual(sv.station_of(files), "TEST-A")
+        self.assertEqual(files["identity/amateur/own_address.txt"], "TESTA\n")
+        self.assertEqual(files["identity/amateur/own_5066_address.txt"], "0x0000101\n")
+        row = json.loads(files["radios.json"])["radios"][0]
+        self.assertEqual((row["cat_port"], row["ptt_port"]), (ri.BY_ID + CAT, ri.BY_ID + PTT))
+        self.assertEqual(files["gale-key.conf"], "ptt-line = rts\naudio-card = CODEC\n")
+        self.assertEqual(files["core-settings.conf"], "ptt-line = RTS\n")
+        self.assertIn("TESTB", files["book.csv"])
+        self.assertEqual(self.installs, [["bash", gs.INSTALL, "--station-files", self.dir]])
+        self.assertIn(("open", ri.BY_ID + CAT), [(k, w) for k, w in self.events if k == "open"])
+        p = subprocess.run([sys.executable, "-I", os.path.join(REPO, "scripts/station_values.py"), "check", self.dir],
+                           capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stdout)
+
+    def test_ars_with_no_private_module(self):
+        code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "n")
+        self.assertEqual((code, self.left), (0, []), text)
+        with open(os.path.join(REPO, "plans/services/amateur.json"), encoding="utf-8") as f:
+            self.assertEqual(self.files()["services/amateur.json"], f.read())
+        self.assertIn("The ARS key is published. It is not secret.", text)
+        self.assertNotIn("is not in this program", text)
+        self.assertEqual(self.files()["radios.json"], "{}\n")
+        self.assertEqual(self.installs, [])
+
+    def test_the_permissions(self):
+        old = os.umask(0)
+        self.addCleanup(os.umask, old)
+        self.play(CALL, *SERVICE)
+        for dp, _dns, fns in os.walk(self.dir):
+            self.assertEqual(stat.S_IMODE(os.stat(dp).st_mode), 0o700)
+            for n in fns:
+                self.assertEqual(stat.S_IMODE(os.stat(os.path.join(dp, n)).st_mode), 0o600)
+
+    def test_the_installer_is_not_run_when_the_radio_is_not_safe(self):
+        self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "Y", "3")
+        self.assertEqual(self.installs, [])
+
+    def test_an_installer_that_fails(self):
+        self.install_code = 2
+        code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "Y", "2")
+        self.assertEqual(code, 1)
+        self.assertIn("WHAT TO DO", text)
+
+
+class Encryption(Base):
+    def table(self):
+        return json.loads(self.files()["services/amateur.json"])["messages"]
+
+    def test_on_needs_a_y(self):
+        _, text = self.play(CALL, "1", "2", "", "2", "n", "2", "y")
+        self.assertIs(self.table()["encryption"], True)
+        self.assertEqual(self.table()["module"], "ars")
+        self.assertIn("You are responsible", text)
+
+    def test_nothing_is_written_without_a_y(self):
+        self.play(CALL, "1", "2", "")
+        self.assertNotIn("services/amateur.json", self.files())
+
+    def test_no_law_is_named(self):
+        _, text = self.play(CALL, *SERVICE)
+        for word in ("CFR", "FCC", "Part 97", " law"):
+            self.assertNotIn(word, text)
+
+
+class ServiceFiles(Base):
+    def service(self, change=None):
+        with open(os.path.join(REPO, "plans/services/amateur.json"), encoding="utf-8") as f:
+            table = json.load(f)
+        table.update(service="invented", display_name="INVENTED")
+        table["keying"]["identity_file"] = "invented/own_address.txt"
+        if change:
+            change(table)
+        path = os.path.join(self.root, "stick.json")
+        put(path, json.dumps(table))
+        return path
+
+    def test_an_invalid_file_is_refused_and_can_be_corrected(self):
+        bad = self.service(lambda t: t.pop("keying"))
+        code, text = self.play(CALL, "2", bad, "")
+        self.assertIn("not a service table that the controller accepts", text)
+        self.assertIn("WHAT TO DO: get a correct service file", text)
+        self.assertEqual(list(self.files()), ["appliance.conf"])
+
+    def test_a_module_that_the_program_does_not_have(self):
+        path = self.service(lambda t: t["messages"].update(module="invented"))
+        _, text = self.play(CALL, "2", path, "1", "Y")
+        self.assertIn("The module invented is not in this program", text)
+        self.assertEqual(json.loads(self.files()["services/invented.json"])["messages"]["module"], "invented")
+
+    def test_a_file_that_names_no_module(self):
+        path = self.service(lambda t: t["messages"].pop("module"))
+        self.play(CALL, "2", path, "1", "1", "Y")
+        self.assertIsNone(json.loads(self.files()["services/invented.json"])["messages"]["module"])
+
+    def test_a_device_name_is_not_opened(self):
+        _, text = self.play(CALL, "2", "/dev/null")
+        self.assertIn("there is no plain file", text)
+        self.assertNotIn("/dev/null", OPENED)
+
+    def test_wrong_values(self):
+        _, text = self.play("not a call!", CALL, "1", "1", "Y", "TEST-A", "TESTA", "101", "0x101")
+        self.assertEqual(text.count("NOT ACCEPTED"), 3)
+        self.assertEqual(self.files()["identity/amateur/own_5066_address.txt"], "0x101\n")
+
+
+class Devices(Base):
+    START = [CALL, *SERVICE]
+
+    def no_radio_written(self):
+        self.assertFalse({"radios.json", "gale-key.conf", "core-settings.conf"} & set(self.files()))
+
+    def test_no_cable(self):
+        _, text = self.play(*self.START, number("ft897d"), "2", "")
+        self.assertIn("no control port was found", text)
+        self.assertIn("WHAT TO DO: connect the USB cable", text)
+        self.no_radio_written()
+
+    def test_no_sound_card(self):
+        self.port(CAT, PTT)
+        _, text = self.play(*self.START, number("ft897d"), "Y", "2", "")
+        self.assertIn("no sound card was found", text)
+        self.no_radio_written()
+
+    def test_two_of_each_are_never_guessed(self):
+        self.devices()
+        other = [n.replace("TEST0000", "TEST0001") for n in (CAT, PTT)]
+        self.port(*other)
+        self.card(2, "OTHER")
+        _, text = self.play(*self.START, number("ft897d"), "", "2", "2", "2", "2", "", "n")
+        self.assertIn("Found 2 for the control port", text)
+        self.assertIn("Found 2 for the sound card", text)
+        row = json.loads(self.files()["radios.json"])["radios"][0]
+        self.assertEqual((row["cat_port"], row["ptt_port"]), tuple(ri.BY_ID + n for n in other))
+        self.assertEqual(self.files()["gale-key.conf"], "ptt-line = dtr\naudio-card = OTHER\n")
+        self.assertNotIn("open", [k for k, _ in self.events])  # "The radio is off": it is not asked
+
+    def test_a_ptt_port_that_is_not_beside_the_control_port(self):
+        self.port("usb-Test_One_A-port0", "usb-Test_One_B-port0")
+        self.card(1, "CODEC")
+        self.play(*self.START, number("ft897d"), "1", "Y", "Y", "1", "3")
+        row = json.loads(self.files()["radios.json"])["radios"][0]
+        self.assertEqual(row["ptt_port"], ri.BY_ID + "usb-Test_One_B-port0")
+
+    def test_an_unsupported_radio(self):
+        self.devices()
+        name = next(m["radio"] for m in models() if not m["transmit"])
+        _, text = self.play(*self.START, number(name), "")
+        self.assertIn("this version cannot transmit with", text)
+        self.no_radio_written()
+
+    def test_a_radio_that_does_not_answer(self):
+        self.devices()
+        self.answers_cat = False
+        _, text = self.play(*self.START, *self.radio("1", "3"))
+        self.assertIn("no radio answered", text)
+        self.assertIn("WHAT TO DO: examine the cable", text)
+        self.no_radio_written()
+
+    def test_no_port_is_opened_before_the_question(self):
+        self.devices()
+        for answer, opens in ((None, 0), ("3", 0), ("2", 0), ("1", 1)):
+            shutil.rmtree(self.dir, True)
+            self.events.clear()
+            self.play(*self.START, *self.radio(*([answer] if answer else [])))
+            self.assertEqual([k for k, _ in self.events].count("open"), opens, answer)
+            self.assertEqual("radios.json" in self.files(), answer is not None)
+
+
+    def test_the_radio_programs_are_not_installed(self):
+        self.devices()
+        self.tool = None
+        _, text = self.play(*self.START, number("ft897d"), str(len(models()) + 1))
+        self.assertIn('select "No transmitter" now and install', text)
+        self.assertEqual(self.files()["radios.json"], "{}\n")
+
+
+@unittest.skipUnless(gs.radio_tool() == os.path.join(REPO, "tools", "radio_install.py"),
+                     "needs the assembled station tree: radio_install.py reads files of the modem repository")
+class RealRadioCheck(Base):
+    def check(self, system, argv):
+        hooks = {"missing_packages": lambda: [], "opener": self.opener,
+                 "udev_props": lambda p: {"ID_VENDOR_ID": "aaaa", "ID_MODEL_ID": "bbbb", "ID_SERIAL_SHORT": "TEST0000",
+                                          "ID_USB_INTERFACE_NUM": ri.iface(p) or ""}}
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = ri.main([*argv, "--dry-run", "--no-keying-start", "--json", "--root", self.fake, "--home",
+                            "/home/member", "--user", "member", "--terminal", "term1"], hooks)
+        return code, json.loads(out.getvalue())
+
+    def test_the_real_dry_run_takes_the_files(self):
+        self.devices()
+        code, text = self.play(CALL, *SERVICE, *self.radio("1"), "", "", "n")
+        self.assertEqual((code, self.left), (0, []), text)
+        self.assertIn("radios.json", self.files())
+
+
+class Again(Base):
+    def test_a_second_run_shows_the_values_and_changes_one(self):
+        self.devices()
+        self.play(CALL, *SERVICE, *self.radio("2"), *BOOK, "", "n")
+        before = self.files()
+        code, text = self.play("3", "testc", "", "n")
+        self.assertEqual((code, self.left), (0, []), text)
+        for shown in ("Station call: TEST-A", "ARS: encryption: OFF", "ARS: your address: TESTA", "Yaesu FT-897D",
+                      "Address book: 1 stations"):
+            self.assertIn(shown, text)
+        after = self.files()
+        self.assertEqual(after.pop("identity/amateur/own_address.txt"), "TESTC\n")
+        before.pop("identity/amateur/own_address.txt")
+        self.assertEqual(after, before)
+
+    def test_from_a_radio_to_no_transmitter(self):
+        self.devices()
+        self.play(CALL, *SERVICE, *self.radio("2"), "", "", "n")
+        self.play("", "7", str(len(models()) + 1))  # the book is empty, then the menu
+        self.assertEqual(self.files()["radios.json"], "{}\n")
+        self.assertNotIn("gale-key.conf", self.files())
+
+    def test_a_table_of_the_person_keeps_its_other_values(self):
+        self.devices()
+        self.play(CALL, *SERVICE, *self.radio("2"), "", "", "n")
+        path = os.path.join(self.dir, "radios.json")
+        table = json.loads(self.files()["radios.json"])
+        table["radios"][0]["hfPortDescr"] = "invented text"
+        put(path, json.dumps(table))
+        self.play("", "7", *self.radio("2"))
+        self.assertEqual(json.loads(self.files()["radios.json"])["radios"][0]["hfPortDescr"], "invented text")
+
+    def test_a_stop_at_each_question(self):
+        self.devices()
+        full = [CALL, *SERVICE, *self.radio("1"), *BOOK, "", "Y", "1"]
+        for stop in ("stop", KeyboardInterrupt()):
+            for n in range(len(full)):
+                shutil.rmtree(self.dir, True)
+                self.events.clear()
+                self.assertEqual(self.play(*full[:n], stop)[0], 3, n)
+                if os.path.isdir(self.dir):
+                    sv.check(self.files())
+                self.assertEqual([f for f in os.listdir(self.root) if f.endswith(".new")], [])
+        self.assertEqual(self.installs, [])
+
+    def test_a_failure_in_a_save_leaves_the_earlier_files(self):
+        self.play(CALL, *SERVICE)
+        before = self.files()
+        for name in ("exchange", "fsync"):
+            with mock.patch.object(gs, name, side_effect=OSError(28, "No space left on device")):
+                code, text = self.play("", "")
+                self.assertEqual(code, 3)
+                code, text = self.play(str(len(models()) + 1))
+            self.assertEqual(code, 1, name)
+            self.assertIn("WHAT TO DO", text)
+            self.assertEqual(self.files(), before)
+
+    def test_a_kill_before_the_exchange_leaves_the_earlier_files(self):
+        self.play(CALL, *SERVICE)
+        before = self.files()
+        child = ("import os,sys; sys.path[:0]=[sys.argv[1]]; import guided_setup as g\n"
+                 "g.exchange=lambda a,b: os._exit(9)\n"
+                 "g.Folder(sys.argv[2]).save({'appliance.conf':'station = TEST-Z\\n'})\n")
+        p = subprocess.run([sys.executable, "-I", "-c", child, os.path.join(REPO, "scripts"), self.dir])
+        self.assertEqual(p.returncode, 9)
+        self.assertEqual(self.files(), before)
+        self.play("", "", "1", "test-b")
+        self.assertEqual(sv.station_of(self.files()), "TEST-B")
+        self.assertFalse(os.path.exists(os.path.join(self.root, ".values.new")))
+
+    def test_one_setup_at_a_time(self):
+        first = gs.Folder(self.dir)
+        first.lock()
+        with contextlib.closing(first):
+            code, text = self.play()
+        self.assertEqual(code, 2)
+        self.assertIn("another window", text)
+
+
+class Start(unittest.TestCase):
+    def test_the_installed_copy_does_not_run_the_installer(self):
+        shown = []
+        with mock.patch.object(gs, "TREE", REPO):
+            self.assertEqual(gs.main([], gs.Screen(None, shown.append)), 2)
+        self.assertIn("installed copy", "\n".join(shown))
+
+    def test_the_radio_check_is_always_a_dry_run(self):
+        with mock.patch.object(gs, "radio_tool", lambda: "/x/radio_install.py"), \
+                mock.patch.object(gs.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 3, '{"error": "x"}', "")
+            self.assertEqual(gs.radio_check(["--radio", "x"]), (3, {"error": "x"}))
+        self.assertLessEqual({"--dry-run", "--no-keying-start", "--json"}, set(run.call_args[0][0]))
+
+    def test_a_folder_in_the_public_checkout_is_refused(self):
+        shown = []
+        self.assertEqual(gs.main(["--dir", os.path.join(REPO, "values")], gs.Screen(None, shown.append)), 2)
+        self.assertIn("public", "\n".join(shown))
+
+
+if __name__ == "__main__":
+    unittest.main()
