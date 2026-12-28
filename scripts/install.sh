@@ -941,15 +941,14 @@ name_modules() {
         module=$(awk -v s="$sum" -v f="$n" '!/^#/ && $1 == s && $2 == f { print $3; exit }' "$rows")
         if [[ -n $module ]]; then
             new=$STATE/$n
-            python3 -I -c 'import json, re, sys
-line = b"\"module\": " + json.dumps(sys.argv[3]).encode() + b","
-text, n = re.subn(rb"(\n([ \t]*)\"encryption\": *(?:true|false),)", lambda m: m.group(1) + b"\n" + m.group(2) + line,
-                  open(sys.argv[1], "rb").read(), count=1)
-if n != 1:
-    sys.exit("no messages.encryption line")
-open(sys.argv[2], "wb").write(text)' "$t" "$new" "$module" || die "Cannot add messages.module to $t."
+            python3 -IB -c 'import sys
+sys.path.insert(0, sys.argv[1])
+import station_values as sv
+open(sys.argv[3], "wb").write(sv.named_table(open(sys.argv[2], "rb").read(), sys.argv[4]))' \
+                "$STATION_SRC/scripts" "$t" "$new" "$n" || die "Cannot add messages.module to $t."
             must sudo install -m 644 "$new" "$t"
             record "$STATE/restart-needed" "A service table names its message rules."
+            CHANGED=1
             say "  $t: messages.module is now \"$module\"."
         else
             say "  $t has no messages.module, so it keeps the message rules that it had before. You can set messages.module as docs/services.md tells."
@@ -981,7 +980,6 @@ work_8() {
         must sudo install -D -m 644 "$STATION_SRC/plans/$table" "$TABLES/$table"
         new_tables=1
     done
-    ((DRY)) || name_modules
     if ! no_radio_conf; then
         record "$RX_CONF" "radio = none"
         must chmod 600 "$RX_CONF"
@@ -1644,6 +1642,8 @@ stage() {
     local n=$1
     CURRENT=$n
     say "Stage $n: ${NAMES[n]}"
+    # Here, not in work_8: a station with a radio passes check_8 and does not run it.
+    if ((n == 8 && !DRY)); then name_modules; fi
     if ((n == 0)); then
         check_0
         RESULT[0]="done"
@@ -1665,6 +1665,11 @@ stage() {
         receiver_possible
     fi
     ((!FRESH || n != 8)) || fresh_tree
+    # work_8 restarts the core for a new table. Where it did not run, it is done here.
+    if ((n == 8 && !DRY)) && [[ -e $STATE/restart-needed && -x $BIN/appliance-core ]]; then
+        restart_both
+        rm -f "$STATE/restart-needed"
+    fi
     local had=0
     [[ ! -e $STATE/radio-side.done ]] || had=1
     if ((n == 8)) && [[ -n $VALUES ]]; then apply_values; fi

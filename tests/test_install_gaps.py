@@ -298,6 +298,143 @@ class MessageRules(Base):
         self.assertEqual(self.read(), self.versions[0])
 
 
+# station_values.py tables as it is, with the computer's folders moved into the test's and no sudo.
+VALUES_RUN = """import os, subprocess, sys
+repo, t = os.environ["REPO"], os.environ["T"]
+sys.path.insert(0, os.path.join(repo, "scripts"))
+import station_values as sv
+sv.ETC, sv.GALE_DIR, sv.CONF = t + "/etc", t + "/gale", t + "/appliance.conf"
+real = subprocess.run
+subprocess.run = lambda argv, **kw: real(argv[1:] if argv[0] == "sudo" else argv, **kw)
+sys.exit(sv.main(sys.argv[1:]))
+"""
+
+# What stage 8 calls and this test does not run. An install into the test's own folder is done; all else is noted.
+STAGE_STUBS = r'''
+STATION_SRC=$REPO BIN=$T/bin CTL=$T/ctl.sock CHANGED=0 ONLY='' PEERS=() ACTIVE=' gale-rx '
+declare -a NAMES RESULT
+NAMES[8]=controller
+must() { echo "must $*" >>"$T/calls"; local a=("$@"); [[ ${a[0]} == sudo ]] && a=("${a[@]:1}")
+    [[ ${a[0]} != install || ${!#} != "$T"/* ]] || "${a[@]}" || die "install failed"; }
+quiet() { :; }; sudo() { :; }; getent() { :; }; at_pin() { :; }; radio_stamp() { echo stamp; }
+build_tree() { mkdir -p "$TREE/tools" && touch "$TREE/tools/gale_rx.py"; }
+systemctl() { [[ " $* " != *" is-active "* && " $* " != *" is-enabled "* ]] || return 0; }
+answers() { :; }; controller_answers() { :; }; fresh_tree() { :; }; fresh_py() { :; }; radio_refresh() { :; }
+health_side() { :; }; radio_side() { :; }; tuner_side() { :; }
+values() { [[ $1 != tables ]] || python3 -IB "$T/values.py" "$@"; }
+'''
+
+
+class StageEight(Base):
+    """install.sh stage 8 as a run takes it, with the values step: the published table gets its column, once."""
+
+    FUNCTIONS = ("table_has_module", "name_modules", "no_radio_conf", "radio_configured", "shipped_services",
+                 "tables_there", "rx_unit", "check_8", "work_8", "restart_both", "apply_values", "stage")
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            install = f.read()
+        self.functions = "\n".join(re.search(rf"(?ms)^{name}\(\) \{{[^\n]*\}}$|^{name}\(\) \{{.*?^\}}$", install).group(0)
+                                   for name in self.FUNCTIONS)
+        self.old = json.loads(zlib.decompress(base64.b64decode(PUBLISHED)))[0]
+        self.named = self.old.replace('"encryption": false,\n', '"encryption": false,\n    "module": "ars",\n', 1)
+        self.assertEqual(json.loads(self.named)["messages"]["module"], "ars")
+        self.put("values.py", VALUES_RUN)
+        self.put("bin/appliance-core", "")
+        os.chmod(os.path.join(self.t, "bin", "appliance-core"), 0o755)
+
+    def radio(self):
+        self.put("etc/radios.json", "{}")
+
+    def read(self, rel="etc/services/amateur.json"):
+        with open(os.path.join(self.t, rel), "rb") as f:
+            return f.read().decode()
+
+    def run_stage(self, values=None, fresh=False):
+        """One run of stage 8: (its output, the restarts of the core, the restarts of the controller)."""
+        if values is not None:
+            self.put("values/services/amateur.json", values)
+        folder = "$T/values" if values is not None else ""
+        before = len(self.calls())
+        code, out = self.sh(STAGE_STUBS + self.functions + f'\nFRESH={int(fresh)} VALUES={folder}\nstage 8\n')
+        self.assertEqual(code, 0, out)
+        if values is not None:
+            self.assertEqual(self.read("values/services/amateur.json"), values)  # never written
+        calls = self.calls()[before:]
+        core = calls.count("must systemctl --user restart appliance-core")
+        return out, core, sum(c.startswith("restart_rx ") for c in calls)
+
+    def check(self, radio, values, fresh=False):
+        if radio:
+            self.radio()
+        else:
+            os.unlink(os.path.join(self.t, "gale-rx.conf"))  # an empty file counts as a configured radio
+        self.put("etc/services/amateur.json", self.old)
+        out, core, controller = self.run_stage(values, fresh)
+        self.assertEqual(self.read(), self.named, out)
+        self.assertEqual(core, 1, out)
+        # A controller with a radio reads the table at its next start; with none, stage 8 starts it.
+        self.assertEqual(controller == 0, radio, out)
+        out, core, controller = self.run_stage(values)
+        self.assertEqual(self.read(), self.named, out)
+        self.assertEqual(core, 0, out)
+
+    def test_radio_and_the_old_table_in_the_values(self):
+        self.check(True, self.old)
+
+    def test_radio_and_no_values(self):
+        self.check(True, None)
+
+    def test_radio_fresh_run(self):
+        self.check(True, self.old, fresh=True)
+
+    def test_no_radio_and_the_old_table_in_the_values(self):
+        self.check(False, self.old)
+
+    def test_no_radio_and_no_values(self):
+        self.check(False, None)
+
+    def test_the_old_table_in_the_values_and_none_installed_or_the_shipped_one(self):
+        with open(os.path.join(REPO, "plans", "services", "amateur.json"), encoding="utf-8") as f:
+            shipped = f.read()
+        self.radio()
+        for installed in (None, shipped):
+            if installed:
+                self.put("etc/services/amateur.json", installed)
+            out = self.run_stage(self.old)[0]
+            self.assertEqual(self.read(), self.named, out)
+
+    def test_an_operator_changed_table_is_not_changed(self):
+        self.radio()
+        changed = self.old.replace('"reference_old_s": ', '"reference_old_s": 1', 1)
+        for values in (self.old, None):
+            self.put("etc/services/amateur.json", changed)
+            out, core, _ = self.run_stage(values)
+            self.assertEqual(self.read(), changed, out)
+            self.assertEqual(core, 0, out)
+            self.assertIn("is your own version, so it is not changed", out)
+        self.assertIn("kept as you changed it 1", self.run_stage(self.old)[0])
+
+    def test_a_table_with_the_column_is_not_changed(self):
+        self.radio()
+        data = self.named.replace('"ars",', '"mars",')
+        for values in (None, self.old):
+            self.put("etc/services/amateur.json", data)
+            out, core, _ = self.run_stage(values)
+            self.assertEqual(self.read(), data, out)
+            self.assertEqual(core, 0, out)
+
+    def test_a_table_named_by_an_earlier_run_takes_newer_values(self):
+        self.radio()
+        self.put("etc/services/amateur.json", self.old)
+        self.run_stage()
+        newer = self.named.replace('"reference_old_s": ', '"reference_old_s": 1', 1)
+        out, core, _ = self.run_stage(newer)
+        self.assertEqual(self.read(), newer, out)
+        self.assertEqual(core, 1, out)
+
+
 @unittest.skipUnless(os.path.isfile(os.path.join(REPO, "tools", "agent_walk.py")), "not the assembled tree")
 class StationTools(Base):
     """Every program that is run out of a station's tools folder, with every tools/ module it imports, is in the
