@@ -23,6 +23,7 @@ Then start the setup again and select your radio.
 | Service | A service of the list, or the service file of another service |
 | Encryption, for each service | On or off, and `Y` to confirm |
 | Your address and STANAG 5066 node address, for each service | The person who manages the network gives the node address |
+| STANAG 5066 node addresses of the other stations, for each service that uses ARQ | The person who manages the network gives them |
 | Channels, for each service | A channel file, or the list of the program |
 | Radio | The model, the control port, the PTT port, the sound card and the PTT line. Or "No transmitter" |
 | Address book | The name, address and service of each other station |
@@ -54,11 +55,13 @@ version cannot copy a module.
 - Each save makes a new folder beside `DIR`, checks it, and exchanges the two in one step (`renameat2`). If the power
   fails, the earlier files stay complete. The folders have mode 0700 and the files 0600.
 - `radios.json` with `{}` means "No transmitter".
+- The node addresses of the other stations are in `peer/<service>/peer_5066_addresses.txt`, one `ADDRESS 0xNODE` on each
+  line. The program has no address of another station. With this file, do not give `--peer-station-files` to
+  `install.sh`: it refuses the two together.
 - Exit codes: 0 complete, 1 a step failed, 2 refused, 3 stopped by the person.
 
 ## Not included
 
 - The copy of a module from outside the program.
-- The node addresses of other stations (`peer/`). `install.sh` names a service that needs them.
 - The start of the keying services after a restart.
 - A test with a real radio, a real sound card or a real installation.

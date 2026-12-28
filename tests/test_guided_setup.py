@@ -39,7 +39,8 @@ OPENED = []
 sys.addaudithook(lambda event, args: OPENED.append(str(args[0])) if event == "open" else None)
 
 CALL, NONE = "test-a", ""
-SERVICE = ["1", "1", "Y", "testa", "0x0000101", ""]  # ARS, off, Y, address, node, the program's channels
+PEER = ["1", "testb", "0x0000102", ""]
+SERVICE = ["1", "1", "Y", "testa", "0x0000101", "", ""]  # ARS, off, Y, address, node, no peer, the program's channels
 BOOK = ["1", "Far", "testb", "1", ""]
 
 
@@ -287,6 +288,54 @@ class ServiceFiles(Base):
         self.assertEqual(self.files()["identity/amateur/own_5066_address.txt"], "0x101\n")
 
 
+class Peers(Base):
+    REL = "peer/amateur/peer_5066_addresses.txt"
+    FIRST = [CALL, *SERVICE[:5]]
+
+    def test_the_file_is_the_one_that_the_installer_takes(self):
+        _, text = self.play(*self.FIRST, *PEER, "", str(len(models()) + 1), "", "", "n")
+        self.assertIn("NODE ADDRESSES OF THE OTHER STATIONS in ARS", text)
+        self.assertEqual(self.files()[self.REL], "TESTB 0x0000102\n")
+        self.assertEqual(sv.built(self.dir)[0][self.REL], "TESTB 0x0000102\n")
+        self.assertEqual(sv.kind_of(self.REL), "peers")
+        self.assertIn("node addresses of the other stations: 1 stations", text)
+
+    def test_no_station_comes_with_the_tool(self):
+        _, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "n")
+        self.assertNotIn(self.REL, self.files())
+        self.assertIn("  ARS: node addresses of the other stations", text.split("These values are empty:")[1])
+
+    def test_wrong_values_are_not_saved(self):
+        for call, node in (("testb", "102"), ("testb", "0x0"), ("testb", "0x0FFFFFFF"), ("test b", "0x102"),
+                           ("test-b", "0x102")):
+            shutil.rmtree(self.dir, True)
+            _, text = self.play(*self.FIRST, "1", call, node, "", "")
+            self.assertIn("NOT ACCEPTED", text, (call, node))
+            self.assertIn("WHAT TO DO", text)
+            self.assertNotIn(self.REL, self.files())
+
+    def test_change_and_remove_keep_the_other_lines(self):
+        self.play(*self.FIRST, *PEER)
+        put(os.path.join(self.dir, self.REL), "# invented note\nTESTB 0x0000102\nTESTC 0x0000103\n")
+        self.play(str(len(models()) + 1), "", "5", "1", "testb", "0x0000109", "")
+        self.assertEqual(self.files()[self.REL], "# invented note\nTESTC 0x0000103\nTESTB 0x0000109\n")
+        self.play("", "5", "2", "1", "")
+        self.assertEqual(self.files()[self.REL], "# invented note\nTESTB 0x0000109\n")
+        self.play("", "5", "2", "1", "")
+        self.assertNotIn(self.REL, self.files())
+
+    def test_only_a_service_that_runs_arq_is_asked(self):
+        with open(os.path.join(REPO, "plans/services/amateur.json"), encoding="utf-8") as f:
+            table = json.load(f)
+        table.update(service="invented", display_name="INVENTED", transmit=False)
+        table["keying"]["identity_file"] = "invented/own_address.txt"
+        path = os.path.join(self.root, "stick.json")
+        put(path, json.dumps(table))
+        _, text = self.play(CALL, "2", path, "1", "Y", "testa", "", "")
+        self.assertIn("CHANNELS of INVENTED", text)
+        self.assertNotIn("NODE ADDRESSES OF THE OTHER STATIONS", text)
+
+
 class Devices(Base):
     START = [CALL, *SERVICE]
 
@@ -396,7 +445,7 @@ class Again(Base):
     def test_from_a_radio_to_no_transmitter(self):
         self.devices()
         self.play(CALL, *SERVICE, *self.radio("2"), "", "", "n")
-        self.play("", "7", str(len(models()) + 1))  # the book is empty, then the menu
+        self.play("", "8", str(len(models()) + 1))  # the book is empty, then the menu
         self.assertEqual(self.files()["radios.json"], "{}\n")
         self.assertNotIn("gale-key.conf", self.files())
 
@@ -407,7 +456,7 @@ class Again(Base):
         table = json.loads(self.files()["radios.json"])
         table["radios"][0]["hfPortDescr"] = "invented text"
         put(path, json.dumps(table))
-        self.play("", "7", *self.radio("2"))
+        self.play("", "8", *self.radio("2"))
         self.assertEqual(json.loads(self.files()["radios.json"])["radios"][0]["hfPortDescr"], "invented text")
 
     def test_a_stop_at_each_question(self):

@@ -302,6 +302,8 @@ class Setup:
         self.encryption(name, text)
         self.address(name)
         self.node(name)
+        if name in self.arq():
+            self.peers(name)
         self.channels(name)
 
     def service_file(self):
@@ -387,6 +389,52 @@ class Setup:
         self.value("Type the node address. Enter: no change. Type - to remove it.",
                    lambda a: {rel: None if a == "-" else f"{a}\n"},
                    "type 0x and 1 to 7 digits (0-9, A-F), for example 0x0000101.")
+
+    def arq(self):
+        """The services that run ARQ, by the rule of the installer."""
+        shipped = sv.with_shipped_tables({r: t.encode() for r, t in self.files.items()},
+                                         os.path.join(REPO, "plans", "services"))
+        return sv.arq_services(shipped)
+
+    def peer_rows(self, name):
+        return sv.peer_lines(self.files.get(f"peer/{name}/{sv.S5066_PEERS}", "").encode())
+
+    def peers(self, name):
+        """The node addresses of the other stations: peer/<service>/peer_5066_addresses.txt, 'CALL 0xADDRESS' lines."""
+        rel = f"peer/{name}/{sv.S5066_PEERS}"
+        while True:
+            rows = self.peer_rows(name)
+            self.screen.say("", f"NODE ADDRESSES OF THE OTHER STATIONS in {self.title(name)}",
+                            "Your station uses them to confirm messages with a station. Without the node address of",
+                            "a station, it cannot do this. The person who manages the network gives them.",
+                            *(f"  {call}  {node}" for call, node in rows))
+            n = self.screen.choose("Node addresses:", ["Add or change a station"] + ["Remove a station"] * bool(rows),
+                                   keep="no change")
+            if n is None:
+                return
+            if n == 1:
+                k = self.screen.choose("Select the station to remove.", [call for call, _ in rows], keep="no change")
+                if k is not None:
+                    self.save({rel: self.peer_text(rel, rows[k][0])})
+                continue
+            call = self.screen.ask("Type the address of the other station in the service, for example TESTB.\n"
+                                   "Enter: go back.").upper()
+            if call:
+                self.value(f"Type the node address of {call}. Enter: go back.",
+                           lambda a: {rel: self.peer_text(rel, call, a)},
+                           "type 0x and 1 to 7 digits (0-9, A-F), for example 0x0000102. An address has only letters "
+                           "and digits. If it is wrong, press Enter and add the station again.")
+
+    def peer_text(self, rel, call, node=None):
+        """The file with the line of call set (node None: removed; no line left: None). Each other line stays."""
+        keep = [ln for ln in self.files.get(rel, "").splitlines() if ln.split("#", 1)[0].split()[:1] != [call]]
+        if node is not None:
+            line = f"{call} {node}"
+            if not sv.peer_lines(line.encode()):  # the controller's own reader of this file
+                raise sv.Refused("the controller does not take this node address")
+            keep.append(line)
+        text = "".join(f"{ln}\n" for ln in keep)
+        return text if sv.peer_lines(text.encode()) else None
 
     def channels(self, name):
         rel = f"channels/{name}.json"
@@ -572,6 +620,7 @@ class Setup:
 
     def items(self):
         out = [("Station call", sv.station_of(self.files) or "(empty)", self.call)]
+        arq = self.arq()
         for s in self.chosen():
             def read(rel):
                 return " ".join(sv.lines(self.files.get(rel, ""))) or "(empty)"
@@ -579,8 +628,12 @@ class Setup:
             out += [(f"{t}: encryption", "ON" if table["messages"]["encryption"] else "OFF",
                      lambda s=s: self.encryption(s)),
                     (f"{t}: your address", read(f"identity/{s}/own_address.txt"), lambda s=s: self.address(s)),
-                    (f"{t}: node address", read(f"identity/{s}/own_5066_address.txt"), lambda s=s: self.node(s)),
-                    (f"{t}: channels", "your file" if f"channels/{s}.json" in self.files else "no file of your own",
+                    (f"{t}: node address", read(f"identity/{s}/own_5066_address.txt"), lambda s=s: self.node(s))]
+            if s in arq:
+                n = len(self.peer_rows(s))
+                out += [(f"{t}: node addresses of the other stations", f"{n} stations" if n else "(empty)",
+                         lambda s=s: self.peers(s))]
+            out += [(f"{t}: channels", "your file" if f"channels/{s}.json" in self.files else "no file of your own",
                      lambda s=s: self.channels(s))]
         n = len(list(csv.DictReader(io.StringIO(self.files.get("book.csv", "")))))
         return out + [("Add a service", "", self.add_service), ("Radio", self.radio_state(), self.radio),
