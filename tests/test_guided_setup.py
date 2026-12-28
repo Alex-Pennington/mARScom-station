@@ -690,10 +690,12 @@ class Ready(Base):
             for second in gs.STOP_SIGNALS:
                 self.units = Units(self.events)
                 self.events.clear()
-                self.units.at_start = lambda: os.kill(os.getpid(), first)
+                went_on = []  # the signal is noted: an exception could come at a moment when no code takes it
+                self.units.at_start = lambda: (os.kill(os.getpid(), first), went_on.append(True))
                 self.units.at_stop = lambda: os.kill(os.getpid(), second)
                 before = [signal.getsignal(s) for s in gs.STOP_SIGNALS]
                 text = self.ready("1", "Y")
+                self.assertEqual(went_on, [True])
                 self.assertEqual(self.units.on(), [])
                 self.assertIn("The programs that this choice started are off again.", text)
                 self.assertIn("Stopped.", text)
@@ -905,9 +907,10 @@ class Start(unittest.TestCase):
         shown = []
         os.makedirs(SCRATCH, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
-            link = os.path.join(d, "link")
-            os.symlink(REPO, link)
-            for repo, folder in ((REPO, REPO), (REPO, link), (link, REPO), (link, link)):
+            program, link = os.path.join(d, "program"), os.path.join(d, "link")  # neither is in the other
+            os.mkdir(program)
+            os.symlink(program, link)
+            for repo, folder in ((program, program), (program, link), (link, program), (link, link)):
                 with mock.patch.object(gs, "REPO", repo), \
                         mock.patch.object(gs.os.path, "lexists", lambda path: False):  # no .git: an unpacked archive
                     code = gs.main(["--dir", os.path.join(folder, "values")], gs.Screen(None, shown.append))
