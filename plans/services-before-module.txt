@@ -1,0 +1,18 @@
+# The service tables that were published without messages.module. scripts/install.sh adds the module of a row to an
+# installed table that has that SHA-256 and that file name, and to no other. The list is closed: every later
+# published table has the column.
+#
+# SHA-256 of the file                                             table file     module
+# 2026-12-27
+c05082bae9e3675ea28ffccadcf7c9ffb394811f9ff1911df7f096e68096a586  amateur.json   ars
+# 2026-12-18
+d87086ea05538a967c0593c9e0273401db6ebf348d278bf36be2ef433e32ca6f  amateur.json   ars
+3b816844495715516e765206026a378d26e9a099a45ac7cd13892b3f71490105  amateur.json   ars
+# 2026-12-16
+02ff21f24271e9cea9f707f70428d3aa0e2fddd0c931a7f625b87b8ffd7445d6  amateur.json   ars
+# 2026-12-12
+fc10872c17177de2f3b36aca8cac02d4ca90f2b656349fc612cb9ff5dbf720ad  amateur.json   ars
+# 2026-12-09
+e35e5fc726d308c5e5c18456390e1541204180bb4ed76c4a10c36b9e93f684f9  amateur.json   ars
+# 2026-12-06
+112b367d1a819705a659c90282f0324096f8ded66d10d62232680fd244565c49  amateur.json   ars

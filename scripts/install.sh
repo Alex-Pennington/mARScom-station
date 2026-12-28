@@ -924,47 +924,37 @@ build_tree() {
         [[ -f $TREE/tools/$name.py ]] || die "The controller's files are not complete."
     done
 }
-# messages.module names a service's message rules. An amateur table that is byte for byte a version of
-# plans/services/amateur.json published before the column gets "ars": it is ours, not the operator's. No other
-# table is changed; for each one with no column, the operator is told.
-# The SHA-256 of each such version, newest first. The list is closed: every later version has the column.
-AMATEUR_BEFORE_MODULE=(
-    c05082bae9e3675ea28ffccadcf7c9ffb394811f9ff1911df7f096e68096a586  # 2026-12-27, the service named ARS
-    d87086ea05538a967c0593c9e0273401db6ebf348d278bf36be2ef433e32ca6f  # 2026-12-18
-    3b816844495715516e765206026a378d26e9a099a45ac7cd13892b3f71490105  # 2026-12-18
-    02ff21f24271e9cea9f707f70428d3aa0e2fddd0c931a7f625b87b8ffd7445d6  # 2026-12-16
-    fc10872c17177de2f3b36aca8cac02d4ca90f2b656349fc612cb9ff5dbf720ad  # 2026-12-12
-    e35e5fc726d308c5e5c18456390e1541204180bb4ed76c4a10c36b9e93f684f9  # 2026-12-09
-    112b367d1a819705a659c90282f0324096f8ded66d10d62232680fd244565c49  # 2026-12-06
-)
+# messages.module names a service's message rules. A table with no column that is byte for byte a version
+# published without it gets the module of its row in plans/services-before-module.txt: it is ours, not the
+# operator's. No other table is changed; for each one with no column, the operator is told.
 table_has_module() {
     python3 -I -c 'import json, sys; sys.exit(0 if "module" in json.load(open(sys.argv[1]))["messages"] else 1)' "$1"
 }
-published_amateur() {
-    local sum
-    sum=$(sha256sum "$1" | cut -d' ' -f1)
-    [[ " ${AMATEUR_BEFORE_MODULE[*]} " == *" $sum "* ]]
-}
 name_modules() {
-    local t n new
+    local t n new sum module published rows=$STATION_SRC/plans/services-before-module.txt
+    [[ -r $rows ]] || die "The list of published service tables is not there: $rows"
     for t in "$TABLES"/services/*.json; do
         [[ -e $t ]] || continue
         table_has_module "$t" && continue
-        n=$(basename "$t" .json)
-        if [[ $n == amateur ]] && published_amateur "$t"; then
-            new=$STATE/amateur.json
-            python3 -I -c 'import re, sys
-text, n = re.subn(rb"(\n([ \t]*)\"encryption\": *(?:true|false),)", lambda m: m.group(1) + b"\n" + m.group(2) + b"\"module\": \"ars\",",
+        n=$(basename "$t")
+        sum=$(sha256sum "$t" | cut -d' ' -f1)
+        module=$(awk -v s="$sum" -v f="$n" '!/^#/ && $1 == s && $2 == f { print $3; exit }' "$rows")
+        if [[ -n $module ]]; then
+            new=$STATE/$n
+            python3 -I -c 'import json, re, sys
+line = b"\"module\": " + json.dumps(sys.argv[3]).encode() + b","
+text, n = re.subn(rb"(\n([ \t]*)\"encryption\": *(?:true|false),)", lambda m: m.group(1) + b"\n" + m.group(2) + line,
                   open(sys.argv[1], "rb").read(), count=1)
 if n != 1:
     sys.exit("no messages.encryption line")
-open(sys.argv[2], "wb").write(text)' "$t" "$new" || die "Cannot add messages.module to $t."
+open(sys.argv[2], "wb").write(text)' "$t" "$new" "$module" || die "Cannot add messages.module to $t."
             must sudo install -m 644 "$new" "$t"
-            record "$STATE/restart-needed" "The amateur table names its message rules."
-            say "  $t: messages.module is now \"ars\"."
+            record "$STATE/restart-needed" "A service table names its message rules."
+            say "  $t: messages.module is now \"$module\"."
         else
-            say "  $t has no messages.module, so it keeps the MARS message rules. Set it: \"mars\", \"ars\" or null (ACP as written)."
-            [[ $n != amateur ]] || say "  $t is your own version, so it is not changed. ARS needs \"ars\"."
+            say "  $t has no messages.module, so it keeps the message rules that it had before. You can set messages.module as docs/services.md tells."
+            published=$(awk -v f="$n" '!/^#/ && $2 == f { print $3; exit }' "$rows")
+            [[ -z $published ]] || say "  $t is your own version, so it is not changed. The published one uses \"$published\"."
         fi
     done
 }
