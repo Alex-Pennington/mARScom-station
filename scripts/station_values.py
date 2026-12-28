@@ -882,9 +882,9 @@ def peer_notes():
         except FileNotFoundError:
             data = b""
         if not peer_lines(data):
-            print(f"      manual: {svc} runs STANAG 5066 ARQ and has no 5066 peer map: ARQ to a linked station fails. "
-                  f"Give --peer-station-files DIR (the other station's files), or peer/{svc}/{S5066_PEERS} in the "
-                  "station values.")
+            print(f"      manual: {svc}: the station has no node address (STANAG 5066) of another station, so it cannot "
+                  "confirm data\n        with another station. The guided setup asks for it. Or give "
+                  f"--peer-station-files DIR or\n        peer/{svc}/{S5066_PEERS}.")
 
 
 # ---- apply: never over a value that the operator changed later ----------------------------------------------
@@ -905,9 +905,9 @@ def call_is_kept(now, want):
     return [f"The station keeps its call, {now}. This is correct: a station in use does not change its call.",
             f"Your files name another call, {want}. It is not in use.",
             f"WHAT TO DO: start the guided setup again and let it write {now} in your files.",
-            f"Only if {now} is a wrong call: SETTINGS, Station call, on the station screen sets a new call. This is not a",
-            "normal step. After the next restart the station makes new keys and starts a new, empty message store. The old",
-            "store is kept, but the station does not show its messages."]
+            f"Only if {now} is a wrong call: SETTINGS, Station call, on the station screen sets a new call.",
+            "This is not a normal step. The station then makes new keys. After the next restart it uses the new call",
+            "with a new, empty message store. The old store is kept, but the station does not show its messages."]
 
 
 def not_in_use(state_dir):

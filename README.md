@@ -9,6 +9,7 @@ The station owns the receive scheduler, scanner, radio drivers, capture routing 
 Use a computer with Linux Mint and an account that can use `sudo`. In a terminal, as that user:
 
 ```sh
+sudo apt install -y git
 git clone https://github.com/Alex-Pennington/mARScom-station.git
 cd mARScom-station
 scripts/install.sh

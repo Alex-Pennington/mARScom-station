@@ -22,7 +22,8 @@ Then start the setup again and select your radio.
 | Station call | The name of your station |
 | Service | A service of the list, or the service file of another service |
 | Encryption, for each service | On or off, and `Y` to confirm |
-| Your address and STANAG 5066 node address, for each service | The person who manages the network gives the node address |
+| Your address, for each service | The form that the service uses. The setup shows it |
+| Your STANAG 5066 node address, for each service that uses ARQ | The person who manages the network gives it |
 | STANAG 5066 node addresses of the other stations, for each service that uses ARQ | The person who manages the network gives them |
 | Channels, for each service | A channel file, or the list of the program |
 | Radio | The model, the control port, the PTT port, the sound card and the PTT line. Or "No transmitter" |
@@ -32,11 +33,12 @@ Then start the setup again and select your radio.
   question again. A second Ctrl+C stops it.
 - A station in use keeps its call. The setup reads the call and does not ask for it. It never changes it. If your files
   name another call, let the setup write the call of the station in your files.
-- Only for a wrong call: SETTINGS, Station call, on the station screen sets a new one. This is not a normal step. After
-  the next restart the station makes new keys and starts a new, empty message store. The old store is kept, but the
-  station does not show its messages.
-- An ALE call on a channel that you select needs that channel in the channel plan. The installer adds only the channels
-  that have an `ale_role`. A normal message does not need the plan: the station controller selects its channel.
+- Only for a wrong call: SETTINGS, Station call, on the station screen sets a new one. This is not a normal step.
+  The station then makes new keys. After the next restart it uses the new call with a new, empty message store. The old
+  store is kept, but the station does not show its messages.
+- The installer adds only the channels that have an `ale_role` to the channel plan of the message core. A normal message
+  names no channel, so it does not need the plan: the station controller selects the channel. If a message names a channel
+  that is not in the plan, the core refuses it: `refused: no channel NAME in the channel plan`.
 - A second run shows the values. Type the number of a value to change it.
 - If the setup finds more than one device, you select. The PTT line has no default.
 

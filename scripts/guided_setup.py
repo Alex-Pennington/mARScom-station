@@ -118,7 +118,7 @@ class Screen:
 
     def confirm(self, prompt):
         """True only for Y."""
-        return self.ask(f"{prompt} Type Y for yes. Another answer is no.").upper() == "Y"
+        return self.ask(f"{prompt}\nType Y for yes. Another answer is no.").upper() == "Y"
 
 
 # ---- the folder ----------------------------------------------------------------------------------------------
@@ -159,6 +159,11 @@ def fsync(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def own_list(service):
+    """The program has a channel list for this service."""
+    return os.path.isfile(os.path.join(REPO, "plans", "channels", f"{service}.json"))
 
 
 def count(n):
@@ -423,8 +428,9 @@ class Setup:
             name, text = got
         self.encryption(name, text)
         self.address(name)
-        self.node(name)
-        if os.path.isfile(os.path.join(REPO, "plans", "channels", f"{name}.json")):
+        if name in self.arq():  # nothing else uses the number
+            self.node(name)
+        if own_list(name):
             self.screen.say("", f"CHANNELS of {self.title(name)}", "The station uses the channel list of the program. Make "
                             "sure that you are permitted to", "use each channel. To use your own list, select the channels "
                             "in the list of values.")
@@ -617,7 +623,7 @@ class Setup:
 
     def add_station(self):
         """One other station: its row in the book and its node address. False: the person typed no name."""
-        name = self.screen.ask("Type the name of the other station. Enter: no more stations.")
+        name = self.screen.ask("Type the name of a station that you send messages to. Enter: no more stations.")
         if not name:
             return False
         call = self.screen.ask("Type its address in the service, for example TESTB.").upper()
@@ -982,13 +988,14 @@ class Setup:
             t, table = self.title(s), self.tables()[s]
             out += [(f"{t}: encryption", "ON" if table["messages"]["encryption"] else "OFF",
                      lambda s=s: self.encryption(s)),
-                    (f"{t}: your address", read(f"identity/{s}/own_address.txt"), lambda s=s: self.address(s)),
-                    (f"{t}: node address", read(f"identity/{s}/own_5066_address.txt"), lambda s=s: self.node(s))]
+                    (f"{t}: your address", read(f"identity/{s}/own_address.txt"), lambda s=s: self.address(s))]
             if s in arq:
                 n = len(self.peer_rows(s))
-                out += [(f"{t}: node addresses of the other stations", count(n) if n else "(empty)",
+                out += [(f"{t}: node address", read(f"identity/{s}/own_5066_address.txt"), lambda s=s: self.node(s)),
+                        (f"{t}: node addresses of the other stations", count(n) if n else "(empty)",
                          lambda s=s: self.peers(s))]
-            out += [(f"{t}: channels", "your file" if f"channels/{s}.json" in self.files else "no file of your own",
+            out += [(f"{t}: channels", "your file" if f"channels/{s}.json" in self.files else
+                     "the list of the program" if own_list(s) else "(empty)",
                      lambda s=s: self.channels(s))]
         n = len(list(csv.DictReader(io.StringIO(self.files.get("book.csv", "")))))
         return out + [("Add a service", "", self.add_service), ("Radio", self.radio_state(), self.radio),

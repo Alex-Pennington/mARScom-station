@@ -381,7 +381,7 @@ class PeerNotes(AloneBase):
         return out.getvalue()
 
     def test_a_service_that_runs_arq_with_no_peer_map_is_named(self):
-        self.assertIn("manual: amateur runs STANAG 5066 ARQ and has no 5066 peer map", self.notes())
+        self.assertIn("manual: amateur: the station has no node address (STANAG 5066) of another station", self.notes())
         put_file(os.path.join(self.tmp, "gale", "amateur", PEER_MAP), "# nobody\n")
         self.assertIn("amateur", self.notes())
         put_file(os.path.join(self.tmp, "gale", "amateur", PEER_MAP), "QQ9PEER 0x0000101\n")

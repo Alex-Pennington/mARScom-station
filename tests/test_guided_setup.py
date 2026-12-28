@@ -399,7 +399,7 @@ class RunningCall(Base):
         self.assertEqual(code, 1, text)
         self.assertIn("The station keeps its call, TEST-Z. This is correct", text)
         self.assertIn("Your files name another call, TEST-A. It is not in use.", text)
-        for what in ("Only if TEST-Z is a wrong call", "not a", "new keys", "new, empty message store", "store is kept"):
+        for what in ("Only if TEST-Z is a wrong call", "not a normal step", "new keys", "new, empty message store", "store is kept"):
             self.assertIn(what, text[text.index("NOT COMPLETE"):])
         self.assertNotIn("The installation is complete", text)
         code, text = self.play("Y", "", "2")
@@ -517,9 +517,10 @@ class Peers(Base):
         table["keying"]["identity_file"] = "invented/own_address.txt"
         path = os.path.join(self.root, "stick.json")
         put(path, json.dumps(table))
-        _, text = self.play(CALL, "2", path, "1", "Y", "testa", "", "")
+        _, text = self.play(CALL, "2", path, "1", "Y", "testa", "", str(len(models()) + 1), "")
         self.assertIn("CHANNELS of INVENTED", text)
-        self.assertNotIn("NODE ADDRESSES OF THE OTHER STATIONS", text)
+        self.assertIn("INVENTED: channels: (empty)", text)
+        self.assertNotIn("node address", text.lower())
 
 
 class Devices(Base):
