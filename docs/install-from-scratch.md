@@ -465,6 +465,8 @@ Stage 8, first part:
   the script), with the `modem` and `link` files that `I:station-files.txt` names, at their pins. They
   are in `~/.local/share/marscom-install/station/`. No base repository is needed. A script copied
   alone takes `station` at the index's pin, and stops if that controller has no no-radio mode.
+- Stage 8 deletes and copies that folder. So `install.sh` refuses, with no change, when it is started from
+  it. Start the one in the folder that you installed from. `--verify`, `--dry-run` and `--undo-quiet` work.
 - `install.sh` alone, downloaded into any folder, is enough. It takes `install_receiver.sh` and
   `install_modems.sh` from the `station` sources that stage 3 fetches. Where the pin has no such file,
   that part is not installed and the result says so. `--sdrplay-run` is then refused. On its first run,

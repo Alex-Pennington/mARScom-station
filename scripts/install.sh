@@ -150,6 +150,17 @@ for n in "$TO" "${ONLY:-0}"; do
     [[ $n =~ ^([0-9]|10)$ ]] || { echo "A stage is a number from 0 to 10." >&2; exit 2; }
 done
 
+# Stage 8 removes TREE and copies it again from STATION_SRC. Started from the installed copy, the two are one folder,
+# and the run would delete its own source. --verify, --dry-run and --undo-quiet do not touch TREE.
+if ((!VERIFY && !DRY && !UNDO)) && [[ $(realpath -m -- "$STATION_SRC")/ == "$(realpath -m -- "$TREE")"/* ]]; then
+    again="the mARScom-station folder that you installed from"
+    [[ ! -f $SRC/mARScom-station/scripts/install.sh ]] || again=$SRC/mARScom-station
+    echo "REFUSED: This is the installed copy of the program. An installation from it deletes its own files." >&2
+    echo "Nothing was changed. Start scripts/install.sh in $again." >&2
+    echo "If you do not have that folder: git clone $GIT_BASE/mARScom-station.git" >&2
+    exit 2
+fi
+
 # ---- Output and log ----
 
 # The log holds no address and no home path (the user name can be a call).
