@@ -258,7 +258,9 @@ def check_channel_table(rel, text):
         why = re.sub(r"(channel \d+) \([^)]*\)", r"\1", str(e))  # a label is the operator's
         why = re.sub(r"^label .* is in the file twice$", "a label is in the file twice", why)
         why = re.sub(r"^unknown key .*", "unknown key", why)
-        raise Refused(f"{rel}: {why}") from None
+        why = why.replace("dial_hz must be whole Hz within HF", "the frequency (dial_hz) is not correct. Give it in Hz, "
+                          "as a whole number in the HF band, for example 7100000")
+        raise Refused(f"the channel file is not correct ({rel}): {why}") from None
 
 
 def check_form(rel, text):
@@ -376,7 +378,7 @@ def no_table(files):
     except ValueError:
         return None
     if table == {}:
-        return "radios.json is empty: there is no radio table"
+        return "the station has no transmitter, as your files say"
     if not isinstance(table, dict) or set(table) != {"radios"} or not isinstance(table["radios"], list):
         return None
     sdr = tools("sdr_input")
@@ -483,6 +485,36 @@ def notes_of(files):
     return out
 
 
+def address_form(pattern):
+    """(the form of an address in words, an example that the pattern accepts or None), from a service's call_pattern."""
+    signs = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    part = r"(\[[^\]]+\]|[A-Z0-9])(?:\{(\d+)(,?)(\d*)\}|([+*?]))?"
+    body = pattern.removeprefix("^").removesuffix("$")
+    words, example = [], ""
+    if not re.fullmatch(f"(?:{part})+", body):
+        return "ask the person who manages the service for the form", None
+    for m in re.finditer(part, body):
+        sign, low, comma, high, short = m.groups()
+        if short:
+            low, high = {"+": (1, 15), "*": (0, 15), "?": (0, 1)}[short]
+        else:
+            low, high = int(low or 1), int(high or (15 if comma else low or 1))
+        may = [c for c in signs if re.fullmatch(sign, c)]
+        if len(may) == 1 and low == high:
+            fixed = may[0] * low
+            if words and words[-1][0]:
+                words[-1] = (True, words[-1][1] + fixed)
+            else:
+                words.append((True, fixed))
+            example += fixed
+            continue
+        kind = {signs: "letters or digits", signs[:26]: "letters", signs[26:]: "digits"}.get("".join(may), "of " + " ".join(may))
+        words.append((False, f"{low} {kind}" if low == high else f"{low} to {high} {kind}"))
+        example += "".join(next((c for c in ("TESTA"[i % 5], "1", *may) if c in may), "") for i in range(min(max(5, low), high)))
+    good = ADDRESS.fullmatch(example) and re.fullmatch(pattern, example)
+    return ", then ".join(re.sub(r"^1 (letter|digit)s$", r"1 \1", w) for _, w in words), example if good else None
+
+
 def check(files):
     """The one rule for the station values. Returns the notes to show; raises Refused."""
     station_of(files)
@@ -502,21 +534,24 @@ def check(files):
         elif kind == "identity":
             calls = [w for ln in lines(text) for w in re.split(r"[\s,]+", ln) if w]
             if not calls or len(calls) > 32 or any(not ADDRESS.fullmatch(c.upper()) for c in calls):
-                raise Refused(f"{rel} must hold calls (1 to 15 of A-Z, 0-9 and @)")
+                raise Refused(f"an address has 1 to 15 letters, digits or '@', and no other sign ({rel})")
             keying = tables[rel.split("/")[1]]["keying"]
             if keying["identity_file"] is None:
                 raise Refused(f"{rel}: the service's table names no identity file")
             if not any(re.fullmatch(keying["call_pattern"], c.upper()) for c in calls):
-                raise Refused(f"{rel}: no call in it matches the service's call_pattern (an ALE address has no '-')")
+                raise Refused(f"the address does not have the form that this service uses: "
+                              f"{address_form(keying['call_pattern'])[0]} ({rel})")
         elif kind == "address5066":
             v = lines(text)
             if len(v) != 1 or not ADDR_5066.fullmatch(v[0]) or not 1 <= int(v[0], 16) <= 0x0FFFFFFE:
-                raise Refused(f"{rel} must hold one 5066 node address, 0x and 1 to 7 hex digits (STANAG 5066 Annex A)")
+                raise Refused(f"a node address is one number from 0x1 to 0xFFFFFFE: 0x, then 1 to 7 of 0-9 and A-F "
+                              f"(STANAG 5066 Annex A, {rel})")
         elif kind == "peers":
             for ln in lines(text):
                 w = ln.split()
                 if len(w) != 2 or not ADDRESS.fullmatch(w[0]) or not ADDR_5066.fullmatch(w[1]):
-                    raise Refused(f"{rel} must hold one 'CALL 0xADDRESS' pair on each line")
+                    raise Refused("each line has the address of a station (1 to 15 letters or digits), a space, and its "
+                                  f"node address (0x, then 1 to 7 of 0-9 and A-F) ({rel})")
         elif kind == "time":
             # chrony reads this file: a server line only, no other directive.
             if any(not TIME_SERVER.fullmatch(ln) for ln in lines(text)):
@@ -847,12 +882,55 @@ def peer_notes():
         except FileNotFoundError:
             data = b""
         if not peer_lines(data):
-            print(f"      manual: {svc} runs STANAG 5066 ARQ and has no 5066 peer map: ARQ to a linked station fails. "
-                  f"Give --peer-station-files DIR (the other station's files), or peer/{svc}/{S5066_PEERS} in the "
-                  "station values.")
+            print(f"      manual: {svc}: the station has no node address (STANAG 5066) of another station, so it cannot "
+                  "confirm data\n        with another station. The guided setup asks for it. Or give "
+                  f"--peer-station-files DIR or\n        peer/{svc}/{S5066_PEERS}.")
 
 
 # ---- apply: never over a value that the operator changed later ----------------------------------------------
+
+# The values of the station files that are not in use: {kind: [names]}. "station call": the call that the files gave.
+KEPT = "kept.json"
+
+
+def read_kept(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def call_is_kept(now, want):
+    """What a person must know when the files name another call than the station has."""
+    return [f"The station keeps its call, {now}. This is correct: a station in use does not change its call.",
+            f"Your files name another call, {want}. It is not in use.",
+            f"WHAT TO DO: start the guided setup again and let it write {now} in your files.",
+            f"Only if {now} is a wrong call: SETTINGS, Station call, on the station screen sets a new call.",
+            "This is not a normal step. The station then makes new keys. After the next restart it uses the new call",
+            "with a new, empty message store. The old store is kept, but the station does not show its messages.",
+            "Then start the guided setup again and install: the new store needs your address book and channels."]
+
+
+def not_in_use(state_dir):
+    """(the station has another call than the files gave, lines for a person): what the last installation left out.
+    The call is asked again now. The lines hold calls: they go to the terminal, not to a log."""
+    kept = read_kept(os.path.join(state_dir, KEPT))
+    out, want, other = [], (kept.pop("station call", None) or [""])[0], False
+    if want:
+        try:
+            now = str(api({"cmd": "setup_status"}).get("call") or "").upper()
+        except (OSError, ValueError, Refused):
+            now = None
+        other = now != want
+        if now is None:
+            out += ["The station does not answer, so its call was not compared with your files."]
+        elif other:
+            out += call_is_kept(now or "(empty)", want)
+    for kind, names in sorted(kept.items()):
+        out += [f"{kind[:1].upper()}{kind[1:]}, {n}: the station keeps the value that was changed on it." for n in names]
+    return other, out
+
 
 class State:
     """What this script last set, as hashes: a value that differs from both is the operator's."""
@@ -865,7 +943,8 @@ class State:
         except (OSError, ValueError):
             self.old = {}
         self.new = dict(self.old)
-        self.count = {}
+        self.count, self.kept = {}, {}
+        self.kept_path = os.path.join(path, KEPT)
 
     @staticmethod
     def h(value):
@@ -874,6 +953,7 @@ class State:
     def apply(self, kind, key, read, write, wanted, default=None):
         """Set wanted with write() unless it is there (by read()) or the operator changed it. The state holds
         what was asked and what read back after it, so a core that rewrites a value does not look changed."""
+        label = key if isinstance(key, str) else " ".join(key)
         key, current = self.h([kind, key]), read()
         old = self.old.get(key) or [None, None]
         mine = current is not None and old[1] == self.h(current)
@@ -884,12 +964,17 @@ class State:
             write()
         else:
             what = "kept"
-        if what != "kept":
+        self.kept.setdefault(kind, [])
+        if what == "kept":
+            self.kept[kind].append(label)
+        else:
             self.new[key] = [self.h(wanted), self.h(read())]
         self.count.setdefault(kind, {"set": 0, "already": 0, "kept": 0})[what] += 1
         return what
 
     def done(self):
+        kept = {**read_kept(self.kept_path), **self.kept}
+        write_private(self.kept_path, json.dumps({k: v for k, v in kept.items() if v}, sort_keys=True))
         if self.new != self.old:
             fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1060,10 +1145,12 @@ def report_not_installed(files):
 def core(files, state_dir):
     report_not_installed(files)
     state = State(state_dir)
+    write_private(state.kept_path, "{}")  # a new run: core() and this step make the list again
     status, call = wait_core(), station_of(files)
     if not call:
         print("  the station call is missing from the station values: put 'station = CALL' in appliance.conf in that\n"
               "  folder (core.argv is not read), or give it on the screen")
+    state.kept["station call"] = [call] if call else []  # not_in_use() compares it each time
     if call and status.get("setup_needed"):
         api({"cmd": "setup_station", "call": call})
         wait_station()
@@ -1073,7 +1160,8 @@ def core(files, state_dir):
         return 0
     elif call:  # a call is never replaced
         same = str(status.get("call", "")).upper() == call
-        print(f"  station call: {'already there' if same else 'kept as you changed it'}")
+        print("  station call: " + ("already there" if same else "the station keeps its call. Your files name another "
+                                                                 "one, and it is not in use"))
     for rel, text in sorted(files.items()):
         if kind_of(rel) != "identity":
             continue
@@ -1266,6 +1354,10 @@ def main(argv):
             if added:
                 print(f"  channel rows from the service channel tables, after yours: {added}")
             return core(files, argv[2])
+        if len(argv) == 2 and argv[0] == "not-in-use":
+            other, text = not_in_use(argv[1])
+            print(*text, sep="\n", end="\n" if text else "")
+            return 1 if other else 0
         if argv == ["peer-notes"]:
             peer_notes()
             return 0

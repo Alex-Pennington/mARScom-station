@@ -383,6 +383,14 @@ For Mint itself, a virtual machine made from the official Mint 22.3 image is the
 
 ## 7. The install script
 
+First get the program. A new Linux Mint has no `git`:
+
+```sh
+sudo apt install -y git
+git clone https://github.com/Alex-Pennington/mARScom-station.git
+cd mARScom-station
+```
+
 ```sh
 scripts/install.sh --dry-run    # print each command and file; change nothing
 scripts/install.sh
@@ -393,8 +401,8 @@ scripts/install.sh --station-files DIR --peer-station-files OTHER    # and build
 `--station-files DIR` gives the operator's values. `--verify` compares the installed files and
 units with the record of the install, and changes nothing.
 
-Run it on the station computer as the station user. Then open `http://127.0.0.1:4101/` on that
-computer and give the station call in the form. `--stage N` runs one stage and `--to N` runs up to
+Run it on the station computer as the station user. Then start `python3 scripts/guided_setup.py`: it asks
+for the values of the station and installs them ([guided setup](guided-setup.md)). `--stage N` runs one stage and `--to N` runs up to
 a stage. Stages 0 and 10 always run. Stage 8 has its first part only. Stage 9 installs the SDRplay
 receiver when it is asked to (below).
 
@@ -626,7 +634,8 @@ scripts/install.sh --stage 7 --screen none     # remove it
 ```
 
 With no option and a terminal, the script asks `Does this station have a monitor?`. With no
-terminal and no option it says `not chosen`, or it keeps the screen that is installed.
+terminal and no option it says `not chosen`, or it keeps the screen that is installed. After the
+answer `n` it does not ask again: `--screen monitor` changes that.
 
 The stage needs Linux Mint. Ubuntu's chromium is a snap stub, and the script refuses it. It stops
 if `apt` would remove a package. It installs:

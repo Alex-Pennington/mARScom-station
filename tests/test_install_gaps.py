@@ -644,5 +644,28 @@ class StationTools(Base):
                 self.assertIn("ok", json.loads(r.stdout.strip().splitlines()[-1]))
 
 
+class ResultTexts(unittest.TestCase):
+    """The result of the installer: the services that the operator added, and the way to give the values."""
+
+    def test_an_added_service_is_listed_by_its_name(self):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            text = f.read()
+        parts = [text[text.index(f"\n{n}() {{"):] for n in ("shipped_services", "service_label", "all_services")]
+        functions = "".join(p[:p.index("\n}\n") + 3] for p in parts)
+        with tempfile.TemporaryDirectory(dir=REPO) as d:
+            os.makedirs(os.path.join(d, "values", "services"))
+            with open(os.path.join(d, "values", "services", "invented.json"), "w", encoding="utf-8") as f:
+                f.write('{"display_name": "INVENTED"}')
+            p = subprocess.run(["bash", "-c", functions + 'for n in $(all_services); do service_label "$n"; done'],
+                               capture_output=True, text=True,
+                               env={**os.environ, "STATION_SRC": REPO, "VALUES": f"{d}/values", "TABLES": f"{d}/none"})
+        self.assertEqual(p.stdout.split(), ["ARS", "INVENTED"], p.stderr)
+
+    def test_no_call_names_the_guided_setup_first(self):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            end = f.read().split("This station has no call yet.")[1][:400]
+        self.assertLess(end.index("guided_setup.py"), end.index("$URL"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,8 @@ TREE = os.path.expanduser("~/.local/share/marscom-install/station")
 with open(os.path.join(REPO, "plans", "message-rules.json"), encoding="utf-8") as _f:
     MODULES = {None: "the ACP message forms as written", **json.load(_f)}
 LOAD, OFF = "load", "off"
+STATE = os.path.expanduser("~/.local/state/marscom-install")  # STATE in install.sh
+NODE_FORM = "type 0x and 1 to 7 of 0-9 and A-F, from 0x1 to 0xFFFFFFE, for example "
 # What a station with a USB radio needs to transmit and does not start by itself, in the order of the units. gale-key
 # starts after gale-rx: it asks systemd for the controller's control group once, at its own start (docs/gale-tx.md).
 CONTROLLER, KEYER, APPA = "gale-rx.service", "gale-key.service", "gale-appa-tx.service"
@@ -89,6 +91,12 @@ class Screen:
             answer = self.read(f"{prompt}\n> ").strip()
         except EOFError:
             raise Stop from None
+        except KeyboardInterrupt:  # one Ctrl+C can be an error of the hand; the second one stops
+            self.say("", "To stop, press Ctrl+C again or type stop. To continue, answer the question.")
+            try:
+                answer = self.read(f"{prompt}\n> ").strip()
+            except EOFError:
+                raise Stop from None
         if answer == "stop":
             raise Stop
         return answer
@@ -110,7 +118,7 @@ class Screen:
 
     def confirm(self, prompt):
         """True only for Y."""
-        return self.ask(f"{prompt} Type Y for yes. Another answer is no.").upper() == "Y"
+        return self.ask(f"{prompt}\nType Y for yes. Another answer is no.").upper() == "Y"
 
 
 # ---- the folder ----------------------------------------------------------------------------------------------
@@ -151,6 +159,15 @@ def fsync(path):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def own_list(service):
+    """The program has a channel list for this service."""
+    return os.path.isfile(os.path.join(REPO, "plans", "channels", f"{service}.json"))
+
+
+def count(n):
+    return f"{n} station" + ("" if n == 1 else "s")
 
 
 class Folder:
@@ -302,10 +319,10 @@ def radio_check(argv):
 class Setup:
     def __init__(self, folder, screen, install=run_install, system=None, check=radio_check, tool=radio_tool,
                  systemctl=systemctl, ask=sv.controller_status, installed=sv.installed_table,
-                 key_conf=installed_key_conf, core=sv.api):
+                 key_conf=installed_key_conf, core=sv.api, state=STATE):
         self.folder, self.screen, self.install = folder, screen, install
         self.systemctl, self.ask, self.installed = systemctl, ask, installed
-        self.key_conf, self.core = key_conf, core
+        self.key_conf, self.core, self.state = key_conf, core, state
         self.system, self.check, self.tool = system or ri.System(), check, tool
         self.files = folder.files()
         sv.check(self.files)
@@ -348,10 +365,28 @@ class Setup:
 
     # -- the station call
 
+    def running_call(self):
+        """The call of the station on this computer, or None: it does not answer, or it has no call yet."""
+        try:
+            r = self.core({"cmd": "setup_status"})
+        except (OSError, ValueError, sv.Refused):
+            return None
+        return None if r.get("setup_needed") else str(r.get("call") or "").upper() or None
+
     def call(self):
-        now = sv.station_of(self.files)
+        now, runs = sv.station_of(self.files), self.running_call()
+        if runs:
+            self.screen.say("", "STATION CALL")
+            if now and now != runs:
+                self.screen.say(*sv.call_is_kept(runs, now)[:2])
+            else:
+                self.screen.say(f"The station on this computer has the call {runs}. It keeps this call.",
+                                "This setup does not change it.")
+            if not now or now != runs and self.screen.confirm(f"Write {runs} in your files?"):
+                self.save({"appliance.conf": set_line(self.files.get("appliance.conf", ""), "station", runs)})
+            return
         self.screen.say("", "STATION CALL", "This is the name of your station on the screen and in its records.",
-                        "The program keeps the first call that you install. Examine it carefully.",
+                        "Examine it carefully: after the installation you cannot change it in this setup.",
                         f"Now: {now or '(empty)'}")
         def make(a):
             if "#" in a:  # in appliance.conf the text after a '#' is a comment: a part of the call is lost
@@ -375,7 +410,8 @@ class Setup:
     def add_service(self):
         tables, chosen = self.tables(), self.chosen()
         spare = [n for n in sorted(tables) if n not in chosen]
-        n = self.screen.choose("SERVICE\nA service is one group of stations with its own addresses and rules.\n"
+        n = 0 if not spare else self.screen.choose(
+                               "SERVICE\nA service is one group of stations with its own addresses and rules.\n"
                                "Select a service that you use.",
                                [tables[s].get("display_name") or s for s in spare]
                                + ["Another service: I have its service file"], keep="no change")
@@ -392,10 +428,14 @@ class Setup:
             name, text = got
         self.encryption(name, text)
         self.address(name)
-        self.node(name)
-        if name in self.arq():
-            self.peers(name)
-        self.channels(name)
+        if name in self.arq():  # nothing else uses the number
+            self.node(name)
+        if own_list(name):
+            self.screen.say("", f"CHANNELS of {self.title(name)}", "The station uses the channel list of the program. Make "
+                            "sure that you are permitted to", "use each channel. To use your own list, select the channels "
+                            "in the list of values.")
+        else:
+            self.channels(name)
 
     def service_file(self):
         while True:
@@ -464,22 +504,25 @@ class Setup:
         if self.tables()[name]["keying"]["identity_file"] is None:
             return
         now = " ".join(sv.lines(self.files.get(rel, "")))
+        form, example = sv.address_form(self.tables()[name]["keying"]["call_pattern"])
         self.screen.say("", f"YOUR ADDRESS in {self.title(name)}",
                         "Other stations call you by this address. Without it, the station only listens.",
-                        "If you have more than one, type a space between them.", f"Now: {now or '(empty)'}")
+                        "If you have more than one, type a space between them.", f"Its form: {form}.",
+                        f"Now: {now or '(empty)'}")
         self.value("Type your address. Enter: no change. Type - to remove it.",
                    lambda a: {rel: None if a == "-" else "".join(f"{w}\n" for w in a.upper().split())},
-                   "type 1 to 15 letters and digits, with no '-', for example TESTA.")
+                   f"type an address of this form: {form}." + (f" For example {example}." if example else ""))
 
     def node(self, name):
         rel = f"identity/{name}/own_5066_address.txt"
         self.screen.say("", f"STANAG 5066 NODE ADDRESS in {self.title(name)}",
-                        "The station uses this number to confirm messages. Each station has a different one.",
+                        "STANAG 5066 is the method that stations use to send data and to confirm that it arrived. In it,",
+                        "each station has its own number: the node address.",
                         "The person who manages the network gives it. If you do not have it, press Enter.",
                         f"Now: {' '.join(sv.lines(self.files.get(rel, ''))) or '(empty)'}")
         self.value("Type the node address. Enter: no change. Type - to remove it.",
                    lambda a: {rel: None if a == "-" else f"{a}\n"},
-                   "type 0x and 1 to 7 digits (0-9, A-F), for example 0x0000101.")
+                   NODE_FORM + "0x0000101.")
 
     def arq(self):
         """The services that run ARQ, by the rule of the installer."""
@@ -511,10 +554,20 @@ class Setup:
             call = self.screen.ask("Type the address of the other station in the service, for example TESTB.\n"
                                    "Enter: go back.").upper()
             if call:
-                self.value(f"Type the node address of {call}. Enter: go back.",
-                           lambda a: {rel: self.peer_text(rel, call, a)},
-                           "type 0x and 1 to 7 digits (0-9, A-F), for example 0x0000102. An address has only letters "
-                           "and digits. If it is wrong, press Enter and add the station again.")
+                self.peer_node(name, call)
+
+    def peer_node(self, name, call):
+        """The node address of one other station. Its address is examined first, before the person types a number."""
+        rel = f"peer/{name}/{sv.S5066_PEERS}"
+        try:
+            sv.check({**self.files, rel: f"{call} 0x0000001\n"})
+        except sv.Refused:
+            self.screen.refused(f"{call} cannot have a node address. The address of a station has 1 to 15 letters or "
+                                "digits, with no '-' and no space.", "correct the address, for example TESTB.")
+            return
+        self.value(f"Type the node address of {call}: its number in STANAG 5066. The person who manages the network\n"
+                   "gives it. Without it, your station cannot confirm messages with this station. Enter: no change.",
+                   lambda a: {rel: self.peer_text(rel, call, a)}, NODE_FORM + "0x0000102.")
 
     def peer_text(self, rel, call, node=None):
         """The file with the line of call set (node None: removed; no line left: None). Each other line stays."""
@@ -559,13 +612,29 @@ class Setup:
                     if k is not None:
                         self.save_book(text, rows[:k] + rows[k + 1:])
                 continue
-            name = self.screen.ask("Type the name of the other station. Enter: go back.")
-            if not name:
-                continue
-            call = self.screen.ask("Type its address in the service, for example TESTB.").upper()
-            services = self.chosen() or sorted(self.tables())
-            svc = services[self.screen.choose("Select the service.", [self.title(s) for s in services])]
-            self.save_book(text, rows + [{"name": name, "kind": "station", "call": call, "service": svc}])
+            self.add_station()
+
+    def first_book(self):
+        """The first run: the stations one after the other, with no list of tasks between them."""
+        self.screen.say("", "ADDRESS BOOK", "These are the stations that you send messages to. To use a file of stations,",
+                        "press Enter and select the address book in the list of values.")
+        while self.add_station():
+            pass
+
+    def add_station(self):
+        """One other station: its row in the book and its node address. False: the person typed no name."""
+        name = self.screen.ask("Type the name of a station that you send messages to. Enter: no more stations.")
+        if not name:
+            return False
+        call = self.screen.ask("Type its address in the service, for example TESTB.").upper()
+        services = self.chosen() or sorted(self.tables())
+        n = 0 if len(services) == 1 else self.screen.choose("Select the service.", [self.title(s) for s in services])
+        text, svc = self.files.get("book.csv", ""), services[n]
+        rows = list(csv.DictReader(io.StringIO(text)))
+        if self.save_book(text, rows + [{"name": name, "kind": "station", "call": call, "service": svc}]):
+            if call and svc in self.arq() and call not in [c for c, _ in self.peer_rows(svc)]:
+                self.peer_node(svc, call)
+        return True
 
     def save_book(self, text, rows):
         head = next(csv.reader(io.StringIO(text)), [])
@@ -576,6 +645,7 @@ class Setup:
         w.writerows(rows)
         try:
             self.save({"book.csv": out.getvalue()})
+            return True
         except sv.Refused as e:
             self.screen.refused(e, "add the station again. The name has letters, digits, spaces, '-', '/' or '.', "
                                    "at most 64. The address has 2 to 12 letters, digits or '-'.")
@@ -633,6 +703,8 @@ class Setup:
                                 "your radio.")
             return self.radio()
         cable = "connect the USB cable of the radio or its interface to this computer. Then look again."
+        self.screen.say("", "The control port is the USB connection that reads and sets the frequency of the radio.",
+                        "The PTT port is the USB connection that tells the radio to transmit (PTT: push to talk).")
         cat = self.pick("control port", lambda: ri.cat_candidates(self.system.by_id_ports()), cable)
         try:
             ptt = ri.choose_ports(self.system, cat, None, True)[1]
@@ -908,7 +980,9 @@ class Setup:
     # -- the run
 
     def items(self):
-        out = [("Station call", sv.station_of(self.files) or "(empty)", self.call)]
+        call, runs = sv.station_of(self.files), self.running_call()
+        out = [("Station call", (call or "(empty)") + (f" (not in use: the station keeps {runs})"
+                                                       if call and runs and call != runs else ""), self.call)]
         arq = self.arq()
         for s in self.chosen():
             def read(rel):
@@ -916,31 +990,33 @@ class Setup:
             t, table = self.title(s), self.tables()[s]
             out += [(f"{t}: encryption", "ON" if table["messages"]["encryption"] else "OFF",
                      lambda s=s: self.encryption(s)),
-                    (f"{t}: your address", read(f"identity/{s}/own_address.txt"), lambda s=s: self.address(s)),
-                    (f"{t}: node address", read(f"identity/{s}/own_5066_address.txt"), lambda s=s: self.node(s))]
+                    (f"{t}: your address", read(f"identity/{s}/own_address.txt"), lambda s=s: self.address(s))]
             if s in arq:
                 n = len(self.peer_rows(s))
-                out += [(f"{t}: node addresses of the other stations", f"{n} stations" if n else "(empty)",
+                out += [(f"{t}: node address", read(f"identity/{s}/own_5066_address.txt"), lambda s=s: self.node(s)),
+                        (f"{t}: node addresses of the other stations", count(n) if n else "(empty)",
                          lambda s=s: self.peers(s))]
-            out += [(f"{t}: channels", "your file" if f"channels/{s}.json" in self.files else "no file of your own",
+            out += [(f"{t}: channels", "your file" if f"channels/{s}.json" in self.files else
+                     "the list of the program" if own_list(s) else "(empty)",
                      lambda s=s: self.channels(s))]
         n = len(list(csv.DictReader(io.StringIO(self.files.get("book.csv", "")))))
         return out + [("Add a service", "", self.add_service), ("Radio", self.radio_state(), self.radio),
-                      ("Address book", f"{n} stations", self.book),
+                      ("Address book", count(n), self.book),
                       ("Make the station ready to transmit", "", self.ready)]
 
     def run(self):
         s = self.screen
         s.say("STATION SETUP", "This setup writes your station files. It does not transmit.",
               "Type stop at any question to stop. The saved values stay.", f"Folder: {self.folder.top}")
-        if not sv.station_of(self.files):
+        now, runs = sv.station_of(self.files), self.running_call()
+        if not now or runs and runs != now:
             self.call()
         if not self.chosen():
             self.add_service()
         if "radios.json" not in self.files:
             self.radio()
         if "book.csv" not in self.files:
-            self.book()
+            self.first_book()
         while True:
             items = self.items()
             n = s.choose("YOUR VALUES. Select a value to change it, or a task.",
@@ -965,18 +1041,27 @@ class Setup:
         argv = ["bash", INSTALL, "--station-files", self.folder.top]
         s.say("", "The station files pass the checks. This command installs them:",
               f"  {shlex.join(argv)}")
-        if not s.confirm("Run it now?"):
-            s.say("Not installed. Start this setup again when you are ready.")
-            return 0
-        if self.safe() is None:
-            s.say("Not installed. Connect a dummy load or switch the radio off. Then start this setup again.")
+        if s.choose("INSTALL NOW? IS THE RADIO SAFE?\nThe radio can transmit for a moment when a program opens its port.",
+                    ["Install. The radio is on, and connected to a dummy load",
+                     "Install. The radio is off, or not connected", "Do not install now"]) == 2:
+            s.say("Not installed. When you install, connect a dummy load or switch the radio off. Then start this setup "
+                  "again.")
             return 0
         code = self.install(argv)
         if code:
             s.refused(f"the installation stopped (exit {code}).",
                       "read the lines above and correct what they name. Then start this setup again.")
             return 1
-        fault = self.radio_not_installed()
+        fault, runs, call = self.radio_not_installed(), self.running_call(), sv.station_of(self.files)
+        kept = [k for k in sv.read_kept(os.path.join(self.state, sv.KEPT)) if k != "station call"]
+        if runs and call and runs != call:
+            s.say("", "NOT COMPLETE: YOUR FILES DO NOT AGREE WITH THE STATION", *sv.call_is_kept(runs, call))
+        if kept:
+            s.refused(f"these values were changed on the station, and it keeps them: {', '.join(kept)}. Those of your files "
+                      "are not in use.", "change them on the station screen, or correct your files.")
+        if not fault and (kept or runs and call and runs != call):
+            s.say("The other values are installed. This setup gave no permission to transmit.")
+            return 1
         if fault:
             s.say("", "The other values are installed. This setup gave no permission to transmit.")
             s.refused(*fault)

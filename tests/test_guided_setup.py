@@ -41,9 +41,8 @@ OPENED = []
 sys.addaudithook(lambda event, args: OPENED.append(str(args[0])) if event == "open" else None)
 
 CALL, NONE = "test-a", ""
-PEER = ["1", "testb", "0x0000102", ""]
-SERVICE = ["1", "1", "Y", "testa", "0x0000101", "", ""]  # ARS, off, Y, address, node, no peer, the program's channels
-BOOK = ["1", "Far", "testb", "1", ""]
+SERVICE = ["1", "1", "Y", "testa", "0x0000101"]  # ARS, off, Y, address, node
+BOOK = ["Far", "testb", "", ""]  # name, address, no node address, no more stations
 
 
 def models():
@@ -123,11 +122,13 @@ class Core:
 
     def __init__(self, events):
         self.events, self.emcon, self.training, self.queued, self.answers, self.takes = events, False, False, 0, True, True
-        self.written = 0
+        self.written, self.call = 0, None
 
     def __call__(self, req):
         if not self.answers:
             raise ConnectionRefusedError
+        if req["cmd"] == "setup_status":
+            return {"ok": True, "setup_needed": self.call is None, **({"call": self.call} if self.call else {})}
         if req["cmd"] == "emcon":
             assert req["on"] == "Y", "the setup must never turn radio silence off"
             self.events.append(("silence", "Y"))
@@ -225,7 +226,7 @@ class Base(unittest.TestCase):
             code = gs.main(["--dir", self.dir], gs.Screen(read, shown.append), install=install,
                            system=system, check=lambda argv: self.check(system, argv), tool=lambda: self.tool,
                            systemctl=self.units, ask=ask, installed=lambda: self.installed,
-                           key_conf=lambda: self.key_conf, core=self.core)
+                           key_conf=lambda: self.key_conf, core=self.core, state=self.root)
         self.left, text = left, "\n".join(shown)
         self.safety(text)
         return code, text
@@ -274,7 +275,7 @@ class Base(unittest.TestCase):
 class Complete(Base):
     def test_a_station_with_a_radio(self):
         self.devices()
-        code, text = self.play(CALL, *SERVICE, *self.radio("1"), *BOOK, "", "Y", "1")
+        code, text = self.play(CALL, *SERVICE, *self.radio("1"), *BOOK, "", "1")
         self.assertEqual((code, self.left), (0, []), text)
         files = self.files()
         sv.check(files)
@@ -293,7 +294,7 @@ class Complete(Base):
         self.assertEqual(p.returncode, 0, p.stdout)
 
     def test_ars_with_no_private_module(self):
-        code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "n")
+        code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "3")
         self.assertEqual((code, self.left), (0, []), text)
         with open(os.path.join(REPO, "plans/services/amateur.json"), encoding="utf-8") as f:
             self.assertEqual(self.files()["services/amateur.json"], f.read())
@@ -334,12 +335,12 @@ class Complete(Base):
         self.assertEqual(os.umask(0), 0)  # the installer gets the umask of the person
 
     def test_the_installer_is_not_run_when_the_radio_is_not_safe(self):
-        self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "Y", "3")
+        self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "3")
         self.assertEqual(self.installs, [])
 
     def test_an_installer_that_fails(self):
         self.install_code = 2
-        code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "Y", "2")
+        code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "2")
         self.assertEqual(code, 1)
         self.assertIn("WHAT TO DO", text)
 
@@ -373,10 +374,51 @@ class CallAndBook(Base):
     def test_a_station_that_the_message_core_refuses(self):
         for name, call in (("Far_away", "testb"), ("Far", "t"), ("Far", "testb-too-long"), ("Far away station", "")):
             self.play(CALL, *SERVICE)
-            _code, text = self.play(str(len(models()) + 1), "1", name, call, "1", "")
+            _code, text = self.play(str(len(models()) + 1), name, call, "")
             self.assertIn("NOT ACCEPTED: book.csv row 1: ", text)
             self.assertNotIn("book.csv", self.files())
             shutil.rmtree(self.dir)
+
+
+class RunningCall(Base):
+    """The call of a station that runs: the setup cannot change it, and says so before the person types."""
+
+    def test_the_files_get_the_call_of_the_station_with_no_question(self):
+        self.core.call = "TEST-A"
+        _, text = self.play()
+        self.assertEqual(self.files()["appliance.conf"], "station = TEST-A\n")
+        self.assertIn("It keeps this call.", text)
+        self.assertNotIn("SETTINGS", text)  # no text gives the change of a call as a normal step
+        self.assertNotIn("Type the station call", text)
+
+    def test_another_call_in_the_files_is_never_complete(self):
+        none = str(len(models()) + 1)
+        self.play(CALL, *SERVICE, none, *BOOK, "", "3")
+        self.core.call = "TEST-Z"
+        code, text = self.play("n", "", "2")
+        self.assertEqual(code, 1, text)
+        self.assertIn("The station keeps its call, TEST-Z. This is correct", text)
+        self.assertIn("Your files name another call, TEST-A. It is not in use.", text)
+        self.assertIn("Station call: TEST-A (not in use: the station keeps TEST-Z)", text)
+        for what in ("Only if TEST-Z is a wrong call", "not a normal step", "new keys", "new, empty message store", "store is kept"):
+            self.assertIn(what, text[text.index("NOT COMPLETE"):])
+        self.assertNotIn("The installation is complete", text)
+        code, text = self.play("Y", "", "2")
+        self.assertEqual((code, self.files()["appliance.conf"]), (0, "station = TEST-Z\n"), text)
+
+    def test_a_value_that_the_station_keeps_is_never_complete(self):
+        self.play(CALL, *SERVICE, str(len(models()) + 1), *BOOK, "", "3")
+        put(os.path.join(self.root, sv.KEPT), json.dumps({"own address": ["amateur"]}))
+        code, text = self.play("", "2")
+        self.assertEqual(code, 1)
+        self.assertIn("it keeps them: own address", text)
+        self.assertNotIn("The installation is complete", text)
+
+    def test_one_control_c_returns_to_the_question(self):
+        code, text = self.play(KeyboardInterrupt(), CALL)
+        self.assertEqual(self.files()["appliance.conf"], "station = TEST-A\n")
+        self.assertIn("To continue, answer the question.", text)
+        self.assertEqual(self.play(KeyboardInterrupt(), KeyboardInterrupt())[0], 3)
 
 
 class ServiceFiles(Base):
@@ -409,6 +451,19 @@ class ServiceFiles(Base):
         self.play(CALL, "2", path, "1", "1", "Y")
         self.assertIsNone(json.loads(self.files()["services/invented.json"])["messages"]["module"])
 
+    def test_the_example_of_a_refused_address_is_accepted(self):
+        path = self.service(lambda t: t["keying"].update(call_pattern="^QQM[A-Z]{2}[0-9]$"))
+        _, text = self.play(CALL, "2", path, "1", "Y", "testa", "QQMTE1")
+        self.assertIn("NOT ACCEPTED: the address does not have the form that this service uses: QQM, then 2 letters, "
+                      "then 1 digit", text)
+        self.assertIn("For example QQMTE1.", text)
+        self.assertEqual(self.files()["identity/invented/own_address.txt"], "QQMTE1\n")
+
+    def test_the_only_choice_is_not_a_question(self):
+        self.play(CALL, *SERVICE, str(len(models()) + 1), *BOOK)
+        _, text = self.play("7", self.service(), "1", "Y")
+        self.assertIn("services/invented.json", self.files())
+
     def test_a_device_name_is_not_opened(self):
         _, text = self.play(CALL, "2", "/dev/null")
         self.assertIn("there is no plain file", text)
@@ -425,15 +480,15 @@ class Peers(Base):
     FIRST = [CALL, *SERVICE[:5]]
 
     def test_the_file_is_the_one_that_the_installer_takes(self):
-        _, text = self.play(*self.FIRST, *PEER, "", str(len(models()) + 1), "", "", "n")
-        self.assertIn("NODE ADDRESSES OF THE OTHER STATIONS in ARS", text)
+        _, text = self.play(*self.FIRST, str(len(models()) + 1), "Far", "testb", "0x0000102", "", "", "3")
+        self.assertIn("Type the node address of TESTB", text)
         self.assertEqual(self.files()[self.REL], "TESTB 0x0000102\n")
         self.assertEqual(sv.built(self.dir)[0][self.REL], "TESTB 0x0000102\n")
         self.assertEqual(sv.kind_of(self.REL), "peers")
-        self.assertIn("node addresses of the other stations: 1 stations", text)
+        self.assertIn("node addresses of the other stations: 1 station", text)
 
     def test_no_station_comes_with_the_tool(self):
-        _, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "n")
+        _, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "3")
         self.assertNotIn(self.REL, self.files())
         self.assertIn("  ARS: node addresses of the other stations", text.split("These values are empty:")[1])
 
@@ -441,13 +496,13 @@ class Peers(Base):
         for call, node in (("testb", "102"), ("testb", "0x0"), ("testb", "0x0FFFFFFF"), ("test b", "0x102"),
                            ("test-b", "0x102")):
             shutil.rmtree(self.dir, True)
-            _, text = self.play(*self.FIRST, "1", call, node, "", "")
+            _, text = self.play(*self.FIRST, str(len(models()) + 1), "", "5", "1", call, node, "", "")
             self.assertIn("NOT ACCEPTED", text, (call, node))
             self.assertIn("WHAT TO DO", text)
             self.assertNotIn(self.REL, self.files())
 
     def test_change_and_remove_keep_the_other_lines(self):
-        self.play(*self.FIRST, *PEER)
+        self.play(*self.FIRST)
         put(os.path.join(self.dir, self.REL), "# invented note\nTESTB 0x0000102\nTESTC 0x0000103\n")
         self.play(str(len(models()) + 1), "", "5", "1", "testb", "0x0000109", "")
         self.assertEqual(self.files()[self.REL], "# invented note\nTESTC 0x0000103\nTESTB 0x0000109\n")
@@ -463,9 +518,10 @@ class Peers(Base):
         table["keying"]["identity_file"] = "invented/own_address.txt"
         path = os.path.join(self.root, "stick.json")
         put(path, json.dumps(table))
-        _, text = self.play(CALL, "2", path, "1", "Y", "testa", "", "")
+        _, text = self.play(CALL, "2", path, "1", "Y", "testa", "", str(len(models()) + 1), "")
         self.assertIn("CHANNELS of INVENTED", text)
-        self.assertNotIn("NODE ADDRESSES OF THE OTHER STATIONS", text)
+        self.assertIn("INVENTED: channels: (empty)", text)
+        self.assertNotIn("node address", text.lower())
 
 
 class Devices(Base):
@@ -491,7 +547,7 @@ class Devices(Base):
         other = [n.replace("TEST0000", "TEST0001") for n in (CAT, PTT)]
         self.port(*other)
         self.card(2, "OTHER")
-        _, text = self.play(*self.START, number("ft897d"), "", "2", "2", "2", "2", "", "n")
+        _, text = self.play(*self.START, number("ft897d"), "", "2", "2", "2", "2", "", "3")
         self.assertIn("Found 2 for the control port", text)
         self.assertIn("Found 2 for the sound card", text)
         row = json.loads(self.files()["radios.json"])["radios"][0]
@@ -554,7 +610,7 @@ class RealRadioCheck(Base):
 
     def test_the_real_dry_run_takes_the_files(self):
         self.devices()
-        code, text = self.play(CALL, *SERVICE, *self.radio("1"), "", "", "n")
+        code, text = self.play(CALL, *SERVICE, *self.radio("1"), "", "", "3")
         self.assertEqual((code, self.left), (0, []), text)
         self.assertIn("radios.json", self.files())
 
@@ -745,18 +801,18 @@ class Installed(Base):
     def setUp(self):
         super().setUp()
         self.devices()
-        self.play(CALL, *SERVICE, *self.radio("2"), *BOOK, "", "Y", "1")
+        self.play(CALL, *SERVICE, *self.radio("2"), *BOOK, "", "1")
         self.installs_radio = False  # as install.sh: a radio is installed one time only
 
     def end(self, *change):
-        code, text = self.play(*change, "", "Y", "2")
+        code, text = self.play(*change, "", "2")
         self.assertIn("The other values are installed.", text)
         self.assertNotIn("The installation is complete.", text)
         self.assertEqual(code, 1)
         return text
 
     def test_the_same_radio(self):
-        code, text = self.play("", "Y", "1")
+        code, text = self.play("", "1")
         self.assertEqual(code, 0)
         self.assertIn("The installation is complete.", text)
 
@@ -787,19 +843,19 @@ class Installed(Base):
         self.assertNotIn("examine the cable", text)
         self.assertNotIn("open", [e[0] for e in self.events])
         self.units.state[gs.CONTROLLER]["ActiveState"] = "inactive"
-        self.assertNotIn("uses the control port now", self.play("8", *self.radio("1"), "", "n")[1])
+        self.assertNotIn("uses the control port now", self.play("8", *self.radio("1"), "", "3")[1])
         self.assertIn("open", [e[0] for e in self.events])
 
 
 class Again(Base):
     def test_a_second_run_shows_the_values_and_changes_one(self):
         self.devices()
-        self.play(CALL, *SERVICE, *self.radio("2"), *BOOK, "", "n")
+        self.play(CALL, *SERVICE, *self.radio("2"), *BOOK, "", "3")
         before = self.files()
-        code, text = self.play("3", "testc", "", "n")
+        code, text = self.play("3", "testc", "", "3")
         self.assertEqual((code, self.left), (0, []), text)
         for shown in ("Station call: TEST-A", "ARS: encryption: OFF", "ARS: your address: TESTA", "Yaesu FT-897D",
-                      "Address book: 1 stations"):
+                      "Address book: 1 station"):
             self.assertIn(shown, text)
         after = self.files()
         self.assertEqual(after.pop("identity/amateur/own_address.txt"), "TESTC\n")
@@ -808,14 +864,14 @@ class Again(Base):
 
     def test_from_a_radio_to_no_transmitter(self):
         self.devices()
-        self.play(CALL, *SERVICE, *self.radio("2"), "", "", "n")
+        self.play(CALL, *SERVICE, *self.radio("2"), "", "", "3")
         self.play("", "8", str(len(models()) + 1))  # the book is empty, then the menu
         self.assertEqual(self.files()["radios.json"], "{}\n")
         self.assertNotIn("gale-key.conf", self.files())
 
     def test_a_table_of_the_person_keeps_its_other_values(self):
         self.devices()
-        self.play(CALL, *SERVICE, *self.radio("2"), "", "", "n")
+        self.play(CALL, *SERVICE, *self.radio("2"), "", "", "3")
         path = os.path.join(self.dir, "radios.json")
         table = json.loads(self.files()["radios.json"])
         table["radios"][0]["hfPortDescr"] = "invented text"
@@ -825,7 +881,7 @@ class Again(Base):
 
     def test_a_stop_at_each_question(self):
         self.devices()
-        full = [CALL, *SERVICE, *self.radio("1"), *BOOK, "", "Y", "1"]
+        full = [CALL, *SERVICE, *self.radio("1"), *BOOK, "", "1"]
         for stop in ("stop", KeyboardInterrupt()):
             for n in range(len(full)):
                 shutil.rmtree(self.dir, True)

@@ -4,6 +4,21 @@
 
 The station owns the receive scheduler, scanner, radio drivers, capture routing and transmit interlocks. [gale_rx](tools/gale_rx.py) arbitrates claims, tunes through the radio drivers and dispatches authorized work. [gale_key](tools/gale_key.py) checks the requesting controller, service, channel and interlocks before operating PTT. Keep one controller and one keying service per station. The modem generates waveforms, and the link layer exchanges data through the station boundary.
 
+## Install a station
+
+Use a computer with Linux Mint and an account that can use `sudo`. In a terminal, as that user:
+
+```sh
+sudo apt install -y git
+git clone https://github.com/Alex-Pennington/mARScom-station.git
+cd mARScom-station
+scripts/install.sh
+python3 scripts/guided_setup.py
+```
+
+`install.sh` installs the programs. The [guided setup](docs/guided-setup.md) then asks for the values of your station and
+installs them. No radio is necessary. Details: [install from scratch](docs/install-from-scratch.md).
+
 ## Replay build
 
 Place [mARScom-modem](https://github.com/Alex-Pennington/mARScom-modem) and [mARScom-link](https://github.com/Alex-Pennington/mARScom-link) beside this checkout. Use the [tested revisions](https://github.com/Alex-Pennington/mARScom/blob/main/PHASE4.md), Linux, CMake 3.20+, GCC with C++20 support and Python 3.12 with NumPy, SciPy and pyserial 3.5. Run as an ordinary user. Root can read the deliberately inaccessible file used by the retune recovery test.
