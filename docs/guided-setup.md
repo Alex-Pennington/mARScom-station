@@ -35,7 +35,8 @@ Then start the setup again and select your radio.
 ## Encryption
 
 The setup writes `messages.encryption` and `messages.module` in `services/<service>.json`. SETTINGS does not show
-them. The operator is responsible for the choice. The ARS key is published. It is not secret.
+them. The words for each set of message rules are in `plans/message-rules.json`. The operator is responsible for the
+choice. The ARS key is published. It is not secret.
 
 A service file can name a module that the program does not have. The setup says so and does not install it: this
 version cannot copy a module.
