@@ -1733,6 +1733,9 @@ finish() {
         [[ $(systemctl get-default 2>/dev/null) != graphical.target ]] ||
             say "The desktop still starts with the computer and can take the monitor."
     fi
+    say "Each start of the station is in EMCON (radio silence), also after this installation: it sends nothing."
+    say "To release it: press F11 on the station screen. Read how many messages wait and which automatic modes are on."
+    say "Then press y. This script never releases it."
     if [[ -e $STATE/radio-head ]] && ((!DRY)); then
         say "The transmitter is on a Pi. Transmit needs the Pi's tx-enabled file; this script does not make it."
         station_py "$RADIO_PY" pi - "$STATE" "$TREE"

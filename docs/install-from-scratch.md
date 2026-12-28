@@ -817,6 +817,10 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
 - `S:tools/radio_install.py` installs `gale-rx`, `gale-key` and its approver. The radio table is
   file is installed as it is, the receive-only SDR row too. A PTT port that its transmitting row does
   not name goes into `gale-key.conf` as a `/dev/serial/by-id/` link.
+- **The station is in EMCON (radio silence) after an installation and after each restart.** It sends nothing, and it
+  never goes back to automatic transmission by itself. To release it, press F11 on the station screen. The question
+  tells how many messages wait and which automatic modes are on. Press `y` to release, or `n` to stay in EMCON. The
+  installer never releases it.
 - **The station cannot transmit after the install.** `gale-key` and its approver are not enabled and
   not started, and the port rule does not start `gale-key` at a plug-in. The first open of the PTT
   port raises both lines for a moment. With the radio off or on a dummy load: restart the computer, run

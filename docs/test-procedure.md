@@ -350,7 +350,8 @@ the order to the audio on Har: 1306.7 ms, less 802 ms to the word phase and abou
    (`tools/ale_leg.py --collective`).
 7. gale-key's controller-only check, then the bench key and first on-air step.
 8. LQA polling, then LQA by service.
-9. Whatever happened: EMCON off, ALE answers off and the standing grants off on both stations, then WWV given back.
+9. Whatever happened: ALE answers off and the standing grants off on both stations, EMCON off on each station that the
+   run released ("EMCON after a restart"), then WWV given back.
 
 From T3 on, a red step does not end the run by itself. The menu records it and reads both stations
 (`tools/station_read.py --in-run`). The run goes on when they are as the run left them, and stops when they are not. A
@@ -421,6 +422,26 @@ test message an earlier run left waiting is cancelled first. Then, for each dire
 
 Routing over a third station is not checked: two stations cannot show a relay. Exit 0 pass, 1 fail, 2 refused before
 any grant, 3 driver error.
+
+## EMCON after a restart
+
+Each start of the core is in EMCON (radio silence). No setting skips this. So a step that restarts a core, or a run
+whose fresh setup did, proves the rule before it transmits (`tools/emcon_start.py`):
+
+1. `status.emcon` must read true and `status.emcon_cause` must read `restart`. No standing grant may be on.
+2. gale-key's last key must be older than the start of the core. In 10 s nothing may be sent, and no waiting message
+   may go. Har has no gale-key, so its proof is the core's own counts.
+3. F11 on the station's screen must ask, and EMCON must still be on. The log names the count and the modes. After y,
+   `status.emcon` must read false.
+
+Choice 6, choice 9, the matrix, the call phase of e19 and the named steps do this once, before their first step that
+transmits. The scan services step, the LQA by service step and the follow-on step do it after their own restarts. A
+station that is not in EMCON although its core started during the run is a FAIL. An EMCON that a person turned on is
+refused: a test does not release it.
+
+At the end of a run, ALE answers and the grants go off first. Then EMCON goes off only on a station that the run
+released. Choices 2, 3 and 4 leave each station in EMCON. An engineering take-over (e1 to e19) starts the core again at
+its end, so the station is then in EMCON. A take-over is refused with EMCON on: release it first with F11 and y.
 
 ## Choice 6: EMCON revokes every grant
 

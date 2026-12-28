@@ -17,7 +17,7 @@ installer uses it.
         is a FAIL: something released it.
       - EMCON on, cause "operator": refused. A person turned it on, and a test does not turn it off.
       "EMCON READY STATION" is printed for each station that may transmit.
-  python3 -I - emcon PORT own|left < tools/emcon_start.py
+  python3 -I - own|left emcon PORT < tools/emcon_start.py
       The end of a run, on the station itself (test-menu.sh emcon_off). "own": this run had EMCON off, so an EMCON that
       its own EMCON step left on is released by the two calls of the API. "left": this run did not release it, so it
       stays as it is. An EMCON of a restart is never released here.
@@ -323,9 +323,9 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "emcon" and sys.argv[3] in ("own", "left"):
+    if len(sys.argv) == 4 and sys.argv[2] == "emcon" and sys.argv[1] in ("own", "left"):
         try:
-            sys.exit(end(line_ask(int(sys.argv[2])), sys.argv[3] == "own", print))
+            sys.exit(end(line_ask(int(sys.argv[3])), sys.argv[1] == "own", print))
         except (OSError, ValueError) as e:
             print(f"not read: {type(e).__name__}")
             sys.exit(1)

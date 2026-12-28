@@ -918,6 +918,7 @@ c_mode_matrix() (  # same lock as the station runs, held through cleanup
     for st in gangleri har; do
       wwv_hold "$st" || { rc=$?; break; }
     done
+    if [ "$rc" = 0 ]; then emcon_ready; rc=$?; fi
   else
     c_t6_setup; rc=$?
   fi
@@ -1281,7 +1282,7 @@ EMCON_START_STEP="EMCON on after the restart, nothing keyed, then released on bo
 emcon_off() {
   local own=left
   case " $EMCON_READY " in *" $1 "*) own=own ;; esac
-  on "$1" python3 -I - emcon 4100 "$own" 2>/dev/null < "$REPO/tools/emcon_start.py"
+  on "$1" python3 -I - "$own" emcon 4100 2>/dev/null < "$REPO/tools/emcon_start.py"
 }
 
 # emcon_ready: before the first step that transmits, once per run. tools/emcon_start.py proves on each station that a

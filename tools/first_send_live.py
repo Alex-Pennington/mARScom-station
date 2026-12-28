@@ -16,6 +16,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
 import agent_walk as walk
+import emcon_start
 import station_read
 from power_primitive import ROOT_DISK
 
@@ -85,12 +86,27 @@ def boot(station):
     return age, ''
 
 
+class NotInEmcon(RuntimeError):
+    """The station does not follow the rule that each start is in EMCON."""
+
+
+def in_emcon(station, ask, read=None):
+    """Before the operator's keys: EMCON is on by the restart, and nothing was keyed since the core started."""
+    s = ask({'cmd': 'status'})
+    if s.get('emcon') is not True or s.get('emcon_cause') != 'restart':
+        raise NotInEmcon('the station is not in EMCON after the restart')
+    bad = emcon_start.key_problems((read or emcon_start.ssh_read(station))())
+    if bad:
+        raise NotInEmcon('; '.join(bad))
+
+
 def browser(station):
     with tempfile.TemporaryDirectory() as scratch:
         evidence = Path(scratch) / 'audit.json'
         port = walk._free_port()
         tunnel = walk.open_tunnel(station, True, port, None, scratch)
         try:
+            in_emcon(station, emcon_start.line_ask(port))
             env = dict(os.environ, GALE_WEB_URL=f'http://127.0.0.1:{walk.WEB_PORT}/',
                        GALE_API=str(port), GALE_FIRST_SEND_EVIDENCE=str(evidence),
                        GALE_FIRST_SEND_OUTPUT=str(Path(scratch) / 'output'))
@@ -124,6 +140,8 @@ def run(station, results=ROOT / 'local/test-results', out=print):
                 rc, reason = 1, 'first send not confirmed in fewer than ten keydowns'
             else:
                 rc = 0
+        except NotInEmcon as e:
+            rc, count, reason = 1, 0, str(e)
         except (OSError, subprocess.SubprocessError, walk.DriverError, ValueError, AttributeError):
             count, reason = 0, 'tunnel, browser or audit read failed'
     result = 'FAIL' if rc else 'PASS'
