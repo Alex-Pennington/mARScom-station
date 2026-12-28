@@ -1394,14 +1394,16 @@ class RestartChain(NoKey):
             approver[0] = verb == "start"
             return 0, ""
 
-        code, text = guided(folder, [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "n"],
-                            systemctl=systemctl, installed=lambda: "{}")
+        # The stand's core and folder: the setup's defaults are the core and the records of this computer.
+        code, text = guided(folder, [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "3"],
+                            systemctl=systemctl, installed=lambda: "{}", core=lambda req: self.api(**req),
+                            state=self.a.d)
         self.assertEqual(code, 0, text)
         for waits in self.after_each_restart():
             self.end(("key",), "stop")
             approver[0] = False
             text = guided(folder, ["", "10", "1", "Y"], systemctl=systemctl, installed=lambda: "{}",
-                          ask=lambda path: self.key_status(), core=lambda req: self.api(**req))[1]
+                          ask=lambda path: self.key_status(), core=lambda req: self.api(**req), state=self.a.d)[1]
             self.assertIn("RADIO SILENCE (EMCON) IS ON.", text)
             self.assertIn("Messages that wait: ", text)
             self.nothing_keys(waits, "f: the guided setup starts the keying services")
