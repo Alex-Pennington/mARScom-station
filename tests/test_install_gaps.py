@@ -192,7 +192,7 @@ IMPORT_LINE = re.compile(r"^\s*(?:import|from)[ \t]+(\w+(?:[ \t]*,[ \t]*\w+)*)",
 
 
 # Every version of plans/services/amateur.json that was published without messages.module, newest first: zlib and
-# base64 of a JSON list of the files' texts. test_the_list_is_these_versions checks them against install.sh.
+# base64 of a JSON list of the files' texts. test_the_list_is_these_versions checks them against plans/services-before-module.txt.
 PUBLISHED = """
 eNrtWW1v2zYQ/iuBsQ8bkCyiXmypGFZky7oOsPdhQfNhdiYwEh0LoUmNkp16bf77SIqkqMSpumEoMOCMID0e7znyHp3ie9Dl5MOKnZysJnsimoqz1eTV
 CTrtXA0R+6ogyrWa4C1uyU6sJmazrJqa4kPO8NZEXPx25XYfuLgnpfK3YkeMsxWYNduqfeIWuKy48umbKM8tZmWTb/5SzuUSpYH6nJ6E+t/g5vRkGSXG
@@ -216,15 +216,16 @@ JVSLUsklqFlQs6BmQc2CmgU1C2r2y6lZGIRgEIJBCAYhGIRgEIJBCAYhGIS++CAEww4MOzDswLDz0rBz
 class MessageRules(Base):
     """scripts/install.sh name_modules: messages.module for a table that has none."""
 
+    LIST = os.path.join("plans", "services-before-module.txt")
+
     def setUp(self):
         super().setUp()
         with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
             install = f.read()
-        found = [re.search(r"(?ms)^AMATEUR_BEFORE_MODULE=\(.*?^\)$", install)] + [
-            re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}$", install)
-            for name in ("table_has_module", "published_amateur", "name_modules")]
-        self.hashes = found[0].group(0) if found[0] else ""
-        self.functions = "\n".join(m.group(0) for m in found if m)
+        self.functions = "\n".join(re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}$", install).group(0)
+                                   for name in ("table_has_module", "name_modules"))
+        with open(os.path.join(REPO, self.LIST), encoding="utf-8") as f:
+            self.rows = [line.split() for line in f if not line.startswith("#") and line.strip()]
         self.versions = [t.encode() for t in json.loads(zlib.decompress(base64.b64decode(PUBLISHED)))]
         self.table = os.path.join(self.t, "etc", "services", "amateur.json")
         os.makedirs(os.path.dirname(self.table))
@@ -237,11 +238,10 @@ class MessageRules(Base):
         with open(self.table, "rb") as f:
             return f.read()
 
-    def name_modules(self):
+    def name_modules(self, source=REPO, fails=False):
         # must runs the install for real, without sudo: the tables are in the test's own folder.
-        # The argument is what an earlier script gave where owns-radio was there; this one takes none.
-        code, out = self.sh(self.functions + '\nmust() { shift; "$@"; }\nname_modules 1\n')
-        self.assertEqual(code, 0, out)
+        code, out = self.sh(f'STATION_SRC="{source}"\n' + self.functions + '\nmust() { shift; "$@"; }\nname_modules\n')
+        self.assertEqual(code, 1 if fails else 0, out)
         return out
 
     def named(self, was):
@@ -249,8 +249,7 @@ class MessageRules(Base):
         return was[:line.end()] + b"\n" + line.group(1) + b'"module": "ars",' + was[line.end():]
 
     def test_the_list_is_these_versions(self):
-        self.assertEqual([hashlib.sha256(v).hexdigest() for v in self.versions],
-                         re.findall(r"(?m)^ +([0-9a-f]{64})\b", self.hashes))
+        self.assertEqual(self.rows, [[hashlib.sha256(v).hexdigest(), "amateur.json", "ars"] for v in self.versions])
 
     def test_each_published_version_gets_the_column_and_nothing_else(self):
         for version in self.versions:
@@ -273,8 +272,9 @@ class MessageRules(Base):
         self.put("state/owns-radio", "")
         out = self.name_modules()
         self.assertEqual(self.read(), changed)
-        self.assertIn('Set it: "mars", "ars" or null (ACP as written).', out)
-        self.assertIn('is your own version, so it is not changed. ARS needs "ars".', out)
+        self.assertIn("keeps the message rules that it had before", out)
+        self.assertIn("set messages.module as docs/services.md tells", out)
+        self.assertIn('is your own version, so it is not changed. The published one uses "ars".', out)
 
     def test_a_table_with_the_column_is_not_touched(self):
         for value in (b'"mars"', b"null"):
@@ -288,8 +288,14 @@ class MessageRules(Base):
         self.write(self.versions[0])
         out = self.name_modules()
         self.assertEqual(self.read(), self.versions[0])
-        self.assertIn('Set it: "mars", "ars" or null', out)
+        self.assertIn("set messages.module as docs/services.md tells", out)
         self.assertNotIn("your own version", out)
+
+    def test_no_list_stops_with_nothing_changed(self):
+        self.write(self.versions[0])
+        out = self.name_modules(source=self.t, fails=True)
+        self.assertIn("die The list of published service tables is not there: " + os.path.join(self.t, self.LIST), out)
+        self.assertEqual(self.read(), self.versions[0])
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(REPO, "tools", "agent_walk.py")), "not the assembled tree")
