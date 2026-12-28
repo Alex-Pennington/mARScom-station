@@ -1331,6 +1331,7 @@ class RestartChain(NoKey):
         real core, started again: in EMCON nothing is granted and nothing is released. After the release by the two
         API calls, the same step grants. Only the DUMMY LOAD step is a stand-in: gale-key's approver is root's."""
         import agent_walk as aw
+        import ale_off
         import emcon_start
         import fresh_station as fs
 
@@ -1361,6 +1362,11 @@ class RestartChain(NoKey):
             result, evidence = aw.run_check(check, "ale", "")
             self.assertEqual(result, "pass", evidence)
             self.assertEqual(grants(), [])
+            # The menu's end steps after a setup (test-menu.sh ale_off_all) also run in EMCON.
+            self.assertEqual(ale_off.verify(lambda req: self.a.api(**req)), (0, "ALE answers OFF"))
+            for mode in ("machine", "auto_qsl", "routing"):
+                r = self.ok(cmd="standing_off", mode=mode)
+                self.assertIs(r.get("on"), False, mode)
         emcon_start.release(lambda req: self.a.api(**req), print, "a")
         said.clear()
         self.assertEqual(setup.confirm_steps(), 0)
