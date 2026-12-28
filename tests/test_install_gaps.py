@@ -13,7 +13,9 @@ Values are made up. No standard governs an installer.
 StationTools needs the assembled tree and, beside it, the source repositories (mARScom-station, -web, -link,
 -modem). In a checkout of one repository it is skipped."""
 import ast
+import base64
 import glob
+import hashlib
 import json
 import os
 import re
@@ -22,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -186,6 +189,107 @@ class Melpe(Base):
 # A station's copy of the tools: ~/greybeard-ale, or the controller's tree that it is copied from.
 ON_STATION = re.compile(r"greybeard-ale[/\"' ]|CHECKOUT|ENG_ENTER=|eng_run |eng_keyed |\$(?:RECV|TREE)/")
 IMPORT_LINE = re.compile(r"^\s*(?:import|from)[ \t]+(\w+(?:[ \t]*,[ \t]*\w+)*)", re.M)
+
+
+# Every version of plans/services/amateur.json that was published without messages.module, newest first: zlib and
+# base64 of a JSON list of the files' texts. test_the_list_is_these_versions checks them against install.sh.
+PUBLISHED = """
+eNrtWW1v2zYQ/iuBsQ8bkCyiXmypGFZky7oOsPdhQfNhdiYwEh0LoUmNkp16bf77SIqkqMSpumEoMOCMID0e7znyHp3ie9Dl5MOKnZysJnsimoqz1eTV
+CTrtXA0R+6ogyrWa4C1uyU6sJmazrJqa4kPO8NZEXPx25XYfuLgnpfK3YkeMsxWYNduqfeIWuKy48umbKM8tZmWTb/5SzuUSpYH6nJ6E+t/g5vRkGSXG
+F/e+WWB8s8j5UICMU1pJ5+1OGXyWKLZgFEeJQ6fBNO28KdKW8obIxoYo/kTOME4zExdnmc0Zpg6ddTe+sXBJKm5x3pC7LWHtZxIQTY8QgMLkpWv1JR+h
+ZkgEOk4ECkZz+xSF7n4DQqIjhKTRU0LwruXPCYmSNHlWPHLFB0n/9OPPePp+F2SJKT7IlNlRIlMnhhJdTkdJd84/oMQW34UbSrIwOUJJx5qiBGnO/B4h
+a7yjbb7lpXnxLn/52bx4ar/GTaNeIMOWSur2HvCerLnYNprH1UTeBEuoIprKZDdekgPluNSH2GDJ9VUXPEucMe8Mdd8rd4nnHxmRWLS0DCpyGaVlfFNn
+qZzGDGMXqUzjjdOxQy8t6jJYWGP+aQR6ZwKRhSILRSPQ0EJDCw0tNByBRhYaWWhkodEINLbQ2EJjC41HoImF2ud5mVhoMgKdWujUQqcWOh2Bzix0ZqEz
+C52NQFMLTS00tdB0BJpZaGahmYVmYy0RuJ5w/YRcQ6HRjupbqu+pvqnGugq5tkKur5BrLDTWWci1FnK9hVxzoZHu+jGSL+E7g9OLa3/h2wvPnvuAkRPU
+W+xOUItrf+HbC8+e+4CRE6axd4JaXPsL31549twHjJygvsLcCWpx7S98e+HZcx8wckI29U5Qi2t/4dsLz577gJETUGgeRP8tsOdy/Bt8BxTSLsIzOWkU
+XeotoTU5k+n9pfrL7a/V32yZV6V9NEPfPTlU7G4w9TUtqYP8lrBiM5gQuz3cyuk0r/RMyXaUuq2qlLNB1R7ydUWHs+o5f2A5LktBmubb9n3rfUkWmNK8
+xm1LBOswfywvzn4PzrKbD+gUJY9fecG0kldjOWf0kD9U7Ybv2lwlsLf066pFxYW8TVdZP9uiQNHBayJwy4XyTLVHDTjytlWhXGFg02zllfFdR7sjSDIj
+DnVrpvQ1pk1PkOQzb/hO2HFdzuasObdEyN3mvN7d0qo4M/ODVx8u7psOxTgj/oa93KAH9Kig7i4kEfoh6ieNi03FzI4e2/5sqN9MgqyJkCWQnNMy18nC
+JAu96URJiSaXDO7lrV2JPruCFKTak2HbFJjlqtxjhW/WzKunKTak3FHiMTVopRqL+7zYYMYI7bKh+IeL+U9eCi510pryh5ywO13u0wfRimprulCRoJpm
+NfFrUDP+oACplcqc8rsO9Z1syW3FMP3eFaECmkHz1u1OkOZFQB/Ql15zTl8EmF3vdeOCvBTtxcnS6a1sn+Fr13t13Ssmf2Rb/IdK80kEqE1Qm6A2QW2C
+2gS1CWoT1CaoTVCboDZBbYLaBLUJahPUJqhNUJugNkFtgtoEtQlqE9QmqM1eBZHWpnFEvH3za1fh2zdznzJQpqBMQZmCMgVlCsoUlCkoU1CmoExBmYIy
+BWUKyvTfKtOvX79S4lQp0/DxozaXSql+1L/1+pvelFHxo16+hv8yBWEKwhSEKQhTEKYgTEGYgjAFYQrCFIQpCFMQpv8bYeoCt/h9rhVi9x3tq0YpuIjI
+JVSLUsklqFlQs6BmQc2CmgU1C2r2y6lZGIRgEIJBCAYhGIRgEIJBCAYhGIS++CAEww4MOzDswLDz0rBz8zeTQezQ
+"""
+
+
+class MessageRules(Base):
+    """scripts/install.sh name_modules: messages.module for a table that has none."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            install = f.read()
+        found = [re.search(r"(?ms)^AMATEUR_BEFORE_MODULE=\(.*?^\)$", install)] + [
+            re.search(rf"(?ms)^{name}\(\) \{{.*?^\}}$", install)
+            for name in ("table_has_module", "published_amateur", "name_modules")]
+        self.hashes = found[0].group(0) if found[0] else ""
+        self.functions = "\n".join(m.group(0) for m in found if m)
+        self.versions = [t.encode() for t in json.loads(zlib.decompress(base64.b64decode(PUBLISHED)))]
+        self.table = os.path.join(self.t, "etc", "services", "amateur.json")
+        os.makedirs(os.path.dirname(self.table))
+
+    def write(self, data):
+        with open(self.table, "wb") as f:
+            f.write(data)
+
+    def read(self):
+        with open(self.table, "rb") as f:
+            return f.read()
+
+    def name_modules(self):
+        # must runs the install for real, without sudo: the tables are in the test's own folder.
+        # The argument is what an earlier script gave where owns-radio was there; this one takes none.
+        code, out = self.sh(self.functions + '\nmust() { shift; "$@"; }\nname_modules 1\n')
+        self.assertEqual(code, 0, out)
+        return out
+
+    def named(self, was):
+        line = re.search(rb'\n([ \t]*)"encryption": false,', was)
+        return was[:line.end()] + b"\n" + line.group(1) + b'"module": "ars",' + was[line.end():]
+
+    def test_the_list_is_these_versions(self):
+        self.assertEqual([hashlib.sha256(v).hexdigest() for v in self.versions],
+                         re.findall(r"(?m)^ +([0-9a-f]{64})\b", self.hashes))
+
+    def test_each_published_version_gets_the_column_and_nothing_else(self):
+        for version in self.versions:
+            self.write(version)
+            self.assertIn('messages.module is now "ars".', self.name_modules())
+            self.assertEqual(self.read(), self.named(version))
+            self.assertEqual(json.loads(self.read())["messages"]["module"], "ars")
+
+    def test_a_second_run_changes_nothing(self):
+        self.write(self.versions[0])
+        self.name_modules()
+        once = self.read()
+        self.assertEqual(self.name_modules(), "")
+        self.assertEqual(self.read(), once)
+
+    def test_a_changed_table_is_not_touched(self):
+        changed = self.versions[0].replace(b'"reference_old_s": ', b'"reference_old_s": 1', 1)
+        self.assertNotEqual(changed, self.versions[0])
+        self.write(changed)
+        self.put("state/owns-radio", "")
+        out = self.name_modules()
+        self.assertEqual(self.read(), changed)
+        self.assertIn('Set it: "mars", "ars" or null (ACP as written).', out)
+        self.assertIn('is your own version, so it is not changed. ARS needs "ars".', out)
+
+    def test_a_table_with_the_column_is_not_touched(self):
+        for value in (b'"mars"', b"null"):
+            data = self.named(self.versions[0]).replace(b'"ars",', value + b",")
+            self.write(data)
+            self.assertEqual(self.name_modules(), "")
+            self.assertEqual(self.read(), data)
+
+    def test_another_service_is_told_not_changed(self):
+        self.table = os.path.join(self.t, "etc", "services", "other.json")
+        self.write(self.versions[0])
+        out = self.name_modules()
+        self.assertEqual(self.read(), self.versions[0])
+        self.assertIn('Set it: "mars", "ars" or null', out)
+        self.assertNotIn("your own version", out)
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(REPO, "tools", "agent_walk.py")), "not the assembled tree")

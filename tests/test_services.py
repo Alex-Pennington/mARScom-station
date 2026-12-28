@@ -345,6 +345,7 @@ class Refusals(Base):
             (("messages", "originator_prefix"), "", "messages.originator_prefix must be capital words"),
             (("messages", "originator_prefix"), None, "messages.originator_prefix must be capital words"),
             (("messages", "originator_prefix"), 7, "messages.originator_prefix must be capital words"),
+            (("messages", "module"), "A B", "messages.module must be null, or 1 to 32 of a-z, 0-9 and -"),
             (("messages", "channel_designator"), "MM", "messages.channel_designator must be three capital letters"),
             (("messages", "channel_designator"), "MMMM", "messages.channel_designator must be three capital letters"),
             (("messages", "channel_designator"), "mmm", "messages.channel_designator must be three capital letters"),
