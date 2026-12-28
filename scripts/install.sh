@@ -1790,8 +1790,9 @@ finish() {
         say "python3 $STATION_SRC/scripts/guided_setup.py${VALUES:+ --dir $VALUES}"
     fi
     if [[ -e /etc/systemd/system/gale-appa-tx.service ]] && ! systemctl is-enabled -q gale-appa-tx 2>/dev/null; then
-        say "gale-appa-tx (the 5066 node's transmitter) is installed and not enabled. Enable it when transmit is set up:"
-        say "sudo systemctl enable --now gale-appa-tx"
+        say "gale-appa-tx (the 5066 node's transmitter) is installed and not enabled. A new member uses the guided setup:"
+        say "'Make the station ready to transmit' starts it until the next restart of the computer only"
+        say "(docs/guided-setup.md). To enable it permanently, do it by hand: sudo systemctl enable --now gale-appa-tx"
     fi
     local m
     for m in "${NOTES[@]}"; do say "      manual: $m"; done
