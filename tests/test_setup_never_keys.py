@@ -1326,6 +1326,47 @@ class RestartChain(NoKey):
                 self.ok(cmd="training", on="N")
             self.nothing_keys(waits, "e: the end of the practice")
 
+    def test_g_the_setup_s_step_11_and_the_ale_check_after_a_restart(self):
+        """--fresh's ALE ANSWER step (fresh_station.py confirm_steps) and T2's 'ale' check (agent_walk.py) against the
+        real core, started again: in EMCON nothing is granted and nothing is released. After the release by the two
+        API calls, the same step grants. Only the DUMMY LOAD step is a stand-in: gale-key's approver is root's."""
+        import agent_walk as aw
+        import emcon_start
+        import fresh_station as fs
+
+        class Setup(fs.Sys):
+            def api(self, port, req, timeout=20):
+                r = super().api(port, req, timeout)
+                if req["cmd"] == "steps":
+                    r["steps"]["dummy_load"] = {"ok": True, "attested": "stand-in"}
+                return r
+
+            def step(self, port, step, wait=1.0, **fields):
+                if step == fs.DUMMY_STEP:
+                    return {"ok": True}, {"ok": True}
+                return super().step(port, step, wait, **fields)
+
+        said = []
+        setup = fs.Station.__new__(fs.Station)
+        setup.p, setup.sys, setup.say = {"port": self.a.s["api"]}, Setup(), said.append
+        setup.m = {"keys": [{"key": fs.ALE_LINK_KEY}]}
+        check = types.SimpleNamespace(station="a", api=lambda req: self.a.api(**req))
+        grants = lambda: [g for g in (self.ok(cmd="status")["keying"].get("grants") or []) if g.get("mode") == "ale"]
+        for _ in self.after_each_restart():
+            said.clear()
+            self.assertEqual(setup.confirm_steps(), 0)
+            self.assertIn("ALE ANSWER not granted: EMCON is on", " ".join(said))
+            self.assertEqual({k: self.ok(cmd="status")[k] for k in ("emcon", "emcon_cause")},
+                             {"emcon": True, "emcon_cause": "restart"})
+            result, evidence = aw.run_check(check, "ale", "")
+            self.assertEqual(result, "pass", evidence)
+            self.assertEqual(grants(), [])
+        emcon_start.release(lambda req: self.a.api(**req), print, "a")
+        said.clear()
+        self.assertEqual(setup.confirm_steps(), 0)
+        self.assertIn("ALE ANSWER granted through the core's step", " ".join(said))
+        self.a.wait(grants, "the ALE ANSWER grant")
+
     def test_f_the_guided_setup_starts_the_keying_services(self):
         """The real core, controller and gale-key. systemctl and the approver, which is root's, are stand-ins."""
         folder = os.path.join(self.a.d, "values")

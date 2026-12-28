@@ -377,6 +377,8 @@ class FakeHost(fs.Sys):
         self.ale = {"ok": False, "applies": True, "why": "not granted", "services": ["amateur"], "granted": []}
         self.ale_refuse = None  # the ALE ANSWER step's refusal, when a test wants one
         self.steps_taken = []  # (step, fields) in order
+        self.status = {"ok": True, "emcon": False, "keying": {"controller": "answering"}}  # the core's status reply
+        self.cmds = []  # the core's line API requests, by cmd
         # each unit's start, as systemd's ActiveEnterTimestampMonotonic gives it: an hour ago until restarted
         self.started = {}
         self.long_ago = time.time() - 3600
@@ -452,10 +454,11 @@ class FakeHost(fs.Sys):
 
     def api(self, port, req, timeout=20):
         cmd = req["cmd"]
+        self.cmds.append(cmd)
         if cmd == self.crash_at:
             raise KeyError("sha")
         if cmd == "status":
-            return {"ok": True, "keying": {"controller": "answering"}}
+            return dict(self.status)
         if cmd == "book_import":
             self.book = [ln.split(",") for ln in req["csv"].splitlines()[1:] if ln]
             return {"ok": True, "imported": len(self.book), "errors": []}
@@ -953,13 +956,61 @@ class StationRun(StationFixture):
         self.assertEqual([x for x, _ in h.steps_taken], [fs.DUMMY_STEP])
         self.assertIn("ALE ANSWER not applicable: draws-ssh-hold is not yes in gale-rx.conf: without the held-open connection the 857Draws unit cannot start an answer inside Twr", out)
 
-    def test_ale_answer_refused_fails_the_run_with_the_reason(self):
+    def test_ale_answer_refused_with_emcon_off_fails_the_run_with_the_reason(self):
         p = self.payload("20261130T000013Z")
         h = self.host(p)
-        h.ale_refuse = "EMCON is on: no standing grant"
+        h.ale_refuse = "no standing grant"
         rc, out = self.run_station(p, h)
         self.assertNotEqual(rc, 0, out)
-        self.assertIn("the ALE ANSWER step for amateur was refused: EMCON is on: no standing grant", out)
+        self.assertIn("the ALE ANSWER step for amateur was refused: no standing grant", out)
+
+    def emcon_host(self, p, **status):
+        """A host whose core is in EMCON, as each start of it is; it refuses the grant as the core does."""
+        h = self.host(p)
+        h.status.update(status)
+        h.ale_refuse = "EMCON is on: the ALE answer is not granted until it is off; nothing sent"
+        return h
+
+    def test_emcon_since_the_start_passes_with_no_grant_and_no_release(self):
+        p = self.payload("20261228T000001Z")
+        h = self.emcon_host(p, emcon=True, emcon_cause="restart")
+        rc, out = self.run_station(p, h)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([x for x, _ in h.steps_taken], [fs.DUMMY_STEP])
+        self.assertNotIn("emcon", h.cmds)
+        self.assertIn("ALE ANSWER not granted: EMCON is on since the core started. ALE answers stay off until the "
+                      "operator releases EMCON (F11) and grants them in SETTINGS > STEPS > ALE ANSWER", out)
+
+    def confirm(self, ale, status, link_in_map=False):
+        """confirm_steps alone, on a fake host: (its return, the host, what it said)."""
+        h = FakeHost(self.tmp, "X", ["core"], self.tmp, "unit")
+        h.ale, h.status, said = ale, status, []
+        h.api = lambda port, req, timeout=20: (
+            {"ok": True, "steps": {"dummy_load": {"ok": True}, **({"ale_answer": dict(h.ale)} if h.ale else {})}}
+            if req["cmd"] == "steps" else h.status)
+        st = fs.Station.__new__(fs.Station)
+        st.p, st.sys, st.say = {"port": 1}, h, said.append
+        st.m = {"keys": [{"key": fs.ALE_LINK_KEY}] if link_in_map else []}
+        return st.confirm_steps(), h, said
+
+    def test_emcon_by_another_cause_after_an_installation_fails(self):
+        row = {"ok": False, "applies": True, "why": "not granted", "services": ["amateur"], "granted": []}
+        for cause in ("operator", "something", None):
+            with self.subTest(cause), self.assertRaisesRegex(fs.Failed, "not expected after an installation"):
+                self.confirm(row, {"ok": True, "emcon": True, "emcon_cause": cause})
+
+    def test_an_unreadable_emcon_state_fails_and_grants_nothing(self):
+        row = {"ok": False, "applies": True, "why": "not granted", "services": ["amateur"], "granted": []}
+        for status in ({"ok": False}, {"ok": True}, {"ok": True, "emcon": "N"}):
+            with self.subTest(status=status), self.assertRaisesRegex(fs.Failed, "gives no EMCON state"):
+                self.confirm(row, status)
+
+    def test_emcon_keeps_the_unset_ale_link_and_the_missing_row_as_failures(self):
+        held = {"ok": True, "emcon": True, "emcon_cause": "restart"}
+        with self.assertRaisesRegex(fs.Failed, "still reads it unset"):
+            self.confirm({"applies": False, "why": fs.ALE_LINK_UNSET}, held, link_in_map=True)
+        with self.assertRaisesRegex(fs.Failed, "no ALE ANSWER row"):
+            self.confirm({}, held)
 
     def test_a_run_moves_the_core_to_feat_appliance_core_and_restarts_it_on_the_deploy_s_build(self):
         p = self.with_core(self.payload("20261130T000005Z"))
