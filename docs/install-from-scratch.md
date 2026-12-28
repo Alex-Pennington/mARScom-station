@@ -719,7 +719,8 @@ It does these things in this order (`scripts/install_fresh.sh`, `scripts/fresh_r
    time. A program that is missing or older than the run fails the run. The MELPe library is built again and proven
    only with `--melpe-source DIR`. Without it the run keeps the library that is there and says that it did not build it.
 9. Compares what was noted. A difference is a line `RECORDS BREACH: ...` and exit 1. A file may grow; it may not
-   be gone, shorter or rewritten. A table may change only to the file of the station values. The names are in
+   be gone, shorter or rewritten. A table may change only to the file of the station values. A service table that was published
+   without `messages.module` may also get that column. The names are in
    `fresh.records.breach` in the state folder.
 
 The run does not set a step marker and does not grant ALE ANSWER. After a run that was stopped or failed, run it

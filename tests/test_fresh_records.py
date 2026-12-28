@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The records and the proof of scripts/install.sh --fresh (scripts/fresh_records.py), on invented files."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -91,6 +92,25 @@ class Records(Base):
                 with open(p, "wb") as f:
                     f.write(data)
             os.utime(self.marker, ns=(0, json.loads(read(self.note))["gale-key"][self.marker][2]))
+
+    def test_a_published_table_that_got_its_module_is_held(self):
+        old = '{\n  "messages": {\n    "encryption": false,\n    "acks": "none"\n  }\n}\n'
+        named = old.replace('false,\n', 'false,\n    "module": "ars",\n')
+        repo = self.path("repo")
+        row = f"{hashlib.sha256(old.encode()).hexdigest()} amateur.json ars\n"
+        write(os.path.join(repo, "plans", "services-before-module.txt"), "# comment\n" + row)
+        table = self.path("etc/services/amateur.json")
+        with mock.patch.object(fr.station_values, "REPO", repo):
+            for noted, values in ((old, "other\n"), ("other\n", old)):  # the noted table, or the station's
+                write(table, noted)
+                write(os.path.join(self.values, "services/amateur.json"), values)
+                self.assertEqual(quiet(fr.take, self.home, self.note)[0], 0)
+                write(table, named)
+                rc, out = self.compare()
+                self.assertEqual(rc, 0, out)
+                for other in (named.replace("ars", "mars"), named.replace("none", "some")):
+                    write(table, other)
+                    self.assertEqual(self.compare()[0], 1, other)
 
     def test_a_killed_runs_note_still_counts(self):
         os.unlink(self.marked)

@@ -39,6 +39,9 @@ import subprocess
 import sys
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # -I leaves it out
+import station_values  # noqa: E402
+
 STORE = "/srv/greybeard-store"
 ETC = "/etc/greybeard-ale"
 KEY_STATE = "/var/lib/gale-key"
@@ -332,7 +335,13 @@ def held(kind, path, was, station_files):
     st = os.stat(path)
     if kind == "tables":
         now = sha(path)
-        return None if now == digest or now in station_files else "rewritten"
+        if now == digest or now in station_files:
+            return None
+        # A published table that the run gave its messages.module: the one noted, or the station's.
+        with open(path, "rb") as f:
+            old = station_values.before_naming(f.read(), os.path.basename(path))
+        held_as = old is not None and hashlib.sha256(old).hexdigest() in station_files | {digest}
+        return None if held_as else "rewritten"
     if kind == "keys":
         return None if sha(path) == digest else "rewritten"
     if st.st_size < size:

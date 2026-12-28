@@ -18,6 +18,7 @@ A folder that passes is taken by the later steps; the loaders that read it at ru
 
 It prints kinds and counts only, never a value, a call or a file's content. Exit 2: refused, nothing changed.
 tables exits 10 when the core and the controller must restart."""
+import contextlib
 import csv
 import hashlib
 import io
@@ -882,6 +883,40 @@ def write_private(path, text):
         f.write(text)
 
 
+def published_module(data, name):
+    """The module of a service table published without messages.module, by its bytes and file name
+    (plans/services-before-module.txt); None for any other file."""
+    digest = hashlib.sha256(data).hexdigest()
+    with open(os.path.join(REPO, "plans", "services-before-module.txt"), encoding="utf-8") as f:
+        for line in f:
+            row = line.split()
+            if len(row) == 3 and row[:2] == [digest, name]:
+                return row[2]
+    return None
+
+
+def named_table(data, name):
+    """data with that module, when it is such a table; else data as it is."""
+    module = published_module(data, name)
+    if module is None:
+        return data
+    line = b'"module": ' + json.dumps(module).encode() + b","
+    text, n = re.subn(rb'(\n([ \t]*)"encryption": *(?:true|false),)', lambda m: m[1] + b"\n" + m[2] + line, data,
+                      count=1)
+    if n != 1:
+        raise Refused(f"{name}: no messages.encryption line")
+    return text
+
+
+def before_naming(data, name):
+    """The published table that data is, as it was or as named_table made it; None for any other file."""
+    if published_module(data, name):
+        return data
+    m = re.search(rb'(\n[ \t]*"encryption": *(?:true|false),)\n[ \t]*"module": "[^"\\\n]*",', data)
+    old = data[:m.end(1)] + data[m.end():] if m else data
+    return old if m and named_table(old, name) == data else None
+
+
 def install_table(state_dir, dest, text):
     stage = os.path.join(state_dir, "table.new")
     write_private(stage, text)
@@ -896,9 +931,17 @@ def tables(files, state_dir):
         if kind in ("service", "channel"):
             dest = os.path.join(ETC, rel)
             # The public table that stage 8 installed counts as not changed by the operator.
+            default = read_text(os.path.join(REPO, "plans", rel))
+            if kind == "service":
+                # So does a table published before messages.module. From the values it is set with its module.
+                name = os.path.basename(rel)
+                text = named_table(text.encode(), name).decode()
+                with contextlib.suppress(FileNotFoundError), open(dest, "rb") as f:
+                    data = f.read(MAX_BYTES)
+                    if before_naming(data, name) is not None:
+                        default = data.decode()
             what = state.apply(f"{kind} tables", rel, lambda: read_text(dest),
-                               lambda: install_table(state_dir, dest, text), text,
-                               read_text(os.path.join(REPO, "plans", rel)))
+                               lambda: install_table(state_dir, dest, text), text, default)
         elif kind in ("address5066", "peers"):
             dest = os.path.join(GALE_DIR, rel.split("/", 1)[1])
             what = state.apply("5066 node address" if kind == "address5066" else "5066 peer list", rel,
