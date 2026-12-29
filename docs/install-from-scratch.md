@@ -740,11 +740,19 @@ again.
 
 ### A download that fails
 
-The npm packages are tried three times when the network fails, in a normal install and in a fresh run. Each try is in
-the run log. npm takes the versions and hashes of the lock file each time. A hash that does not agree and a bad lock
-file are not network failures: they are not tried again. After the last try the message says that the internet
-connection broke and that the setup can be started again. For a fresh run that had not yet stopped or removed
-anything, it also says that the old installation was not changed.
+A download is tried again when the network fails: npm packages, the index and apt three times (waits of 10 and 20
+seconds), the other sources six times (`download_source` of the index). A normal install and a fresh run do this.
+A hash that does not agree, a bad lock file and a pin that is not there are not network failures: they are not tried
+again. After the last try the message says that the internet connection broke and that the setup can be started
+again. For a fresh run that had not yet stopped or removed anything, it also says that the old installation was not
+changed. Each try is in the run log.
+
+No download waits without end: Git stops after 60 s below 1000 bytes/s; apt and npm use their own time limits.
+npm uses three
+connections, so that a line of 100 kB/s is enough. On a stalled line the npm message can take about 12 minutes.
+apt downloads the packages before it installs one, so a broken download installs
+nothing. `apt-get update` can fail
+for one dead package source and the run goes on: the download of the packages decides.
 
 ### Sources from another place
 

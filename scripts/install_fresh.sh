@@ -79,8 +79,16 @@ fresh_pins() {
     at=$STATE/fresh-index
     rm -rf "$at"
     command -v git >/dev/null || return 0  # a clean computer: stage 2 installs git, stage 3 reads the pins
-    git init -q "$at" && git -C "$at" fetch -q --depth=1 "$GIT_BASE/mARScom.git" "$ref" >/dev/null 2>&1 &&
-        git -C "$at" checkout -q --detach FETCH_HEAD || { rm -rf "$at"; refuse "The pins cannot be read."; }
+    git init -q "$at" || refuse "The pins cannot be read."
+    local n
+    for n in 1 2 3; do
+        download_try git -C "$at" fetch -q --depth=1 "$GIT_BASE/mARScom.git" "$ref" && break
+        network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" ||
+            { rm -rf "$at"; refuse "The pins cannot be read."; }
+        ((n < 3)) || { rm -rf "$at"; refuse "The internet connection broke. The download of the version list did not finish. You can start the setup again."; }
+        pause "the version list" "$n"
+    done
+    git -C "$at" checkout -q --detach FETCH_HEAD || { rm -rf "$at"; refuse "The pins cannot be read."; }
     for r in "${REPOS[@]}"; do
         awk -v r="$r" '$1 == r && $2 ~ /^[0-9a-f]+$/ && length($2) == 40 {found = 1} END {exit !found}' \
             "$at/station-pins.txt" 2>/dev/null || { rm -rf "$at"; refuse "The pins cannot be read: no pin of $r."; }
@@ -171,31 +179,22 @@ fresh_packages() {
         for p in "${want[@]}"; do installed "$p" || echo "$p"; done)
     [[ $SCREEN != monitor ]] || mapfile -t screen < <(kiosk_missing)
     ((${#need[@]} + ${#screen[@]})) || return 0
-    local apt=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600) seen
-    download_try "${apt[@]}" update || network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" ||
-        download_failed 0 "the package lists"
-    seen=$DOWNLOAD_OUT
-    ((!${#need[@]})) || download_try "${apt[@]}" install --download-only -y --no-install-recommends "${need[@]}" ||
-        fresh_apt_failed "$seen"
-    ((!${#screen[@]})) || download_try "${apt[@]}" install --download-only -y --no-upgrade "${screen[@]}" ||
-        fresh_apt_failed "$seen"
+    apt_update
+    ((!${#need[@]})) || apt_download --no-install-recommends "${need[@]}"
+    ((!${#screen[@]})) || apt_download --no-upgrade "${screen[@]}"
     # shellcheck disable=SC2034  # apt_update of install.sh reads it: the stages install from these lists and files
     APT_READY=1
     # The downloads below need git and npm.
     command -v git >/dev/null && command -v npm >/dev/null || work_2
 }
-# "apt-get update" exits 0 with no network, so its lines count too.
-fresh_apt_failed() {  # fresh_apt_failed LINES_OF_UPDATE
-    local net=0
-    ! network_fault "$GIT_APT_NET" "$1"$'\n'"$DOWNLOAD_OUT" || net=1
-    download_failed "$net" "the packages"
-}
-
 fresh_mirror() {  # fresh_mirror REPO REF [download_source]: REF of REPO into the download folder
-    local at=$FRESH_DL/git/$1.git net=0
+    local at=$FRESH_DL/git/$1.git net=0 get
     must git init -q --bare "$at"
     must git -C "$at" config uploadpack.allowAnySHA1InWant true
-    if ! download_try "${3:-git}" -C "$at" fetch -q --depth=1 "$GIT_BASE/$1.git" "$2"; then
+    get=(-C "$at" fetch -q --depth=1 "$GIT_BASE/$1.git" "$2")
+    if [[ -z ${3-} ]]; then
+        net_get "the sources of $1" git "${get[@]}"
+    elif ! download_try "$3" "${get[@]}"; then  # the index's helper tries by itself
         ! network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || net=1
         download_failed "$net" "the sources of $1"
     fi
