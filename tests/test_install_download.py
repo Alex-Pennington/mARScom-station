@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""scripts/install.sh: a fresh run downloads everything before it removes anything, and a failed npm download is
-tried again (docs/install-from-scratch.md, "A download that fails").
+"""scripts/install.sh: a fresh run downloads everything before it removes anything, and a failed download (npm,
+Git or apt) is tried again (docs/install-from-scratch.md, "A download that fails").
 
   python3 -I tests/test_install_download.py
 
@@ -313,6 +313,101 @@ class Retry(Base):
         self.assertEqual(code, 1, out)
         self.assertIn("This is not a network failure.", out)
         self.assertEqual(self.tries(), ["1"])
+
+
+# git: the first $T/fail fetches end as a fetch with no line does.
+GIT_FAILS = r'''
+git() {
+    local n
+    if [[ " $* " == *" fetch "* && -f $T/fail ]] && n=$(<"$T/fail") && ((n)); then
+        echo $((n - 1)) >"$T/fail"
+        echo "fatal: unable to access 'x': Could not resolve host: x" >&2
+        return 128
+    fi
+    command git "$@"
+}
+'''
+# apt-get: a call is one line in $T/calls. LOST names the step that loses the line, $T/fail how many times.
+APT = r'''
+missing_packages() { echo invented; }
+sudo() {
+    local step=install n
+    case " $* " in *" update "*) step=update ;; *" --download-only "*) step=download ;; esac
+    echo "$step" >>"$T/calls"
+    [[ $step == "$LOST" ]] && n=$(<"$T/fail") && ((n)) || return 0
+    echo $((n - 1)) >"$T/fail"
+    echo "Err: http://x x  Temporary failure resolving 'x'"
+    [[ $step == update ]] || return 100
+}
+'''
+
+
+class Breaks(Base):
+    """A line that breaks in the other downloads of a normal install."""
+
+    def lose(self, times):
+        self.put("fail", f"{times}\n")
+
+    def calls(self):
+        with open(os.path.join(self.t, "calls"), encoding="utf-8") as f:
+            return f.read().split()
+
+    def test_the_line_comes_back_during_the_index_download(self):
+        self.lose(2)
+        code, out = self.run_install("work_3", extra=GIT_FAILS)
+        self.assertEqual(code, 0, out)
+        self.assertIn("The download of the sources of mARScom failed. The next try starts in 20 seconds.", out)
+
+    def test_the_line_stays_away_during_the_index_download(self):
+        self.lose(3)
+        code, out = self.run_install("work_3", extra=GIT_FAILS)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"STOP: {BROKE} The download of the sources of mARScom did not finish. "
+                      "You can start the setup again.", out)
+
+    def test_a_download_that_sends_nothing_ends(self):
+        server = socket.socket()
+        self.addCleanup(server.close)
+        server.bind(("127.0.0.1", 0))
+        server.listen(8)  # the connection opens, and nothing is ever sent
+        code, out = self.run_install("work_3", extra=f"GIT_BASE=http://127.0.0.1:{server.getsockname()[1]}\n"
+                                     'echo "limit $GIT_HTTP_LOW_SPEED_LIMIT time $GIT_HTTP_LOW_SPEED_TIME"\n'
+                                     "export GIT_HTTP_LOW_SPEED_TIME=2")
+        self.assertIn("limit 1000 time 60", out)
+        self.assertEqual(code, 1, out)
+        self.assertIn(BROKE, out)
+
+    def test_a_package_download_that_breaks_installs_nothing(self):
+        self.lose(3)
+        code, out = self.run_install("work_2", extra="LOST=download" + APT)
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"STOP: {BROKE} The download of the packages did not finish.", out)
+        self.assertNotIn("install", self.calls())
+
+    def test_the_line_comes_back_during_the_package_download(self):
+        self.lose(1)
+        code, out = self.run_install("work_2", extra="LOST=download" + APT)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls(), ["update", "download", "update", "download", "install"])
+
+    def test_the_line_comes_back_during_the_package_lists(self):
+        self.lose(1)  # "apt-get update" exits 0 with no line
+        code, out = self.run_install("work_2", extra="LOST=update" + APT)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls(), ["update", "update", "download", "install"])
+
+    def test_one_dead_package_source_does_not_stop_the_run(self):
+        self.lose(9)
+        code, out = self.run_install("work_2", extra="LOST=update" + APT)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.calls(), ["update", "update", "update", "download", "install"])
+
+    def test_the_version_list_of_a_fresh_run(self):
+        self.lose(9)
+        code, out = self.run_install("fresh_pins", fresh=True, extra=GIT_FAILS)
+        self.assertEqual(code, 2, out)
+        self.assertIn(f"REFUSED: {BROKE} The download of the version list did not finish. "
+                      "You can start the setup again. Nothing was changed.", out)
 
 
 if __name__ == "__main__":

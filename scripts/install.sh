@@ -54,6 +54,8 @@ set -uo pipefail
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin  # the system's tools only, never a private toolchain
 export PATH LC_ALL=C.UTF-8
+# A download that sends nothing ends: git gives up after 60 s below 1000 bytes/s. apt and npm have their own limits.
+export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 umask 022
 
@@ -210,7 +212,7 @@ record() {  # record FILE TEXT
 
 # The lines that mean a network failure. A hash that does not agree is never one.
 NPM_NET='^npm (ERR!|error) code (ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EPIPE|ERR_SOCKET_TIMEOUT|EIDLETIMEOUT|E408|E429|E5[0-9][0-9])$'
-GIT_APT_NET='Could not resolve|Temporary failure resolving|Failed to connect|Could not connect|Unable to connect|Connection (reset|refused|timed out|failed)|Operation timed out|Network is unreachable|early EOF|RPC failed|hung up unexpectedly|GnuTLS recv error|returned error: 5[0-9][0-9]'
+GIT_APT_NET='Could not resolve|Temporary failure resolving|Failed to connect|Could not connect|Unable to connect|Connection (reset|refused|timed out|failed)|Operation timed out|Operation too slow|Network is unreachable|Cannot initiate the connection|Error reading from server|Something wicked happened|early EOF|RPC failed|hung up unexpectedly|GnuTLS recv error|returned error: 5[0-9][0-9]'
 network_fault() {  # network_fault PATTERN OUTPUT
     ! grep -qE 'Hash Sum mismatch|EINTEGRITY' <<<"$2" && grep -qE "$1" <<<"$2"
 }
@@ -220,7 +222,7 @@ download_try() {  # download_try COMMAND...
     log "+ $*"
     DOWNLOAD_OUT=$("$@" 2>&1)
     rc=$?
-    [[ -z $DOWNLOAD_OUT ]] || printf '%s\n' "$DOWNLOAD_OUT" | mask >>"$LOG"
+    [[ -z $DOWNLOAD_OUT ]] || printf '%s\n' "$DOWNLOAD_OUT" | mask >>"${LOG:-/dev/null}"
     log "= exit $rc"
     return "$rc"
 }
@@ -249,7 +251,60 @@ npm_ci() {  # npm_ci DIR [OPTION...]
     done
     download_failed 1 "the npm packages"
 }
-apt_update() { ((APT_READY)) || must sudo apt-get -o DPkg::Lock::Timeout=600 update; }
+pause() {  # pause WHAT TRY
+    say "  The download of $1 failed. The next try starts in $(($2 * 10)) seconds."
+    sleep $(($2 * 10))
+}
+# A download. A network failure: three tries in all. Any other failure ends the run at once.
+net_get() {  # net_get WHAT COMMAND...
+    local what=$1 n
+    shift
+    if ((DRY)); then would "run: $*"; return 0; fi
+    for n in 1 2 3; do
+        download_try "$@" && return 0
+        network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || download_failed 0 "$what"
+        ((n == 3)) || pause "$what" "$n"
+    done
+    download_failed 1 "$what"
+}
+
+APT=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600)
+APT_OUT=''  # the lines of the last "apt-get update"
+apt_lists() {
+    local rc
+    download_try "${APT[@]}" update
+    rc=$?
+    APT_OUT=$DOWNLOAD_OUT
+    return "$rc"
+}
+# "apt-get update" exits 0 with no network, so its lines count too. When it exits 0 after the last try, the lists
+# that are there are used and the download of the packages decides: one dead package source does not stop a run.
+apt_update() {
+    ((!APT_READY)) || return 0
+    if ((DRY)); then would "run: sudo apt-get -o DPkg::Lock::Timeout=600 update"; return 0; fi
+    local n rc
+    for n in 1 2 3; do
+        apt_lists
+        rc=$?
+        if ! network_fault "$GIT_APT_NET" "$APT_OUT"; then
+            ((rc == 0)) || download_failed 0 "the package lists"
+            return 0
+        fi
+        ((n == 3)) || pause "the package lists" "$n"
+    done
+    ((rc == 0)) || download_failed 1 "the package lists"
+}
+# The packages are downloaded before apt installs one, so a broken download installs nothing.
+apt_download() {  # apt_download OPTION... PACKAGE...
+    ((!APT_READY && !DRY)) || return 0
+    local n
+    for n in 1 2 3; do
+        download_try "${APT[@]}" install --download-only -y "$@" && return 0
+        network_fault "$GIT_APT_NET" "$APT_OUT"$'\n'"$DOWNLOAD_OUT" || download_failed 0 "the packages"
+        ((n == 3)) || { pause "the packages" "$n"; apt_lists; }
+    done
+    download_failed 1 "the packages"
+}
 
 # ---- Stage 0: preflight ----
 
@@ -542,7 +597,8 @@ work_2() {
     mapfile -t missing < <(missing_packages)
     ((${#missing[@]})) || die "The packages are installed, but python3 cannot import numpy, scipy and serial."
     apt_update
-    must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
+    apt_download --no-install-recommends "${missing[@]}"
+    must "${APT[@]}" install -y --no-install-recommends "${missing[@]}"
 }
 
 # ---- Stage 3: sources at the index's pins ----
@@ -560,7 +616,14 @@ clean() {
 fetch() {  # fetch REPO REF [download_source]
     clean "$1"
     [[ -d $SRC/$1/.git ]] || must git init -q "$SRC/$1"
-    must "${3:-git}" -C "$SRC/$1" fetch -q --depth=1 "$GIT_BASE/$1.git" "$2"
+    local get=(-C "$SRC/$1" fetch -q --depth=1 "$GIT_BASE/$1.git" "$2")
+    if [[ -z ${3-} ]] || ((DRY)); then
+        net_get "the sources of $1" "${3:-git}" "${get[@]}"
+    elif ! download_try "$3" "${get[@]}"; then  # the index's helper tries by itself
+        local net=0
+        ! network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || net=1
+        download_failed "$net" "the sources of $1"
+    fi
     must git -C "$SRC/$1" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 }
 check_3() {
@@ -765,6 +828,7 @@ kiosk_packages() {
         ! grep -q '^Remv ' <<<"$plan" ||
             die "The install would remove packages: $(awk '/^Remv / {print $2}' <<<"$plan" | paste -sd ' ')"
     fi
+    apt_download --no-upgrade "${missing[@]}"
     must sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 \
         apt-get -o DPkg::Lock::Timeout=600 install -y --no-upgrade "${missing[@]}"
 }
@@ -1114,7 +1178,8 @@ install_packages() {
     done
     ((${#missing[@]})) || return 0
     apt_update
-    must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
+    apt_download --no-install-recommends "${missing[@]}"
+    must "${APT[@]}" install -y --no-install-recommends "${missing[@]}"
 }
 
 # A settings line of the core, added once. A value that the operator set is kept.
