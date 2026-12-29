@@ -1642,21 +1642,76 @@ tx_state() {
 # Set up to transmit before this run: a marker, a step, a grant, or the Pi's tx-enabled file. A state that cannot be
 # read counts as not set up, and stage 10 is then the strict check.
 TX_START='' TX_PREPARED=0
+
+# A run that does not complete can make a step lapse: a new core names no PTT port until stage 8 has entered it. The
+# next run would then see that step as new. So such a run saves the steps that counted at its start and not at its end,
+# each with the hash of its confirmation file. A later start takes a saved step into its state only while that same file
+# is there. Nothing else is saved: a unit, a grant or the Pi's file that is new stops a run as before.
+TX_CARRY=$STATE/tx.carry
+declare -A STEP_MARKER=([dummy_load]=DUMMY_LOAD_CONFIRMED [ptt_line]=PTT_CONFIRMED [on_air]=ON_AIR_ENABLED)
+CARRIED=() CARRIED_AT=''
+step_marker() {  # step_marker STEP STATE: the marker line of STEP in STATE; fails when there is none
+    grep -E "^marker ${STEP_MARKER[$1]} [0-9a-f]{64}$" <<<"$2"
+}
+# Takes the saved steps into TX_START. A file that is not there, not this user's own mode 600 file, or not complete in
+# its form gives nothing.
+carry_read() {
+    local lines line step sum i
+    CARRIED=() CARRIED_AT=''
+    [[ -f $TX_CARRY && ! -L $TX_CARRY && -O $TX_CARRY && $(stat -c %a "$TX_CARRY") == 600 ]] || return 0
+    mapfile -t lines <"$TX_CARRY"
+    [[ ${lines[0]-} == "carry 1" && ${lines[1]-} =~ ^time\ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+        return 0
+    for line in "${lines[@]:2}"; do
+        [[ $line =~ ^step\ (dummy_load|ptt_line|on_air)\ [0-9a-f]{64}$ ]] || return 0
+    done
+    CARRIED_AT=${lines[1]#time }
+    for line in "${lines[@]:2}"; do
+        read -r i step sum <<<"$line"
+        [[ $(step_marker "$step" "$TX_START") == "marker ${STEP_MARKER[$step]} $sum" ]] &&
+            ! grep -qxF "step $step" <<<"$TX_START" || continue
+        TX_START+=$'\n'"step $step"
+        CARRIED+=("$step")
+    done
+}
+carry_write() {  # carry_write RC: at the end of a run
+    local now step marker body=''
+    ((!DRY)) || return 0
+    # Only a run of all stages that ended well ends the wait.
+    if (($1 == 0 && TO == 10)) && [[ -z $ONLY ]]; then rm -f "$TX_CARRY"; return 0; fi
+    # Without gale-key's own answer nothing is known about a step: what was saved stays.
+    [[ -n $TX_START ]] && now=$(tx_state) && grep -qx 'active gale-key' <<<"$now" || return 0
+    for step in dummy_load ptt_line on_air; do
+        grep -qxF "step $step" <<<"$TX_START" && ! grep -qxF "step $step" <<<"$now" || continue
+        marker=$(step_marker "$step" "$TX_START") && [[ $(step_marker "$step" "$now") == "$marker" ]] || continue
+        body+=$'\n'"step $step ${marker##* }"
+    done
+    if [[ -z $body ]]; then rm -f "$TX_CARRY"; return 0; fi
+    rm -f "$TX_CARRY.new"
+    (umask 077; printf '%s\n' "carry 1" "time ${CARRIED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}${body}" >"$TX_CARRY.new") &&
+        mv "$TX_CARRY.new" "$TX_CARRY" || say "  Cannot write $TX_CARRY."
+}
+
 take_tx_start() {
     TX_START=$(tx_state) || { TX_START=''; return 0; }
+    carry_read
     ! grep -qE '^(marker |step |grant |ready$|pi )' <<<"$TX_START" || TX_PREPARED=1
     # A test's change in the middle of a run.
     [[ ${MARSCOM_DISPOSABLE-} != 1 || -z ${MARSCOM_TEST_AFTER_START-} ]] || bash -c "$MARSCOM_TEST_AFTER_START"
 }
 # For a station that was set up: nothing is keyed, and nothing is new or looser than at the start.
 tx_unchanged() {
-    local now new steps
+    local now new steps step
     now=$(tx_state) || { say "  The transmit state cannot be read now." >&2; return 1; }
     ! grep -qx keyed <<<"$now" || { say "  Something is keyed, or an order to key runs." >&2; return 1; }
     new=$(comm -13 <(sort <<<"$TX_START") <(sort <<<"$now") | sed -E '/^$/d;s/^(marker [A-Z_]+) .*/\1 (new or changed)/')
     [[ -z $new ]] || { say "  New or looser than at the start of this run: ${new//$'\n'/; }" >&2; return 1; }
     steps=$(sed -nE -e 's/^marker ([A-Z_]+) .*/\1/p' -e "s/^pi tx-enabled$/the Pi's tx-enabled file/p" \
         -e 's/^step (.*)/\1 step/p' -e 's/^grant (.*)/standing grant \1/p' <<<"$TX_START" | paste -sd ';' | sed 's/;/, /g')
+    for step in "${CARRIED[@]}"; do
+        ! grep -qxF "step $step" <<<"$now" ||
+            say "  The step $step counted before the unfinished run of $CARRIED_AT, which made it lapse: it is not new."
+    done
     say "  This station was set up to transmit before this run (steps confirmed: ${steps:-gale-key is ready})."
     say "  This run did not change that."
 }
@@ -1861,6 +1916,7 @@ finish() {
         say "STOP: TRANSMIT IS NOT LOCKED. Look at this computer before a radio is connected." >&2
         rc=1
     fi
+    carry_write "$rc"
     say ""
     say "$( ((DRY)) && echo 'Dry run: nothing was changed.' || echo 'Result:')"
     # On a terminal a good result stays short enough for one screen: the log has the list.

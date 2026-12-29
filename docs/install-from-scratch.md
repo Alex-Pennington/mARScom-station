@@ -489,6 +489,11 @@ Stage 8, first part:
   not ready, no grant and no step, and no step marker is there. Else the run ends with "TRANSMIT IS
   NOT LOCKED". This reads more than the old "no keying unit is active" test: an active unit passes
   only on its own answer, and a unit that does not answer fails.
+- A run that does not complete can make a confirmation step stop counting: a new core names no PTT port until stage 8
+  has entered it. Such a run saves those steps, each with the hash of its confirmation file, in
+  `~/.local/state/marscom-install/tx.carry`. The next run does not count such a step as new while the same file is
+  there, and stage 10 says so. Units, grants and the Pi's `tx-enabled` file are not saved. A run of all stages that
+  ends well removes the file.
 - On a computer with no radio, stage 10 lets `gale-rx.service` run only when it is this user's, is set to `radio = none`, says so
   on its socket, and holds no serial port and no sound device open.
 - Stage 10 also lets the controller's own work on recordings run: the user units
