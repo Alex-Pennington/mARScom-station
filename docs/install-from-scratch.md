@@ -740,8 +740,9 @@ again.
 
 ### A download that fails
 
-A download is tried again when the network fails: npm packages, the index and apt three times (waits of 10 and 20
-seconds), the other sources six times, or three times when a try lasted 45 s or more (a stalled line). A normal install and a fresh run do this.
+A download is tried again when the network fails: six times (waits of 10, 20, 30, 30 and 30 seconds), and no more
+than three tries that lasted 45 s or more (a stalled line). The sources of stage 3 have the same limits with waits
+of 2, 5, 10, 20 and 30 seconds. A normal install and a fresh run do this.
 A hash that does not agree, a bad lock file and a pin that is not there are not network failures: they are not tried
 again. After the last try the message says that the internet connection broke and that the setup can be started
 again. For a fresh run that had not yet stopped or removed anything, it also says that the old installation was not

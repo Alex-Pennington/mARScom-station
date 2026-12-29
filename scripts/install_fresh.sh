@@ -69,6 +69,11 @@ fresh_busy() {
 }
 
 # The pins of the index, read before the first change. The run then builds that very commit.
+pins_try() {  # pins_try FOLDER REF
+    download_try git -C "$1" fetch -q --depth=1 "$GIT_BASE/mARScom.git" "$2" && return 0
+    network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || { rm -rf "$1"; refuse "The pins cannot be read."; }
+    return 1
+}
 fresh_pins() {
     local ref=${MARSCOM_INDEX_REF:-main} at r
     if ((DRY)); then
@@ -80,14 +85,8 @@ fresh_pins() {
     rm -rf "$at"
     command -v git >/dev/null || return 0  # a clean computer: stage 2 installs git, stage 3 reads the pins
     git init -q "$at" || refuse "The pins cannot be read."
-    local n
-    for n in 1 2 3; do
-        download_try git -C "$at" fetch -q --depth=1 "$GIT_BASE/mARScom.git" "$ref" && break
-        network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" ||
-            { rm -rf "$at"; refuse "The pins cannot be read."; }
-        ((n < 3)) || { rm -rf "$at"; refuse "The internet connection broke. The download of the version list did not finish. You can start the setup again."; }
-        pause "the version list" "$n"
-    done
+    retry "the version list" pins_try "$at" "$ref" ||
+        { rm -rf "$at"; refuse "The internet connection broke. The download of the version list did not finish. You can start the setup again."; }
     git -C "$at" checkout -q --detach FETCH_HEAD || { rm -rf "$at"; refuse "The pins cannot be read."; }
     for r in "${REPOS[@]}"; do
         awk -v r="$r" '$1 == r && $2 ~ /^[0-9a-f]+$/ && length($2) == 40 {found = 1} END {exit !found}' \

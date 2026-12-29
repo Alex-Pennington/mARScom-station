@@ -216,7 +216,7 @@ class Base(unittest.TestCase):
 
     def tries(self):
         with open(os.path.join(self.state, "run-test.log"), encoding="utf-8") as f:
-            return re.findall(r"npm packages: try (\d) of 3", f.read())
+            return re.findall(r"npm packages: try (\d)", f.read())
 
     def web(self):
         with open(os.path.join(self.base, "web/index.html"), encoding="utf-8") as f:
@@ -235,7 +235,7 @@ class Fresh(Base):
         self.assert_kept(before, code, out)
         self.assertIn("REFUSED: " + BROKE, out)
         self.assertIn("You can start the setup again. " + KEPT, out)
-        self.assertEqual(self.tries(), ["1", "2", "3"])
+        self.assertEqual(self.tries(), [str(n) for n in range(1, 7)])
 
     def test_source_download_fails_before_the_removal(self):
         before = self.install_old()
@@ -298,7 +298,7 @@ class Retry(Base):
         self.assertIn(f"STOP: {BROKE} The download of the npm packages did not finish. "
                       "You can start the setup again.", out)
         self.assertNotIn(KEPT, out)
-        self.assertEqual(self.tries(), ["1", "2", "3"])
+        self.assertEqual(self.tries(), [str(n) for n in range(1, 7)])
 
     def test_a_hash_fault_is_not_tried_again(self):
         self.registry.body = self.registry.body + b"changed"
@@ -359,7 +359,7 @@ class Breaks(Base):
         self.assertIn("The download of the sources of mARScom failed. The next try starts in 20 seconds.", out)
 
     def test_the_line_stays_away_during_the_index_download(self):
-        self.lose(3)
+        self.lose(6)
         code, out = self.run_install("work_3", extra=GIT_FAILS)
         self.assertEqual(code, 1, out)
         self.assertIn(f"STOP: {BROKE} The download of the sources of mARScom did not finish. "
@@ -409,7 +409,7 @@ git() {
                 self.assertIn(setting, line)
 
     def test_a_package_download_that_breaks_installs_nothing(self):
-        self.lose(3)
+        self.lose(6)
         code, out = self.run_install("work_2", extra="LOST=download" + APT)
         self.assertEqual(code, 1, out)
         self.assertIn(f"STOP: {BROKE} The download of the packages did not finish.", out)
@@ -431,17 +431,25 @@ git() {
         self.lose(9)
         code, out = self.run_install("work_2", extra="LOST=update" + APT)
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.calls(), ["update", "update", "update", "download", "install"])
+        self.assertEqual(self.calls(), ["update"] * 6 + ["download", "install"])
 
-    def test_a_stalled_npm_download_ends_and_counts_as_the_network(self):
-        code, out = self.run_install('npm() { echo "$*" >>"$T/calls"; echo "npm ERR! code ERR_SOCKET_TIMEOUT"; '
-                                     'return 1; }; npm_ci "$T/x"')
+    def tries_of_npm(self, lasts):
+        """The tries of the npm packages when every try lasts LASTS seconds and ends as a network failure."""
+        code, out = self.run_install('download_try() { echo "$*" >>"$T/calls"; SECONDS=$((SECONDS + LASTS)); '
+                                     'DOWNLOAD_OUT="npm ERR! code ERR_SOCKET_TIMEOUT"; return 1; }; npm_ci "$T/x"',
+                                     extra=f"LASTS={lasts}")
         self.assertEqual(code, 1, out)
         self.assertIn(f"STOP: {BROKE} The download of the npm packages did not finish.", out)
         calls = self.calls()
-        self.assertEqual(calls.count("ci"), 3)
         for setting in ("--maxsockets=3", "--fetch-retries=0"):
-            self.assertEqual(calls.count(setting), 3)
+            self.assertEqual(calls.count(setting), calls.count("ci"))
+        return calls.count("ci")
+
+    def test_a_stalled_npm_download_has_three_tries(self):
+        self.assertEqual(self.tries_of_npm(236), 3)
+
+    def test_an_npm_download_that_fails_soon_has_six_tries(self):
+        self.assertEqual(self.tries_of_npm(16), 6)
 
     def test_the_version_list_of_a_fresh_run(self):
         self.lose(9)

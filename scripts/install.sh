@@ -238,36 +238,48 @@ download_failed() {  # download_failed 1|0 (the network or not) WHAT
     say "The log is $LOG" >&2
     exit 2
 }
-# npm ci with the versions and hashes of the lock file. A network failure: three tries in all.
-npm_ci() {  # npm_ci DIR [OPTION...]
-    local dir=$1 n
+# The one rule for the tries of a download: six when a try fails soon, and three that lasted 45 s or more are the
+# last (a line that sends nothing). TRY returns 0 when done and 1 for a network failure; else it ends the run.
+retry() {  # retry WHAT TRY...
+    local what=$1 wait start long=0
     shift
-    if ((DRY)); then would "run: npm --prefix $dir ci --no-audit --no-fund"; return 0; fi
-    for n in 1 2 3; do
-        log "npm packages: try $n of 3"
-        # Three connections: with npm's 15, a socket waits longer than npm allows on a 100 kB/s line, and the
-        # download fails. No retries of npm itself: on a stalled line each takes minutes, and the tries are here.
-        download_try npm --prefix "$dir" ci --no-audit --no-fund --maxsockets=3 --fetch-retries=0 "$@" && return 0
-        network_fault "$NPM_NET" "$DOWNLOAD_OUT" || download_failed 0 "the npm packages"
-        ((n == 3)) || { say "  The npm download failed. The next try starts in $((n * 10)) seconds."; sleep $((n * 10)); }
+    for wait in 10 20 30 30 30 ''; do
+        start=$SECONDS
+        "$@" && return 0
+        ((SECONDS - start < 45 || ++long < 3)) && [[ -n $wait ]] || return 1
+        say "  The download of $what failed. The next try starts in $wait seconds."
+        sleep "$wait"
     done
-    download_failed 1 "the npm packages"
 }
-pause() {  # pause WHAT TRY
-    say "  The download of $1 failed. The next try starts in $(($2 * 10)) seconds."
-    sleep $(($2 * 10))
+# npm ci with the versions and hashes of the lock file.
+npm_try() {  # npm_try DIR [OPTION...]
+    local dir=$1
+    shift
+    log "npm packages: try $((++tried))"
+    # Three connections: with npm's 15, a socket waits longer than npm allows on a 100 kB/s line, and the
+    # download fails. No retries of npm itself: on a stalled line each takes minutes, and the tries are here.
+    download_try npm --prefix "$dir" ci --no-audit --no-fund --maxsockets=3 --fetch-retries=0 "$@" && return 0
+    network_fault "$NPM_NET" "$DOWNLOAD_OUT" || download_failed 0 "the npm packages"
+    return 1
 }
-# A download. A network failure: three tries in all. Any other failure ends the run at once.
+npm_ci() {  # npm_ci DIR [OPTION...]
+    if ((DRY)); then would "run: npm --prefix $1 ci --no-audit --no-fund"; return 0; fi
+    local tried=0
+    retry "the npm packages" npm_try "$@" || download_failed 1 "the npm packages"
+}
+net_try() {  # net_try WHAT COMMAND...
+    local what=$1
+    shift
+    download_try "$@" && return 0
+    network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || download_failed 0 "$what"
+    return 1
+}
+# A download with the tries of the rule. Any failure that is not the network ends the run at once.
 net_get() {  # net_get WHAT COMMAND...
-    local what=$1 n
+    local what=$1
     shift
     if ((DRY)); then would "run: $*"; return 0; fi
-    for n in 1 2 3; do
-        download_try "$@" && return 0
-        network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || download_failed 0 "$what"
-        ((n == 3)) || pause "$what" "$n"
-    done
-    download_failed 1 "$what"
+    retry "$what" net_try "$what" "$@" || download_failed 1 "$what"
 }
 
 # The sources of stage 3: the tries and waits of the index's download-source.sh, but a try that lasted 45 s or more
@@ -297,31 +309,29 @@ apt_lists() {
 }
 # "apt-get update" exits 0 with no network, so its lines count too. When it exits 0 after the last try, the lists
 # that are there are used and the download of the packages decides: one dead package source does not stop a run.
+lists_try() {  # rc is that of apt_update
+    apt_lists
+    rc=$?
+    ! network_fault "$GIT_APT_NET" "$APT_OUT" || return 1
+    ((rc == 0)) || download_failed 0 "the package lists"
+}
 apt_update() {
     ((!APT_READY)) || return 0
     if ((DRY)); then would "run: sudo apt-get -o DPkg::Lock::Timeout=600 update"; return 0; fi
-    local n rc
-    for n in 1 2 3; do
-        apt_lists
-        rc=$?
-        if ! network_fault "$GIT_APT_NET" "$APT_OUT"; then
-            ((rc == 0)) || download_failed 0 "the package lists"
-            return 0
-        fi
-        ((n == 3)) || pause "the package lists" "$n"
-    done
-    ((rc == 0)) || download_failed 1 "the package lists"
+    local rc=0
+    retry "the package lists" lists_try || ((rc == 0)) || download_failed 1 "the package lists"
 }
 # The packages are downloaded before apt installs one, so a broken download installs nothing.
+packages_try() {  # packages_try OPTION... PACKAGE...; again is that of apt_download
+    ((!again++)) || apt_lists
+    download_try "${APT[@]}" install --download-only -y "$@" && return 0
+    network_fault "$GIT_APT_NET" "$APT_OUT"$'\n'"$DOWNLOAD_OUT" || download_failed 0 "the packages"
+    return 1
+}
 apt_download() {  # apt_download OPTION... PACKAGE...
     ((!APT_READY && !DRY)) || return 0
-    local n
-    for n in 1 2 3; do
-        download_try "${APT[@]}" install --download-only -y "$@" && return 0
-        network_fault "$GIT_APT_NET" "$APT_OUT"$'\n'"$DOWNLOAD_OUT" || download_failed 0 "the packages"
-        ((n == 3)) || { pause "the packages" "$n"; apt_lists; }
-    done
-    download_failed 1 "the packages"
+    local again=0
+    retry "the packages" packages_try "$@" || download_failed 1 "the packages"
 }
 
 # ---- Stage 0: preflight ----
