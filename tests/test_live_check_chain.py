@@ -11,9 +11,11 @@ import json
 import os
 import shutil
 import socket
+import sys
 import unittest
 
-import test_rehearse_sis as stand  # as a module: its own tests do not run again here
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import test_rehearse_sis as stand  # noqa: E402  as a module: its own tests do not run again here
 
 RADIO = "ft897d"
 
