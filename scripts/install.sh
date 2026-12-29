@@ -120,6 +120,7 @@ FRESH=0
 APT_READY=0  # --fresh read the package lists and downloaded the packages before its removal
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 PEERS=()
+ARGS=("$@")  # as given, for a message that shows the command
 VALUES_PY=$STATION_SRC/scripts/station_values.py
 IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
 RADIO_PY=$STATION_SRC/scripts/station_radio.py

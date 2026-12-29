@@ -37,6 +37,21 @@ refuse() {
     exit 2
 }
 
+# No SDRplay driver on the computer and no file of it given: what to get, and the command of this run with the file.
+refuse_no_driver() {
+    local a cmd
+    cmd=$(printf '%q' "$0")
+    for a in "${ARGS[@]}"; do [[ $a == --accept-sdrplay-licence ]] || cmd+=" $(printf '%q' "$a")"; done
+    cat >&2 <<EOF
+REFUSED: The receiver programs cannot be built: the SDRplay driver is not installed. Nothing was changed.
+Get the file SDRplay_RSP_API-Linux-3.15.2.run from SDRplay, the maker: https://www.sdrplay.com/api/
+It is the installer of the SDRplay API, version 3.15.2, for Linux. Read its licence.
+Then start the setup again with this command. Put the path of your file in place of FILE:
+  $cmd --sdrplay-run FILE --accept-sdrplay-licence
+EOF
+    exit 2
+}
+
 # The controller's own answer: a send or a keyed radio. No answer is not a transmission.
 controller_sends() {
     python3 -I -c 'import json, socket, sys
@@ -147,8 +162,7 @@ fresh_preflight() {
     (($(df -Pk "$HOME" | awk 'NR==2 {print $4}') >= FRESH_NEED_KB + 2 * db_kb)) ||
         refuse "There is no room for a copy of the core's database."
     [[ -e $STATE/owns-radio || ! -e $RX_UNIT ]] || refuse "A controller that this script did not install is here."
-    driver_there || [[ -n $SDR_RUN ]] ||
-        refuse "The receiver programs cannot be built: no SDRplay driver. Give --sdrplay-run and --accept-sdrplay-licence."
+    driver_there || [[ -n $SDR_RUN ]] || refuse_no_driver
     [[ -e $STATE/owns-receiver ]] || [[ ! -e $RECV/scripts && ! -e $RECV/build && ! -e $RECV/tools ]] ||
         refuse "A receiver that this script did not install is in ~/greybeard-ale."
     for r in "$SRC"/*/; do

@@ -183,7 +183,7 @@ class Base(unittest.TestCase):
                             found[os.path.relpath(os.path.join(folder, name), self.t)] = f.read()
         return found
 
-    def run_install(self, body, fresh=False, extra=""):
+    def run_install(self, body, fresh=False, extra="", argv=()):
         """BODY after the functions of install.sh; returns the exit code and what was on the screen."""
         functions, _, main = sh_text("install.sh").partition("\n# ---- Run ----\n")
         script = functions + "\n" + STAND_INS
@@ -192,7 +192,7 @@ class Base(unittest.TestCase):
             script += FLOW_STAND_INS
         self.put("checkout/scripts/run.sh", script + extra + "\n" + body + "\n")
         r = subprocess.run(
-            ["bash", os.path.join(self.t, "checkout/scripts/run.sh"), *(["--fresh"] if fresh else [])],
+            ["bash", os.path.join(self.t, "checkout/scripts/run.sh"), *(["--fresh"] if fresh else []), *argv],
             capture_output=True, text=True, timeout=300,
             env={"T": self.t, "HOME": self.home, "MARSCOM_GIT_BASE": self.origins, "TMPDIR": self.t,
                  "npm_config_fetch_retries": "0", "npm_config_update_notifier": "false"})
@@ -281,6 +281,23 @@ fresh_begin() { real_fresh_begin; mv "$T/origins" "$T/origins.gone"; }
         self.assertEqual(code, 0, out)
         self.assertEqual(self.web(), "new\n")
         self.assertEqual(self.registry.requests, 1, out)  # the download before the removal
+
+
+class Refusal(Base):
+    def test_no_sdrplay_driver_names_the_file_and_the_command(self):
+        self.put("checkout/scripts/fresh_records.py", "")
+        self.put("checkout/docs/install-programs.md", "")
+        code, out = self.run_install(
+            "fresh_preflight", fresh=True, argv=("--station-files", "my values", "--screen", "none"),
+            extra='check_0() { :; }; driver_there() { false; }; sudo() { :; }; RX_UNIT=$T/no-unit; STATION_SRC=$OWN')
+        self.assertEqual(code, 2, out)
+        self.assertIn("REFUSED: ", out)
+        self.assertIn("SDRplay_RSP_API-Linux-3.15.2.run", out)
+        self.assertIn("version 3.15.2", out)
+        self.assertIn("SDRplay, the maker: https://www.sdrplay.com/api/\n", out)
+        self.assertIn("Nothing was changed.", out)
+        self.assertIn(r"run.sh --fresh --station-files my\ values --screen none "
+                      "--sdrplay-run FILE --accept-sdrplay-licence\n", out)
 
 
 class Retry(Base):
