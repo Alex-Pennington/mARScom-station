@@ -43,6 +43,26 @@ Then start the setup again and select your radio.
 - A second run shows the values. Type the number of a value to change it.
 - If the setup finds more than one device, you select. The PTT line has no default.
 
+## The radio: control port and PTT port
+
+The radio interface can be one USB device with two ports, or two separate USB adapters.
+
+- **One device with two ports.** The setup takes the second port as the PTT port by itself. It never takes the first
+  port of one device as the PTT port: a swap of the two can make the radio transmit.
+- **Two adapters.** Select the control port, then the PTT port. For each port the setup shows the adapter: its type,
+  its serial number and its USB socket. To find which adapter is which, remove one and look again. The setup asks if
+  the radio is on a dummy load before it opens a port. If the two are in the wrong order, the radio does not answer.
+  If the setup did not read the radio, it says that it did not examine which adapter is which.
+- An adapter needs no serial number of its own. Two adapters of the same type with no serial number of their own, or
+  with the same number, are refused: the computer cannot tell them apart. Use two adapters of different types, or an
+  interface with two ports.
+- **One port for both control and PTT is not supported.** The keying program holds the PTT port for itself, and the
+  station controller holds the control port for itself. Use an interface with two ports, or add a second adapter for
+  the PTT line.
+
+"Go back" at a port, at the sound card or at a failed check returns to the radio question. The setup does not ask
+"IS THE RADIO SAFE" before the installation when the files name no transmitter and this computer has none installed.
+
 ## Encryption
 
 The setup writes `messages.encryption` and `messages.module` in `services/<service>.json`. SETTINGS does not show

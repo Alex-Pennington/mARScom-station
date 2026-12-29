@@ -75,6 +75,13 @@ import radio_drivers  # noqa: E402
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_NOTFOUND = 0, 1, 2, 3
 
 BY_ID = "/dev/serial/by-id/"
+BY_PATH = "/dev/serial/by-path/"
+# The two-port bridge of the SCU-17 and others. gale-key takes only its interface 01 as a PTT port (gale_key.py
+# check_by_id_ptt_port), so interface 00 of such a chip is never one, on the same device or on another.
+CP2105 = ("10c4", "ea70")
+SAME_IDENTITY = ("the two USB adapters cannot be told apart: they have the same USB identity and no serial "
+                 "number of their own. This wiring is not supported. Use an interface with two ports, or two adapters "
+                 "of different types")
 KEY_LIB = "/usr/local/lib/greybeard-ale"
 KEY_MODULES = ("gale_key.py", "cat_guard.py", "radio_mode.py", "gale_msg.py", "services.py")
 RX_LIB = ".local/lib/greybeard-ale/rx-sched"
@@ -191,6 +198,19 @@ class System:
             return []
         return [BY_ID + n for n in names if BYID_NAME_RE.match(n)]
 
+    def usb_twin(self, port):
+        """True when another USB serial tty has the identity of this port and no by-id link of its own: the two
+        adapters have the same link name, and only one of them gets it. Reads names and udev properties."""
+        d = self.p(BY_PATH)
+        try:
+            names = [n for n in os.listdir(d) if "usb" in n]
+        except OSError:
+            return False
+        linked = {os.path.realpath(self.p(p)) for p in self.by_id_ports()}
+        mine = usb_identity(self.udev_props(port))
+        return mine is not None and any(os.path.realpath(d + n) not in linked
+                                        and usb_identity(self.udev_props(BY_PATH + n)) == mine for n in names)
+
     def audio_cards(self):
         proc = self.p("/proc")
         both = audio_setup.both(alsa_inventory.audio_inventory(proc))
@@ -213,13 +233,50 @@ class System:
 
 
 def iface(path):
-    m = re.search(r"-if([0-9a-fA-F]{2})-", path)
+    m = re.search(r"-if([0-9a-fA-F]{2})(?:-|$)", path)  # a ttyACM link ends at the number
     return m.group(1) if m else None
+
+
+def usb_identity(props):
+    """(vendor, model, serial number or "") of a port's USB device, or None when udev does not give it."""
+    if not props.get("ID_VENDOR_ID") or not props.get("ID_MODEL_ID"):
+        return None
+    return props["ID_VENDOR_ID"], props["ID_MODEL_ID"], props.get("ID_SERIAL_SHORT", "")
+
+
+def usb_socket(props):
+    """ID_PATH without the interface: the USB socket. Two ports of one device have the same one."""
+    return re.sub(r":\d+\.\d+$", "", props.get("ID_PATH", ""))
+
+
+def same_device(system, a, b):
+    """False only when udev shows that the two ports are on different USB devices."""
+    pa, pb = system.udev_props(a), system.udev_props(b)
+    if usb_identity(pa) is None or usb_identity(pb) is None:
+        return True  # not known: the checks for one device stay
+    if usb_identity(pa) != usb_identity(pb):
+        return False
+    return not (usb_socket(pa) and usb_socket(pb) and usb_socket(pa) != usb_socket(pb))
+
+
+def ptt_refusal(system, cat, ptt):
+    """Why this port must not be the PTT port beside this CAT port, or None."""
+    if ptt == cat:
+        return "the PTT port is not the CAT port"
+    one = same_device(system, cat, ptt)
+    if iface(ptt) == "00" and one:
+        return f"--ptt-port {ptt} is interface 00, the CAT interface: the ports look swapped"
+    if iface(ptt) == "00" and (usb_identity(system.udev_props(ptt)) or ())[:2] == CP2105:
+        return (f"--ptt-port {ptt} is interface 00 of a two-port CP2105 adapter, which the keying service never takes: "
+                "use its interface 01")
+    if not one and usb_identity(system.udev_props(cat)) == usb_identity(system.udev_props(ptt)):
+        return SAME_IDENTITY
+    return None
 
 
 def cat_candidates(ports):
     """The ports that can be the radio's CAT port: each interface 00, else each device with no interface number."""
-    return [p for p in ports if re.search(r"-if00-", p)] or [p for p in ports if not re.search(r"-if\d\d-", p)]
+    return [p for p in ports if iface(p) == "00"] or [p for p in ports if iface(p) is None]
 
 
 def choose_ports(system, cat, ptt, need_ptt):
@@ -234,8 +291,6 @@ def choose_ports(system, cat, ptt, need_ptt):
     if cat is not None and iface(cat) not in (None, "00"):
         raise Refused(f"--cat-port {cat} is not interface 00: only a CAT port (interface 00, or a device with no "
                       "interface number) is opened; opening the PTT interface can raise the keying line")
-    if ptt is not None and iface(ptt) == "00":
-        raise Refused(f"--ptt-port {ptt} is interface 00, the CAT interface: the ports look swapped")
     if cat is None:
         if not ports:
             raise NotFound("no USB serial port found (nothing in /dev/serial/by-id): is the radio's cable plugged in?")
@@ -250,8 +305,11 @@ def choose_ports(system, cat, ptt, need_ptt):
             ptt = mate
         else:
             raise NotFound("the PTT port is not obvious (no interface 01 beside the CAT port's interface 00): give --ptt-port")
-    if ptt is not None and ptt == cat:
-        raise Refused("the PTT port is not the CAT port")
+    why = None if ptt is None else ptt_refusal(system, cat, ptt)
+    if why:
+        raise Refused(why)
+    if any(system.usb_twin(p) for p in (cat, ptt) if p is not None):
+        raise Refused(SAME_IDENTITY)
     return cat, (ptt if need_ptt else None)
 
 
@@ -431,8 +489,7 @@ def render_rules(cat_props, ptt_props, user, start_keying=True):
     if ptt_props is not None:
         a, b = match_key(cat_props), match_key(ptt_props)
         if a == b or (a[:3] == b[:3] and (a[3] is None or b[3] is None)):
-            raise Refused("the CAT and PTT ports cannot be told apart by their USB identity and interface number: a "
-                          "rule for one would match the other")
+            raise Refused(SAME_IDENTITY)
         out += udev_block("greybeard_radio_ptt_end", ptt_props, user, "PTT")
     if not start_keying:
         out = "".join(ln for ln in out.splitlines(True) if "SYSTEMD_WANTS" not in ln)
@@ -885,8 +942,10 @@ def run(args, hooks, work):
     serial = cat_props.get("ID_SERIAL_SHORT", "")
     if not re.fullmatch(r"[A-Za-z0-9]{4,32}", serial):  # gale_rx.py check_serial's own form
         serial = ""
-        result["warnings"].append("the CAT port's USB serial number cannot be read: set scu17-serial in "
-                                  f"~/{RX_CONF} by hand, or the controller does not start")
+        # gale-rx opens a row's cat_port with no serial number (gale_rx.py cat_port_row).
+        if not any(r.get("cat_port") for r in table["radios"] if r.get("transmit") or not transmit):
+            result["warnings"].append("the CAT port's USB serial number cannot be read: set scu17-serial in "
+                                      f"~/{RX_CONF} by hand, or the controller does not start")
     try:
         with open(f"{rp}{home}/{RX_CONF}", encoding="utf-8") as f:
             old = f.read()

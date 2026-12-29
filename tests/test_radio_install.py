@@ -36,7 +36,16 @@ PROPS = {CAT: {"ID_VENDOR_ID": "aaaa", "ID_MODEL_ID": "bbbb", "ID_SERIAL_SHORT":
          PTT: {"ID_VENDOR_ID": "aaaa", "ID_MODEL_ID": "bbbb", "ID_SERIAL_SHORT": "TEST0000", "ID_USB_INTERFACE_NUM": "01"}}
 
 
+def adapter(maker, serial, socket, vendor="aaaa", model="0001", number="00"):
+    """(by-id name, udev properties) of a USB serial adapter. serial "": the adapter has none."""
+    name = f"usb-{maker}{'_' + serial if serial else ''}-if{number}-port0"
+    props = {"ID_VENDOR_ID": vendor, "ID_MODEL_ID": model, "ID_MODEL": maker, "ID_USB_INTERFACE_NUM": number,
+             "ID_PATH": f"pci-0000:00:14.0-usb-0:{socket}:1.{int(number)}"}
+    return name, dict(props, **({"ID_SERIAL_SHORT": serial} if serial else {}))
+
+
 def put(path, text=""):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(text)
 
@@ -672,6 +681,84 @@ class Safety(Base):
         self.assertEqual(code, 1)
         self.assertIn("installer fault", res["error"])
         self.assertEqual(self.tree(), [])
+
+
+class TwoAdapters(Base):
+    """A radio interface that is two USB adapters: each one has interface 00 (issue #154)."""
+
+    def plug(self, *adapters):
+        shutil.rmtree(self.byid)
+        os.makedirs(self.byid)
+        self.props = dict(adapters)
+        for name in self.props:
+            put(os.path.join(self.byid, name))
+
+    def two(self, cat, ptt, radio_on=None, **hk):
+        """The installation with these two ports. radio_on: the by-id name of the adapter that has the radio."""
+        def opener(spec, path):
+            if radio_on and os.path.basename(path) != radio_on:
+                return FakeDrv(exc=radio_drivers.CatError("no answer"))
+            return yaesu_opener(spec, path)
+        hooks = self.hooks(udev_props=lambda p: dict(self.props.get(os.path.basename(p), {})), opener=opener, **hk)
+        return self.goj("--radio", "ft897d", "--ptt-line", "rts", "--audio-card", "CODEC", "--cat-port",
+                        ri.BY_ID + cat, "--ptt-port", ri.BY_ID + ptt, hooks=hooks)
+
+    def setUp(self):
+        super().setUp()
+        (self.a, a), (self.b, b) = adapter("Maker_A", "SER1", 1), adapter("Maker_B", "SER2", 2, model="0002")
+        self.plug((self.a, a), (self.b, b))
+
+    def test_the_ptt_port_on_another_adapter_is_accepted_with_interface_00(self):
+        code, res, _ = self.two(self.a, self.b, radio_on=self.a)
+        self.assertEqual(code, 0, res)
+        row = json.loads(read(self.path("/etc/greybeard-ale/radios.json")))["radios"][0]
+        self.assertEqual((row["cat_port"], row["ptt_port"]), (ri.BY_ID + self.a, ri.BY_ID + self.b))
+
+    def test_the_wrong_order_finds_no_radio_and_changes_nothing(self):
+        code, res, _ = self.two(self.b, self.a, radio_on=self.a)
+        self.assertEqual((code, self.tree()), (3, []), res)
+
+    def test_two_adapters_of_one_identity_are_refused_with_that_reason(self):
+        for serial in ("", "0001"):
+            (one, p), (two, q) = adapter("Maker_A", serial, 1), adapter("Maker_C", serial, 2)
+            self.plug((one, p), (two, q))
+            code, res, _ = self.two(one, two)
+            self.assertEqual((code, res["error"], self.tree()), (2, ri.SAME_IDENTITY, []), serial)
+
+    def test_a_twin_that_has_no_link_of_its_own_is_refused(self):
+        """Two adapters of one kind with no serial number get one by-id name: one of them has the link."""
+        (one, p), (other, q) = adapter("Maker_A", "", 1), adapter("Maker_B", "SER2", 2, model="0002")
+        self.plug((one, p), (other, q))
+        bypath = self.path(ri.BY_PATH)
+        for name, socket in (("pci-usb-0:1:1.0-port0", 1), ("pci-usb-0:3:1.0-port0", 3)):
+            put(os.path.join(bypath, name))
+            self.props[name] = adapter("Maker_A", "", socket)[1]
+        os.remove(os.path.join(self.byid, one))
+        os.symlink(os.path.join(bypath, "pci-usb-0:1:1.0-port0"), os.path.join(self.byid, one))
+        os.remove(os.path.join(self.byid, other))
+        put(os.path.join(bypath, "pci-usb-0:2:1.0-port0"))
+        os.symlink(os.path.join(bypath, "pci-usb-0:2:1.0-port0"), os.path.join(self.byid, other))
+        self.props["pci-usb-0:2:1.0-port0"] = self.props[other]
+        code, res, _ = self.two(one, other)
+        self.assertEqual((code, res["error"], self.tree()), (2, ri.SAME_IDENTITY, []))
+
+    def test_interface_00_of_another_cp2105_is_never_the_ptt_port(self):
+        other = adapter("Maker_D", "SER4", 4, vendor="10c4", model="ea70")
+        self.plug((self.a, self.props[self.a]), other)
+        code, res, _ = self.two(self.a, other[0])
+        self.assertEqual((code, self.tree()), (2, []))
+        self.assertIn("CP2105", res["error"])
+
+    def test_a_control_adapter_with_no_serial_number_needs_none(self):
+        one = adapter("Maker_A", "", 1)
+        self.plug(one, (self.b, self.props[self.b]))
+        code, res, _ = self.two(one[0], self.b)
+        self.assertEqual(code, 0, res)
+        self.assertEqual([w for w in res["warnings"] if "serial number" in w], [])
+
+    def test_a_link_that_ends_at_the_interface_number_can_be_the_control_port(self):
+        acm = "usb-Maker_E_SER5-if00"
+        self.assertEqual(ri.cat_candidates([ri.BY_ID + self.a, ri.BY_ID + acm]), [ri.BY_ID + self.a, ri.BY_ID + acm])
 
 
 class Cli(unittest.TestCase):

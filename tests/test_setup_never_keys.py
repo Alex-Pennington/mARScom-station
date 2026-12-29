@@ -66,11 +66,14 @@ import station_values as sv  # noqa: E402
 from socket_scratch import socket_scratch  # noqa: E402
 
 SCRATCH = os.path.join(REPO, ".t", "tmp")
+# scripts/install.sh changes the computer that runs it. No case here reaches it: the file that the setup would run does
+# not exist, and guided() gives each case without a stand-in an installer that fails it (class NoRealInstaller).
+gs.INSTALL = "/nonexistent/no-installer-in-tests.sh"
 
 # Every open this process makes of a fake PTT port's by-id name: an installer that opened it would raise the line.
 PTT_OPENS = []
 sys.addaudithook(lambda event, args: PTT_OPENS.append(args[0]) if event == "open" and isinstance(args[0], str)
-                 and args[0].endswith((RI.PTT, IR.PTT)) else None)
+                 and args[0].endswith((RI.PTT, IR.PTT, "Maker_B_SER2-if00-port0")) else None)
 
 
 def transmit_frame(family, f):
@@ -668,6 +671,11 @@ def guided(folder, answers, **parts):
     called, and what it gives is typed. No answer left is a stop."""
     left, shown = list(answers), []
 
+    def no_installer(argv):
+        """scripts/install.sh changes the computer that runs it. A case that gives no stand-in never starts it."""
+        raise AssertionError(f"the setup started the installer: {argv}")
+    parts.setdefault("install", no_installer)
+
     def read(prompt):
         shown.append(prompt)
         if not left:
@@ -678,6 +686,24 @@ def guided(folder, answers, **parts):
     with mock.patch.object(gs, "public_folder", lambda top: False), mock.patch.object(gs, "UDEV_RULES", ()):
         code = gs.main(["--dir", folder], gs.Screen(read, shown.append), **parts)
     return code, "\n".join(shown)
+
+
+class NoRealInstaller(RI.Base):
+    """The guard of this file: an answer "Install" in a case with no stand-in fails the case and starts nothing."""
+
+    def test_an_answer_that_installs_starts_no_program(self):
+        def systemctl(verb, *names, root=False):
+            return 0, "LoadState=loaded\nActiveState=active\nUnitFileState=disabled\nMainPID=1\n"
+
+        def core(req):
+            raise ConnectionRefusedError
+        answers = [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "1"]
+        with mock.patch.object(gs.subprocess, "run", side_effect=AssertionError("a program was started")) as run:
+            with self.assertRaisesRegex(AssertionError, "the setup started the installer"):
+                guided(os.path.join(self.root, "values"), answers, systemctl=systemctl, installed=lambda: "{}",
+                       core=core, state=self.root)
+        run.assert_not_called()
+        self.assertEqual(os.path.exists(gs.INSTALL), False)
 
 
 class GuidedSetup(RI.Base, NoKey):
@@ -694,9 +720,22 @@ class GuidedSetup(RI.Base, NoKey):
     def number(self, model):
         return str(1 + [m["radio"] for m in ri_models()].index(model))
 
-    def play(self, answers, port=radio_sims.SimPort, model="ft897d", **sim):
+    def play(self, answers, port=radio_sims.SimPort, model="ft897d", props=None, radio_on=None, **sim):
+        """props: {by-id name: udev properties} in place of the two ports of one device. radio_on: the one by-id name
+        that has the simulated radio."""
         family = self.spec(model)["family"]
         hooks, self.radio = self.connected(family, port=port, **self.address(model), **sim)
+        system = RI.ri.System(self.root)
+        if props is not None:
+            def udev(path):
+                return dict(props.get(os.path.basename(path), {}))
+            system, real = RI.ri.System(self.root, udev), hooks["opener"]
+
+            def opener(spec, path):
+                if radio_on and os.path.basename(path) != radio_on:
+                    return radio_drivers.open_driver(spec, port=radio_sims.SimPort(radio_sims.SIMS[family](mute=True)))
+                return real(spec, path)
+            hooks = dict(hooks, udev_props=udev, opener=opener)
         self.installs, self.units = [], []
 
         def check(argv):
@@ -717,7 +756,7 @@ class GuidedSetup(RI.Base, NoKey):
         def value(name):  # what the stand-in of the installer installed
             path = pathlib.Path(self.root, "values", name)
             return path.read_text() if self.installs and path.exists() else ""
-        code, text = guided(os.path.join(self.root, "values"), answers, system=RI.ri.System(self.root), check=check,
+        code, text = guided(os.path.join(self.root, "values"), answers, system=system, check=check,
                             install=lambda argv: self.installs.append(argv) or 0, tool=lambda: "radio_install.py",
                             systemctl=systemctl, ask=lambda path: self.fail("gale-key was asked"),
                             installed=lambda: value("radios.json"), key_conf=lambda: value("gale-key.conf"),
@@ -741,6 +780,27 @@ class GuidedSetup(RI.Base, NoKey):
         for n in range(len(full)):
             self.assertEqual(self.play([*full[:n], "stop"])[0], 3, n)
             self.assertEqual(self.installs, [])
+
+    def test_two_separate_adapters_and_one_port(self):
+        (a, pa), (b, pb) = RI.adapter("Maker_A", "SER1", 1), RI.adapter("Maker_B", "SER2", 2, model="0002")
+        props = {a: pa, b: pb}
+        shutil.rmtree(self.byid)
+        for name in props:
+            RI.put(os.path.join(self.byid, name))
+        head = [*self.START, self.number("ft897d")]
+        # The correct order, then the wrong order with a read that fails, then the wrong order saved unread.
+        code, text = self.play([*head, "1", "Y", "Y", "1", "1", *self.END], props=props, radio_on=a)
+        self.assertEqual((code, len(self.installs)), (0, 1), text)
+        code, text = self.play([*head, "2", "Y", "Y", "1", "1", "3", "", *self.END], props=props, radio_on=a)
+        self.assertEqual(code, 0, text)
+        self.assertIn("in the wrong order", text)
+        code, text = self.play([*head, "2", "Y", "Y", "1", "2", *self.END], props=props, radio_on=a)
+        self.assertEqual(code, 0, text)
+        self.assertIn("DID NOT EXAMINE", text)
+        os.remove(os.path.join(self.byid, b))
+        code, text = self.play([*head, "Y", "2", "", *self.END], props=props, radio_on=a)
+        self.assertEqual(code, 0, text)
+        self.assertIn("is not supported", text)
 
     def test_wrong_values(self):
         unsupported = next(m["radio"] for m in ri_models() if not m["transmit"])
