@@ -5576,6 +5576,64 @@ class RootSteps(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(d, "sudo.log")))
 
 
+# gale_rx.py with its /dev/serial/by-id/ prefix in a folder of the test: a link there leads to a pty.
+BYID_MAIN = """import sys
+sys.path.insert(0, {tools!r})
+import gale_rx
+gale_rx.BY_ID = {byid!r}
+sys.exit(gale_rx.main(sys.argv[1:]))
+"""
+
+
+class RowCatPort(Base):
+    """A radio table row that names its cat_port needs no scu17-serial: its adapter need not have a serial number."""
+
+    def setUp(self):
+        super().setUp()
+        self.byid = os.path.join(self.d, "by-id") + "/"
+        os.makedirs(self.byid)
+        self.link = self.byid + "usb-Test_Adapter-if00-port0"
+        self.pty = FakeFT897()
+        self.addCleanup(self.pty.close)
+        os.symlink(self.pty.path, self.link)
+        self.proc = None
+        self.addCleanup(self.stop)
+        self.main = os.path.join(self.d, "byid_main.py")
+        write(self.main, BYID_MAIN.format(tools=os.path.join(REPO, "tools"), byid=self.byid), 0o644)
+
+    def stop(self):
+        if self.proc is not None and self.proc.poll() is None:
+            self.proc.terminate()
+            self.proc.communicate(timeout=30)
+
+    def row(self, **cols):
+        table = json.loads(pathlib.Path(EXAMPLE, "plans", "radios.json").read_text())
+        next(r for r in table["radios"] if r["transmit"]).update(cols)
+        write(self.radio_table, json.dumps(table), 0o644)
+        self.conf(**{"scu17-serial": ""})
+
+    def tool(self, cmd, env=None):
+        return [sys.executable, "-I", self.guard, self.guard_log, self.main, "--private", self.priv, "--test-fakes",
+                cmd], env or self.env
+
+    def test_the_controller_starts_and_tunes_with_no_serial_number(self):
+        self.row(cat_port=self.link)
+        argv, env = self.tool("refresh-schedule")
+        self.assertEqual(subprocess.run(argv, env=env, capture_output=True, timeout=60).returncode, 0)
+        argv, env = self.tool("check")
+        out = json.loads(subprocess.run(argv, env=env, capture_output=True, text=True,
+                                        timeout=60).stdout.strip().splitlines()[-1])
+        self.assertEqual(out["cat_port"], "the radio table's cat_port")
+        argv, env = self.tool("run", dict(self.env, GALE_RX_TEST_CLOCK="2026-11-23T01:00:00Z,1"))
+        self.proc = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        end = time.monotonic() + 40
+        while self.pty.freq != NET_HZ and self.proc.poll() is None and time.monotonic() < end:
+            time.sleep(0.2)
+        self.assertEqual((self.proc.poll(), self.pty.freq), (None, NET_HZ), self.log_events()[-5:])
+        self.stop()
+        self.assertEqual((self.proc.returncode, self.bad_opens()), (0, []))
+
+
 class Preflight(Base):
     """gale_rx.py preflight, against fake sysfs, /dev, systemctl and udevadm."""
     fixture_port = Ports.fixture_port
@@ -5655,11 +5713,27 @@ class Preflight(Base):
         gale_rx.FAKES = True
         try:
             c = dict(gale_rx.DEFAULTS, **{"scu17-serial": "TEST", "audio-card": "CODEC",
-                                          "cat-port": os.path.join(self.dev, "scu17-cat")}, **conf)
+                                          "cat-port": os.path.join(self.dev, "scu17-cat"), **conf})
             return gale_rx.preflight(c)
         finally:
             for k, v in old.items():
                 os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+
+    def test_a_row_with_its_own_ports_needs_no_serial_number(self):
+        byid = os.path.join(self.d, "row-by-id") + "/"
+        os.makedirs(byid)
+        ports = {"cat_port": byid + "usb-Test_A-if00-port0", "ptt_port": byid + "usb-Test_B-if00-port0"}
+        os.symlink(os.path.join(self.dev, "ttyUSB80"), ports["cat_port"])
+        os.symlink(os.path.join(self.dev, "ttyUSB81"), ports["ptt_port"])
+        table = json.loads(pathlib.Path(EXAMPLE, "plans", "radios.json").read_text())
+        next(r for r in table["radios"] if r["transmit"]).update(ports)
+        write(self.radio_table, json.dumps(table), 0o644)
+        with unittest.mock.patch.object(gale_rx, "BY_ID", byid):
+            ok, res = self.in_process(**{"scu17-serial": "", "radio-table": self.radio_table})
+            self.assertEqual((ok, res["cat_port"]), (True, "ok: the radio table's cat_port"), res)
+            os.chmod(os.path.join(self.dev, "ttyUSB81"), 0o600)
+            ok, res = self.in_process(**{"scu17-serial": "", "radio-table": self.radio_table})
+            self.assertEqual((ok, res["ptt"]), (False, "REFUSED: this user can open the PTT port (2 name(s))"), res)
 
     def test_holding_the_ptt_group_refused(self):
         import grp
@@ -10089,6 +10163,47 @@ class LiveRxLog(unittest.TestCase):
                 self.check(r, rec)
                 self.assertEqual(self.lines(r)[-1]["result"], want)
 
+    def test_the_heard_entry_carries_the_check_s_state(self):
+        n = len(self.DATA)
+        unverifiable = self.record(n, gale_rx.CONTENT_UNVERIFIABLE, why="window check NOT VERIFIABLE in block 1")
+        for rec, want in ((self.record(n), {"state": "good", "verified": n, "bytes": n}),
+                          (self.record(n, "content wrong", why="window check NOT REAL in block 1"),
+                           {"state": "wrong"}),
+                          (self.record(n, verified_bytes=3), {"state": "part", "verified": 3, "bytes": n}),
+                          (unverifiable, {"state": "part", "verified": 0, "bytes": n}),
+                          ({"verdict": "not checked", "why": gale_rx._cc.OTHER_BYTES}, {"state": "other"}),
+                          ({"verdict": "not checked", "why": "re-encode check not installed"}, {"state": "none"}),
+                          (None, {"state": "none"}),
+                          (self.record(n + 1), {"state": "none"})):  # a record for other bytes
+            with self.subTest(want=want, rec=rec):
+                r = self.runner()
+                self.burst(r)
+                [before] = r.heard
+                self.assertEqual(before["check"], {"state": "waiting"})
+                held = dict(before)  # as a status reply already made holds it
+                self.check(r, rec)
+                got = dict(r.heard[0]["check"])
+                self.assertEqual(got.pop("why"), self.lines(r)[-1]["why"])
+                self.assertEqual(got, want)
+                self.assertEqual(held["check"], {"state": "waiting"})
+
+    def test_each_reception_of_equal_bytes_gets_its_own_check_result(self):
+        n = len(self.DATA)
+        r = self.runner()
+        self.burst(r)
+        self.burst(r, burst=8)  # the same bytes again, before the first check ends
+        second, first = r.heard  # newest first
+        self.assertEqual(first["sha256"], second["sha256"])
+        self.assertTrue(self.check(r, self.record(n, "content wrong"), burst=7)[0])
+        self.assertEqual((first["check"]["state"], second["check"]["state"]), ("wrong", "waiting"))
+        self.assertTrue(self.check(r, self.record(n), burst=8)[0])
+        self.assertEqual((first["check"]["state"], second["check"]["state"]), ("wrong", "good"))
+
+    def test_a_waveform_with_no_check_says_so_in_its_heard_entry(self):
+        r = self.runner()
+        self.burst(r, waveform="110D", mode="D7S")
+        self.assertEqual(r.heard[0]["check"], {"state": "none"})
+
     def test_a_check_for_other_bytes_or_an_unknown_burst_writes_nothing(self):
         r = self.runner()
         self.burst(r)
@@ -10304,7 +10419,7 @@ class Heard(unittest.TestCase):
             "service": SVC_A, "channel": "N1", "radio": "r1", "waveform": "110A", "mode": "600S", "rate_bps": 600,
             "interleave": "S", "quality_db": None, "carrier_utc": "2026-11-29T22:56:40.000Z",
             "last_data_utc": "2026-11-29T22:57:11.250Z", "no_carrier_utc": "2026-11-29T22:57:11.900Z",
-            "time_basis": "rtcp", "delivered": 1}])
+            "time_basis": "rtcp", "delivered": 1, "check": {"state": "waiting"}}])
         self.assertNotIn("data_b64", json.dumps(r.heard))
 
     def test_explicit_failure_overrides_data(self):

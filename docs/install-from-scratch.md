@@ -740,11 +740,23 @@ again.
 
 ### A download that fails
 
-The npm packages are tried three times when the network fails, in a normal install and in a fresh run. Each try is in
-the run log. npm takes the versions and hashes of the lock file each time. A hash that does not agree and a bad lock
-file are not network failures: they are not tried again. After the last try the message says that the internet
-connection broke and that the setup can be started again. For a fresh run that had not yet stopped or removed
-anything, it also says that the old installation was not changed.
+A download is tried again when the network fails: six times (waits of 10, 20, 30, 30 and 30 seconds), and no more
+than three tries that lasted 45 s or more (a stalled line). The sources of stage 3 have the same limits with waits
+of 2, 5, 10, 20 and 30 seconds. A normal install and a fresh run do this.
+A hash that does not agree, a bad lock file and a pin that is not there are not network failures: they are not tried
+again. After the last try the message says that the internet connection broke and that the setup can be started
+again. For a fresh run that had not yet stopped or removed anything, it also says that the old installation was not
+changed. Each try is in the run log.
+
+No download waits without end, but the message can take minutes. Git ends a transfer after 60 s below 1000 bytes/s;
+a connection that gets no answer ends after about 134 s, which is not a limit of ours. The longest times measured on
+a stalled line are 509 s for the npm packages (measured) and about 7 minutes for a source (calculated: three waits of 134 s).
+npm uses three
+connections, so that a line of 100 kB/s is enough. On a stalled line the npm message can take about 12 minutes.
+apt does not retry by itself, and it ends a connection that sends nothing
+for 30 s. apt downloads the packages before it installs one, so a broken download installs
+nothing. `apt-get update` can fail
+for one dead package source and the run goes on: the download of the packages decides.
 
 ### Sources from another place
 

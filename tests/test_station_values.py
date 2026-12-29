@@ -88,6 +88,12 @@ class Calls(Base):
                 got, text = sv.not_in_use(d)
                 self.assertTrue(got and "does not answer" in " ".join(text))
 
+    def test_the_call_that_is_not_in_use_says_why_the_run_fails(self):
+        with tempfile.TemporaryDirectory(dir=REPO) as d, mock.patch.object(sv, "wait_core", lambda: {"call": "TEST-A"}), \
+                mock.patch.object(sv, "api", lambda req: {"ok": True, "call": "TEST-A"}):
+            sv.core({"appliance.conf": "station = TEST-B\n"}, d)
+            self.assertIn("The call is the reason if this run ends with an error", sv.not_in_use(d)[1][-1])
+
     def test_an_address_matches_the_call_pattern(self):
         self.refused({"identity/amateur/own_address.txt": "TEST@\n"}, "1 to 15 letters or digits", hide=("TEST@",))
 

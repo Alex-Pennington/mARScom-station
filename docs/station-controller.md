@@ -105,6 +105,9 @@ governs it. `scripts/install.sh` writes it.
 `tools/radio_install.py` removes the line and writes `scu17-serial` when it installs a radio. The
 controller takes the change at its next start.
 
+A CAT radio row that names `cat_port` is opened by that link and needs no `scu17-serial`: the adapter need not have a
+serial number. A row with no `cat_port` is the SCU-17's, with its pinned serial number.
+
 ## The radio table (Data link and Physical)
 
 Radios are data, like services: one row per radio, and nothing assumes there is only one [1,
@@ -1023,7 +1026,8 @@ indication by the U_PDU's sha256.
            "service": "S", "channel": "<LABEL>" | null, "radio": "<radio table name>",
            "waveform": "110A", "mode": "600S", "rate_bps": 600, "interleave": "S" | "L",
            "quality_db": X | null, "carrier_utc": "…Z", "last_data_utc": "…Z",
-           "no_carrier_utc": "…Z", "time_basis": "rtcp", "delivered": N}, …]
+           "no_carrier_utc": "…Z", "time_basis": "rtcp", "delivered": N,
+           "check": {"state": "good", "verified": N, "bytes": N, "why": "…"}}, …]
 ```
 
 | Field | What it is |
@@ -1043,6 +1047,25 @@ indication by the U_PDU's sha256.
 | `carrier_utc`, `last_data_utc`, `no_carrier_utc` | ISO UTC with milliseconds, by the radio head's clock through RTCP sender reports. Appendix C uses the decoded burst offsets. For the Appendix A events the latest sample fed supplies an upper bound where the modem has no exact position (`docs/live-110a.md`, "Sample time"). `null` before the first sender report |
 | `time_basis` | `rtcp` when the times come from sender reports; `null` with no time |
 | `delivered` | How many SIS clients the indication was written to: 1 when the core's operator SAP is bound, 0 when not |
+
+| `check` | The content check of a live burst. See below. An older gale-rx sends none |
+
+**The content check.** The burst goes to the core first. The check runs after it. At first `state`
+is `waiting` for a 110A burst and `none` for the other waveforms. When the check's record arrives,
+gale-rx changes `check` on the same entry and writes the `checked` line (`docs/rx-events.md`).
+
+| `state` | Meaning |
+|---|---|
+| `waiting` | The check has not ended |
+| `good` | The check verified every byte |
+| `wrong` | A checked block does not fit the signal |
+| `part` | The check ran. It verified only `verified` of `bytes` bytes, which can be none |
+| `other` | The check decoded other bytes than the live receiver |
+| `none` | The check was not possible |
+
+`verified` and `bytes` are present for `good` and `part`. `why` gives the reason in plain words.
+The core reads the result from `status`. A result that arrives after the entry leaves the list of 20
+does not get to the core, and the core then shows no result.
 
 **The order.** The entry is written to `heard` first, then the indication is sent, then
 `delivered` is set to its result. A core that reads `status` when the indication arrives finds the

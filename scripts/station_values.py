@@ -943,6 +943,7 @@ def not_in_use(state_dir):
             out += ["The station does not answer, so its call was not compared with your files."]
         elif other:
             out += call_is_kept(now or "(empty)", want)
+            out += ["The call is the reason if this run ends with an error, also when the files and units match."]
     for kind, names in sorted(kept.items()):
         out += [f"{kind[:1].upper()}{kind[1:]}, {n}: the station keeps the value that was changed on it." for n in names]
     return other, out

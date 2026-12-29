@@ -54,6 +54,8 @@ set -uo pipefail
 
 PATH=/usr/sbin:/usr/bin:/sbin:/bin  # the system's tools only, never a private toolchain
 export PATH LC_ALL=C.UTF-8
+# A download that sends nothing ends: git gives up after 60 s below 1000 bytes/s. apt and npm have their own limits.
+export GIT_HTTP_LOW_SPEED_LIMIT=1000 GIT_HTTP_LOW_SPEED_TIME=60
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
 umask 022
 
@@ -210,7 +212,7 @@ record() {  # record FILE TEXT
 
 # The lines that mean a network failure. A hash that does not agree is never one.
 NPM_NET='^npm (ERR!|error) code (ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ENETDOWN|EPIPE|ERR_SOCKET_TIMEOUT|EIDLETIMEOUT|E408|E429|E5[0-9][0-9])$'
-GIT_APT_NET='Could not resolve|Temporary failure resolving|Failed to connect|Could not connect|Unable to connect|Connection (reset|refused|timed out|failed)|Operation timed out|Network is unreachable|early EOF|RPC failed|hung up unexpectedly|GnuTLS recv error|returned error: 5[0-9][0-9]'
+GIT_APT_NET='Could not resolve|Temporary failure resolving|Failed to connect|Could not connect|Unable to connect|Connection (reset|refused|timed out|failed)|Operation timed out|Operation too slow|Network is unreachable|Cannot initiate the connection|Error reading from server|Something wicked happened|early EOF|RPC failed|hung up unexpectedly|GnuTLS recv error|returned error: 5[0-9][0-9]'
 network_fault() {  # network_fault PATTERN OUTPUT
     ! grep -qE 'Hash Sum mismatch|EINTEGRITY' <<<"$2" && grep -qE "$1" <<<"$2"
 }
@@ -220,7 +222,7 @@ download_try() {  # download_try COMMAND...
     log "+ $*"
     DOWNLOAD_OUT=$("$@" 2>&1)
     rc=$?
-    [[ -z $DOWNLOAD_OUT ]] || printf '%s\n' "$DOWNLOAD_OUT" | mask >>"$LOG"
+    [[ -z $DOWNLOAD_OUT ]] || printf '%s\n' "$DOWNLOAD_OUT" | mask >>"${LOG:-/dev/null}"
     log "= exit $rc"
     return "$rc"
 }
@@ -236,20 +238,101 @@ download_failed() {  # download_failed 1|0 (the network or not) WHAT
     say "The log is $LOG" >&2
     exit 2
 }
-# npm ci with the versions and hashes of the lock file. A network failure: three tries in all.
-npm_ci() {  # npm_ci DIR [OPTION...]
-    local dir=$1 n
+# The one rule for the tries of a download: six when a try fails soon, and three that lasted 45 s or more are the
+# last (a line that sends nothing). TRY returns 0 when done and 1 for a network failure; else it ends the run.
+retry() {  # retry WHAT TRY...
+    local what=$1 wait start long=0
     shift
-    if ((DRY)); then would "run: npm --prefix $dir ci --no-audit --no-fund"; return 0; fi
-    for n in 1 2 3; do
-        log "npm packages: try $n of 3"
-        download_try npm --prefix "$dir" ci --no-audit --no-fund "$@" && return 0
-        network_fault "$NPM_NET" "$DOWNLOAD_OUT" || download_failed 0 "the npm packages"
-        ((n == 3)) || { say "  The npm download failed. The next try starts in $((n * 10)) seconds."; sleep $((n * 10)); }
+    for wait in 10 20 30 30 30 ''; do
+        start=$SECONDS
+        "$@" && return 0
+        ((SECONDS - start < 45 || ++long < 3)) && [[ -n $wait ]] || return 1
+        say "  The download of $what failed. The next try starts in $wait seconds."
+        sleep "$wait"
     done
-    download_failed 1 "the npm packages"
 }
-apt_update() { ((APT_READY)) || must sudo apt-get -o DPkg::Lock::Timeout=600 update; }
+# npm ci with the versions and hashes of the lock file.
+npm_try() {  # npm_try DIR [OPTION...]
+    local dir=$1
+    shift
+    log "npm packages: try $((++tried))"
+    # Three connections: with npm's 15, a socket waits longer than npm allows on a 100 kB/s line, and the
+    # download fails. No retries of npm itself: on a stalled line each takes minutes, and the tries are here.
+    download_try npm --prefix "$dir" ci --no-audit --no-fund --maxsockets=3 --fetch-retries=0 "$@" && return 0
+    network_fault "$NPM_NET" "$DOWNLOAD_OUT" || download_failed 0 "the npm packages"
+    return 1
+}
+npm_ci() {  # npm_ci DIR [OPTION...]
+    if ((DRY)); then would "run: npm --prefix $1 ci --no-audit --no-fund"; return 0; fi
+    local tried=0
+    retry "the npm packages" npm_try "$@" || download_failed 1 "the npm packages"
+}
+net_try() {  # net_try WHAT COMMAND...
+    local what=$1
+    shift
+    download_try "$@" && return 0
+    network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || download_failed 0 "$what"
+    return 1
+}
+# A download with the tries of the rule. Any failure that is not the network ends the run at once.
+net_get() {  # net_get WHAT COMMAND...
+    local what=$1
+    shift
+    if ((DRY)); then would "run: $*"; return 0; fi
+    retry "$what" net_try "$what" "$@" || download_failed 1 "$what"
+}
+
+# The sources of stage 3: the tries and waits of the index's download-source.sh, but a try that lasted 45 s or more
+# waited for a line that sends nothing (git waits about 134 s for a connection), and three of those are the last.
+download_source() {
+    local wait start stalled=0
+    for wait in 2 5 10 20 30; do
+        start=$SECONDS
+        git "$@" && return 0
+        ((SECONDS - start < 45)) || ((++stalled < 3)) || return 1
+        printf 'Git download failed. Retrying in %s seconds.\n' "$wait" >&2
+        sleep "$wait"
+    done
+    git "$@"
+}
+# No retries of apt itself: with them, a download on a lost line did not end in 20 minutes. The tries are here.
+# The time limit is for a connection that sends nothing, so a slow line that still receives data goes on.
+APT=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600
+    -o Acquire::Retries=0 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+APT_OUT=''  # the lines of the last "apt-get update"
+apt_lists() {
+    local rc
+    download_try "${APT[@]}" update
+    rc=$?
+    APT_OUT=$DOWNLOAD_OUT
+    return "$rc"
+}
+# "apt-get update" exits 0 with no network, so its lines count too. When it exits 0 after the last try, the lists
+# that are there are used and the download of the packages decides: one dead package source does not stop a run.
+lists_try() {  # rc is that of apt_update
+    apt_lists
+    rc=$?
+    ! network_fault "$GIT_APT_NET" "$APT_OUT" || return 1
+    ((rc == 0)) || download_failed 0 "the package lists"
+}
+apt_update() {
+    ((!APT_READY)) || return 0
+    if ((DRY)); then would "run: sudo apt-get -o DPkg::Lock::Timeout=600 update"; return 0; fi
+    local rc=0
+    retry "the package lists" lists_try || ((rc == 0)) || download_failed 1 "the package lists"
+}
+# The packages are downloaded before apt installs one, so a broken download installs nothing.
+packages_try() {  # packages_try OPTION... PACKAGE...; again is that of apt_download
+    ((!again++)) || apt_lists
+    download_try "${APT[@]}" install --download-only -y "$@" && return 0
+    network_fault "$GIT_APT_NET" "$APT_OUT"$'\n'"$DOWNLOAD_OUT" || download_failed 0 "the packages"
+    return 1
+}
+apt_download() {  # apt_download OPTION... PACKAGE...
+    ((!APT_READY && !DRY)) || return 0
+    local again=0
+    retry "the packages" packages_try "$@" || download_failed 1 "the packages"
+}
 
 # ---- Stage 0: preflight ----
 
@@ -542,7 +625,8 @@ work_2() {
     mapfile -t missing < <(missing_packages)
     ((${#missing[@]})) || die "The packages are installed, but python3 cannot import numpy, scipy and serial."
     apt_update
-    must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
+    apt_download --no-install-recommends "${missing[@]}"
+    must "${APT[@]}" install -y --no-install-recommends "${missing[@]}"
 }
 
 # ---- Stage 3: sources at the index's pins ----
@@ -560,7 +644,14 @@ clean() {
 fetch() {  # fetch REPO REF [download_source]
     clean "$1"
     [[ -d $SRC/$1/.git ]] || must git init -q "$SRC/$1"
-    must "${3:-git}" -C "$SRC/$1" fetch -q --depth=1 "$GIT_BASE/$1.git" "$2"
+    local get=(-C "$SRC/$1" fetch -q --depth=1 "$GIT_BASE/$1.git" "$2")
+    if [[ -z ${3-} ]] || ((DRY)); then
+        net_get "the sources of $1" "${3:-git}" "${get[@]}"
+    elif ! download_try "$3" "${get[@]}"; then  # the index's helper tries by itself
+        local net=0
+        ! network_fault "$GIT_APT_NET" "$DOWNLOAD_OUT" || net=1
+        download_failed "$net" "the sources of $1"
+    fi
     must git -C "$SRC/$1" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
 }
 check_3() {
@@ -575,8 +666,6 @@ work_3() {
         fetch mARScom "${MARSCOM_INDEX_REF:-main}"
     fi
     FETCHED=1
-    # shellcheck source=/dev/null  # the index's Git retry helper
-    ((DRY)) || . "$SRC/mARScom/download-source.sh" || die "The index has no download-source.sh."
     for r in "${REPOS[@]}"; do
         at_pin "$r" || fetch "$r" "$(pin "$r")" download_source
     done
@@ -765,6 +854,7 @@ kiosk_packages() {
         ! grep -q '^Remv ' <<<"$plan" ||
             die "The install would remove packages: $(awk '/^Remv / {print $2}' <<<"$plan" | paste -sd ' ')"
     fi
+    apt_download --no-upgrade "${missing[@]}"
     must sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1 \
         apt-get -o DPkg::Lock::Timeout=600 install -y --no-upgrade "${missing[@]}"
 }
@@ -1114,7 +1204,8 @@ install_packages() {
     done
     ((${#missing[@]})) || return 0
     apt_update
-    must sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600 install -y --no-install-recommends "${missing[@]}"
+    apt_download --no-install-recommends "${missing[@]}"
+    must "${APT[@]}" install -y --no-install-recommends "${missing[@]}"
 }
 
 # A settings line of the core, added once. A value that the operator set is kept.

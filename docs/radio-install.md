@@ -29,7 +29,7 @@ Run it as the station user, not as root. It uses `sudo -n` for the root steps on
 | `--audio-card NAME` | The ALSA card id. Found when exactly one USB sound card has capture and playback |
 | `--audio-group G` | The group that may open the card (default `audio`) |
 | `--user`, `--terminal`, `--core-port`, `--sdr-input` | The station user, the store folder name, the core's port, the SDRplay input |
-| `--no-radio-check` | Do not ask the radio. The CAT port must then be given |
+| `--no-radio-check` | Do not ask the radio. The CAT port must then be given. An install of a transmitting radio is refused when the CAT port and the PTT port are on two USB devices: only the read shows which adapter is which |
 | `--build` | Also run `scripts/install_rx_sched.sh --system-unit GROUP` to build the decoders |
 | `--table FILE` | Install this radio table in place of the generated one (`radios/` beside it gives the data files) |
 | `--outbox DIR` | The outbox `gale-key` keys from; `keyed-dir` is `DIR/keyed` |
