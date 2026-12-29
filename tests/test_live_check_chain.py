@@ -12,6 +12,7 @@ import os
 import shutil
 import socket
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -73,11 +74,13 @@ class LiveCheckChain(stand.Rehearsal):
             with self.subTest(want=want):
                 mid = self.heard(number, text)
                 before = self.api(cmd="status").get("checks")
+                sent = time.monotonic()
                 self.check(number, text, verdict, len(text) if verified is None else verified)
                 self.wait(lambda: self.state(mid) == want, f"{mid} {want}", timeout=20)
+                took = time.monotonic() - sent  # read each 0.2 s by the stand
                 self.assertGreater(self.api(cmd="status")["checks"], before)
                 self.assertEqual(self.message(mid)["state"], "unverified")  # the mark is all that changed
-                self.note(f"{mid}: waiting, then {want}")
+                self.note(f"{mid}: waiting, then {want}, {took:.1f} s after the record")
 
 
 for name in [n for n in vars(stand.Rehearsal) if n.startswith("test_")]:
