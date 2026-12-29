@@ -8,8 +8,8 @@ It asks for each value, writes the station files folder DIR (default ~/.config/m
 run scripts/install.sh --station-files DIR. Run it as the station user.
 
 The checks are those of the installer: station_values.py (read_values, check, built) and radio_install.py --dry-run
---json. It has none of its own. It looks for the radio by reading names only. It opens the radio's control port only
-through radio_install.py, and only after the person says that the radio is on a dummy load. It writes no transmit marker.
+--json. It has none of its own. It looks for the radio by reading names and udev properties only. It opens the radio's control port
+only through radio_install.py, and only after the person says that the radio is on a dummy load. It writes no transmit marker.
 It starts and enables services in one choice only, "Make the station ready to transmit" (Setup.ready), so that they
 start with the computer (Alex, 2026-12-29). Before that start it makes sure that radio silence (EMCON) is on, and it
 never turns it off: that is the operator's own act. "Stop the transmit programs" (Setup.stop_at_start) stops and
@@ -25,12 +25,14 @@ import glob
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -78,6 +80,49 @@ class Unconfirmed(Exception):
     """The new files are in place, but the disk did not confirm them."""
 
 
+WIDTH = 80
+
+
+def wrap(text):
+    """The text with no line longer than WIDTH columns, broken at spaces only. A command line is not broken."""
+    out = []
+    for line in text.split("\n"):
+        indent = line[:len(line) - len(line.lstrip(" "))]
+        if len(line) <= WIDTH or line.lstrip().startswith("bash "):
+            out.append(line)
+        else:
+            out += textwrap.wrap(line.lstrip(" "), WIDTH, initial_indent=indent, subsequent_indent=indent,
+                                 break_long_words=False, break_on_hyphens=False)
+    return "\n".join(out)
+
+
+# The checks of the installer name files and program words, for the person who edits a file. The setup's own reader
+# gets plain words.
+PLAIN = ((r" \((STANAG 5066 Annex A), [^)]*\)", r" (\1)"),
+         (r" \((?:docs|identity|peer|channels|services|health|draws)/[^)]*\)", ""),
+         (r" \(tools/[^)]*\)| \(dial_hz\)", ""),
+         (r"appliance\.conf: station is not a call", "this is not a station call"),
+         (r"appliance\.conf", "your station values file"),
+         (r"services/([a-z0-9-]+)\.json", r"the service file of \1"),
+         (r"service table that the controller accepts", "correct service file"),
+         (r"(identity|peer|channels)/([a-z0-9-]+)(\.json|/[a-z0-9_]+\.txt)", r"your \1 values of \2"),
+         (r"core-channels\.csv", "the channel plan file"),
+         (r"book\.csv", "the address book"),
+         (r"(gale-key|core-settings)\.conf", "your radio values"),
+         (r"radios\.json is empty: there is no radio table", "your files name no radio"),
+         (r"radios\.json: ", "your radio values: "),
+         (r"radios\.json", "your radio values"),
+         (r"ptt-line", "PTT line"),
+         (r"dial_hz", "the frequency"))
+
+
+def plain(text):
+    text = str(text)
+    for old, new in PLAIN:
+        text = re.sub(old, new, text)
+    return text
+
+
 class Screen:
     """The text terminal. A test replaces read and write."""
 
@@ -86,9 +131,10 @@ class Screen:
 
     def say(self, *text):
         for t in text:
-            self.write(t)
+            self.write(wrap(t))
 
     def ask(self, prompt):
+        prompt = wrap(prompt)
         try:
             answer = self.read(f"{prompt}\n> ").strip()
         except EOFError:
@@ -104,7 +150,7 @@ class Screen:
         return answer
 
     def refused(self, why, do):
-        self.say("", f"NOT ACCEPTED: {why}", f"WHAT TO DO: {do}", "")
+        self.say("", f"NOT ACCEPTED: {plain(why)}", f"WHAT TO DO: {do}", "")
 
     def choose(self, prompt, items, keep=""):
         """The index of the item that the person selects, or None for Enter when keep says what Enter does.
@@ -349,22 +395,23 @@ class Setup:
             except sv.Refused as e:
                 self.screen.refused(e, do)
 
-    def pick(self, what, find, missing):
-        """One of the devices that find() gives. The person confirms one and selects from more."""
+    def pick(self, what, find, missing, show=os.path.basename, hint=""):
+        """One of the devices that find() gives. The person confirms one and selects from more. missing() says why
+        there is none and what to do."""
         while True:
             found = find()
             if len(found) == 1:
-                self.screen.say("", f"Found one {what}:", f"  {os.path.basename(found[0])}")
+                self.screen.say("", f"Found one {what}:", f"  {show(found[0])}")
                 if self.screen.confirm("Use it?"):
                     return found[0]
                 n = 0
             elif found:
-                n = self.screen.choose(f"Found {len(found)} for the {what}. Select the one of the radio.",
-                                       [os.path.basename(f) for f in found] + ["None of these"])
+                n = self.screen.choose(f"Found {len(found)} for the {what}. Select the one of the radio.{hint}",
+                                       [show(f) for f in found] + ["None of these"])
                 if n < len(found):
                     return found[n]
             else:
-                self.screen.refused(f"no {what} was found.", missing)
+                self.screen.refused(*missing())
             if self.screen.choose(f"The {what} is not selected.", ["Look again", "Go back. Change nothing"]):
                 raise Leave
 
@@ -561,14 +608,20 @@ class Setup:
             if call:
                 self.peer_node(name, call)
 
-    def peer_node(self, name, call):
-        """The node address of one other station. Its address is examined first, before the person types a number."""
-        rel = f"peer/{name}/{sv.S5066_PEERS}"
+    def can_have_node(self, name, call):
+        """False, with the reason, for an address that cannot have a node address."""
         try:
-            sv.check({**self.files, rel: f"{call} 0x0000001\n"})
+            sv.check({**self.files, f"peer/{name}/{sv.S5066_PEERS}": f"{call} 0x0000001\n"})
+            return True
         except sv.Refused:
             self.screen.refused(f"{call} cannot have a node address. The address of a station has 1 to 15 letters or "
                                 "digits, with no '-' and no space.", "correct the address, for example TESTB.")
+            return False
+
+    def peer_node(self, name, call):
+        """The node address of one other station. Its address is examined first, before the person types a number."""
+        rel = f"peer/{name}/{sv.S5066_PEERS}"
+        if not self.can_have_node(name, call):
             return
         self.value(f"Type the node address of {call}: its number in STANAG 5066. The person who manages the network\n"
                    "gives it. Without it, your station cannot confirm messages with this station. Enter: no change.",
@@ -603,13 +656,13 @@ class Setup:
             rows = list(csv.DictReader(io.StringIO(text)))
             self.screen.say("", "ADDRESS BOOK", "These are the stations that you send messages to.",
                             *(f"  {r['name']}  {r.get('call') or ''}  {r['service']}" for r in rows))
-            n = self.screen.choose("Address book:", ["Add a station", "Remove a station", "Use a book file (book.csv)"],
+            n = self.screen.choose("Address book:", ["Add a station", "Remove a station", "Use an address book file"],
                                    keep="no change")
             if n is None:
                 return
             if n == 2:
                 self.value("Type the full name of the file. Enter: go back.", lambda a: {"book.csv": read_file(a)},
-                           "correct the file. docs/install-from-scratch.md section 8 shows its form.")
+                           "correct the file. The installation guide, section 8, shows its form.")
                 continue
             if n == 1:
                 if rows:
@@ -635,6 +688,10 @@ class Setup:
         services = self.chosen() or sorted(self.tables())
         n = 0 if len(services) == 1 else self.screen.choose("Select the service.", [self.title(s) for s in services])
         text, svc = self.files.get("book.csv", ""), services[n]
+        # An address that the book itself refuses is left to save_book, which says what the book takes.
+        if re.fullmatch(r"[A-Z0-9-]{2,12}", call) and svc in self.arq() and not self.can_have_node(svc, call):
+            self.screen.say("Nothing was saved. Add the station again.")
+            return True
         rows = list(csv.DictReader(io.StringIO(text)))
         if self.save_book(text, rows + [{"name": name, "kind": "station", "call": call, "service": svc}]):
             if call and svc in self.arq() and call not in [c for c, _ in self.peer_rows(svc)]:
@@ -691,8 +748,9 @@ class Setup:
                                 "select another radio, or select \"No transmitter\".")
         try:
             self.transmitter(models[n])
-        except Leave:
+        except Leave:  # back to the radio question: on a first run the radio must not be passed over
             self.screen.say("The radio values are not changed.")
+            return self.radio()
 
     def no_transmitter(self):
         # The receiver's row stays when it names its input. {} is the installer's form for "no radio table".
@@ -707,17 +765,31 @@ class Setup:
                                 "select \"No transmitter\" now and install. Then start this setup again and select "
                                 "your radio.")
             return self.radio()
-        cable = "connect the USB cable of the radio or its interface to this computer. Then look again."
         self.screen.say("", "The control port is the USB connection that reads and sets the frequency of the radio.",
                         "The PTT port is the USB connection that tells the radio to transmit (PTT: push to talk).")
-        cat = self.pick("control port", lambda: ri.cat_candidates(self.system.by_id_ports()), cable)
+        ports = self.system.by_id_ports
+        hint = ("\nTo find which adapter is which: remove one adapter, then select \"None of these\" and \"Look "
+                "again\".")
+        cat = self.pick("control port", lambda: ri.cat_candidates(ports()), self.no_control_port, self.adapter, hint)
+        self.usable(cat)
         try:
             ptt = ri.choose_ports(self.system, cat, None, True)[1]
-            self.screen.say(f"The PTT port is on the same device: {os.path.basename(ptt)}")
+            self.screen.say("The PTT port is on the same device:", f"  {self.adapter(ptt)}")
         except ri.NotFound:
-            ptt = self.pick("PTT port", lambda: [p for p in self.system.by_id_ports()
-                                                 if p != cat and ri.iface(p) != "00"], cable)
-        card = self.pick("sound card", self.system.audio_cards, cable)
+            ptt = self.pick("PTT port", lambda: [p for p in ports() if not ri.ptt_refusal(self.system, cat, p)],
+                            lambda: self.no_ptt_port(cat), self.adapter, hint)
+            self.usable(ptt)
+        except ri.Refused as e:
+            self.screen.refused(e, "use an interface with two ports, or two adapters of different types.")
+            raise Leave from None
+        apart = not ri.same_device(self.system, cat, ptt)
+        if apart:
+            self.screen.say("The control port and the PTT port are on two different USB adapters. Make sure that each one "
+                            "is connected to the correct plug of the radio.")
+        card = self.pick("sound card", self.system.audio_cards,
+                         lambda: ("no USB sound card with input and output was found.",
+                                  "connect the USB sound card of the radio interface. If it is connected already, this "
+                                  "computer does not see it: examine it. Then look again."))
         line = ("rts", "dtr")[self.screen.choose(
             "PTT LINE\nThis line tells the radio to transmit. An incorrect line can keep the radio in transmit.\n"
             "Read it in the manual of your interface. The setup cannot find it for you.", ["RTS", "DTR"])]
@@ -729,10 +801,31 @@ class Setup:
         self.screen.say("", "The radio values are correct in form. The setup can now ask the radio for its frequency.")
         while True:
             if self.port_in_use(cat):
-                self.screen.say("The station controller (gale-rx) uses the control port now. The setup cannot ask the",
+                if apart and self.installed_pair(cat, ptt):
+                    self.screen.say("The station uses these two ports already. The setup does not read the radio again.")
+                    break
+                self.screen.say("The station controller uses the control port now. The setup cannot ask the",
                                 "radio. This is not a fault of the radio or of the cable.")
-            elif self.safe() != LOAD or self.dry_run(argv, changes):
+                if apart:
+                    self.screen.say("The station does not use this PTT port now, so the setup must read the radio first. "
+                                    "To let it, the person who supports your station stops the station controller. "
+                                    "Then select \"Try again\".")
+            elif self.safe() != LOAD:
+                if not apart:
+                    break
+                self.screen.say("Switch the radio on and connect it to a dummy load. Then select \"Try again\". If you "
+                                "cannot do this now, select \"Go back\", then \"No transmitter\".")
+            elif self.dry_run(argv, changes):
                 break
+            elif apart:
+                self.screen.say("Possibly the two adapters are in the wrong order: the control port is then the PTT "
+                                "adapter. To correct this, select \"Go back\" and select the radio again.")
+            if apart:  # no save of values that were not examined: see READ_FIRST in radio_install.py
+                if self.screen.choose("NOTHING IS SAVED. With two separate adapters, the setup must read the radio one "
+                                      "time, to know which adapter is which. The radio must be on, and connected to a "
+                                      "dummy load.", ["Try again", "Go back. Change nothing"]):
+                    raise Leave
+                continue
             n = self.screen.choose("The radio was not read.", ["Try again", "Save the values without this check",
                                                                "Go back. Change nothing"])
             if n == 1:
@@ -744,6 +837,43 @@ class Setup:
         except sv.Refused as e:
             self.screen.refused(e, "select the radio again. If the message stays, examine your radio files.")
 
+    def adapter(self, port):
+        """The port's name, and on a second line what tells its adapter from another one."""
+        props = self.system.udev_props(port)
+        socket = ri.usb_socket(props).rpartition("usb")[2]
+        facts = [props.get("ID_MODEL", "").replace("_", " "),
+                 f"serial number {props['ID_SERIAL_SHORT']}" if props.get("ID_SERIAL_SHORT") else "no serial number",
+                 socket and f"USB socket {socket.rpartition(':')[2]}"]
+        name = os.path.basename(port)
+        return f"{name}\n     adapter: {', '.join(f for f in facts if f)}" if props else name
+
+    def usable(self, port):
+        """Leave, with the reason, for an adapter that the station cannot use."""
+        if self.system.usb_twin(port):
+            self.screen.refused(ri.SAME_IDENTITY + ".", "remove one of the two, or use another type of adapter. Then "
+                                                        "select the radio again.")
+            raise Leave
+
+    def no_control_port(self):
+        if self.system.by_id_ports():
+            return ("this computer sees a USB serial port, but none that can be a control port.",
+                    "use an interface with a control port. If it is connected already, do not connect it again.")
+        return ("no USB serial port was found.",
+                "connect the USB cable of the radio or its interface to this computer. If it is connected already, "
+                "examine the cable and the power. Then look again.")
+
+    def no_ptt_port(self, cat):
+        """What to say when there is no port that can be the PTT port beside cat."""
+        others = [ri.ptt_refusal(self.system, cat, p) for p in self.system.by_id_ports() if p != cat]
+        if others:
+            why = ri.SAME_IDENTITY + "." if ri.SAME_IDENTITY in others else "no other port can be the PTT port."
+        else:
+            why = ("this computer sees one USB serial port only. One port for both control and PTT is not supported "
+                   "in this version.")
+        return (why, "use a radio interface with two ports, or a second USB adapter for the PTT line. If the second "
+                     "adapter is connected already, this computer does not see it: examine it. Then look again. Or go "
+                     "back and select \"No transmitter\".")
+
     def port_in_use(self, cat):
         """True when the running controller has this control port: it holds the port for itself (radio_drivers.py)."""
         row = next((r for r in self.installed_rows() if r.get("transmit")), None)
@@ -751,6 +881,12 @@ class Setup:
             return False
         port = row.get("cat_port")
         return port is None or os.path.realpath(port) == os.path.realpath(cat)
+
+    def installed_pair(self, cat, ptt):
+        """True when the installed radio has exactly these two ports."""
+        row = next((r for r in self.installed_rows() if r.get("transmit")), {})
+        return all(row.get(key) and os.path.realpath(row[key]) == os.path.realpath(port)
+                   for key, port in (("cat_port", cat), ("ptt_port", ptt)))
 
     def installed_rows(self):
         try:
@@ -917,7 +1053,7 @@ class Setup:
             s.say("THE STATION CAN TRANSMIT NOW.")
         if missing:
             s.say("These steps are missing:", *(f"  {w}" for w in missing),
-                  "Do the transmit steps on the STEPS screen of the station (docs/gale-tx.md).")
+                  "Do the transmit steps on the STEPS screen of the station.")
         if silent:
             n = sum(core.get(k) or 0 for k in ("queued", "written"))  # as the question of F11 counts them
             s.say(*([f"Messages that wait: {n}."] if n else []),
@@ -969,14 +1105,14 @@ class Setup:
         """Why the units must not be started and what to do, or None. Reads only."""
         if sv.head_row(self.installed()):
             return ("the transmitter of this station is on a Raspberry Pi.",
-                    "do the steps for the Raspberry Pi in docs/gale-tx.md.")
+                    "do the steps for the Raspberry Pi in the transmit guide.")
         if os.path.exists(ENG_MARKER):
             return "a test uses the radio now.", "wait for the end of the test. Then select this again."
         if any(self.unit(u)["LoadState"] != "loaded" for u in KEYING if u != APPA):
             return ("the programs that transmit are not installed.",
                     "select your radio and install. Restart the computer. Then select this again.")
         if self.unit(CONTROLLER)["ActiveState"] != "active":
-            return ("the station controller (gale-rx) does not run.",
+            return ("the station controller does not run.",
                     "restart the computer. If the message stays, install again.")
         core = self.core_status()
         if core is None or not isinstance(core.get("emcon"), bool):
@@ -1103,7 +1239,7 @@ class Setup:
             s.say("There are no values. Nothing was written.")
             return 0
         for note in sv.built(self.folder.top)[2]:
-            s.say(f"Note: {note}")
+            s.say(f"Note: {plain(note)}")
         for name in self.chosen():
             self.module_note(self.tables()[name]["messages"].get("module"))
         empty = [label for label, state, _ in self.items() if state == "(empty)"]
@@ -1112,11 +1248,20 @@ class Setup:
         argv = ["bash", INSTALL, "--station-files", self.folder.top]
         s.say("", "The station files pass the checks. This command installs them:",
               f"  {shlex.join(argv)}")
-        if s.choose("INSTALL NOW? IS THE RADIO SAFE?\nThe radio can transmit for a moment when a program opens its port.",
-                    ["Install. The radio is on, and connected to a dummy load",
-                     "Install. The radio is off, or not connected", "Do not install now"]) == 2:
-            s.say("Not installed. When you install, connect a dummy load or switch the radio off. Then start this setup "
-                  "again.")
+        if self.no_radio_to_open():
+            later = s.choose("INSTALL NOW?", ["Install", "Do not install now"]) == 1
+        elif self.install_reads_the_radio():
+            later = s.choose("INSTALL NOW? IS THE RADIO SAFE?\nThe control port and the PTT port are on two different "
+                             "adapters. The installation must read the radio, so the radio must be on.",
+                             ["Install. The radio is on, and connected to a dummy load", "Do not install now"]) == 1
+        else:
+            later = s.choose("INSTALL NOW? IS THE RADIO SAFE?\nThe radio can transmit for a moment when a program opens "
+                             "its port.", ["Install. The radio is on, and connected to a dummy load",
+                                           "Install. The radio is off, or not connected", "Do not install now"]) == 2
+        if later:
+            s.say("Not installed. When you install, " + ("switch the radio on and connect a dummy load."
+                  if self.install_reads_the_radio() else "connect a dummy load or switch the radio off."),
+                  "Then start this setup again.")
             return 0
         code = self.install(argv)
         if code:
@@ -1125,8 +1270,9 @@ class Setup:
             return 1
         fault, runs, call = self.radio_not_installed(), self.running_call(), sv.station_of(self.files)
         kept = [k for k in sv.read_kept(os.path.join(self.state, sv.KEPT)) if k != "station call"]
-        if runs and call and runs != call:
-            s.say("", "NOT COMPLETE: YOUR FILES DO NOT AGREE WITH THE STATION", *sv.call_is_kept(runs, call))
+        if runs and call and runs != call:  # the installer has shown the whole text already
+            s.say("", "NOT COMPLETE: YOUR FILES DO NOT AGREE WITH THE STATION",
+                  f"The station keeps its call, {runs}. The call {call} in your files is not in use.")
         if kept:
             s.refused(f"these values were changed on the station, and it keeps them: {', '.join(kept)}. Those of your files "
                       "are not in use.", "change them on the station screen, or correct your files.")
@@ -1147,6 +1293,21 @@ class Setup:
                       "transmit\".")
         return 0
 
+    def no_radio_to_open(self):
+        """True only when the files say "No transmitter" and this computer has no installed radio or keying program."""
+        files = self.files.get("radios.json")
+        return (files is not None and not sv.head_row(files) and self.table()[1] is None
+                and not sv.head_row(self.installed())
+                and not any(r.get("transmit") for r in self.installed_rows())
+                and self.unit(KEYER)["LoadState"] != "loaded")
+
+    def install_reads_the_radio(self):
+        """True when the installation has a radio of two adapters to install: radio_install.py then must read it."""
+        row = self.table()[1] or {}
+        cat, ptt = row.get("cat_port"), row.get("ptt_port")
+        return bool(cat and ptt and not any(r.get("transmit") for r in self.installed_rows())
+                    and not ri.same_device(self.system, cat, ptt))
+
     def radio_not_installed(self):
         """What is not true of the installed radio after an installation, and what to do, or None. install.sh installs
         a radio one time only, and ends without an error when the USB devices are not there."""
@@ -1160,7 +1321,8 @@ class Setup:
             return None
         if any(self.unit(u)["LoadState"] != "loaded" for u in KEYING if u != APPA):
             return ("the radio is not installed. Usually, the computer did not find its USB devices.",
-                    "connect the USB cable of the radio. Then start this setup again and install again.")
+                    "make sure that the computer sees the USB cables and the sound card of the radio. Then start this "
+                    "setup again and install again.")
         try:
             conf = sv.key_values(self.key_conf(), "the installed gale-key.conf")
             table = json.loads(self.installed())

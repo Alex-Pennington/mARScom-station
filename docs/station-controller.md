@@ -105,6 +105,9 @@ governs it. `scripts/install.sh` writes it.
 `tools/radio_install.py` removes the line and writes `scu17-serial` when it installs a radio. The
 controller takes the change at its next start.
 
+A CAT radio row that names `cat_port` is opened by that link and needs no `scu17-serial`: the adapter need not have a
+serial number. A row with no `cat_port` is the SCU-17's, with its pinned serial number.
+
 ## The radio table (Data link and Physical)
 
 Radios are data, like services: one row per radio, and nothing assumes there is only one [1,

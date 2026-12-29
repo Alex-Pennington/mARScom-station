@@ -10607,6 +10607,18 @@ def unit_row(conf):
     return radios[name] if name and radios[name]["driver"] == UNIT_DRIVER else None
 
 
+def cat_port_row(conf):
+    """The radio table's row of the CAT radio when it names its cat_port, else None (also when the table is
+    refused: then the checks by the pinned serial stay). Such a radio is opened by that link (open_row_cat), and
+    needs no scu17-serial: its adapter need not have a serial number. Reads the table; opens no device."""
+    try:
+        radios = load_radio_table(conf["radio-table"], os.getuid() if FAKES else 0)
+    except Refused:
+        return None
+    name = cat_radio_of(radios)
+    return radios[name] if name and radios[name].get("cat_port") else None
+
+
 def unit_preflight(conf):
     """The preflight for a radio head, the 857Draws unit: (ok, {check: result}). Opens nothing and
     contacts nothing. There is no SCU-17, no CAT port and no PTT line on this host: the Pi writes
@@ -10676,6 +10688,9 @@ def preflight(conf):
       cat_port      the CAT port gale-rx would open passes check_cat_port: interface 00 by sysfs,
                     the pinned serial, never interface 01;
       pyserial      the native backend's pyserial imports.
+    For a radio whose table row names its cat_port, scu17-serial is not needed: cat_port passes
+    check_row_cat_port, and ptt and modemmanager look at the row's cat_port and ptt_port (and at an SCU-17 with the
+    pinned serial, when one is set).
     For a radio head (the radio table's transmitter has driver draws-unit): unit_preflight.
     With radio = none there is nothing to check."""
     try:
@@ -10687,37 +10702,54 @@ def preflight(conf):
         return unit_preflight(conf)
     res, ok = {}, True
     serial = conf.get("scu17-serial", "")
-    try:
-        check_serial(serial)
-        ttys = scu17_ttys(serial)
-    except Refused as e:
-        return False, {"scu17": f"REFUSED: {e}"}
-    if not ttys.get(CAT_INTERFACE) or not ttys.get("01"):
-        return False, {"scu17": "REFUSED: the SCU-17 with the pinned serial is not plugged in (both ports)"}
+    row = cat_port_row(conf)
+    if row is None:
+        try:
+            check_serial(serial)
+            ttys = scu17_ttys(serial)
+        except Refused as e:
+            return False, {"scu17": f"REFUSED: {e}"}
+        if not ttys.get(CAT_INTERFACE) or not ttys.get("01"):
+            return False, {"scu17": "REFUSED: the SCU-17 with the pinned serial is not plugged in (both ports)"}
+        mine, what = [t for ts in ttys.values() for t in ts], "SCU-17"
+        row_ptt = []
+    else:
+        ttys = scu17_ttys(serial) if serial else {}
+        ports = [row[k] for k in ("cat_port", "ptt_port") if row.get(k)]
+        if not all(os.path.exists(p) for p in ports):
+            return False, {"ports": "REFUSED: a port that the radio table names is not plugged in"}
+        mine = [os.path.basename(os.path.realpath(p)) for p in ports] + [t for ts in ttys.values() for t in ts]
+        what, row_ptt = "radio's ports", ports[1:]
     mm = modemmanager_state()
     if mm in ("masked", "absent"):
         res["modemmanager"] = f"ok: {mm}"
-    elif all(mm_ignored(t) for ts in ttys.values() for t in ts):
-        res["modemmanager"] = f"ok: {mm}, every SCU-17 tty ID_MM_DEVICE_IGNORE=1"
+    elif all(mm_ignored(t) for t in mine):
+        res["modemmanager"] = f"ok: {mm}, every {'SCU-17 tty' if row is None else 'radio tty'} ID_MM_DEVICE_IGNORE=1"
     else:
-        ok, res["modemmanager"] = False, f"REFUSED: ModemManager is {mm} and does not ignore the SCU-17"
-    ptt = [os.path.join(dev_dir(), t) for t in ttys["01"]]
+        ok, res["modemmanager"] = False, f"REFUSED: ModemManager is {mm} and does not ignore the {what}"
+    ptt = row_ptt + [os.path.join(dev_dir(), t) for t in ttys.get("01", [])]
     if os.path.lexists(os.path.join(dev_dir(), UDEV_PTT)):
         ptt.append(os.path.join(dev_dir(), UDEV_PTT))
     openable = [p for p in ptt if os.access(p, os.R_OK) or os.access(p, os.W_OK)]
-    if openable:
+    if openable and row is not None:
+        ok, res["ptt"] = False, f"REFUSED: this user can open the PTT port ({len(openable)} name(s))"
+    elif openable:
         ok, res["ptt"] = False, (f"REFUSED: this user can open the SCU-17's interface 01 ({len(openable)} "
                                  f"name(s)); /dev/{UDEV_PTT} must be a group or mode this user is not in")
     else:
-        res["ptt"] = "ok: interface 01 not openable by this user"
+        res["ptt"] = f"ok: {'interface 01' if row is None else 'the PTT port'} not openable by this user"
     try:
-        port = conf.get("cat-port") or find_cat_port(serial)
-        try:
-            check_cat_port(port, serial)
-        except Refused as e:
-            if not (FAKES and str(e).startswith("--test-fakes")):  # under the fakes: identity passed
-                raise
-        res["cat_port"] = "ok: interface 00, serial pinned (sysfs identity ok)"
+        if row is not None:
+            check_row_cat_port(row["cat_port"])
+            res["cat_port"] = "ok: the radio table's cat_port"
+        else:
+            port = conf.get("cat-port") or find_cat_port(serial)
+            try:
+                check_cat_port(port, serial)
+            except Refused as e:
+                if not (FAKES and str(e).startswith("--test-fakes")):  # under the fakes: identity passed
+                    raise
+            res["cat_port"] = "ok: interface 00, serial pinned (sysfs identity ok)"
     except Refused as e:
         ok, res["cat_port"] = False, f"REFUSED: {e}"
     import grp
@@ -10761,10 +10793,15 @@ def cmd_check(pdir, conf):
     else:
         try:
             check_baud(conf)
-            serial = check_serial(conf["scu17-serial"])
-            port = conf["cat-port"] or find_cat_port(serial)
-            check_cat_port(port, serial)
-            out["cat_port"] = "SCU-17 interface 00, serial pinned (sysfs identity ok)"
+            row = cat_port_row(conf)
+            if row is not None:
+                check_row_cat_port(row["cat_port"])
+                out["cat_port"] = "the radio table's cat_port"
+            else:
+                serial = check_serial(conf["scu17-serial"])
+                port = conf["cat-port"] or find_cat_port(serial)
+                check_cat_port(port, serial)
+                out["cat_port"] = "SCU-17 interface 00, serial pinned (sysfs identity ok)"
         except Refused as e:
             out["cat_port"] = f"REFUSED: {e}"
     try:
@@ -11058,10 +11095,16 @@ def main(argv=None):
         check_baud(conf)
         check_appc(conf)
         head = None if none else unit_row(conf)
-        if not none and head is None and not (FAKES and conf["cat-port"].startswith("/dev/pts/")):
-            check_serial(conf["scu17-serial"])
-        if not none and head is None and conf["cat-port"]:
-            check_cat_port(conf["cat-port"], conf["scu17-serial"])
+        row = None if none or head else cat_port_row(conf)
+        if row is not None:
+            # An adapter that is not there yet is no reason to stop for good: each CAT open checks again.
+            if os.path.lexists(row["cat_port"]):
+                check_row_cat_port(row["cat_port"])
+        else:
+            if not none and head is None and not (FAKES and conf["cat-port"].startswith("/dev/pts/")):
+                check_serial(conf["scu17-serial"])
+            if not none and head is None and conf["cat-port"]:
+                check_cat_port(conf["cat-port"], conf["scu17-serial"])
         if conf["draws-dry-run"] not in ("yes", "no"):
             raise Refused("draws-dry-run must be yes or no")
         check_ssh_hold(conf)

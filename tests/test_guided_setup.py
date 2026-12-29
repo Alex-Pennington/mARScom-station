@@ -28,14 +28,18 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-sys.path[:0] = [os.path.join(REPO, "scripts"), os.path.join(REPO, "tools")]
+sys.path[:0] = [HERE, os.path.join(REPO, "scripts"), os.path.join(REPO, "tools")]
 SCRATCH = os.path.join(REPO, ".t")
 
 import guided_setup as gs  # noqa: E402
 import radio_drivers  # noqa: E402
 import radio_install as ri  # noqa: E402
 import station_values as sv  # noqa: E402
+from test_radio_install import adapter  # noqa: E402
 
+# scripts/install.sh changes the computer that runs it. No case here reaches it: play() gives a stand-in, and the file
+# that the setup would run without one does not exist.
+gs.INSTALL = "/nonexistent/no-installer-in-tests.sh"
 CAT, PTT = "usb-Test_Dual_UART_TEST0000-if00-port0", "usb-Test_Dual_UART_TEST0000-if01-port0"
 OPENED = []
 sys.addaudithook(lambda event, args: OPENED.append(str(args[0])) if event == "open" else None)
@@ -164,6 +168,7 @@ class Base(unittest.TestCase):
         self.units, self.core, self.installed, self.key_conf = Units(self.events), Core(self.events), "{}", ""
         self.sleep = lambda seconds: None
         self.installs_radio, self.rules = True, os.path.join(self.root, "rules.d")
+        self.props, self.radio_port = {}, None  # udev properties by name; the one port that has the radio
 
     def port(self, *names):
         for n in names:
@@ -183,7 +188,7 @@ class Base(unittest.TestCase):
 
     def opener(self, spec, port):
         self.events.append(("open", port))
-        return Drv(self.answers_cat)
+        return Drv(self.answers_cat and (self.radio_port is None or port == self.radio_port))
 
     def check(self, system, argv):
         """The stand-in of radio_install.py --dry-run --json."""
@@ -200,6 +205,8 @@ class Base(unittest.TestCase):
         except ri.Refused as e:
             return ri.EXIT_REFUSED, {"error": str(e)}
         return ri.EXIT_OK, {"ok": True}
+
+    width = 10_000  # no line is broken, so that a sentence can be looked for; the 80 columns have their own test
 
     def play(self, *answers):
         """(exit code, text of the screen). An answer that is an exception is raised; no answer left is a stop."""
@@ -227,10 +234,10 @@ class Base(unittest.TestCase):
         def ask(path):
             return {"emcon": self.core.emcon, **self.units.ask(path)}
 
-        system = ri.System(self.fake)
+        system = ri.System(self.fake, lambda p: dict(self.props.get(os.path.basename(p), {})))
         OPENED.clear()
         # The scratch folder is in this checkout, which main() refuses (class Start proves that).
-        with mock.patch.object(gs, "public_folder", lambda top: False), \
+        with mock.patch.object(gs, "public_folder", lambda top: False), mock.patch.object(gs, "WIDTH", self.width, create=True), \
                 mock.patch.object(gs, "UDEV_RULES", (self.rules,)), mock.patch.dict(os.environ, {"TMPDIR": self.root}), \
                 mock.patch.object(gs.time, "sleep", side_effect=self.sleep), \
                 mock.patch.object(gs, "ENG_MARKER", os.path.join(self.root, "eng")):
@@ -278,7 +285,7 @@ class Base(unittest.TestCase):
             elif kind == "open":
                 self.assertEqual(safe, "1", "a port was opened with no dummy load answer")
                 self.assertTrue(what.endswith("-if00-port0") or "if0" not in what, what)
-            elif kind == "install":
+            elif kind == "install" and (self.installed_rows_have_a_radio() or self.units.state):
                 self.assertIn(safe, ("1", "2"))
         self.assertEqual(glob.glob(os.path.join(self.fake, "etc", "**"), recursive=True), [])
         self.assertEqual(glob.glob(os.path.join(self.fake, "var", "**"), recursive=True), [])
@@ -287,6 +294,13 @@ class Base(unittest.TestCase):
 
     def files(self):
         return sv.read_values(self.dir)
+
+    def installed_rows_have_a_radio(self):
+        try:
+            return any(r.get("transmit") for f in (self.installed, self.files().get("radios.json", "{}"))
+                       for r in json.loads(f or "{}").get("radios", []))
+        except ValueError:
+            return True
 
     def radio(self, *more, model="ft897d"):
         """Select the model, the one control port and the one sound card, RTS; then more."""
@@ -396,7 +410,7 @@ class CallAndBook(Base):
         for name, call in (("Far_away", "testb"), ("Far", "t"), ("Far", "testb-too-long"), ("Far away station", "")):
             self.play(CALL, *SERVICE)
             _code, text = self.play(str(len(models()) + 1), name, call, "")
-            self.assertIn("NOT ACCEPTED: book.csv row 1: ", text)
+            self.assertIn("NOT ACCEPTED: the address book row 1: ", text)
             self.assertNotIn("book.csv", self.files())
             shutil.rmtree(self.dir)
 
@@ -421,8 +435,7 @@ class RunningCall(Base):
         self.assertIn("The station keeps its call, TEST-Z. This is correct", text)
         self.assertIn("Your files name another call, TEST-A. It is not in use.", text)
         self.assertIn("Station call: TEST-A (not in use: the station keeps TEST-Z)", text)
-        for what in ("Only if TEST-Z is a wrong call", "not a normal step", "new keys", "new, empty message store", "store is kept"):
-            self.assertIn(what, text[text.index("NOT COMPLETE"):])
+        self.assertIn("The call TEST-A in your files is not in use.", " ".join(text[text.index("NOT COMPLETE"):].split()))
         self.assertNotIn("The installation is complete", text)
         code, text = self.play("Y", "", "2")
         self.assertEqual((code, self.files()["appliance.conf"]), (0, "station = TEST-Z\n"), text)
@@ -457,7 +470,7 @@ class ServiceFiles(Base):
     def test_an_invalid_file_is_refused_and_can_be_corrected(self):
         bad = self.service(lambda t: t.pop("keying"))
         code, text = self.play(CALL, "2", bad, "")
-        self.assertIn("not a service table that the controller accepts", text)
+        self.assertIn("is not a correct service file", text)
         self.assertIn("WHAT TO DO: get a correct service file", text)
         self.assertEqual(list(self.files()), ["appliance.conf"])
 
@@ -553,14 +566,14 @@ class Devices(Base):
 
     def test_no_cable(self):
         _, text = self.play(*self.START, number("ft897d"), "2", "")
-        self.assertIn("no control port was found", text)
+        self.assertIn("no USB serial port was found", text)
         self.assertIn("WHAT TO DO: connect the USB cable", text)
         self.no_radio_written()
 
     def test_no_sound_card(self):
         self.port(CAT, PTT)
         _, text = self.play(*self.START, number("ft897d"), "Y", "2", "")
-        self.assertIn("no sound card was found", text)
+        self.assertIn("no USB sound card with input and output was found", text)
         self.no_radio_written()
 
     def test_two_of_each_are_never_guessed(self):
@@ -634,6 +647,188 @@ class RealRadioCheck(Base):
         code, text = self.play(CALL, *SERVICE, *self.radio("1"), "", "", "3")
         self.assertEqual((code, self.left), (0, []), text)
         self.assertIn("radios.json", self.files())
+
+
+class TwoAdapters(Base):
+    """A radio interface that is two USB adapters (issue #154), or one port only."""
+
+    def setUp(self):
+        super().setUp()
+        self.a, self.b = self.plug(adapter("Maker_A", "SER1", 1), adapter("Maker_B", "SER2", 2, model="0002"))
+        self.card(1, "CODEC")
+        self.radio_port = ri.BY_ID + self.a
+
+    def plug(self, *adapters):
+        self.props.update(adapters)
+        self.port(*(name for name, _ in adapters))
+        return [name for name, _ in adapters]
+
+    def unplug(self, *names):
+        for n in names:
+            os.remove(os.path.join(self.byid, n))
+
+    def row(self):
+        return json.loads(self.files()["radios.json"])["radios"][0]
+
+    def run_radio(self, *radio):
+        return self.play(CALL, *SERVICE, number("ft897d"), *radio)
+
+    def test_the_two_adapters_in_the_correct_order(self):
+        code, text = self.run_radio("1", "Y", "Y", "1", "1", *BOOK, "", "1")
+        self.assertEqual((code, self.left), (0, []), text)
+        self.assertEqual((self.row()["cat_port"], self.row()["ptt_port"]), (ri.BY_ID + self.a, ri.BY_ID + self.b))
+        self.assertIn("adapter: Maker A, serial number SER1, USB socket 1", text)
+        self.assertIn("adapter: Maker B, serial number SER2, USB socket 2", text)
+        self.assertIn("two different USB adapters", text)
+        self.assertNotIn("DID NOT EXAMINE", text)
+        self.assertEqual([e for e in self.events if e[0] == "open"], [("open", ri.BY_ID + self.a)])
+
+    def installed_radio(self, cat, ptt):
+        self.installed = json.dumps({"radios": [{"transmit": True, "cat_port": ri.BY_ID + cat,
+                                                 "ptt_port": ri.BY_ID + ptt}]})
+
+    def test_the_wrong_order_is_not_saved_by_go_back(self):
+        _, text = self.run_radio("2", "Y", "Y", "1", "1", "2", "")
+        self.assertIn("no radio answered", text)
+        self.assertIn("the two adapters are in the wrong order", text)
+        self.assertNotIn("Save the values without this check", text)
+        self.assertNotIn("radios.json", self.files())
+
+    def test_nothing_is_saved_when_the_radio_is_not_on_a_dummy_load(self):
+        for order in (("1", "Y"), ("2", "Y")):
+            for safe in ("2", "3"):
+                shutil.rmtree(self.dir, True)
+                self.events.clear()
+                _, text = self.run_radio(*order, "Y", "1", safe, "2", "")
+                self.assertIn("NOTHING IS SAVED", text)
+                self.assertIn('select "Go back", then "No transmitter"', text)
+                self.assertNotIn("Save the values without this check", text)
+                self.assertNotIn("radios.json", self.files())
+                self.assertNotIn("open", [e[0] for e in self.events])
+
+    def test_try_again_with_the_radio_on_saves(self):
+        _, text = self.run_radio("1", "Y", "Y", "1", "2", "1", "1")
+        self.assertIn("NOTHING IS SAVED", text)
+        self.assertEqual(self.row()["ptt_port"], ri.BY_ID + self.b)
+        self.assertEqual([e for e in self.events if e[0] == "open"], [("open", ri.BY_ID + self.a)])
+
+    def test_the_two_ports_that_the_station_uses_already_are_saved_with_no_read(self):
+        self.installed_radio(self.a, self.b)
+        _, text = self.run_radio("1", "Y", "Y", "1")
+        self.assertIn("uses these two ports already", text)
+        self.assertEqual(self.row()["ptt_port"], ri.BY_ID + self.b)
+        self.assertNotIn("open", [e[0] for e in self.events])
+
+    def test_the_same_control_port_with_another_ptt_port_is_not_saved(self):
+        (c,) = self.plug(adapter("Maker_C", "SER3", 3, model="0003"))
+        self.installed_radio(self.a, c)
+        _, text = self.run_radio("1", "1", "Y", "1", "2", "")  # PTT: B, not the installed C
+        self.assertIn("The station does not use this PTT port now", text)
+        self.assertNotIn("Save the values without this check", text)
+        self.assertNotIn("radios.json", self.files())
+        self.assertNotIn("open", [e[0] for e in self.events])
+
+    def test_the_installation_of_two_adapters_has_no_radio_off_choice(self):
+        code, text = self.run_radio("1", "Y", "Y", "1", "1", *BOOK, "", "2")
+        self.assertEqual((code, self.installs), (0, []), text)
+        self.assertIn("The installation must read the radio", text)
+        self.assertNotIn("Install. The radio is off", text)
+
+    def test_a_control_adapter_with_no_serial_number(self):
+        self.unplug(self.a)
+        (one,) = self.plug(adapter("Maker_A", "", 1))
+        self.radio_port = ri.BY_ID + one
+        _, text = self.run_radio("1", "Y", "Y", "1", "1")
+        self.assertIn("no serial number, USB socket 1", text)
+        self.assertEqual(self.row()["cat_port"], ri.BY_ID + one)
+
+    def test_one_port_only(self):
+        self.unplug(self.b)
+        _, text = self.run_radio("Y", "2", "")
+        self.assertIn("One port for both control and PTT is not supported", text)
+        self.assertIn("a second USB adapter for the PTT line", text)
+        self.assertNotIn("connect the USB cable", text)
+        self.assertNotIn("radios.json", self.files())
+
+    def test_two_adapters_of_one_identity(self):
+        self.unplug(self.a, self.b)
+        self.plug(adapter("Maker_A", "0001", 1), adapter("Maker_C", "0001", 2))
+        _, text = self.run_radio("1", "2", "")
+        self.assertIn("they have the same USB identity and no serial number of their own", text)
+        self.assertNotIn("radios.json", self.files())
+
+    def test_two_adapters_with_one_link_name(self):
+        self.unplug(self.a, self.b)
+        (one, props) = adapter("Maker_A", "", 1)
+        bypath = os.path.join(self.fake, "dev/serial/by-path")
+        for socket in (1, 2):
+            name = f"pci-usb-0:{socket}:1.0-port0"
+            put(os.path.join(bypath, name))
+            self.props[name] = adapter("Maker_A", "", socket)[1]
+        self.props[one] = props
+        os.symlink(os.path.join(bypath, "pci-usb-0:1:1.0-port0"), os.path.join(self.byid, one))
+        _, text = self.run_radio("Y", "")
+        self.assertIn("they have the same USB identity", text)
+        self.assertNotIn("radios.json", self.files())
+
+    def test_go_back_returns_to_the_radio_question(self):
+        _, text = self.run_radio("3", "2", str(len(models()) + 1), *BOOK)
+        self.assertEqual(text.count("Select your radio."), 2, text)
+        self.assertEqual(self.files()["radios.json"], "{}\n")
+
+    def test_no_line_is_longer_than_80_columns(self):
+        self.width = 80
+        code, text = self.run_radio("1", "Y", "Y", "1", "1", *BOOK, "10", "1", "Y", "", "1")
+        self.assertEqual(code, 0, text)
+        self.assertEqual([ln for ln in text.split("\n") if len(ln) > 80 and not ln.startswith("  bash ")], [])
+
+
+class Texts(Base):
+    """The text points of issue #144."""
+
+    NONE_ANSWERS = (CALL, *SERVICE)
+
+    def none(self):
+        return str(len(models()) + 1)
+
+    def test_no_safety_question_with_no_transmitter(self):
+        self.units.state = {}
+        code, text = self.play(*self.NONE_ANSWERS, self.none(), "", "", "1")
+        self.assertEqual((code, len(self.installs)), (0, 1), text)
+        self.assertNotIn("IS THE RADIO SAFE", text)
+
+    def test_the_safety_question_stays_while_a_transmitter_is_installed(self):
+        self.units.state = {}
+        self.installed = json.dumps({"radios": [{"transmit": True}]})
+        _, text = self.play(*self.NONE_ANSWERS, self.none(), "", "", "3")
+        self.assertIn("IS THE RADIO SAFE", text)
+        self.installed = "{}"
+        _, text = self.play("", "", "1")
+        self.assertIn("INSTALL NOW?", text)
+        self.assertNotIn("IS THE RADIO SAFE", text)
+
+    def test_an_address_book_row_that_cannot_have_a_node_address_is_not_saved(self):
+        _, text = self.play(*self.NONE_ANSWERS, self.none(), "Far", "test-b")
+        self.assertIn("Nothing was saved.", text)
+        self.assertNotIn("TEST-B", self.files().get("book.csv", ""))
+
+    def test_refusals_have_no_file_names_or_program_words(self):
+        _, text = self.play(CALL, "1", "1", "Y", "test@@@")
+        self.assertIn("NOT ACCEPTED", text)
+        self.assertNotIn(".txt", text)
+        self.assertNotIn("identity/", text)
+        self.assertEqual(gs.plain("the channel file is not correct (channels/x.json): the frequency (dial_hz) is not "
+                                  "correct"), "the channel file is not correct: the frequency is not correct")
+        self.assertEqual(gs.plain("appliance.conf: station is not a call"), "this is not a station call")
+
+    def test_the_text_for_another_call_is_not_repeated_at_the_end(self):
+        self.play(*self.NONE_ANSWERS, self.none(), *BOOK, "", "3")
+        self.core.call = "TEST-Z"
+        code, text = self.play("n", "", "2")
+        end = text[text.index("NOT COMPLETE"):]
+        self.assertEqual(code, 1, text)
+        self.assertIn("The station keeps its call, TEST-Z.", " ".join(end.split()))
+        self.assertNotIn("SETTINGS", end)
 
 
 class Ready(Base):
@@ -836,7 +1031,7 @@ class Ready(Base):
         for change, says in (
                 (state(gs.KEYER, LoadState="not-found"), "are not installed"),
                 (state("gale-key-approver.service", LoadState="masked"), "are not installed"),
-                (state(gs.CONTROLLER, ActiveState="failed"), "the station controller (gale-rx) does not run"),
+                (state(gs.CONTROLLER, ActiveState="failed"), "the station controller does not run"),
                 (lambda: setattr(self, "installed", json.dumps({"radios": [
                     {"radio": "x", "driver": "draws-unit", "ptt": "draws-send", "transmit": True}]})), "Raspberry Pi"),
                 (lambda: put(os.path.join(self.root, "eng")), "a test uses the radio")):
@@ -969,7 +1164,7 @@ class Installed(Base):
         """No port is opened, and the cable is not named as the cause."""
         self.events.clear()
         code, text = self.play("8", *self.radio("2"), "n")
-        self.assertIn("The station controller (gale-rx) uses the control port now.", text)
+        self.assertIn("The station controller uses the control port now.", text)
         self.assertNotIn("examine the cable", text)
         self.assertNotIn("open", [e[0] for e in self.events])
         self.units.state[gs.CONTROLLER]["ActiveState"] = "inactive"
