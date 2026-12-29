@@ -55,7 +55,7 @@ out. A field outside this list is refused.
 | `event` | yes | string | `heard`, `decoded`, `failed`, `checked`, `cue`, `follow` or `lost` |
 | `waveform` | | string | `110A`, `110D`, `110B-AppC`, ... |
 | `mode` | | string | the decoder's mode name: `300L`, `WID3 L`, `3200L` |
-| `quality_db` | | number | the decoder's quality figure (110A quality, 110D EQ SNR, Appendix C mean block SNR) |
+| `quality_db` | | number | the decoder's quality figure. Which quantity it is depends on `waveform` and `src`: see "Which quality" |
 | `eom` | | bool | end of message seen |
 | `bytes` | | integer ≥ 0 | payload bytes |
 | `sha256` | | string | 8 to 16 hex characters: a prefix of the payload's sha256 |
@@ -80,14 +80,26 @@ only.
 - `checked`: the content check ran on a decoded burst. `result` is its verdict.
 - `cue`, `follow`, `lost`: the station's tracking of a stream.
 
+### Which quality
+
+`quality_db` is not one quantity. Read it with `waveform` and `src`.
+
+| waveform | `src` | Quantity |
+|---|---|---|
+| 110A | `live` | Quality, weakest block: the lowest of the delivered interleaver blocks. A 75 bps burst that was decoded whole gives the figure of the whole burst |
+| 110A | `capture`, `recording` | Quality, first 0.6 s: the score of the first 1,440 data symbols. Later damage does not change it |
+| 110D | all | EQ SNR |
+| Appendix C | all | Block SNR |
+
 ### Results
 
 The words come from `tools/content_check.py` (`RESULTS`, `burst_result`). They are the same for
 both radios.
 
 - `real`: the 110A re-encode check verified every byte.
-- `content wrong`: a checked block does not fit the signal. The burst is stored and marked,
-  never sent on.
+- `content wrong`: a checked block does not fit the signal. A live burst went to the core before
+  its check: the core keeps it and marks it wrong. A recording's burst stays beside the recording,
+  marked, and is not sent to the core.
 - `UNVERIFIED`: decoded, but not every byte was verified. Either the check vouched for only
   part of it, could not run, or the waveform has none (110D and Appendix C have no content
   check).
@@ -123,7 +135,9 @@ station, with `src` `live` and `stream` `RADIO:live`. Our own transmission gets 
 - When live-110a's content check of the burst's own audio comes in (`docs/live-110a.md`, "The
   content check"): a `checked` line with the same fields and the check's result. The words
   come from `content_check.burst_result`, as for a recording or a capture. A burst it could
-  not check says why.
+  not check says why. The same result goes to the core in the burst's `status.heard` entry
+  (`docs/station-controller.md`, "Heard"). The check of a live burst needs the whole burst, and
+  like every check it does not find a few wrong bits.
 
 ## API
 
