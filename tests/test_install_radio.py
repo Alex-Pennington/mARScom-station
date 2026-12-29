@@ -9,6 +9,7 @@ sudo, no systemd and no real port is reached: a fake root, a fake CAT port and a
 serials and values are made up."""
 import contextlib
 import fcntl
+import glob
 import io
 import json
 import os
@@ -187,6 +188,50 @@ class Radio(Base):
         code, out = update()
         self.assertEqual(code, sr.DONE, out)
         self.assertNotIn("NOT restarted", out)
+
+    UNIT = "/etc/systemd/system/gale-rx.service"
+
+    def update_unit(self, text):
+        """Install the radio, put text(the installed gale-rx unit) there, run the update's code step."""
+        self.run_step("radio")
+        now = self.at(self.UNIT)
+        with open(self.root + self.UNIT, "w") as f:
+            f.write(text(now))
+        plans = []
+        host = sr.Host(self.state, TREE, self.root, "/home/member", "member")
+        apply = host.apply
+        host.apply = lambda plan: (plans.append(plan), apply(plan))[1]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            result = sr.code(host)
+        changed = [op.get("dest") or " ".join(op["argv"]) for p in plans for op in p.ops
+                   if op["kind"] == "cmd" or "gale-rx.service" in op["dest"]]
+        return now, result, out.getvalue(), changed
+
+    @staticmethod
+    def old_unit(text):
+        """The unit as the renderer wrote it before the wait for the sound card."""
+        return "".join(ln for ln in text.splitlines(True) if not ln.startswith(
+            ("# At boot the radio's", "# restarted).", "ExecStartPre=")))
+
+    def test_an_old_unit_gets_the_present_one(self):
+        now, result, out, ops = self.update_unit(self.old_unit)
+        self.assertIn("ExecStartPre=", now)
+        self.assertEqual((result, self.at(self.UNIT)), (sr.RESTART, now), out)
+        self.assertEqual(ops, [self.UNIT, "systemctl daemon-reload"])  # nothing is enabled, started or restarted
+        kept = glob.glob(self.root + "/var/**/gale-rx.service", recursive=True)
+        self.assertEqual([read(p) for p in kept], [self.old_unit(now)])
+
+    def test_the_same_unit_is_not_written_again(self):
+        now, result, out, ops = self.update_unit(lambda text: text)
+        self.assertEqual((result, self.at(self.UNIT), ops), (sr.DONE, now, []), out)
+
+    def test_a_unit_a_person_changed_is_kept_and_named(self):
+        def by_hand(text):
+            return self.old_unit(text).replace("Nice=0\n", "Nice=-5\n")
+        now, result, out, ops = self.update_unit(by_hand)
+        self.assertEqual((result, self.at(self.UNIT), ops), (sr.DONE, by_hand(now), []), out)
+        self.assertIn(f"{self.UNIT} is not as this installation wrote it. It is kept", out)
 
     def test_radio_off(self):
         code, out = self.run_step("radio", Silent)

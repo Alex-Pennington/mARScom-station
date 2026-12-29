@@ -514,7 +514,8 @@ def render_rx_conf(old, serial):
     return "".join(f"{ln}\n" for ln in lines).encode()
 
 
-def render_rx_unit(a):
+def render_rx_unit(a, card_wait=True):
+    """card_wait=False: the unit as this file wrote it before the wait for the sound card (rx_unit_update)."""
     lib = f"{a['home']}/{RX_LIB}"
     env = [("GALE_RX_AUDIO_CARD", a["card"]), ("GALE_RX_TERMINAL", a["terminal"]),
            ("GALE_RX_CONTROL_SOCKET", "/run/gale-rx/control.sock"), ("XDG_RUNTIME_DIR", f"/run/user/{a['uid']}"),
@@ -523,6 +524,10 @@ def render_rx_unit(a):
            ("GALE_M110D_TX", f"{lib}/bin/m110d_tx")]
     if a["core_port"]:
         env.append(("GALE_RX_CORE_PORT", a["core_port"]))
+    wait = f"""# At boot the radio's USB sound card can appear late, and gale-rx refuses to start without it (exit 2, never
+# restarted). Wait for it, at most 60 s. gale-key (After=this unit) then starts after this unit's program.
+ExecStartPre=-/bin/sh -c 'n=0; while [ ! -e /proc/asound/{a["card"]}/id ] && [ $$n -lt 60 ]; do n=$$((n+1)); sleep 1; done'
+""" if card_wait else ""
     envs = "".join(f"Environment={k}={v}\n" for k, v in env)
     return f"""[Unit]
 Description=gale-rx: the station controller (tools/radio_install.py; it keys through gale-key alone)
@@ -536,7 +541,7 @@ Group={a['group']}
 SupplementaryGroups={a['audio_group']}
 RuntimeDirectory=gale-rx
 RuntimeDirectoryMode=0700
-{envs}ExecStart=/usr/bin/python3 -I {lib}/gale_rx.py run
+{envs}{wait}ExecStart=/usr/bin/python3 -I {lib}/gale_rx.py run
 Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=2
@@ -546,6 +551,27 @@ TimeoutStopSec=20
 [Install]
 WantedBy=multi-user.target
 """.encode()
+
+
+def rx_unit_update(installed):
+    """The text an installed gale-rx.service gets: itself when it is the present unit, the present unit when it is,
+    byte for byte, what this file wrote before the wait for the sound card, with the values it has. None for any
+    other text (a person changed it): the caller keeps it."""
+    def one(key):
+        found = re.findall(rf"(?m)^{key}=(.*)$", installed)
+        return found[0] if len(found) == 1 else None
+    env = dict(re.findall(r"(?m)^Environment=([A-Z0-9_]+)=(.*)$", installed))
+    try:
+        tx, lib = env["GALE_M110A_TX_FILE"], f"/{RX_LIB}/bin/m110a_tx_file"
+        if not tx.endswith(lib):
+            return None
+        a = {"home": tx[:-len(lib)], "card": env["GALE_RX_AUDIO_CARD"], "terminal": env["GALE_RX_TERMINAL"],
+             "uid": env["XDG_RUNTIME_DIR"].rsplit("/", 1)[1], "core_port": env.get("GALE_RX_CORE_PORT"),
+             "user": one("User"), "group": one("Group"), "audio_group": one("SupplementaryGroups")}
+    except (KeyError, IndexError):
+        return None
+    new = render_rx_unit(a).decode()
+    return new if installed in (new, render_rx_unit(a, card_wait=False).decode()) else None
 
 
 def default_runner(argv):

@@ -8,7 +8,8 @@
 # Keying: nothing here keys, orders a transmission, writes a step marker or grants an ALE answer. gale-key and its
 # approver are not stopped. Where they run, they are restarted (try-restart) after the stages so that they run the
 # new code. A running gale-key left its port at B0, so its re-open raises no line (tools/gale_key.py, PttPort.open).
-# A keying unit that was not running is not started, and one that was not enabled is not left enabled.
+# A keying unit that was not running is not started, and one that was not enabled is not left enabled. The DUMMY LOAD
+# step of tools/fresh_station.py, after this, enables and starts them.
 
 FRESH_PY=$STATION_SRC/scripts/fresh_records.py
 FRESH_DOC=$STATION_SRC/docs/install-programs.md

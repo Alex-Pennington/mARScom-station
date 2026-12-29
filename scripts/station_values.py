@@ -893,6 +893,22 @@ def peer_notes():
 KEPT = "kept.json"
 
 
+def record_units(state, units):
+    """The install record's `unit NAME STATE` lines say the states that the person chose after the installation
+    (ready to transmit, or its undo), so that install.sh --verify compares with them. units: {name: STATE}."""
+    path = os.path.join(state, "installed.record")
+    if not units or not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    for i, line in enumerate(lines):
+        words = line.split(" ")
+        if words[0] == "unit" and len(words) > 1 and words[1] in units:
+            lines[i] = f"unit {words[1]} {units[words[1]]}"
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
 def read_kept(path):
     try:
         with open(path, encoding="utf-8") as f:

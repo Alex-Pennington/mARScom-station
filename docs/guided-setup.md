@@ -54,16 +54,20 @@ version cannot copy a module.
 
 ## Make the station ready to transmit
 
-After a restart of the computer, a station with a USB radio cannot transmit: the programs that transmit are off. The
-choice "Make the station ready to transmit" in the list of values starts them. Install your radio and restart the
-computer before you use it the first time.
+A new installation does not transmit: the programs that transmit are not enabled. The choice "Make the station ready
+to transmit" in the list of values starts them and enables them. They then start at each start of the computer. Install
+your radio and restart the computer before you use this choice the first time.
+
+**At each start of the computer the radio can transmit for a moment, also when no person is there.** A radio on a
+dummy load, or a radio that is off, is safe.
 
 1. The setup asks if the radio is on a dummy load. It continues only with "The radio is on, and connected to a dummy
    load".
-2. It shows the programs that it will start. Type `Y` to start them. The computer can ask for your password.
-3. It makes sure that radio silence (EMCON) is on, and turns it on if it is off. If it cannot do this, it starts nothing.
-4. It starts the programs and examines them. If one does not run correctly, or if radio silence does not stay on, it
-   stops each program that it started and tells you what to do.
+2. It shows the programs that it will start and the programs that will start with the computer. Type `Y` to do this.
+   The computer can ask for your password.
+3. Before it starts a program, it makes sure that radio silence (EMCON) is on. If it cannot do this, it starts nothing.
+4. It starts the programs and examines them. Then it enables them. If a step fails, or if radio silence does not stay
+   on, it stops each program that it started, disables each program that it enabled, and tells you what to do.
 5. It shows how many messages wait and which transmit steps are missing.
 6. Examine the messages that wait on the OUTBOX screen. Cancel each message that you do not want to send.
 7. Press F11 on the station screen. The question tells how many messages wait and which automatic modes are on. Press
@@ -82,24 +86,31 @@ cannot then turn on the radio silence of the real station.
 | 2 | `gale-key-approver.service` | Records the transmit steps. It must run after `gale-key` |
 | 3 | `gale-appa-tx.service`, if installed | Makes the audio of STANAG 5066 data. It keys nothing |
 
-- The command is one `sudo systemctl start` with these units. Nothing is enabled: after the next restart of the
-  computer the station again cannot transmit. If a unit was enabled before, the setup does not change it.
+- The commands are one `sudo systemctl start` and one `sudo systemctl enable` with these units. A repeated installation
+  or an update keeps this state.
+- At a start of the computer, `gale-key.service` starts after `gale-rx.service` (`After=`). `gale-rx.service` waits at
+  most 60 s for the sound card of the radio. `gale-key` tries the PTT port again each 2 s when the port comes late. If
+  the controller does not run when `gale-key` starts, `gale-key` takes no order until it starts again.
 - The setup writes no transmit marker and does no transmit step. The steps that were done before stay valid. Radio
   silence holds the station, not the missing steps.
 - A second Ctrl+C or a closed terminal does not stop the rollback. If a program stays on, the setup tells you to switch
   the radio off.
-- If a port rule of the computer starts `gale-key` when the USB cable is connected, or if a unit is enabled, the setup
-  names it. After a restart the station then transmits only when you turn radio silence off with F11 and `y`.
-- A program that ran before is not started again and not stopped.
+- A program that ran before is not started again and not stopped. A unit that was enabled before stays enabled.
 - A station with its transmitter on a Raspberry Pi does not use this choice.
+
+## Stop the transmit programs, also at each start
+
+The choice "Stop the transmit programs, also at each start" stops the programs of the table (1 to 3) and disables them.
+The station then cannot transmit, also after a restart. To transmit again, use "Make the station ready to transmit".
+If a port rule of the computer starts `gale-key` when the USB cable is connected, the setup names the rule.
 
 ## Safety
 
 - The setup looks for devices by name only. It opens no port during the search.
 - A radio can transmit for a moment when a program opens its port. Before each such step the setup asks if the radio is
   on a dummy load or off. With another answer it opens no port and does not run the installation.
-- The setup enables no service and writes no transmit marker. It starts services only in the choice "Make the station
-  ready to transmit". The transmit steps are in `gale-tx.md`.
+- The setup writes no transmit marker. It starts and enables services only in the choice "Make the station ready to
+  transmit". The transmit steps are in `gale-tx.md`.
 
 ## How it works
 

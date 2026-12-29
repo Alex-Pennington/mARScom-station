@@ -3264,6 +3264,7 @@ class Runner:
     the schedule copy and decoding fit round it."""
 
     no_radio = False  # radio = none, set in __init__
+    keyer_seen = None  # gale-key's own status at the last poll_grants, as status.keyer; None: not asked yet
     tuner_lock = threading.Lock()  # one key's tuner sequence at a time (TunerKey)
     tuner_told = None  # the channel the tuner daemon last accepted (tuner_channel's args), or None
     tuner_child_order = None  # the order the tuner-channel child carries
@@ -5186,6 +5187,10 @@ class Runner:
         with self.lock:
             out["grants"] = [{"service": service, "mode": mode}
                              for service, modes in sorted(self.grants.items()) for mode in sorted(modes)]
+        # gale-key's own state, so that the core does not take this controller's answer for the keyer's. A station with
+        # no radio, or with its transmitter on a Raspberry Pi, has no gale-key and no `keyer`.
+        if not self.no_radio and not self.unit():
+            out["keyer"] = self.keyer_seen or {"state": "not known", "ready": False, "why_not": []}
         try:
             with open(os.path.join(POWER_DIR, "public/status.json"), encoding="utf-8") as stream:
                 out["power"] = json.load(stream)
@@ -5470,6 +5475,15 @@ class Runner:
         if self.unit():
             return self.unit_keyer(fwd)
         return ("ask", fwd, None if fwd.get("cmd") == "key" else ORDER_TIMEOUT_S, self.note_grants if fwd.get("cmd") in ("grant", "revoke") else None)
+
+    def note_keyer(self, rep):
+        """gale-key's answer to the status poll (None: no answer), for status.keyer."""
+        if not (isinstance(rep, dict) and rep.get("ok") is True and isinstance(rep.get("keyed"), bool)):
+            self.keyer_seen = {"state": "not answering", "ready": False, "why_not": ["gale-key does not answer"]}
+            return
+        why = rep.get("why_not")
+        self.keyer_seen = {"state": "answering", "ready": rep.get("ready") is True,
+                           "why_not": [w for w in why if isinstance(w, str)] if isinstance(why, list) else []}
 
     def note_grants(self, rep, requested=None):
         """From a thread: a grant reply names the mode and service granted; a revoke reply (and
@@ -7512,6 +7526,7 @@ class Runner:
             elif tag == "cgroup":
                 self.sis_peer(rep, why)
             elif tag == "grants":
+                self.note_keyer(rep)
                 if rep is not None:
                     self.note_grants(rep, requested=ident)
             elif tag == "unit":

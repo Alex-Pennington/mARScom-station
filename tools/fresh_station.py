@@ -72,7 +72,7 @@ if "station_values" not in sys.modules:  # the station side gets it before this 
 # What the station files imply (the role channel rows, the 5066 peer map) has one implementation, which
 # scripts/install.sh uses too.
 from station_values import (CALL as CALL_RE, ROLES, S5066_OWN, S5066_PEERS, S5066_RE, Refused, add_peer_files,
-                            add_role_rows, arq_services, identities, identity_addresses, install_channel_plan,
+                            add_role_rows, arq_services, identities, identity_addresses, install_channel_plan, record_units,
                             peer_lines, peer_maps, s5066_own, s5066_value, with_shipped_tables,
                             worked_channel_tables)
 DEFAULT_BARE = os.path.expanduser("~/.local/share/greybeard-ale/station-bare-files")
@@ -132,6 +132,7 @@ CTL_SOCK = "/run/gale-rx/control.sock"   # the station controller's control sock
 # just installed, and the DUMMY LOAD step (step 10) is written by that code: gale-key resolves the
 # controller's control group only at its start, so after gale-rx. Their state directory is never touched.
 KEYER_UNITS = ("gale-key-approver.service", "gale-key.service")
+APPA_UNIT = "gale-appa-tx.service"
 # After those, every other running unit the map lists (its unit lines, verify's data) that runs from a file
 # changed after its start is restarted, so it runs what the deploy installed and verify names none (2026-11-30:
 # T2 named ale-lqa for tools/services.py). Never a job (an on-demand unit reads its files when it starts), never
@@ -1971,7 +1972,7 @@ class Station:
                  f"{' and station-call' if self.launcher and self.write_station_call else ''}")
         self.say(f"PLAN start the deployed core under the station call; book_import {len(p['book_rows'])} row(s); "
                  f"channel_put {len(p['channels'])} row(s); settings_set {len(p.get('settings') or {})}; "
-                 f"the DUMMY LOAD step; "
+                 f"the DUMMY LOAD step, then gale-key, its approver and {APPA_UNIT} are enabled where gale-key is loaded; "
                  f"restart {CONTROLLER_UNIT}, then {' and '.join(KEYER_UNITS)} where loaded, then every "
                  f"other running unit of the map that runs from a file changed after its start; T2")
         # what must not change
@@ -2709,6 +2710,34 @@ class Station:
             else:
                 raise Failed(f"the core's steps has no DUMMY LOAD row {UNIT_WAIT_S} s after gale-key's restart")
 
+    def keys_at_start(self):
+        """The DUMMY LOAD step is confirmed, so the keying units start with the computer (Alex, 2026-12-29): gale-key,
+        its approver and the STANAG 5066 transmitter are enabled and started, or left as they were enabled. A station
+        with no gale-key (receive only, or a radio head) is not changed. The core stays in EMCON at each start."""
+        sx = self.sys
+
+        def loaded(unit):
+            return sx.show("system", unit, "LoadState").get("LoadState") == "loaded"
+
+        if not loaded("gale-key.service"):
+            return
+        units = [u for u in (*KEYER_UNITS, APPA_UNIT) if loaded(u)]
+        new = [u for u in units
+               if not sx.show("system", u, "UnitFileState").get("UnitFileState", "").startswith("enabled")]
+        try:
+            for u in units:
+                sx.systemctl("system", "enable", "--now", u)
+                self.wait_active("system", u)
+        except Failed:
+            for u in new:
+                sx.systemctl("system", "disable", u, check=False)
+            raise
+        self.record_enabled(new)
+        self.say(f"ENABLED {', '.join(u.split('.')[0] for u in units)}: they start with the computer")
+
+    def record_enabled(self, units):
+        """A deployed station has no install record."""
+
     def confirm_steps(self):
         p, sx = self.p, self.sys
         # 10. the DUMMY LOAD confirmation, set as the kiosk sets it (Alex, 2026-11-30, for --fresh only): the
@@ -2722,6 +2751,7 @@ class Station:
         if dl.get("ok") is not True:
             raise Failed(f"steps does not read the DUMMY LOAD as confirmed after its step: {dl.get('why')}")
         self.say(f"DUMMY LOAD confirmed through the core's step (attested {dl.get('attested')}); steps reads it ok")
+        self.keys_at_start()
         # 11. ALE ANSWER, walked as DUMMY LOAD (Alex, 2026-11-30): the core's step for each service the row
         # names and has not granted; read back from steps. Where the radio keys no ALE, the row says so.
         # Each start of the core is in EMCON (Alex, 2026-12-28), and only the operator releases it: in EMCON this
@@ -2811,6 +2841,9 @@ class InstalledStation(Station):
         self.home = os.path.expanduser("~")
         self.checkout = os.path.join(self.home, STATION_CHECKOUT)
         self.m = {"units": [], "keys": [{"key": ALE_LINK_KEY}]}  # an unset ale-link fails ALE ANSWER
+
+    def record_enabled(self, units):
+        record_units(os.path.dirname(self.w(os.path.join(self.home, INSTALL_RECORD))), dict.fromkeys(units, "enabled"))
 
     def install(self):
         p, sx = self.p, self.sys

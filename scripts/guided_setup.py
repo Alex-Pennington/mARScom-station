@@ -9,9 +9,11 @@ run scripts/install.sh --station-files DIR. Run it as the station user.
 
 The checks are those of the installer: station_values.py (read_values, check, built) and radio_install.py --dry-run
 --json. It has none of its own. It looks for the radio by reading names only. It opens the radio's control port only
-through radio_install.py, and only after the person says that the radio is on a dummy load. It enables no service and
-writes no transmit marker. It starts services in one choice only, "Make the station ready to transmit" (Setup.ready).
-Before that start it makes sure that radio silence (EMCON) is on, and it never turns it off: that is the operator's own act.
+through radio_install.py, and only after the person says that the radio is on a dummy load. It writes no transmit marker.
+It starts and enables services in one choice only, "Make the station ready to transmit" (Setup.ready), so that they
+start with the computer (Alex, 2026-12-29). Before that start it makes sure that radio silence (EMCON) is on, and it
+never turns it off: that is the operator's own act. "Stop the transmit programs" (Setup.stop_at_start) stops and
+disables them.
 
 Exit: 0 complete, 1 a step failed, 2 refused, 3 the person stopped. Each saved value stays whole in each case."""
 import argparse
@@ -52,7 +54,7 @@ with open(os.path.join(REPO, "plans", "message-rules.json"), encoding="utf-8") a
 LOAD, OFF = "load", "off"
 STATE = os.path.expanduser("~/.local/state/marscom-install")  # STATE in install.sh
 NODE_FORM = "type 0x and 1 to 7 of 0-9 and A-F, from 0x1 to 0xFFFFFFE, for example "
-# What a station with a USB radio needs to transmit and does not start by itself, in the order of the units. gale-key
+# What a station with a USB radio needs to transmit, in the order of the units. A new installation enables none. gale-key
 # starts after gale-rx: it asks systemd for the controller's control group once, at its own start (docs/gale-tx.md).
 CONTROLLER, KEYER, APPA = "gale-rx.service", "gale-key.service", "gale-appa-tx.service"
 KEYING = {KEYER: "controls the transmit line of the radio",
@@ -799,14 +801,17 @@ class Setup:
             self.screen.say("The setup does not open a port of the radio.")
         return (LOAD, OFF, None)[n]
 
-    # -- the start of the transmit programs, after a restart of the computer
+    # -- the start of the transmit programs, now and at each start of the computer
 
     def ready(self):
-        """Start the units of KEYING until the next restart of the computer, or leave them as they were. It enables
-        none, writes no marker and does no transmit step: gale-key and its approver keep each of their own checks."""
+        """Start the units of KEYING and enable them, so that they start with the computer (Alex, 2026-12-29), or leave
+        them as they were. It writes no marker and does no transmit step: gale-key and its approver keep each of their
+        own checks."""
         s = self.screen
+        at_start = ("At each start of the computer the radio can transmit for a moment, also when no person is there.",
+                    "A radio on a dummy load, or a radio that is off, is safe.")
         s.say("", "MAKE THE STATION READY TO TRANSMIT",
-              "The programs that transmit are off after a restart of the computer. This choice starts them.")
+              "This choice starts the programs that transmit, now and at each start of the computer.", *at_start)
         if self.safe() != LOAD:
             s.say("Nothing was started. Connect the radio to a dummy load. Then select this again.")
             return
@@ -818,28 +823,40 @@ class Setup:
         if APPA not in units:
             s.say("The transmitter for STANAG 5066 data is not installed. The station does not send this data.")
         off = [u for u in units if self.unit(u)["ActiveState"] != "active"]
-        if off:
-            s.say("", "The setup will start these programs, in this order:", *(f"  {u}: {KEYING[u]}" for u in off),
-                  "The radio can transmit for a moment when gale-key starts.",
-                  "First the setup makes sure that radio silence (EMCON) is on. The station then sends nothing, also no",
-                  "message that waits, until you turn radio silence off on the station screen. The automatic permissions",
-                  "go off. The settings do not change.",
-                  "This setup does no transmit step. The computer can ask for your password.")
-            if not s.confirm("Start them now?"):
-                s.say("Nothing was started.")
+        new = [u for u in units if not self.enabled(u)]
+        if off or new:
+            if off:
+                s.say("", "The setup will start these programs, in this order:", *(f"  {u}: {KEYING[u]}" for u in off),
+                      "The radio can transmit for a moment when gale-key starts.")
+            if new:
+                s.say("", "These programs will also start at each start of the computer:",
+                      *(f"  {u}: {KEYING[u]}" for u in new), *at_start)
+            if off:
+                s.say("First the setup makes sure that radio silence (EMCON) is on. The station then sends nothing, also",
+                      "no message that waits, until you turn radio silence off on the station screen. The automatic",
+                      "permissions go off. The settings do not change.")
+            s.say("This setup does no transmit step. The computer can ask for your password.")
+            if not s.confirm("Do this now?"):
+                s.say("Nothing was changed.")
                 return
-            if not self.silent(turn_on=True):
+            if off and not self.silent(turn_on=True):
                 s.refused("radio silence (EMCON) could not be turned on. Nothing was started.",
                           "turn radio silence on with F11 on the station screen. Then select this again.")
                 return
         else:
-            s.say("The programs run already.")
-        done, why = False, None
+            s.say("The programs run already, and they start at each start of the computer.")
+        done, why, enabling = False, None, False
         with signals_noted() as caught:  # a second Ctrl+C must not end the rollback
             try:
                 code = self.systemctl("start", *off, root=True)[0] if off else 0
                 why, status = (f"the start failed (exit {code})", {}) if code else self.fault(units, bool(off))
+                if not why and not caught and new:
+                    enabling = True
+                    code = self.systemctl("enable", *new, root=True)[0]
+                    if code or not all(self.enabled(u) for u in new):
+                        why = f"the programs could not be set to start with the computer (exit {code})"
                 if not why and not caught:
+                    sv.record_units(self.state, dict.fromkeys(new, "enabled"))
                     self.started(units, status)
                 done = not why and not caught
             finally:
@@ -847,12 +864,43 @@ class Setup:
                     for n in STOP_SIGNALS:  # ignored, so that the stop command inherits it
                         signal.signal(n, signal.SIG_IGN)
                     # After an interruption a start can still be in progress, so each one is stopped.
-                    self.undo(off, [u for u in off if caught or not why or self.runs(u)])
+                    self.undo(off, [u for u in off if caught or not why or self.runs(u)], new if enabling else [])
         if caught:
             raise KeyboardInterrupt
         if why:
             s.refused(f"{why}.", "examine the USB cable and the power of the radio. If you installed the radio after "
                                  "the last restart of the computer, restart the computer. Then select this again.")
+
+    def stop_at_start(self):
+        """Stop the units of KEYING and disable them: the station does not transmit, also after a restart."""
+        s = self.screen
+        s.say("", "STOP THE TRANSMIT PROGRAMS, ALSO AT EACH START",
+              "The programs that transmit stop now, and they do not start with the computer. The station cannot transmit",
+              'until you select "Make the station ready to transmit" again.')
+        units = [u for u in KEYING if self.unit(u)["LoadState"] == "loaded"]
+        if not units:
+            s.say("The programs that transmit are not installed. Nothing was changed.")
+            return
+        if not s.confirm("Stop them?"):
+            s.say("Nothing was changed.")
+            return
+        code = self.systemctl("disable", "--now", *units, root=True)[0]
+        enabled = [u for u in units if self.enabled(u)]
+        sv.record_units(self.state, {u: "disabled" for u in units if u not in enabled})
+        left = [u for u in units if self.runs(u)]
+        if left:
+            s.say("", "SWITCH THE RADIO OFF. These programs did not stop:", *(f"  {u}" for u in left),
+                  "Restart the computer.")
+        if enabled:
+            s.say("", "These programs still start with the computer:", *(f"  {u}" for u in enabled))
+        if code or left or enabled:
+            s.refused(f"the programs could not all be stopped (exit {code}).", "select this again.")
+            return
+        s.say("The programs that transmit are off. They stay off after a restart of the computer.")
+        rules = plug_in_rules()
+        if rules:
+            s.say("These files still start gale-key when the USB cable is connected, also at a restart:",
+                  *(f"  {r}" for r in rules))
 
     def started(self, units, status):
         """What is true after the start: what holds the station, what is missing, and what a restart does."""
@@ -874,13 +922,13 @@ class Setup:
                   "silence off. Cancel each message that you do not want to send.",
                   "To transmit, or to do a transmit step: press F11 on the station screen. It tells how many messages wait",
                   "and which automatic modes are on. Press y to turn radio silence off, or n to keep it on.")
-        enabled, rules = [u for u in units if self.unit(u)["UnitFileState"].startswith("enabled")], plug_in_rules()
-        if enabled or rules:
-            s.say("These also start the programs at a restart of the computer. This setup did not set that:",
-                  *(f"  {u}" for u in enabled), *(f"  {r} (when the USB cable is connected)" for r in rules),
-                  "Each restart turns radio silence (EMCON) on. The station sends nothing until you turn it off.")
-        else:
-            s.say("After a restart of the computer they are off. Then select this again.")
+        rules = plug_in_rules()
+        s.say("These programs now start at each start of the computer. Each start turns radio silence (EMCON) on: the",
+              "station sends nothing until you turn it off. At each start the radio can transmit for a moment, also when",
+              "no person is there. A radio on a dummy load, or a radio that is off, is safe.",
+              'To stop this: select "Stop the transmit programs, also at each start" in this setup.',
+              *(["These files also start gale-key when the USB cable is connected:", *(f"  {r}" for r in rules)]
+                if rules else []))
 
     def core_status(self):
         """The status of the station from the message core, or None. In practice another station answers."""
@@ -904,6 +952,9 @@ class Setup:
         keys = ("LoadState", "ActiveState", "UnitFileState", "MainPID")
         out = self.systemctl("show", *(f"--property={k}" for k in keys), name)[1]
         return {**dict.fromkeys(keys, ""), **dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)}
+
+    def enabled(self, name):
+        return self.unit(name)["UnitFileState"].startswith("enabled")
 
     def runs(self, name):
         try:
@@ -957,9 +1008,20 @@ class Setup:
             return "radio silence (EMCON) does not stay on", status
         return None, status
 
-    def undo(self, started, stop):
-        """Stop what this choice started. A program that ran before stays. The last look is always taken, and shown
+    def undo(self, started, stop, enabled=()):
+        """Stop what this choice started, and disable what it enabled. A program that ran before stays, and one that was
+        enabled before stays enabled. The last look is always taken, and shown
         when there is a screen. A program whose state cannot be read counts as one that runs."""
+        if enabled:
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                self.systemctl("disable", *enabled, root=True)
+        still = []
+        for u in enabled:
+            try:
+                if self.enabled(u):
+                    still.append(u)
+            except (OSError, subprocess.SubprocessError):
+                still.append(u)
         left = []
         for _ in range(STOP_TRIES):
             if stop:
@@ -969,6 +1031,9 @@ class Setup:
             if not left:
                 break
         with contextlib.suppress(OSError):  # the terminal can be gone
+            if still:
+                self.screen.say("", "These programs still start with the computer:", *(f"  {u}" for u in still),
+                                'Select "Stop the transmit programs, also at each start".')
             if left:
                 self.screen.say("", "SWITCH THE RADIO OFF. These programs did not stop:", *(f"  {u}" for u in left),
                                 "Restart the computer.")
@@ -1002,7 +1067,8 @@ class Setup:
         n = len(list(csv.DictReader(io.StringIO(self.files.get("book.csv", "")))))
         return out + [("Add a service", "", self.add_service), ("Radio", self.radio_state(), self.radio),
                       ("Address book", count(n), self.book),
-                      ("Make the station ready to transmit", "", self.ready)]
+                      ("Make the station ready to transmit", "", self.ready),
+                      ("Stop the transmit programs, also at each start", "", self.stop_at_start)]
 
     def run(self):
         s = self.screen
@@ -1068,8 +1134,12 @@ class Setup:
             return 1
         s.say("The installation is complete. This setup gave no permission to transmit.")
         if self.table()[1] is not None and not sv.head_row(self.files["radios.json"]):
-            s.say("To transmit: restart the computer. Start this setup again and select \"Make the station ready to "
-                  "transmit\".")
+            if self.enabled(KEYER):
+                s.say("The programs that transmit start at each start of the computer. Restart the computer to use the new "
+                      "files. A radio on a dummy load, or a radio that is off, is safe.")
+            else:
+                s.say("To transmit: restart the computer. Start this setup again and select \"Make the station ready to "
+                      "transmit\".")
         return 0
 
     def radio_not_installed(self):
