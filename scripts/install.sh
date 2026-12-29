@@ -864,6 +864,16 @@ kiosk_shows() {
     open=$(sudo ss -tnpH state established 'dport = :4101') && listening=$(sudo ss -ltnpH) &&
         grep -q '"chromium' <<<"$open" && ! grep -qE '"(chromium|cage)' <<<"$listening"
 }
+# The connection holds: five looks in a row, 0.5 s apart (2 s), of at most twelve. The browser can lose it for a
+# moment when it goes from its waiting page to the station page.
+kiosk_holds() {
+    local i good=0
+    for ((i = 0; i < 12; i++)); do
+        if kiosk_shows; then ((++good < 5)) || return 0; else good=0; fi
+        sleep 0.5
+    done
+    return 1
+}
 put() {  # put FILE MODE: write standard input as root
     if ((DRY)); then cat >/dev/null; would "write $1"; return 0; fi
     log "write $1"
@@ -881,7 +891,7 @@ check_7() {
     done
     diff -q <(kiosk_unit) "$KIOSK_UNIT" >/dev/null 2>&1 &&
         diff -q <(kiosk_fallback) "$KIOSK_FALLBACK" >/dev/null 2>&1 &&
-        systemctl is-enabled -q gale-kiosk 2>/dev/null && systemctl is-active -q gale-kiosk && kiosk_shows
+        systemctl is-enabled -q gale-kiosk 2>/dev/null && systemctl is-active -q gale-kiosk && kiosk_holds
 }
 kiosk_remove() {
     local entry name place mode record i

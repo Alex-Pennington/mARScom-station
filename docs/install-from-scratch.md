@@ -312,7 +312,7 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 | 4 Core | Assemble and install | `ctest` passes | `A:assemble.py`, `A:appliance/packaging/install.sh` |
 | 5 Web | Build | `check-offline.mjs` passes | `npm run build` |
 | 6 Service | Settings, linger, start | Unit active, API `status` ok, HTTP 200 | `appliance-core --check` |
-| 7 Station screen (option) | Kiosk on tty1 | Unit active, chromium connected to the core | `W:kiosk/` and the unit of `install_gale_kiosk.sh --image-root` |
+| 7 Station screen (option) | Kiosk on tty1 | Unit active, chromium connected to the core for 2 s without a break | `W:kiosk/` and the unit of `install_gale_kiosk.sh --image-root` |
 | 8 Radio (option) | Assemble the full tree, tables, units, decoders | `radio_install.py --dry-run` shows no change | `radio_install.py --build`, after step 39 is fixed |
 | 9 Receiver (option) | Operator installs SDRplay, then scanner units | `scan_status` reads scanning | `install_scan_unit.sh`, after step 43 is fixed |
 | 10 Lock | Read only | No keying unit active. No `DUMMY_LOAD_CONFIRMED`, `PTT_CONFIRMED` or `ON_AIR_ENABLED` marker | New |
