@@ -283,7 +283,10 @@ download_source() {
     done
     git "$@"
 }
-APT=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600)
+# No retries of apt itself: with them, a download on a lost line did not end in 20 minutes. The tries are here.
+# The time limit is for a connection that sends nothing, so a slow line that still receives data goes on.
+APT=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600
+    -o Acquire::Retries=0 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
 APT_OUT=''  # the lines of the last "apt-get update"
 apt_lists() {
     local rc

@@ -752,7 +752,8 @@ a connection that gets no answer ends after about 134 s, which is not a limit of
 a stalled line are 509 s for the npm packages (measured) and about 7 minutes for a source (calculated: three waits of 134 s).
 npm uses three
 connections, so that a line of 100 kB/s is enough. On a stalled line the npm message can take about 12 minutes.
-apt downloads the packages before it installs one, so a broken download installs
+apt does not retry by itself, and it ends a connection that sends nothing
+for 30 s. apt downloads the packages before it installs one, so a broken download installs
 nothing. `apt-get update` can fail
 for one dead package source and the run goes on: the download of the packages decides.
 

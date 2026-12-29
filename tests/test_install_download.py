@@ -398,6 +398,16 @@ git() {
     def test_a_source_that_fails_at_once_has_six_tries(self):
         self.assertEqual(self.tries_of_a_source(0), 6)
 
+    def test_apt_does_not_wait_or_retry_by_itself(self):
+        code, out = self.run_install("work_2", extra="LOST=none" + APT.replace('echo "$step"', 'echo "$*"'))
+        self.assertEqual(code, 0, out)
+        with open(os.path.join(self.t, "calls"), encoding="utf-8") as f:
+            downloads = [line for line in f if " update" in line or "--download-only" in line]
+        self.assertEqual(len(downloads), 2, downloads)
+        for line in downloads:
+            for setting in ("Acquire::Retries=0", "Acquire::http::Timeout=30", "Acquire::https::Timeout=30"):
+                self.assertIn(setting, line)
+
     def test_a_package_download_that_breaks_installs_nothing(self):
         self.lose(3)
         code, out = self.run_install("work_2", extra="LOST=download" + APT)
