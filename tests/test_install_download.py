@@ -402,6 +402,16 @@ class Breaks(Base):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.calls(), ["update", "update", "update", "download", "install"])
 
+    def test_a_stalled_npm_download_ends_and_counts_as_the_network(self):
+        code, out = self.run_install('npm() { echo "$*" >>"$T/calls"; echo "npm ERR! code ERR_SOCKET_TIMEOUT"; '
+                                     'return 1; }; npm_ci "$T/x"')
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"STOP: {BROKE} The download of the npm packages did not finish.", out)
+        calls = self.calls()
+        self.assertEqual(calls.count("ci"), 3)
+        for setting in ("--maxsockets=3", "--fetch-retries=0"):
+            self.assertEqual(calls.count(setting), 3)
+
     def test_the_version_list_of_a_fresh_run(self):
         self.lose(9)
         code, out = self.run_install("fresh_pins", fresh=True, extra=GIT_FAILS)

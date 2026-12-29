@@ -245,7 +245,9 @@ npm_ci() {  # npm_ci DIR [OPTION...]
     if ((DRY)); then would "run: npm --prefix $dir ci --no-audit --no-fund"; return 0; fi
     for n in 1 2 3; do
         log "npm packages: try $n of 3"
-        download_try npm --prefix "$dir" ci --no-audit --no-fund "$@" && return 0
+        # Three connections: with npm's 15, a socket waits longer than npm allows on a 100 kB/s line, and the
+        # download fails. No retries of npm itself: on a stalled line each takes minutes, and the tries are here.
+        download_try npm --prefix "$dir" ci --no-audit --no-fund --maxsockets=3 --fetch-retries=0 "$@" && return 0
         network_fault "$NPM_NET" "$DOWNLOAD_OUT" || download_failed 0 "the npm packages"
         ((n == 3)) || { say "  The npm download failed. The next try starts in $((n * 10)) seconds."; sleep $((n * 10)); }
     done

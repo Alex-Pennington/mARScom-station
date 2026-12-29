@@ -748,7 +748,10 @@ again. For a fresh run that had not yet stopped or removed anything, it also say
 changed. Each try is in the run log.
 
 No download waits without end: Git stops after 60 s below 1000 bytes/s; apt and npm use their own time limits.
-apt downloads the packages before it installs one, so a broken download installs nothing. `apt-get update` can fail
+npm uses three
+connections, so that a line of 100 kB/s is enough. On a stalled line the npm message can take about 12 minutes.
+apt downloads the packages before it installs one, so a broken download installs
+nothing. `apt-get update` can fail
 for one dead package source and the run goes on: the download of the packages decides.
 
 ### Sources from another place
