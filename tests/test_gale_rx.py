@@ -10333,7 +10333,7 @@ class Heard(unittest.TestCase):
             "service": SVC_A, "channel": "N1", "radio": "r1", "waveform": "110A", "mode": "600S", "rate_bps": 600,
             "interleave": "S", "quality_db": None, "carrier_utc": "2026-11-29T22:56:40.000Z",
             "last_data_utc": "2026-11-29T22:57:11.250Z", "no_carrier_utc": "2026-11-29T22:57:11.900Z",
-            "time_basis": "rtcp", "delivered": 1}])
+            "time_basis": "rtcp", "delivered": 1, "check": {"state": "waiting"}}])
         self.assertNotIn("data_b64", json.dumps(r.heard))
 
     def test_explicit_failure_overrides_data(self):
