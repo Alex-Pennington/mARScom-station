@@ -3962,5 +3962,20 @@ def station_read_module():
     return station_read
 
 
+class EnabledRecord(unittest.TestCase):
+    def test_an_installed_station_records_what_this_run_enabled(self):
+        """install.sh --verify compares each unit's state with installed.record, so the record follows the enable."""
+        with tempfile.TemporaryDirectory() as home:
+            record = os.path.join(home, fs.INSTALL_RECORD)
+            os.makedirs(os.path.dirname(record))
+            with open(record, "w") as fh:
+                fh.write("unit gale-key.service disabled\nunit gale-rx.service enabled\n")
+            station = object.__new__(fs.InstalledStation)
+            station.home, station.p, station.sys = home, {}, types.SimpleNamespace()
+            station.record_enabled(["gale-key.service"])
+            with open(record) as fh:
+                self.assertEqual(fh.read(), "unit gale-key.service enabled\nunit gale-rx.service enabled\n")
+
+
 if __name__ == "__main__":
     unittest.main()
