@@ -270,6 +270,19 @@ net_get() {  # net_get WHAT COMMAND...
     download_failed 1 "$what"
 }
 
+# The sources of stage 3: the tries and waits of the index's download-source.sh, but a try that lasted 45 s or more
+# waited for a line that sends nothing (git waits about 134 s for a connection), and three of those are the last.
+download_source() {
+    local wait start stalled=0
+    for wait in 2 5 10 20 30; do
+        start=$SECONDS
+        git "$@" && return 0
+        ((SECONDS - start < 45)) || ((++stalled < 3)) || return 1
+        printf 'Git download failed. Retrying in %s seconds.\n' "$wait" >&2
+        sleep "$wait"
+    done
+    git "$@"
+}
 APT=(sudo env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=600)
 APT_OUT=''  # the lines of the last "apt-get update"
 apt_lists() {
@@ -640,8 +653,6 @@ work_3() {
         fetch mARScom "${MARSCOM_INDEX_REF:-main}"
     fi
     FETCHED=1
-    # shellcheck source=/dev/null  # the index's Git retry helper
-    ((DRY)) || . "$SRC/mARScom/download-source.sh" || die "The index has no download-source.sh."
     for r in "${REPOS[@]}"; do
         at_pin "$r" || fetch "$r" "$(pin "$r")" download_source
     done
