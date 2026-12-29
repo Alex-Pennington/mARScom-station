@@ -431,7 +431,7 @@ git() {
         self.lose(9)
         code, out = self.run_install("work_2", extra="LOST=update" + APT)
         self.assertEqual(code, 0, out)
-        self.assertEqual(self.calls(), ["update"] * 6 + ["download", "install"])
+        self.assertEqual(self.calls(), ["update"] * 3 + ["download", "install"])
 
     def tries_of_npm(self, lasts):
         """The tries of the npm packages when every try lasts LASTS seconds and ends as a network failure."""
