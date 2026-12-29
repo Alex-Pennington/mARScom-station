@@ -162,3 +162,36 @@ No issue is filed for these: Gangleri has no `gh`, and the job's brief bars issu
 - `adopt_decoder` in `tools/gale_rx.py` skips the thaw at gale-rx's start when systemctl cannot report the freezer
   state.
 - `tools/eng_takeover.py`, "The decode transient", still says gale-rx's stop does not thaw the unit. It does.
+
+## 2026-12-29 - broken and stalled downloads (tyr-marscom worker, download-c8)
+
+### What changed
+
+`scripts/install.sh` and `scripts/install_fresh.sh`: a download that fails for the network is tried again, ends in a
+bounded time and says in plain words that the connection broke. npm, apt and git have their own time limits.
+`tests/test_install_download.py` covers each rule. `docs/install-from-scratch.md`, "A download that fails", gives the
+rules and the times.
+
+Branches, not pushed: `fix/broken-download-c8`, `fix/git-stall-c8`, `fix/apt-stall-c8` (candidate 8), and
+`fix/apt-update-tries` (candidate 9: a lost line during `apt-get update` gets the tries once).
+
+### What was verified
+
+- On the tree of the `fix/apt-update-tries` code commit, a clean copy on Munin, `NoNewPrivileges=yes`,
+  `python3 -B tests/<name>.py`: `test_install_download` 23 run, OK; `test_install_gaps` 37 run, OK, 3 skipped;
+  `test_install_idle_cpu` 6 run, OK; `test_station_values` 36 run, OK, 2 skipped; `test_install_radio` 21 run,
+  2 failures and 8 errors, as on the base commit, which lacks a sibling module there.
+- `bash -n scripts/install.sh scripts/install_fresh.sh`: exit 0.
+- Break cases in Mint 22.3 virtual machines on Munin: the line lost, stalled, or back after 30 s, during the index,
+  source, apt and npm downloads; updates of a working station with `install.sh` and with `--fresh`.
+
+### What is next
+
+No issue is filed: the job's brief bars issue changes.
+
+- The normal update moves source checkouts before all downloads are there. The station runs on, and `--verify` of
+  the old release then fails until the plain command finishes. `--fresh` downloads all first.
+- `--fresh` without an SDRplay driver refuses and names two options, not what file `--sdrplay-run` takes.
+- Not run in a machine: a power cut during a download; npm stalled with the final rules (13 minutes is calculated);
+  a line that returns after 30 s during a source or apt download with the final rules; downloads of the monitor,
+  Pi and receiver parts.

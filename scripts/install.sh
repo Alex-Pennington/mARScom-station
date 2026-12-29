@@ -307,9 +307,11 @@ apt_lists() {
     APT_OUT=$DOWNLOAD_OUT
     return "$rc"
 }
-# "apt-get update" exits 0 with no network, so its lines count too. When it exits 0 after the last try, the lists
-# that are there are used and the download of the packages decides: one dead package source does not stop a run.
-lists_try() {  # rc is that of apt_update
+# "apt-get update" exits 0 with no network, so its lines count too. It has three tries and never ends a run for the
+# network: the download of the packages reads the lists again at each try and decides. So one dead package source
+# does not stop a run, and a stalled line does not get the tries twice.
+lists_try() {
+    local rc
     apt_lists
     rc=$?
     ! network_fault "$GIT_APT_NET" "$APT_OUT" || return 1
@@ -318,8 +320,13 @@ lists_try() {  # rc is that of apt_update
 apt_update() {
     ((!APT_READY)) || return 0
     if ((DRY)); then would "run: sudo apt-get -o DPkg::Lock::Timeout=600 update"; return 0; fi
-    local rc=0
-    retry "the package lists" lists_try || ((rc == 0)) || download_failed 1 "the package lists"
+    local wait
+    for wait in 10 20 ''; do
+        ! lists_try || return 0
+        [[ -n $wait ]] || return 0
+        say "  The download of the package lists failed. The next try starts in $wait seconds."
+        sleep "$wait"
+    done
 }
 # The packages are downloaded before apt installs one, so a broken download installs nothing.
 packages_try() {  # packages_try OPTION... PACKAGE...; again is that of apt_download
