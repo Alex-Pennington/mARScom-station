@@ -10089,6 +10089,35 @@ class LiveRxLog(unittest.TestCase):
                 self.check(r, rec)
                 self.assertEqual(self.lines(r)[-1]["result"], want)
 
+    def test_the_heard_entry_carries_the_check_s_state(self):
+        n = len(self.DATA)
+        unverifiable = self.record(n, gale_rx.CONTENT_UNVERIFIABLE, why="window check NOT VERIFIABLE in block 1")
+        for rec, want in ((self.record(n), {"state": "good", "verified": n, "bytes": n}),
+                          (self.record(n, "content wrong", why="window check NOT REAL in block 1"),
+                           {"state": "wrong"}),
+                          (self.record(n, verified_bytes=3), {"state": "part", "verified": 3, "bytes": n}),
+                          (unverifiable, {"state": "part", "verified": 0, "bytes": n}),
+                          ({"verdict": "not checked", "why": gale_rx._cc.OTHER_BYTES}, {"state": "other"}),
+                          ({"verdict": "not checked", "why": "re-encode check not installed"}, {"state": "none"}),
+                          (None, {"state": "none"}),
+                          (self.record(n + 1), {"state": "none"})):  # a record for other bytes
+            with self.subTest(want=want, rec=rec):
+                r = self.runner()
+                self.burst(r)
+                [before] = r.heard
+                self.assertEqual(before["check"], {"state": "waiting"})
+                held = dict(before)  # as a status reply already made holds it
+                self.check(r, rec)
+                got = dict(r.heard[0]["check"])
+                self.assertEqual(got.pop("why"), self.lines(r)[-1]["why"])
+                self.assertEqual(got, want)
+                self.assertEqual(held["check"], {"state": "waiting"})
+
+    def test_a_waveform_with_no_check_says_so_in_its_heard_entry(self):
+        r = self.runner()
+        self.burst(r, waveform="110D", mode="D7S")
+        self.assertEqual(r.heard[0]["check"], {"state": "none"})
+
     def test_a_check_for_other_bytes_or_an_unknown_burst_writes_nothing(self):
         r = self.runner()
         self.burst(r)

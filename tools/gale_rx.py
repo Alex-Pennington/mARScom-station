@@ -454,6 +454,32 @@ def live_checked_event(far, record):
     return {k: v for k, v in ev.items() if v is not None}
 
 
+def heard_check(result, record):
+    """The check object of a live burst's status.heard entry (docs/station-controller.md, "Heard"), from
+    the content check's result word and record. state: good (every byte verified), wrong, part (part of
+    the bytes verified, or none, though the check ran), other (the check decoded other bytes) or none (the
+    check was not possible). verified and bytes are counts, for good and part only. why is plain words."""
+    record = record if isinstance(record, dict) else {}
+    verdict = record.get("verdict")
+    if result == _cc.REAL:
+        state = "good"
+    elif result == _cc.CONTENT_WRONG:
+        state = "wrong"
+    elif verdict in ("content ok", _cc.CONTENT_PART, _cc.CONTENT_PREFIX, _cc.CONTENT_UNVERIFIABLE):
+        state = "part"
+    elif record.get("why") == _cc.OTHER_BYTES:
+        state = "other"
+    else:
+        state = "none"
+    out = {"state": state}
+    if state in ("good", "part"):
+        for name, key in (("verified", "verified_bytes"), ("bytes", "payload_bytes")):
+            v = record.get(key)
+            if type(v) is int and v >= 0:
+                out[name] = v
+    return out
+
+
 def node_payload(data):
     """Reserve leading sync and padded D_PDU headers for the link."""
     sync = b"\x90\xeb"
@@ -6878,6 +6904,13 @@ class Runner:
             return False, why
         ev = live_checked_event(far, m.get("check"))
         self.queue_live_event(ev)
+        entry = far.get("entry")
+        if entry is not None:
+            # The core reads it from status. A new dict: a status reply already made keeps the old one.
+            record = m.get("check")
+            if isinstance(record, dict) and record.get("payload_bytes") not in (None, far["bytes"]):
+                record = None  # for other bytes, as live_checked_event says
+            entry["check"] = dict(heard_check(ev["result"], record), why=ev.get("why") or "")
         self.log("live-check", ok=True, radio=m.get("radio"), burst=m.get("burst"), result=ev["result"])
         return True, None
 
@@ -7008,6 +7041,11 @@ class Runner:
                     if voice is not None:
                         entry["voice"] = voice
                         self.voice_payloads.append((entry, data))
+                # The content check (110A only) reports seconds later, on this same entry (live_check).
+                entry["check"] = {"state": "waiting" if m.get("waveform") in (None, "110A") else "none"}
+                far = self.live_far().get((radio, m.get("burst")))
+                if far is not None:
+                    far["entry"] = entry
                 self.heard.insert(0, entry)
                 del self.heard[HEARD_MAX:]
                 sent = self.sis.indicate(svc, int(self.conf["sap-operator"]), data)
