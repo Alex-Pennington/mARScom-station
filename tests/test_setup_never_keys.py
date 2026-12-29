@@ -13,8 +13,9 @@ NOT SEEN, and no claim is made about it: the kernel raises RTS and DTR inside op
 program can lower them. A pty and the fake PTT port cannot show that. gale-key opens the PTT port when it starts.
 tools/radio_install.py without --no-keying-start and scripts/install_gale_key.sh enable gale-key and a start at
 plug-in, and scripts/install.sh --fresh restarts a gale-key that ran before (docs/gale-tx.md, "What the test of the
-installation does not see"). scripts/guided_setup.py starts gale-key in its choice "Make the station ready to
-transmit", after the dummy load question and a Y, with radio silence (EMCON) on. The fake PTT port only models that raise, by gale-key's own account of
+installation does not see"). scripts/guided_setup.py starts and enables gale-key in its choice "Make the station
+ready to transmit", after the dummy load question and a Y, with radio silence (EMCON) on; from then gale-key starts
+with the computer, and EMCON, which each start of the core turns on, holds every message. The fake PTT port only models that raise, by gale-key's own account of
 the kernel; the counter keeps it apart (Keys.open_raises) and does not count it as an order.
 
 The part with the message core needs appliance-core (GALE_REHEARSE_CORE, else the build of this tree's core commit
@@ -809,6 +810,7 @@ class GuidedReady(GK.Fixture, NoKey):
         self.radio = GK.FakeFT897()
         self.write_conf(outbox=self.outbox)
         self.values, self.approver, self.changes = os.path.join(self.d, "values"), None, []
+        self.enabled, self.enable_code = set(), 0
         code, text = guided(self.values, [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "3"],
                             systemctl=self.systemctl, installed=lambda: "{}", core=self.core_api, state=self.d)
         self.assertEqual((code, self.changes), (0, []), text)
@@ -820,16 +822,24 @@ class GuidedReady(GK.Fixture, NoKey):
             there = names[-1] == gs.CONTROLLER or names[-1] in procs
             pid = getattr(procs.get(names[-1]), "pid", 0)
             return 0, (f"LoadState={'loaded' if there else 'not-found'}\nActiveState={'active' if on else 'inactive'}\n"
-                       f"UnitFileState=disabled\nMainPID={pid}\n")
+                       f"UnitFileState={'enabled' if names[-1] in self.enabled else 'disabled'}\nMainPID={pid}\n")
         self.changes.append((verb, names))
         if verb == "start":
             self.start()
             self.start_approver()
-        elif verb == "stop":
+        elif verb == "stop" or verb == "disable" and "--now" in names:
+            self.stop_both()
+        if verb == "enable" and not self.enable_code:
+            self.enabled.update(names)
+        elif verb == "disable":
+            self.enabled.difference_update(names)
+        return self.enable_code if verb == "enable" else 0, ""
+
+    def stop_both(self):
+        if self.approver and self.approver.poll() is None:
             self.approver.send_signal(signal.SIGTERM)
             self.approver.wait(timeout=10)
             self.stop_service()
-        return 0, ""
 
     UNITS = ("gale-key.service", "gale-key-approver.service")
 
@@ -840,13 +850,22 @@ class GuidedReady(GK.Fixture, NoKey):
         return dict(self.core)
 
     def restart(self):
-        """The restart of the computer: the two services end, and nothing starts again.
+        """The restart of the computer: the two services end, and nothing starts again that is not enabled.
         The setup turns EMCON on here itself: the stand-in core stays released, which the real one does not."""
-        self.systemctl("stop", *self.UNITS)
+        self.stop_both()
         for path in (self.sock, self.asock):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(path)
         self.changes.clear()
+
+    def boot(self):
+        """A start of the computer with what is enabled: the core is in EMCON, as each of its starts is, and systemd
+        starts the enabled units. No person does anything."""
+        self.restart()
+        self.core["emcon"] = True
+        if self.UNITS[0] in self.enabled:
+            self.start()
+            self.start_approver()
 
     def message_that_waits(self):
         """The order that the station controller gives for a message that the operator permitted before."""
@@ -856,13 +875,15 @@ class GuidedReady(GK.Fixture, NoKey):
                          "wav_sha256": digest, "service": "amateur", "channel": "TEST1A", "claim": GK.CLAIM})
 
     def after_a_restart(self, steps, message):
-        """The key count after: a start, a restart, a start in the choice, and a gale-key that starts once more."""
+        """The key count after: a start, a restart of a station whose units are not enabled (an earlier version's
+        state), a start in the choice, and a gale-key that starts once more."""
         if steps:
             self.interlock()
             self.enable_air()
         self.ready("1", "Y")
         self.core["emcon"] = False  # the operator used the station before the restart
         self.restart()
+        self.enabled.clear()
         text = self.ready("1", "Y")
         self.assertIn("RADIO SILENCE (EMCON) IS ON", text)
         self.assertNotIn("CAN TRANSMIT NOW", text)
@@ -913,7 +934,8 @@ class GuidedReady(GK.Fixture, NoKey):
     def test_the_start_keys_nothing_and_writes_no_marker(self):
         text = self.ready("1", "Y")
         self.assertIn("These steps are missing:", text)
-        self.assertEqual(self.changes, [("start", self.UNITS)])
+        self.assertEqual(self.changes, [("start", self.UNITS), ("enable", self.UNITS)])
+        self.assertEqual(self.enabled, set(self.UNITS))
         self.assertEqual(self.markers_there(), [])
         keys = self.count()
         self.zero(keys)
@@ -929,17 +951,58 @@ class GuidedReady(GK.Fixture, NoKey):
         self.assertEqual(self.markers_there(), before)
         self.zero(self.count())
 
+    def test_a_restart_with_the_units_enabled(self):
+        """Every transmit permission, a message that waits and an old order in the outbox: the units run by themselves
+        after the restart, and nothing keys until the operator turns EMCON off."""
+        self.interlock()
+        self.enable_air()
+        GK.write_wav(os.path.join(self.outbox, "old.wav"), 0.5)
+        self.ready("1", "Y")
+        self.core["emcon"] = False  # the operator used the station before the restart
+        self.boot()
+        self.assertIsNone(self.svc.poll(), "gale-key runs with no person")
+        self.assertIn("EMCON is on", self.message_that_waits()["reason"])
+        time.sleep(1.5)
+        self.assertEqual(self.changes, [])
+        self.zero(self.count())
+        self.core["emcon"] = False  # F11 and y
+        self.assertEqual(self.message_that_waits()["exit"], 0)
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
+    def test_a_failed_enable_leaves_nothing_on_and_nothing_enabled(self):
+        self.enable_code = 1
+        self.assertIn("could not be set to start with the computer", self.ready("1", "Y"))
+        self.assertEqual([c[0] for c in self.changes], ["start", "enable", "disable", "stop"])
+        self.assertEqual(self.enabled, set())
+        self.assertIsNotNone(self.svc.poll())
+        self.zero(self.count())
+
+    def test_the_undo_stops_the_units_also_at_a_restart(self):
+        self.interlock()
+        self.enable_air()
+        self.ready("1", "Y")
+        self.changes.clear()
+        with mock.patch.object(gs, "SETTLE_S", 1):
+            guided(self.values, ["", "11", "Y"], systemctl=self.systemctl, installed=lambda: "{}", core=self.core_api,
+                   state=self.d)
+        self.assertEqual(self.changes, [("disable", ("--now", *self.UNITS))])
+        self.assertEqual(self.enabled, set())
+        self.boot()
+        self.assertIsNotNone(self.svc.poll())
+        self.zero(self.count())
+
     def test_no_start_without_the_two_answers(self):
         for answers in (("2",), ("3",), ("stop",), ("1", "n"), ("1", "stop"), ("1",)):
             self.ready(*answers)
             keys = self.count()
             self.zero(keys)
-            self.assertEqual((self.changes, keys.open_raises), ([], 0), answers)
+            self.assertEqual((self.changes, keys.open_raises, self.enabled), ([], 0, set()), answers)
 
     def test_an_unplugged_cable(self):
         self.write_conf(outbox=self.outbox, ptt_port=os.path.join(self.d, "not-there"))
         self.assertIn("gale-key cannot open the PTT port", self.ready("1", "Y"))
         self.assertEqual(self.changes, [("start", self.UNITS), ("stop", self.UNITS)])
+        self.assertEqual(self.enabled, set())
         self.assertIsNotNone(self.svc.poll())
         keys = self.count()
         self.zero(keys)
@@ -1378,6 +1441,7 @@ class RestartChain(NoKey):
         folder = os.path.join(self.a.d, "values")
         on = {gs.CONTROLLER: "rx", gs.KEYER: "key"}
         approver = [False]
+        enabled = set()
 
         def systemctl(verb, *names, root=False):
             name = names[-1]
@@ -1388,7 +1452,11 @@ class RestartChain(NoKey):
                 pid = subprocess.run(["systemctl", "--user", "show", "--value", "--property=MainPID", unit], text=True,
                                      capture_output=True, timeout=60).stdout.strip() if active and unit else "0"
                 return 0, (f"LoadState={'loaded' if there else 'not-found'}\n"
-                           f"ActiveState={'active' if active else 'inactive'}\nUnitFileState=disabled\nMainPID={pid}\n")
+                           f"ActiveState={'active' if active else 'inactive'}\n"
+                           f"UnitFileState={'enabled' if name in enabled else 'disabled'}\nMainPID={pid}\n")
+            if verb not in ("start", "stop"):  # enable: the stand has no unit files
+                enabled.update(names) if verb == "enable" else enabled.difference_update(names)
+                return 0, ""
             if gs.KEYER in names:
                 self.a.start("key") if verb == "start" else self.end(("key",), "stop")
             approver[0] = verb == "start"

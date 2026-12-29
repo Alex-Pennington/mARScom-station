@@ -854,6 +854,11 @@ of the controller's current grants. It is empty after EMCON revokes the
 grants. Clearing EMCON does not restore them. Controllers predating this
 field omit it.
 
+`keyer` is gale-key's own state, from the last status poll (every 2 s): `{"state", "ready",
+"why_not"}`. `state` is `answering`, `not answering` or `not known` (not asked yet). An answer of
+this controller says nothing about gale-key: read this field. A station with no radio, or with its
+transmitter on a Raspberry Pi, has no `keyer`. Controllers predating this field omit it.
+
 A row driven by `ale-scan` also carries `services`, the services that scanner scans now. A row
 driven by `gale-rx` (a second receiver) or `draws-unit` carries `driver` and `why` and no `services`:
 it scans nothing.

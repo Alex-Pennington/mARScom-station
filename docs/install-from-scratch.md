@@ -833,12 +833,13 @@ Stage 8 sets them when `radios.json` has one transmitting row with `driver` `gal
   never goes back to automatic transmission by itself. To release it, press F11 on the station screen. The question
   tells how many messages wait and which automatic modes are on. Press `y` to release, or `n` to stay in EMCON. The
   installer never releases it.
-- **The station cannot transmit after the install.** `gale-key` and its approver are not enabled and
+- **The station does not transmit after a new install.** `gale-key` and its approver are not enabled and
   not started, and the port rule does not start `gale-key` at a plug-in. The first open of the PTT
   port raises both lines for a moment. Connect the radio to a dummy load and restart the computer. Then start
   `python3 scripts/guided_setup.py` and select "Make the station ready to transmit" (`docs/guided-setup.md`). It
-  starts the two services until the next restart of the computer only, with radio silence (EMCON) on. Then
-  follow `docs/gale-tx.md`.
+  starts and enables the programs that transmit, with radio silence (EMCON) on. From then, they start at each start
+  of the computer, and at each start the radio can transmit for a moment, also when no person is there. A dummy load
+  or a radio that is off is safe. The DUMMY LOAD step of `--fresh` enables them also. Then follow `docs/gale-tx.md`.
 - Until `gale-key` is started, the controller defers every tune (the keyed guard), so the radio stays on
   the frequency set by hand.
 - While the message core runs, `gale-rx.conf` gets `core-unit = appliance-core.service`, under the lock
