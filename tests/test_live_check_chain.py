@@ -8,6 +8,8 @@ changes when the record arrives. Skipped where the rehearsal is.
 import base64
 import hashlib
 import json
+import os
+import shutil
 import socket
 import unittest
 
@@ -25,6 +27,13 @@ class LiveCheckChain(stand.Rehearsal):
             cls.live_sock = cls.p("run", "live.sock")
             with open(cls.p("priv/gale-rx.conf"), "a") as f:
                 f.write(f"live-socket = {cls.live_sock}\n")
+        # The user manager starts the units, so they take nothing from this process: no new
+        # privileges (no sudo), and a HOME inside the stand.
+        run, wrap = shutil.which("systemd-run"), cls.p("bin/systemd-run")
+        with open(wrap, "w") as f:
+            f.write(f'#!/bin/sh\nexec {run} -p NoNewPrivileges=yes "$@"\n')
+        os.chmod(wrap, 0o755)
+        cls.run_bin, cls.env["HOME"] = wrap, cls.d
         super().start_unit(kind, argv, cwd)
 
     def live(self, msg):
