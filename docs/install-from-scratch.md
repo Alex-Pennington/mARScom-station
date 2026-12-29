@@ -762,6 +762,12 @@ each try.
 
 The other times are measured.
 
+A normal update of an installation downloads first, as a fresh run does: the sources that it will move, the web
+screen's npm packages when its pin changes, and the missing system packages. Only then is a source folder changed.
+When a download fails there, the installed release stays as it was, `--verify` still passes and the same command can be
+started again. A run that moves no source downloads nothing more. A first install and a script that was copied alone
+do not download first.
+
 ### Sources from another place
 
 `MARSCOM_GIT_BASE=URL scripts/install.sh` takes each repository from `URL/REPO.git`. Without it the sources are on

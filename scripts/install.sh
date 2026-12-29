@@ -680,6 +680,17 @@ work_3() {
     ((DRY)) || log "index $(git -C "$SRC/mARScom" rev-parse HEAD)"
 }
 
+# An update of an installation: every download comes before the first source folder moves (scripts/install_fresh.sh).
+# A first install has nothing to keep working, and a script that was copied alone has no install_fresh.sh of its own.
+update_fetch() {
+    ((!FRESH && !DRY)) && [[ $STATION_SRC == "$OWN" && -f $OWN/scripts/install_fresh.sh &&
+        -f $SRC/mARScom/station-pins.txt ]] || return 0
+    # shellcheck source=scripts/install_fresh.sh
+    . "$OWN/scripts/install_fresh.sh"
+    CURRENT=3
+    fresh_fetch
+}
+
 # ---- Stage 4: message core ----
 
 core_pins() { echo "$(pin mARScom-apps) $(pin mARScom-network) $(pin mARScom-contracts)"; }
@@ -1839,6 +1850,7 @@ finish() {
     trap - EXIT
     [[ -z $CURRENT ]] || RESULT[CURRENT]=failed
     if ((FRESH)); then fresh_finish "$rc"; rc=$?; fi
+    ((FRESH || DRY || rc)) || rm -rf "$BASE/download"  # what an update downloaded
     if [[ -z ${RESULT[10]-} ]]; then  # the lock check runs also when a stage stopped the run
         say "Stage 10: ${NAMES[10]}"
         if ! check_10; then RESULT[10]=failed
@@ -1952,6 +1964,7 @@ if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; 
 ((!FRESH)) || fresh_begin
 for n in {1..9}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
+    ((n != 3)) || update_fetch
     stage "$n"
     # The controller is needed again for the stages after the radio.
     ((!FRESH || n != 8)) || fresh_resume system gale-rx.service

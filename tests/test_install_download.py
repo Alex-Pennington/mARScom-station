@@ -300,6 +300,112 @@ class Refusal(Base):
                       "--sdrplay-run FILE --accept-sdrplay-licence\n", out)
 
 
+class Update(Base):
+    """A normal update of an installation to new pins: the loop of the stages of install.sh."""
+
+    # Stages 3 and 5 as install.sh runs them: a check, and the work when it does not pass.
+    STAGES = 'stage() { case $1 in 3 | 5) "check_$1" || "work_$1" ;; esac; }\n'
+
+    def setUp(self):
+        super().setUp()
+        self.install_old()
+        shutil.rmtree(os.path.join(self.base, "src"))
+        for name in ("mARScom", *REPOS):
+            self.git("clone", "-q", os.path.join(self.origins, name + ".git"), os.path.join(self.base, "src", name))
+        self.put("home/.local/state/marscom-install/web.pin", self.head("mARScom-web") + "\n")
+        self.old = self.heads()
+
+    def head(self, name):
+        return self.git("-C", os.path.join(self.base, "src", name), "rev-parse", "HEAD")
+
+    def heads(self):
+        return {name: self.head(name) for name in ("mARScom", *REPOS)}
+
+    def new_pins(self):
+        """A new commit of each repository, and the index that pins them."""
+        pins = {}
+        for name in (*REPOS, "mARScom"):
+            work = os.path.join(self.t, "work", name)
+            self.put(f"work/{name}/new", "new\n")
+            if name == "mARScom":
+                self.put("work/mARScom/station-pins.txt", "".join(f"{r} {pins[r]}\n" for r in REPOS))
+            self.git("-C", work, "add", "--", ".")
+            self.git("-C", work, "commit", "-q", "-m", "invented new")
+            self.git("-C", work, "push", "-q", os.path.join(self.origins, name + ".git"), "HEAD:main")
+            pins[name] = self.git("-C", work, "rev-parse", "HEAD")
+        return pins
+
+    def update(self, extra="", ref="main"):
+        main = sh_text("install.sh").partition("\n# ---- Run ----\n")[2]
+        flow = main[main.index("\nfor n in {1..9}; do"):]
+        return self.run_install(flow, extra=self.STAGES + (f"export MARSCOM_INDEX_REF={ref}\n" if ref else "") + extra)
+
+    def assert_not_moved(self, code, out):
+        self.assertEqual(code, 1, out)
+        self.assertIn(BROKE, out)
+        self.assertEqual(self.heads(), self.old, out)
+        self.assertEqual(self.web(), "old\n")
+
+    def test_a_source_download_breaks(self):
+        self.new_pins()
+        code, out = self.update(extra=r'''
+git() {
+    [[ " $* " == *" fetch "*mARScom-link.git* ]] || { command git "$@"; return; }
+    echo "fatal: unable to access 'x': Could not resolve host: x" >&2
+    return 128
+}
+''')
+        self.assert_not_moved(code, out)
+
+    def test_the_npm_download_breaks(self):
+        self.new_pins()
+        self.registry.reset = -1
+        code, out = self.update()
+        self.assert_not_moved(code, out)
+
+    def test_a_package_download_breaks(self):
+        self.new_pins()
+        code, out = self.update(extra=r'''
+installed() { [[ $1 != chrony ]]; }
+sudo() { case " $* " in *" --download-only "*) echo "E: x  Temporary failure resolving 'x'"; return 100 ;; esac; }
+''')
+        self.assert_not_moved(code, out)
+
+    def test_an_update_takes_nothing_from_the_network_after_its_download(self):
+        pins = self.new_pins()
+        code, out = self.update(extra=r'''
+eval "real_$(declare -f work_3)"
+work_3() { mv "$T/origins" "$T/origins.gone"; real_work_3; }
+''')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.heads(), pins, out)
+        self.assertEqual(self.web(), "new\n")
+        self.assertEqual(self.registry.requests, 1, out)
+
+    # The fetches from the origins, one line each in $T/fetches.
+    FETCHES = r'''
+git() { [[ " $* " != *" fetch "*"$T/origins"* ]] || echo "$*" >>"$T/fetches"; command git "$@"; }
+'''
+
+    def fetches(self):
+        path = os.path.join(self.t, "fetches")
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as f:
+            return f.read().splitlines()
+
+    def test_a_run_with_the_pins_it_has_takes_nothing_from_the_network(self):
+        code, out = self.update(ref="", extra=self.FETCHES)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.fetches(), self.registry.requests), ([], 0), out)
+        self.assertNotIn("Update: download", out)
+
+    def test_the_same_index_again_is_one_fetch(self):
+        code, out = self.update(extra=self.FETCHES)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((len(self.fetches()), self.registry.requests), (1, 0), out)
+
+
 class Retry(Base):
     def test_a_try_that_fails_and_one_that_does_not(self):
         self.registry.reset = 1
