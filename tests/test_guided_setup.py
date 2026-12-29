@@ -256,6 +256,16 @@ class Base(unittest.TestCase):
                 self.assertEqual((safe, answer, silent), ("1", "Y", "Y"), "a unit was changed without the two answers "
                                  "and radio silence")
                 continue
+            if kind == "enable":  # after the two answers: a unit starts with the computer from then
+                self.assertEqual(root, [True])
+                self.assertLessEqual(set(what), set(gs.KEYING))
+                self.assertEqual((safe, answer), ("1", "Y"), "a unit was enabled without the two answers")
+                continue
+            if kind == "disable":  # the undo after its Y, or the rollback of a ready step
+                self.assertEqual(root, [True])
+                self.assertLessEqual(set(what), {"--now", *gs.KEYING})
+                self.assertEqual(answer, "Y", "a unit was disabled without a Y")
+                continue
             if kind == "silence":
                 self.assertEqual((safe, answer), ("1", "Y"))
                 silent = what
