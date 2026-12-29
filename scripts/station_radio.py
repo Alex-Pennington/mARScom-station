@@ -598,9 +598,32 @@ def core_unit(host, wait_s=CONF_LOCK_WAIT_S):
     return RESTART
 
 
+def rx_unit(host):
+    """Bring an installed gale-rx.service to the unit radio_install.py writes now; True when it was written. A unit
+    that a person changed is kept and named. daemon-reload only: scripts/install.sh restarts the controller."""
+    dest = f"{host.ri.UNITS}/gale-rx.service"
+    old = sv.read_text(host.path(dest))
+    if not old:
+        return False
+    new = host.ri.rx_unit_update(old)
+    if new == old:
+        return False
+    if new is None:
+        print(f"  gale-rx: {dest} is not as this installation wrote it. It is kept as it is, without the new wait\n"
+              "  for the radio's sound card at a start of the computer.")
+        return False
+    plan = host.plan()
+    plan.file(dest, new.encode(), 0o644)
+    plan.cmd(["systemctl", "daemon-reload"])
+    host.apply(plan)
+    print(f"  gale-rx: {dest} is brought to this version")
+    return True
+
+
 def code(host):
-    """Bring the installed copies of the controller's and gale-key's program files to TREE's. Only files that a
-    radio side of radio_install.py has; no setting, unit, record or state, and no service is touched."""
+    """Bring the installed copies of the controller's and gale-key's program files to TREE's, and gale-rx's unit
+    (rx_unit). Only files that a radio side of radio_install.py has; no setting, record or state, and no service
+    is started, stopped or enabled."""
     lib = f"{host.home}/{host.ri.RX_LIB}"
     if not os.path.isfile(host.path(f"{lib}/gale_rx.py")):
         return DONE
@@ -619,6 +642,9 @@ def code(host):
             changed = True
             print("  gale-key: its new code is installed, and it is NOT restarted. Restart it with the radio off or on\n"
                   "  a dummy load: sudo systemctl restart gale-key gale-key-approver")
+    # Only a radio on this computer has gale-key: a Pi's head unit is written by radio_head_side.
+    if os.path.isfile(host.path(f"{host.ri.KEY_LIB}/gale_key.py")) and rx_unit(host):
+        changed = True
     print(f"  radio: controller program files {'updated' if changed else 'already there'}")
     return RESTART if changed else DONE
 

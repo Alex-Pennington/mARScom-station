@@ -323,6 +323,23 @@ class Install(Base):
             self.assertNotIn("emcon", unit.lower())
         self.assertRegex(units["gale-rx"], r"(?m)^ExecStartPre=-/bin/sh -c '.*/proc/asound/CODEC/id.*'\nExecStart=")
 
+    def test_a_restart_of_gale_rx_leaves_a_running_gale_key_its_controller(self):
+        """gale-key reads the controller's control group once, at its start. A restart of gale-rx keeps that group
+        (the unit's name and slice do not change) and does not stop or restart gale-key (no Requires, BindsTo or
+        PartOf on it), so the new process of gale-rx is the controller to the same gale-key."""
+        code, _, err = self.goj("--radio", "ft897d", "--ptt-line", "rts", "--no-keying-start")
+        self.assertEqual(code, 0, err)
+        rx, key = (read(self.path(f"{ri.UNITS}/{n}.service")).decode() for n in ("gale-rx", "gale-key"))
+        self.assertNotRegex(key, r"(?m)^(Requires|Requisite|BindsTo|PartOf|Upholds)=")
+        self.assertNotRegex(rx, r"(?m)^(Slice|Delegate|PropagatesStopTo|PropagatesReloadTo)=")
+        import gale_key
+        service = object.__new__(gale_key.Service)
+        service.controller_cgroup = "/system.slice/gale-rx.service"
+        service.peer_cgroup = lambda pid: {101: "0::/system.slice/gale-rx.service\n",
+                                          202: "0::/system.slice/gale-rx.service\n",
+                                          303: "0::/system.slice/other.service\n"}[pid]
+        self.assertEqual([service.from_controller(p) for p in (101, 202, 303)], [True, True, False])
+
     def test_five_byte_yaesu_row(self):
         code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts")
         self.assertEqual(code, 0, err)

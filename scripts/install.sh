@@ -412,8 +412,9 @@ core_unit_side() {
     return "$rc"
 }
 # A later run of an installed radio side: the program files of the checked-out version (the tree, the
-# controller's and gale-key's copies) and core-unit, then one restart of the controller. Settings, records
-# and gale-key's state are not changed, and gale-key is never restarted.
+# controller's and gale-key's copies), the controller's unit when nobody changed it by hand, and core-unit,
+# then one restart of the controller. Settings, records and gale-key's state are not changed, and gale-key
+# is never restarted.
 radio_refresh() {
     local i rc stamp restart=0
     [[ -e $STATE/radio-side.done ]] || return 0
