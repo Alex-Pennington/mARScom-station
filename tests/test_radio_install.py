@@ -718,6 +718,18 @@ class TwoAdapters(Base):
         code, res, _ = self.two(self.b, self.a, radio_on=self.a)
         self.assertEqual((code, self.tree()), (3, []), res)
 
+    def test_by_hand_two_adapters_are_never_installed_with_no_read(self):
+        for cat, ptt in ((self.a, self.b), (self.b, self.a)):
+            argv = ("--radio", "ft897d", "--ptt-line", "rts", "--audio-card", "CODEC", "--no-radio-check",
+                    "--cat-port", ri.BY_ID + cat, "--ptt-port", ri.BY_ID + ptt)
+            hooks = self.hooks(udev_props=lambda p: dict(self.props.get(os.path.basename(p), {})),
+                               opener=lambda spec, path: self.fail("a port was opened"))
+            code, res, _ = self.goj(*argv, hooks=hooks)
+            self.assertEqual((code, res["error"], self.tree()), (2, ri.READ_FIRST, []))
+            code, res, _ = self.goj(*argv, "--dry-run", hooks=hooks)
+            self.assertEqual((code, self.tree()), (0, []), res)
+            self.assertIn(ri.READ_FIRST, " ".join(res["warnings"]))
+
     def test_two_adapters_of_one_identity_are_refused_with_that_reason(self):
         for serial in ("", "0001"):
             (one, p), (two, q) = adapter("Maker_A", serial, 1), adapter("Maker_C", serial, 2)

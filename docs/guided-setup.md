@@ -52,7 +52,12 @@ The radio interface can be one USB device with two ports, or two separate USB ad
 - **Two adapters.** Select the control port, then the PTT port. For each port the setup shows the adapter: its type,
   its serial number and its USB socket. To find which adapter is which, remove one and look again. The setup asks if
   the radio is on a dummy load before it opens a port. If the two are in the wrong order, the radio does not answer.
-  If the setup did not read the radio, it says that it did not examine which adapter is which.
+- **With two adapters the setup must read the radio one time**, to know which adapter is which. The radio must be on,
+  and connected to a dummy load. There is no "Save the values without this check". If you cannot do this, nothing is
+  saved. You can select "No transmitter" and add the radio later. The one exception: the station uses exactly these
+  two ports already.
+- The installation reads the radio too. It refuses a radio with two adapters that does not answer. This applies also
+  to station files that you wrote yourself.
 - An adapter needs no serial number of its own. Two adapters of the same type with no serial number of their own, or
   with the same number, are refused: the computer cannot tell them apart. Use two adapters of different types, or an
   interface with two ports.

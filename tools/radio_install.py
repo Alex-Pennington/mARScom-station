@@ -26,7 +26,9 @@ For an agent, a setup GUI or a person: no questions, flags in, an exit code and,
   --user USER        the station user (default: who runs this). Installs as that user, sudo -n for root steps
   --terminal NAME    the store folder name (default: this host's short name)
   --sdr-input A|B|C|H  the SDRplay input (default: the model's)
-  --no-radio-check   do not ask the radio; the ports must then be given
+  --no-radio-check   do not ask the radio; the ports must then be given. With the CAT port and the PTT port on
+                     two USB devices, an install of a transmitting radio is refused (the read is what shows which
+                     adapter is which); a --dry-run only warns
   --build            also run scripts/install_rx_sched.sh to build the decoders into the rx-sched lib
   --core-port N      the message core's port on 127.0.0.1, written into gale-rx's unit
   --table FILE       install this radio table (the operator's radios.json), byte for byte, in place of the
@@ -73,6 +75,10 @@ import audio_setup  # noqa: E402
 import radio_drivers  # noqa: E402
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED, EXIT_NOTFOUND = 0, 1, 2, 3
+# Two adapters in the wrong order: the controller would open the PTT adapter at each start and each retry.
+READ_FIRST = ("the control port and the PTT port are on two different USB adapters. The station must read the radio one "
+              "time, to know which adapter is which. Switch the radio on, connect it to a dummy load, and install again. "
+              "If the radio still does not answer, the two ports can be in the wrong order")
 
 BY_ID = "/dev/serial/by-id/"
 BY_PATH = "/dev/serial/by-path/"
@@ -869,6 +875,9 @@ def run(args, hooks, work):
     ifn = cat_props.get("ID_USB_INTERFACE_NUM")
     if ifn is not None and ifn not in ("", "00"):
         raise Refused(f"the CAT port {cat} is USB interface {ifn}, not 00: only the CAT interface is opened")
+    unread = args.no_radio_check and transmit and not same_device(system, cat, ptt)
+    if unread and not args.dry_run:
+        raise Refused(READ_FIRST)
     card = choose_card(system, args.audio_card)
     gk_there = [d for d in (f"{UNITS}/gale-key.service", f"{ETC}/gale-key.conf") if os.path.lexists(rp + d)]
     if not transmit and gk_there:
@@ -881,6 +890,8 @@ def run(args, hooks, work):
                             hooks.get("identity"))
     result["radio"] = {"radio": name, "model": model["model"], "family": model["family"], "transmit": transmit,
                        "file": model["file"], **radio}
+    if unread:
+        result["warnings"].append("an install with these values is refused: " + READ_FIRST)
     if not transmit:
         result["warnings"].append("receive-only row: " + (
             "the family is set-only" if radio_drivers.FAMILIES[model["family"]].set_only else

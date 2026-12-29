@@ -799,29 +799,39 @@ class Setup:
         if not self.dry_run(argv + ["--no-radio-check"], changes):
             raise Leave
         self.screen.say("", "The radio values are correct in form. The setup can now ask the radio for its frequency.")
-        read = False
         while True:
             if self.port_in_use(cat):
+                if apart and self.installed_pair(cat, ptt):
+                    self.screen.say("The station uses these two ports already. The setup does not read the radio again.")
+                    break
                 self.screen.say("The station controller uses the control port now. The setup cannot ask the",
                                 "radio. This is not a fault of the radio or of the cable.")
+                if apart:
+                    self.screen.say("The station does not use this PTT port now, so the setup must read the radio first. "
+                                    "To let it, the person who supports your station stops the station controller. "
+                                    "Then select \"Try again\".")
             elif self.safe() != LOAD:
-                break
+                if not apart:
+                    break
+                self.screen.say("Switch the radio on and connect it to a dummy load. Then select \"Try again\". If you "
+                                "cannot do this now, select \"Go back\", then \"No transmitter\".")
             elif self.dry_run(argv, changes):
-                read = True
                 break
             elif apart:
                 self.screen.say("Possibly the two adapters are in the wrong order: the control port is then the PTT "
                                 "adapter. To correct this, select \"Go back\" and select the radio again.")
+            if apart:  # no save of values that were not examined: see READ_FIRST in radio_install.py
+                if self.screen.choose("NOTHING IS SAVED. With two separate adapters, the setup must read the radio one "
+                                      "time, to know which adapter is which. The radio must be on, and connected to a "
+                                      "dummy load.", ["Try again", "Go back. Change nothing"]):
+                    raise Leave
+                continue
             n = self.screen.choose("The radio was not read.", ["Try again", "Save the values without this check",
                                                                "Go back. Change nothing"])
             if n == 1:
                 break
             if n == 2:
                 raise Leave
-        if apart and not read:
-            self.screen.say("", "THE SETUP DID NOT EXAMINE WHICH ADAPTER IS WHICH. If they are in the wrong order, the "
-                            "radio can transmit for a moment when the station starts. Connect a dummy load, or select the "
-                            "radio again and let the setup read it.")
         try:
             self.save(changes)
         except sv.Refused as e:
@@ -871,6 +881,12 @@ class Setup:
             return False
         port = row.get("cat_port")
         return port is None or os.path.realpath(port) == os.path.realpath(cat)
+
+    def installed_pair(self, cat, ptt):
+        """True when the installed radio has exactly these two ports."""
+        row = next((r for r in self.installed_rows() if r.get("transmit")), {})
+        return all(row.get(key) and os.path.realpath(row[key]) == os.path.realpath(port)
+                   for key, port in (("cat_port", cat), ("ptt_port", ptt)))
 
     def installed_rows(self):
         try:
@@ -1234,13 +1250,18 @@ class Setup:
               f"  {shlex.join(argv)}")
         if self.no_radio_to_open():
             later = s.choose("INSTALL NOW?", ["Install", "Do not install now"]) == 1
+        elif self.install_reads_the_radio():
+            later = s.choose("INSTALL NOW? IS THE RADIO SAFE?\nThe control port and the PTT port are on two different "
+                             "adapters. The installation must read the radio, so the radio must be on.",
+                             ["Install. The radio is on, and connected to a dummy load", "Do not install now"]) == 1
         else:
             later = s.choose("INSTALL NOW? IS THE RADIO SAFE?\nThe radio can transmit for a moment when a program opens "
                              "its port.", ["Install. The radio is on, and connected to a dummy load",
                                            "Install. The radio is off, or not connected", "Do not install now"]) == 2
         if later:
-            s.say("Not installed. When you install, connect a dummy load or switch the radio off. Then start this setup "
-                  "again.")
+            s.say("Not installed. When you install, " + ("switch the radio on and connect a dummy load."
+                  if self.install_reads_the_radio() else "connect a dummy load or switch the radio off."),
+                  "Then start this setup again.")
             return 0
         code = self.install(argv)
         if code:
@@ -1279,6 +1300,13 @@ class Setup:
                 and not sv.head_row(self.installed())
                 and not any(r.get("transmit") for r in self.installed_rows())
                 and self.unit(KEYER)["LoadState"] != "loaded")
+
+    def install_reads_the_radio(self):
+        """True when the installation has a radio of two adapters to install: radio_install.py then must read it."""
+        row = self.table()[1] or {}
+        cat, ptt = row.get("cat_port"), row.get("ptt_port")
+        return bool(cat and ptt and not any(r.get("transmit") for r in self.installed_rows())
+                    and not ri.same_device(self.system, cat, ptt))
 
     def radio_not_installed(self):
         """What is not true of the installed radio after an installation, and what to do, or None. install.sh installs

@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -238,6 +239,26 @@ class Radio(Base):
         self.assertEqual(code, sr.RESTART, out)
         self.assertIn("THE RADIO DOES NOT ANSWER", out)
         self.check_installed(out)
+
+    def test_two_adapters_are_installed_only_when_the_radio_answers(self):
+        """The fallback of this step for a silent radio does not save a pair of adapters that nothing examined."""
+        names = ("usb-Invented_A_AAAA1111-if00-port0", "usb-Invented_B_BBBB2222-if00-port0")
+        for name in names:
+            self.port(name)
+        row = next(r for r in self.table["radios"] if r.get("transmit"))
+        row.update(cat_port=BY_ID + names[0], ptt_port=BY_ID + names[1])
+        self.put("radios.json", json.dumps(self.table))
+
+        def two(path, one_device=props):
+            n = os.path.basename(path)
+            return {"ID_VENDOR_ID": "aaaa", "ID_MODEL_ID": "bbbb", "ID_SERIAL_SHORT": n.split("_")[2][:8],
+                    "ID_USB_INTERFACE_NUM": "00"} if n in names else one_device(path)
+        with mock.patch.object(sys.modules[__name__], "props", two):
+            code, out = self.run_step("radio", Silent)
+            self.assertEqual((code, self.installed()), (sr.REFUSED, []), out)
+            self.assertIn("which adapter is which", out)
+            code, out = self.run_step("radio")
+        self.assertEqual(code, sr.RESTART, out)
 
     def test_usb_not_there(self):
         os.remove(self.root + BY_ID + CAT)

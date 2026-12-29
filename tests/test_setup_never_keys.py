@@ -788,15 +788,20 @@ class GuidedSetup(RI.Base, NoKey):
         for name in props:
             RI.put(os.path.join(self.byid, name))
         head = [*self.START, self.number("ft897d")]
-        # The correct order, then the wrong order with a read that fails, then the wrong order saved unread.
+        # The correct order, then the wrong order with a read that fails, then with the radio off: nothing is saved.
         code, text = self.play([*head, "1", "Y", "Y", "1", "1", *self.END], props=props, radio_on=a)
         self.assertEqual((code, len(self.installs)), (0, 1), text)
-        code, text = self.play([*head, "2", "Y", "Y", "1", "1", "3", "", *self.END], props=props, radio_on=a)
-        self.assertEqual(code, 0, text)
-        self.assertIn("in the wrong order", text)
-        code, text = self.play([*head, "2", "Y", "Y", "1", "2", *self.END], props=props, radio_on=a)
-        self.assertEqual(code, 0, text)
-        self.assertIn("DID NOT EXAMINE", text)
+        for safe in (["1"], ["2"]):
+            code, text = self.play([*head, "2", "Y", "Y", "1", *safe, "2", "", *self.END], props=props, radio_on=a)
+            self.assertEqual(code, 0, text)
+            self.assertIn("NOTHING IS SAVED", text)
+            self.assertFalse(os.path.exists(os.path.join(self.root, "values", "radios.json")))
+        # By hand: radio_install.py with no check.
+        code, res, _ = self.goj("--radio", "ft897d", "--ptt-line", "rts", "--audio-card", "CODEC", "--no-radio-check",
+                                "--cat-port", RI.ri.BY_ID + b, "--ptt-port", RI.ri.BY_ID + a,
+                                hooks=self.hooks(udev_props=lambda p: dict(props.get(os.path.basename(p), {}))))
+        self.assertEqual((code, self.tree()), (2, []), res)
+        self.judge(self.radio, "yaesu-5byte")
         os.remove(os.path.join(self.byid, b))
         code, text = self.play([*head, "Y", "2", "", *self.END], props=props, radio_on=a)
         self.assertEqual(code, 0, text)

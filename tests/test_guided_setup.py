@@ -683,17 +683,56 @@ class TwoAdapters(Base):
         self.assertNotIn("DID NOT EXAMINE", text)
         self.assertEqual([e for e in self.events if e[0] == "open"], [("open", ri.BY_ID + self.a)])
 
+    def installed_radio(self, cat, ptt):
+        self.installed = json.dumps({"radios": [{"transmit": True, "cat_port": ri.BY_ID + cat,
+                                                 "ptt_port": ri.BY_ID + ptt}]})
+
     def test_the_wrong_order_is_not_saved_by_go_back(self):
-        _, text = self.run_radio("2", "Y", "Y", "1", "1", "3", "")
+        _, text = self.run_radio("2", "Y", "Y", "1", "1", "2", "")
         self.assertIn("no radio answered", text)
         self.assertIn("the two adapters are in the wrong order", text)
+        self.assertNotIn("Save the values without this check", text)
         self.assertNotIn("radios.json", self.files())
 
-    def test_the_wrong_order_without_a_read_is_told(self):
-        _, text = self.run_radio("2", "Y", "Y", "1", "2")
-        self.assertEqual(self.row()["ptt_port"], ri.BY_ID + self.a)
-        self.assertIn("THE SETUP DID NOT EXAMINE WHICH ADAPTER IS WHICH", text)
+    def test_nothing_is_saved_when_the_radio_is_not_on_a_dummy_load(self):
+        for order in (("1", "Y"), ("2", "Y")):
+            for safe in ("2", "3"):
+                shutil.rmtree(self.dir, True)
+                self.events.clear()
+                _, text = self.run_radio(*order, "Y", "1", safe, "2", "")
+                self.assertIn("NOTHING IS SAVED", text)
+                self.assertIn('select "Go back", then "No transmitter"', text)
+                self.assertNotIn("Save the values without this check", text)
+                self.assertNotIn("radios.json", self.files())
+                self.assertNotIn("open", [e[0] for e in self.events])
+
+    def test_try_again_with_the_radio_on_saves(self):
+        _, text = self.run_radio("1", "Y", "Y", "1", "2", "1", "1")
+        self.assertIn("NOTHING IS SAVED", text)
+        self.assertEqual(self.row()["ptt_port"], ri.BY_ID + self.b)
+        self.assertEqual([e for e in self.events if e[0] == "open"], [("open", ri.BY_ID + self.a)])
+
+    def test_the_two_ports_that_the_station_uses_already_are_saved_with_no_read(self):
+        self.installed_radio(self.a, self.b)
+        _, text = self.run_radio("1", "Y", "Y", "1")
+        self.assertIn("uses these two ports already", text)
+        self.assertEqual(self.row()["ptt_port"], ri.BY_ID + self.b)
         self.assertNotIn("open", [e[0] for e in self.events])
+
+    def test_the_same_control_port_with_another_ptt_port_is_not_saved(self):
+        (c,) = self.plug(adapter("Maker_C", "SER3", 3, model="0003"))
+        self.installed_radio(self.a, c)
+        _, text = self.run_radio("1", "1", "Y", "1", "2", "")  # PTT: B, not the installed C
+        self.assertIn("The station does not use this PTT port now", text)
+        self.assertNotIn("Save the values without this check", text)
+        self.assertNotIn("radios.json", self.files())
+        self.assertNotIn("open", [e[0] for e in self.events])
+
+    def test_the_installation_of_two_adapters_has_no_radio_off_choice(self):
+        code, text = self.run_radio("1", "Y", "Y", "1", "1", *BOOK, "", "2")
+        self.assertEqual((code, self.installs), (0, []), text)
+        self.assertIn("The installation must read the radio", text)
+        self.assertNotIn("Install. The radio is off", text)
 
     def test_a_control_adapter_with_no_serial_number(self):
         self.unplug(self.a)
