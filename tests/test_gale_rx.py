@@ -10113,6 +10113,18 @@ class LiveRxLog(unittest.TestCase):
                 self.assertEqual(got, want)
                 self.assertEqual(held["check"], {"state": "waiting"})
 
+    def test_each_reception_of_equal_bytes_gets_its_own_check_result(self):
+        n = len(self.DATA)
+        r = self.runner()
+        self.burst(r)
+        self.burst(r, burst=8)  # the same bytes again, before the first check ends
+        second, first = r.heard  # newest first
+        self.assertEqual(first["sha256"], second["sha256"])
+        self.assertTrue(self.check(r, self.record(n, "content wrong"), burst=7)[0])
+        self.assertEqual((first["check"]["state"], second["check"]["state"]), ("wrong", "waiting"))
+        self.assertTrue(self.check(r, self.record(n), burst=8)[0])
+        self.assertEqual((first["check"]["state"], second["check"]["state"]), ("wrong", "good"))
+
     def test_a_waveform_with_no_check_says_so_in_its_heard_entry(self):
         r = self.runner()
         self.burst(r, waveform="110D", mode="D7S")
