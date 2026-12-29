@@ -212,9 +212,6 @@ fresh_fetch() {
     fresh_mirror mARScom "${MARSCOM_INDEX_REF:-main}"
     index=$FRESH_DL/git/mARScom.git
     sha=$(git -C "$index" rev-parse refs/heads/pin) || refuse "The pins cannot be read."
-    git -C "$index" show "$sha:download-source.sh" >"$FRESH_DL/download-source.sh" || refuse "The index has no download-source.sh."
-    # shellcheck source=/dev/null  # the index's Git retry helper
-    . "$FRESH_DL/download-source.sh"
     # A transmitter on a Pi: stage 8 also takes the DRAWS helpers.
     ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=("$DRAWS_REPO")
     for r in "${repos[@]}"; do

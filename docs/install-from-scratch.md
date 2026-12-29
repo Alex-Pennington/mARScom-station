@@ -741,13 +741,15 @@ again.
 ### A download that fails
 
 A download is tried again when the network fails: npm packages, the index and apt three times (waits of 10 and 20
-seconds), the other sources six times (`download_source` of the index). A normal install and a fresh run do this.
+seconds), the other sources six times, or three times when a try lasted 45 s or more (a stalled line). A normal install and a fresh run do this.
 A hash that does not agree, a bad lock file and a pin that is not there are not network failures: they are not tried
 again. After the last try the message says that the internet connection broke and that the setup can be started
 again. For a fresh run that had not yet stopped or removed anything, it also says that the old installation was not
 changed. Each try is in the run log.
 
-No download waits without end: Git stops after 60 s below 1000 bytes/s; apt and npm use their own time limits.
+No download waits without end, but the message can take minutes. Git ends a transfer after 60 s below 1000 bytes/s;
+a connection that gets no answer ends after about 134 s, which is not a limit of ours. The longest times measured on
+a stalled line are 509 s for the npm packages (measured) and about 7 minutes for a source (calculated: three waits of 134 s).
 npm uses three
 connections, so that a line of 100 kB/s is enough. On a stalled line the npm message can take about 12 minutes.
 apt downloads the packages before it installs one, so a broken download installs

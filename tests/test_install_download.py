@@ -377,6 +377,27 @@ class Breaks(Base):
         self.assertEqual(code, 1, out)
         self.assertIn(BROKE, out)
 
+    def tries_of_a_source(self, lasts):
+        """The tries of one source whose every try lasts LASTS seconds and ends as a network failure."""
+        code, out = self.run_install("work_3", extra=r'''
+git() {
+    [[ " $* " == *" fetch "*mARScom-apps.git* ]] || { command git "$@"; return; }
+    echo try >>"$T/calls"
+    SECONDS=$((SECONDS + LASTS))
+    echo "fatal: unable to access 'x': Failed to connect to x port 443" >&2
+    return 128
+}
+''' + f"LASTS={lasts}")
+        self.assertEqual(code, 1, out)
+        self.assertIn(f"STOP: {BROKE} The download of the sources of mARScom-apps did not finish.", out)
+        return len(self.calls())
+
+    def test_a_stalled_source_has_three_tries(self):
+        self.assertEqual(self.tries_of_a_source(134), 3)
+
+    def test_a_source_that_fails_at_once_has_six_tries(self):
+        self.assertEqual(self.tries_of_a_source(0), 6)
+
     def test_a_package_download_that_breaks_installs_nothing(self):
         self.lose(3)
         code, out = self.run_install("work_2", extra="LOST=download" + APT)
