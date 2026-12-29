@@ -383,6 +383,7 @@ class FakeHost(fs.Sys):
         self.started = {}
         self.long_ago = time.time() - 3600
         self.refuse = {}  # unit: the reason its restart fails
+        self.dropped = set()  # units that systemd no longer holds in memory
         # The scanner as the controller's scan_status gives it: its state now, and the state a start or restart of
         # ale-scan.service leaves it in (a scanner that cannot leave WWV, say, stays "wwv").
         self.scan = {"state": "scan", "after": "scan"}
@@ -410,6 +411,8 @@ class FakeHost(fs.Sys):
         verb, unit = args[0], args[-1]
         if verb == "reset-failed" and self.refuse.get(unit) == "start-limit-hit":
             del self.refuse[unit]
+        if verb == "reset-failed" and unit in self.dropped:  # systemd: "Unit ... not loaded."
+            raise fs.Failed(f"systemctl reset-failed {unit}: exit 1: Unit {unit} not loaded.")
         if verb == "restart" and unit in self.refuse:
             raise fs.Failed(f"systemctl restart {unit}: exit 1: {self.refuse[unit]}")
         if verb in ("start", "restart"):
@@ -2143,6 +2146,26 @@ class StaleUnits(StationRun):
         self.assertIn("WARNING gale-kiosk.service", out)
         self.assertIn("Result=start-limit-hit NRestarts=64", out)
         self.assertIn("reset-failed gale-kiosk.service", out)
+
+    def test_a_unit_that_systemd_dropped_from_memory(self):
+        """A keyer that is stopped and disabled since the start of the computer: reset-failed fails with "not loaded",
+        and the unit is started. A failed reset-failed in any other state stops the setup."""
+        for state, stops in (("inactive", False), ("active", True), ("failed", True)):
+            with self.subTest(state=state):
+                p = self.payload("20261229T100000Z")
+                h = self.host(p)
+                unit = "gale-key-approver.service"
+                h.state[unit] = state
+                h.dropped = {unit}
+                said = []
+                if stops:
+                    with self.assertRaises(fs.Failed):
+                        fs.restart_unit(h, "system", unit, said.append)
+                    self.assertNotIn(("restart", unit), h.calls)
+                else:
+                    fs.restart_unit(h, "system", unit, said.append)
+                    self.assertEqual(h.calls[-2:], [("reset-failed", unit), ("restart", unit)])
+                    self.assertEqual(said, [])
 
     def test_a_unit_outside_the_old_list_whose_file_changed_is_restarted(self):
         rc, out, h, restarts = self.stale_run("20261130T000021Z")

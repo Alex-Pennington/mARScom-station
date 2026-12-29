@@ -1663,12 +1663,18 @@ def restart_unit(sx, scope, unit, say, ds=None):
     if prior.get("ActiveState") == "failed" or prior.get("Result") not in (None, "", "success"):
         say(f"WARNING {unit} before reset-failed: Result={prior.get('Result', 'unknown')} "
             f"NRestarts={prior.get('NRestarts', 'unknown')}")
-    if rem:
-        if rem.run(cmd + ["reset-failed", name]).returncode:
-            raise Failed(f"reset-failed {unit} failed")
-    else:
-        sx.systemctl(scope, "reset-failed", unit)
-    say(f"reset-failed {unit}")
+    # systemd drops a stopped, disabled unit from memory, and reset-failed then fails: such a unit has no start limit
+    # to clear. In any other state the failure stops the setup.
+    try:
+        if rem:
+            if rem.run(cmd + ["reset-failed", name]).returncode:
+                raise Failed(f"reset-failed {unit} failed")
+        else:
+            sx.systemctl(scope, "reset-failed", unit)
+        say(f"reset-failed {unit}")
+    except Failed:
+        if prior.get("ActiveState") != "inactive":
+            raise
     if rem:
         rem.restart(name)
     else:
