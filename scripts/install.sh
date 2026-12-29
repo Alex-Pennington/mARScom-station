@@ -358,7 +358,8 @@ health_side() {
 }
 
 # ---- Stage 8, the radio side and the tuner, from the station values ----
-# gale-key is installed and never enabled here: the first open of the PTT port raises both lines for a moment.
+# gale-key is installed and not enabled here: the first open of the PTT port raises both lines for a moment. The guided
+# setup's "Make the station ready to transmit", and the DUMMY LOAD step of --fresh, enable and start it.
 
 # "sudo -n true" first: "sudo -v" asks for a password when any rule of the user needs one (verifypw=all),
 # although every command runs without one.
@@ -1782,17 +1783,18 @@ finish() {
     fi
     if ((!TX_PREPARED)) && [[ -e $STATE/radio-side.done && ! -e $STATE/radio-head ]] &&
         ! systemctl is-enabled -q gale-key 2>/dev/null; then
-        say "This station cannot transmit: gale-key is installed and not enabled. Until gale-key is started, the radio"
-        say "stays on the frequency set by hand: the controller defers every tune."
-        say "The first start of gale-key can raise the PTT line for a moment: switch the radio off or connect it to a"
-        say "dummy load. Then restart the computer, start the guided setup and select 'Make the station ready to"
-        say "transmit'. It starts gale-key until the next restart of the computer only (docs/guided-setup.md):"
+        say "This station does not transmit yet: gale-key is installed and not enabled. Until then the radio stays on the"
+        say "frequency set by hand: the controller defers every tune."
+        say "A start of gale-key can raise the PTT line for a moment: switch the radio off or connect it to a dummy"
+        say "load. Then restart the computer, start the guided setup and select 'Make the station ready to transmit'."
+        say "It starts gale-key now and at each start of the computer (docs/guided-setup.md). From then, at each start"
+        say "of the computer the radio can transmit for a moment, also when no person is there:"
         say "python3 $STATION_SRC/scripts/guided_setup.py${VALUES:+ --dir $VALUES}"
     fi
     if [[ -e /etc/systemd/system/gale-appa-tx.service ]] && ! systemctl is-enabled -q gale-appa-tx 2>/dev/null; then
         say "gale-appa-tx (the 5066 node's transmitter) is installed and not enabled. A new member uses the guided setup:"
-        say "'Make the station ready to transmit' starts it until the next restart of the computer only"
-        say "(docs/guided-setup.md). To enable it permanently, do it by hand: sudo systemctl enable --now gale-appa-tx"
+        say "'Make the station ready to transmit' starts it now and at each start of the computer"
+        say "(docs/guided-setup.md)."
     fi
     local m
     for m in "${NOTES[@]}"; do say "      manual: $m"; done

@@ -536,7 +536,10 @@ Group={a['group']}
 SupplementaryGroups={a['audio_group']}
 RuntimeDirectory=gale-rx
 RuntimeDirectoryMode=0700
-{envs}ExecStart=/usr/bin/python3 -I {lib}/gale_rx.py run
+{envs}# At boot the radio's USB sound card can appear late, and gale-rx refuses to start without it (exit 2, never
+# restarted). Wait for it, at most 60 s. gale-key (After=this unit) then starts after this unit's program.
+ExecStartPre=-/bin/sh -c 'n=0; while [ ! -e /proc/asound/{a["card"]}/id ] && [ $$n -lt 60 ]; do n=$$((n+1)); sleep 1; done'
+ExecStart=/usr/bin/python3 -I {lib}/gale_rx.py run
 Restart=on-failure
 RestartSec=30
 RestartPreventExitStatus=2

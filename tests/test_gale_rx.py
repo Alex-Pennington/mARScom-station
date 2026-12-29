@@ -7826,6 +7826,35 @@ class GrantsFollowGaleKey(unittest.TestCase):
         gale_rx.Runner.note_grants(r, {"ok": True, "grants": []})  # gale-key's status after GRANT-REVOKED
         self.assertEqual(r.grants, {}, "the controller no longer reports ale as granted")
 
+    def test_the_keyer_state_is_gale_key_s_own(self):
+        r = self.runner()
+        r.keyer_seen = None
+        for rep, seen in (
+                (None, {"state": "not answering", "ready": False, "why_not": ["gale-key does not answer"]}),
+                ({"ok": False}, {"state": "not answering", "ready": False, "why_not": ["gale-key does not answer"]}),
+                ({"ok": True, "keyed": False, "ready": False, "why_not": ["EMCON is on"]},
+                 {"state": "answering", "ready": False, "why_not": ["EMCON is on"]})):
+            r.note_keyer(rep)
+            self.assertEqual(r.keyer_seen, seen, rep)
+
+    def test_a_poll_that_gets_no_answer_says_so(self):
+        r = self.runner()
+        del r.ask_thread
+        r.keyer_seen = {"state": "answering", "ready": True, "why_not": []}
+        with tempfile.TemporaryDirectory() as d, \
+                unittest.mock.patch.object(threading.Thread, "start", threading.Thread.run):
+            r.gk_socket = lambda: os.path.join(d, "no-gale-key.sock")
+            r.reply = unittest.mock.Mock()
+            r.step = r.sis_ask_at = None
+            r.sends = {}
+            for name in ("poll_later", "poll_gate", "release_deferred", "release_held_past", "poll_link_waits", "grant"):
+                setattr(r, name, unittest.mock.Mock())
+            r.tuner_retry = unittest.mock.Mock()
+            r.poll_grants(time.monotonic())
+            r.poll_controller(time.monotonic())
+        self.assertEqual(r.keyer_seen["state"], "not answering")
+        self.assertEqual(r.grants, {"amateur": {"ale"}})
+
     def test_it_asks_again_after_the_interval_and_not_before(self):
         r = self.runner()
         self.run_poll(r, 100.0)

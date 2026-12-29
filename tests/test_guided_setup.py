@@ -83,6 +83,7 @@ class Units:
         self.status = {"ok": True, "service": "gale-key", "ptt_port": "held", "controller_cgroup": "resolved",
                        "ready": False, "why_not": ["the first on-air key is not recorded"]}
         self.start_code, self.at_start, self.at_stop, self.stops, self.loops = 0, None, None, True, ()
+        self.enable_code, self.at_enable, self.disables = 0, None, True
 
     def __call__(self, verb, *names, root=False):
         if verb == "show":
@@ -99,13 +100,23 @@ class Units:
                 raise self.at_start
         if verb == "stop" and self.at_stop:
             self.at_stop()
-        for u in names:
+        if verb == "enable" and self.at_enable:
+            self.at_enable()
+        for u in (n for n in names if n != "--now"):
             if verb == "start" and not self.start_code:
                 self.pid += 1
                 self.state[u].update(ActiveState="active", MainPID=str(self.pid))
             elif verb == "stop" and self.stops:
                 self.state[u].update(ActiveState="inactive", MainPID="0")
-        return self.start_code if verb == "start" else 0, ""
+            elif verb == "enable" and not self.enable_code:
+                self.state[u].update(UnitFileState="enabled")
+            elif verb == "disable" and self.disables:  # disable --now also stops
+                self.state[u].update(UnitFileState="disabled")
+                if "--now" in names:
+                    self.state[u].update(ActiveState="inactive", MainPID="0")
+        if verb == "disable":
+            return 0 if self.disables else 1, ""
+        return {"start": self.start_code, "enable": self.enable_code}.get(verb, 0), ""
 
     def ask(self, path):
         assert path == sv.KEY_SOCKET
@@ -633,16 +644,103 @@ class Ready(Base):
         return self.play("10", *answers)[1]
 
     def changes(self):
-        return [e[:2] for e in self.events if e[0] in ("start", "stop")]
+        return [e[:2] for e in self.events if e[0] in ("start", "stop", "enable", "disable")]
+
+    def enabled(self):
+        return [u for u in gs.KEYING if self.units.state[u]["UnitFileState"] == "enabled"]
+
+    def record(self, state="disabled"):
+        """An install record, as install.sh writes it."""
+        path = os.path.join(self.root, "installed.record")
+        put(path, "".join(f"unit {u} {state}\n" for u in ("gale-rx.service", *self.ALL)))
+        return path
+
+    def stop_at_start(self, *answers):
+        return self.play("11", *answers)[1]
 
     def test_the_units_and_their_order(self):
         text = self.ready("1", "Y")
         self.assertIn("10  Make the station ready to transmit", text)
         self.assertEqual(self.ALL, ("gale-key.service", "gale-key-approver.service", "gale-appa-tx.service"))
-        self.assertEqual(self.changes(), [("start", self.ALL)])
+        self.assertEqual(self.changes(), [("start", self.ALL), ("enable", self.ALL)])
+        self.assertEqual(self.enabled(), list(self.ALL))
         self.assertLess(text.index("IS THE RADIO SAFE?"), text.index("The setup will start these programs"))
+        self.assertLess(text.index("also when no person is there"), text.index("Do this now?"))
         self.assertIn("These steps are missing:\n  the first on-air key is not recorded", text)
-        self.assertIn("After a restart of the computer they are off.", text)
+        self.assertIn("These programs now start at each start of the computer.", text)
+
+    def test_an_enable_that_fails_restores_both_states(self):
+        self.units.enable_code = 1
+        text = self.ready("1", "Y")
+        self.assertIn("could not be set to start with the computer (exit 1)", text)
+        self.assertEqual(self.changes(), [("start", self.ALL), ("enable", self.ALL), ("disable", self.ALL),
+                                          ("stop", self.ALL)])
+        self.assertEqual((self.units.on(), self.enabled()), ([], []))
+        self.assertNotIn("now start at each start", text)
+
+    def test_a_stop_by_the_person_during_the_enable_disables_again(self):
+        path = self.record()
+
+        def interrupt():
+            self.units.at_enable = None
+            os.kill(os.getpid(), signal.SIGINT)
+        self.units.at_enable = interrupt
+        self.ready("1", "Y")
+        self.assertEqual((self.units.on(), self.enabled()), ([], []))
+        with open(path) as f:
+            self.assertNotIn(" enabled", f.read().replace("unit gale-rx.service enabled", ""))
+
+    def test_a_failure_keeps_a_unit_that_was_enabled_before(self):
+        self.units.state[gs.KEYER].update(UnitFileState="enabled")
+        self.units.status = None
+        self.ready("1", "Y")
+        self.assertEqual((self.units.on(), self.enabled()), ([], [gs.KEYER]))
+        self.assertNotIn("enable", [c[0] for c in self.changes()])
+
+    def test_a_cancel_changes_nothing(self):
+        self.ready("1", "n")
+        self.assertEqual((self.changes(), self.enabled()), ([], []))
+
+    def test_units_that_run_and_are_not_enabled_are_enabled(self):
+        """The state that an earlier version left: started until the next restart only."""
+        for u in self.ALL:
+            self.units.state[u].update(ActiveState="active", MainPID="9")
+        self.ready("1", "Y")
+        self.assertEqual(self.changes(), [("enable", self.ALL)])
+
+    def test_the_install_record_follows_the_choice_and_its_undo(self):
+        path = self.record()
+        self.ready("1", "Y")
+        with open(path) as f:
+            self.assertEqual(f.read(), "".join(f"unit {u} enabled\n" for u in self.ALL).join(
+                ("unit gale-rx.service disabled\n", "")))
+        self.stop_at_start("Y")
+        with open(path) as f:
+            self.assertEqual(f.read(), "".join(f"unit {u} disabled\n" for u in ("gale-rx.service", *self.ALL)))
+
+    def test_the_undo_stops_and_disables(self):
+        self.ready("1", "Y")
+        self.events.clear()
+        text = self.stop_at_start("Y")
+        self.assertIn("11  Stop the transmit programs, also at each start", text)
+        self.assertEqual(self.changes(), [("disable", ("--now", *self.ALL))])
+        self.assertEqual((self.units.on(), self.enabled()), ([], []))
+        self.assertIn("They stay off after a restart of the computer.", text)
+
+    def test_the_undo_needs_a_y(self):
+        self.ready("1", "Y")
+        self.events.clear()
+        for answers in (("n",), ("",), ("stop",), ()):
+            self.stop_at_start(*answers)
+            self.assertEqual((self.changes(), self.enabled()), ([], list(self.ALL)), answers)
+
+    def test_an_undo_that_fails_says_so(self):
+        self.ready("1", "Y")
+        self.units.disables = False
+        text = self.stop_at_start("Y")
+        self.assertIn("SWITCH THE RADIO OFF. These programs did not stop:", text)
+        self.assertIn("These programs still start with the computer:", text)
+        self.assertNotIn("They stay off after a restart", text)
 
     def test_a_station_whose_steps_are_done_and_a_message_that_waits(self):
         self.units.status.update(why_not=["EMCON is on"])
@@ -694,11 +792,11 @@ class Ready(Base):
     def test_what_starts_the_programs_at_a_restart(self):
         rule = os.path.join(self.rules, "99-test.rules")
         put(rule, '# ENV{SYSTEMD_WANTS}+="gale-key.service"\nENV{SYSTEMD_WANTS}+="other.service"\n')
-        self.assertIn("After a restart of the computer they are off.", self.ready("1", "Y"))
+        self.assertNotIn("99-test.rules", self.ready("1", "Y"))
         put(rule, 'SUBSYSTEM=="tty", \\\n  ENV{SYSTEMD_WANTS}+="gale-key.service"\n')
         text = self.ready("1")
-        self.assertIn("This setup did not set that:\n  99-test.rules (when the USB cable is connected)", text)
-        self.assertNotIn("After a restart of the computer they are off.", text)
+        self.assertIn("These files also start gale-key when the USB cable is connected:\n  99-test.rules", text)
+        self.assertIn("99-test.rules", self.stop_at_start("Y"))
 
     def test_what_must_be_there_first(self):
         def state(unit, **kw):
@@ -720,7 +818,7 @@ class Ready(Base):
     def test_no_5066_transmitter(self):
         del self.units.state[gs.APPA]
         self.assertIn("STANAG 5066 data is not installed", self.ready("1", "Y"))
-        self.assertEqual(self.changes(), [("start", self.ALL[:2])])
+        self.assertEqual(self.changes(), [("start", self.ALL[:2]), ("enable", self.ALL[:2])])
 
     def test_a_failure_leaves_nothing_on(self):
         for change, says in ((dict(status=None), "gale-key does not answer"),
@@ -785,10 +883,10 @@ class Ready(Base):
 
     def test_a_program_that_ran_before_is_neither_started_nor_stopped(self):
         self.units.state[gs.KEYER].update(ActiveState="active", MainPID="9", UnitFileState="enabled")
-        self.assertIn("This setup did not set that:\n  gale-key.service", self.ready("1", "Y"))
-        self.assertEqual(self.changes(), [("start", self.ALL[1:])])
+        self.ready("1", "Y")
+        self.assertEqual(self.changes(), [("start", self.ALL[1:]), ("enable", self.ALL[1:])])
         self.events.clear()
-        self.assertIn("The programs run already.", self.ready("1"))
+        self.assertIn("The programs run already, and they start at each start of the computer.", self.ready("1"))
         self.assertEqual(self.changes(), [])
         self.units.status = None
         self.ready("1")

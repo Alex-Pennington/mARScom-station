@@ -309,6 +309,20 @@ class Install(Base):
         self.assertNotIn(b"SYSTEMD_WANTS", read(self.path(ri.RULES)))
         self.assertIn(b"gale-ptt", read(self.path(ri.RULES)))
 
+    def test_the_boot_order_of_the_keying_units(self):
+        """gale-key asks for the controller's control group once, at its start: it starts after gale-rx, and gale-rx
+        waits for the radio's sound card before its program starts. No unit releases EMCON."""
+        code, _, err = self.goj("--radio", "ft897d", "--ptt-line", "rts", "--no-keying-start")
+        self.assertEqual(code, 0, err)
+        units = {n: read(self.path(f"{ri.UNITS}/{n}.service")).decode() for n in ("gale-rx", "gale-key",
+                                                                               "gale-key-approver")}
+        self.assertIn("\nAfter=local-fs.target gale-rx.service\n", units["gale-key"])
+        self.assertIn("\nAfter=local-fs.target gale-key.service\n", units["gale-key-approver"])
+        for unit in units.values():
+            self.assertIn("\nWantedBy=multi-user.target\n", unit)
+            self.assertNotIn("emcon", unit.lower())
+        self.assertRegex(units["gale-rx"], r"(?m)^ExecStartPre=-/bin/sh -c '.*/proc/asound/CODEC/id.*'\nExecStart=")
+
     def test_five_byte_yaesu_row(self):
         code, res, err = self.goj("--radio", "ft897d", "--ptt-line", "rts")
         self.assertEqual(code, 0, err)

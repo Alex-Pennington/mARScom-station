@@ -388,6 +388,7 @@ class FakeHost(fs.Sys):
         self.scan = {"state": "scan", "after": "scan"}
         self.now, self.read_s, self.reads = 0.0, 0.0, 0   # a clock only sleep and a slow read move
         self.decode_replaced = False  # the recorded-decode unit runs a program the deploy replaced on disk
+        self.boot_units = set()  # the units that are enabled
 
     def decoder_replaced(self):
         return self.decode_replaced
@@ -419,6 +420,12 @@ class FakeHost(fs.Sys):
                 if fs.SCAN_SOURCE[1] in self.state:
                     self.started[fs.SCAN_SOURCE[1]] = time.time()
                     self.state[fs.SCAN_SOURCE[1]] = "active"
+        if verb == "enable":
+            if unit in self.refuse:
+                raise fs.Failed(f"systemctl enable {unit}: exit 1: {self.refuse[unit]}")
+            self.boot_units.add(unit)
+        if verb == "disable":
+            self.boot_units.discard(unit)
         if verb == "enable" and "--now" in args:
             verb = "start"
             self.started[unit] = time.time()
@@ -438,6 +445,7 @@ class FakeHost(fs.Sys):
         if unit not in self.state:
             return {"LoadState": "not-found", "ActiveState": "inactive"}
         return {"LoadState": "loaded", "ActiveState": self.state[unit], "FragmentPath": self.unit_file,
+                "UnitFileState": "enabled" if unit in self.boot_units else "disabled",
                 "ActiveEnterTimestampMonotonic": str(self.started.get(unit, self.long_ago)),
                 "ExecStart": f"{{ path={self.argv[0]} ; argv[]={' '.join(self.argv)} ; }}"}
 
@@ -980,6 +988,42 @@ class StationRun(StationFixture):
         self.assertNotIn("emcon", h.cmds)
         self.assertIn("ALE ANSWER not granted: EMCON is on since the core started. ALE answers stay off until the "
                       "operator releases EMCON (F11) and grants them in SETTINGS > STEPS > ALE ANSWER", out)
+
+    def keyed_station(self, units=(*fs.KEYER_UNITS, fs.APPA_UNIT), refuse=(), dummy_ok=True):
+        """confirm_steps on a fake host with these keying units loaded and not enabled: (the host, what it said)."""
+        h = FakeHost(self.tmp, "X", ["core"], self.tmp, "unit")
+        h.state.update(dict.fromkeys(units, "inactive"))
+        h.refuse.update(dict.fromkeys(refuse, "masked"))
+        h.api = lambda port, req, timeout=20: (
+            {"ok": True, "steps": {"dummy_load": {"ok": dummy_ok}}} if req["cmd"] == "steps" else h.status)
+        said = []
+        st = fs.Station.__new__(fs.Station)
+        st.p, st.sys, st.say, st.m = {"port": 1}, h, said.append, {"keys": []}
+        try:
+            st.confirm_steps()
+        except fs.Failed as e:
+            said.append(str(e))
+        return h, said
+
+    def test_the_dummy_load_step_enables_the_keying_units(self):
+        h, said = self.keyed_station()
+        self.assertEqual(h.boot_units, {*fs.KEYER_UNITS, fs.APPA_UNIT})
+        self.assertEqual({h.state[u] for u in h.boot_units}, {"active"})
+        self.assertNotIn("emcon", h.cmds)
+
+    def test_a_dummy_load_that_does_not_hold_enables_nothing(self):
+        h, _ = self.keyed_station(dummy_ok=False)
+        self.assertEqual(h.boot_units, set())
+
+    def test_an_enable_that_fails_disables_what_this_run_enabled(self):
+        h, said = self.keyed_station(refuse=(fs.APPA_UNIT,))
+        self.assertIn("masked", said[-1])
+        self.assertEqual(h.boot_units, set())
+
+    def test_a_station_with_no_gale_key_enables_nothing(self):
+        """Receive only, or a radio head on a Raspberry Pi."""
+        h, _ = self.keyed_station(units=(fs.APPA_UNIT,))
+        self.assertEqual(h.boot_units, set())
 
     def confirm(self, ale, status, link_in_map=False):
         """confirm_steps alone, on a fake host: (its return, the host, what it said)."""
