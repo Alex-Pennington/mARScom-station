@@ -808,6 +808,28 @@ class Ready(Base):
         self.assertIn("These files also start gale-key when the USB cable is connected:\n  99-test.rules", text)
         self.assertIn("99-test.rules", self.stop_at_start("Y"))
 
+    def test_a_rules_file_that_only_root_can_read(self):
+        """Mint has one from netplan (/run/udev/rules.d/90-netplan.rules, mode 640). It stops neither choice. A
+        dangling link gives the same OSError, also to a test that runs as root."""
+        path = self.record()
+        put(os.path.join(self.rules, "99-test.rules"), 'ENV{SYSTEMD_WANTS}+="gale-key.service"\n')
+        os.symlink(os.path.join(self.root, "not-there"), os.path.join(self.rules, "90-netplan.rules"))
+        text = self.ready("1", "Y")
+        self.assertIn("These programs now start at each start of the computer.", text)
+        self.assertIn("99-test.rules", text)
+        self.assertEqual(self.enabled(), list(self.ALL))
+        self.assertIn("They stay off after a restart of the computer.", self.stop_at_start("Y"))
+        with open(path) as f:
+            self.assertNotIn("enabled", f.read())
+
+    def test_a_failure_after_the_record_puts_the_record_back(self):
+        path = self.record()
+        with mock.patch.object(gs.Setup, "started", side_effect=PermissionError(13, "Permission denied")):
+            self.ready("1", "Y")
+        self.assertEqual((self.units.on(), self.enabled()), ([], []))
+        with open(path) as f:
+            self.assertNotIn("enabled", f.read())
+
     def test_what_must_be_there_first(self):
         def state(unit, **kw):
             return lambda: self.units.state[unit].update(kw)
