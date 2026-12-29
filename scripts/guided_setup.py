@@ -281,8 +281,11 @@ def plug_in_rules():
     """The port rules that start gale-key when the cable is connected, thus also at a restart of the computer."""
     out = []
     for path in sorted(p for d in UDEV_RULES for p in glob.glob(os.path.join(d, "*.rules"))):
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read().replace("\\\n", " ")
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read().replace("\\\n", " ")
+        except OSError:  # netplan's rules are for root only; the rules of this installation can always be read
+            continue
         lines = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
         if any("SYSTEMD_WANTS" in ln and "gale-key" in ln for ln in lines):
             out.append(os.path.basename(path))
@@ -1022,6 +1025,8 @@ class Setup:
                     still.append(u)
             except (OSError, subprocess.SubprocessError):
                 still.append(u)
+        with contextlib.suppress(OSError):  # the record can say already that they start with the computer
+            sv.record_units(self.state, {u: "disabled" for u in enabled if u not in still})
         left = []
         for _ in range(STOP_TRIES):
             if stop:
