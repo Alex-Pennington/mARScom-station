@@ -328,6 +328,22 @@ class Complete(Base):
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout)
 
+    def test_the_steps_to_transmit_are_named_and_no_command_is_printed(self):
+        self.devices()
+        code, text = self.play(CALL, *SERVICE, *self.radio("1"), *BOOK, "", "1")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("--review-values", text)
+        steps = ("To transmit, do these steps in this order:", "Restart the computer.",
+                 'Select "Make the station ready to transmit".')
+        for words in steps:
+            self.assertIn(words, text)
+        self.assertIn("Message rules: the ARS rules", text)
+
+    def test_the_address_book_names_the_service_on_the_screen(self):
+        _code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), *BOOK, "9")
+        self.assertIn("  Far  TESTB  ARS", text)
+        self.assertNotIn("TESTB  amateur", text)
+
     def test_ars_with_no_private_module(self):
         code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "3")
         self.assertEqual((code, self.left), (0, []), text)
@@ -877,6 +893,8 @@ class Ready(Base):
         self.assertLess(text.index("IS THE RADIO SAFE?"), text.index("The setup will start these programs"))
         self.assertLess(text.index("also when no person is there"), text.index("Do this now?"))
         self.assertIn("These steps are missing:\n  the first on-air key is not recorded", text)
+        self.assertIn("On the station screen open SETTINGS, then STEPS.", text)
+        self.assertIn('made in the engineering kiosk', text)
         self.assertIn("These programs now start at each start of the computer.", text)
 
     def test_an_enable_that_fails_restores_both_states(self):
