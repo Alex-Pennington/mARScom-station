@@ -69,6 +69,9 @@ The radio interface can be one USB device with two ports, or two separate USB ad
   station controller holds the control port for itself. Use an interface with two ports, or add a second adapter for
   the PTT line.
 
+The list of radios marks each model that nobody has tested on a real radio. Do the first transmission of such a radio
+into a dummy load. The models that cannot transmit are in columns under their own heading.
+
 "Go back" at a port, at the sound card or at a failed check returns to the radio question. The setup does not ask
 "IS THE RADIO SAFE" before the installation when the files name no transmitter and this computer has none installed.
 
