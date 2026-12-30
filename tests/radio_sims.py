@@ -78,7 +78,7 @@ class SimYaesu5(Sim):
 class SimCIV(Sim):
     """Icom CI-V: echoes each frame (as the CI-V bus does), answers FB or FA, 03, 04 and 1A 06.
     Setting a mode turns data mode off, so data mode is set after the mode. At any address (addr: 94
-    the IC-7300's, 66 the IC-746PRO's). fault "nak-data" NAKs a data mode set; "nak-1a06" NAKs every
+    the IC-7300's, 66 the IC-746PRO's, 04 the four-byte IC-735's). fault "nak-data" NAKs a data mode set; "nak-1a06" NAKs every
     1A 06, read or set, as a radio with no data mode command would."""
     DEFAULT_MODE = 0x01
 
@@ -101,7 +101,8 @@ class SimCIV(Sim):
         if len(f) < 6 or f[:2] != b"\xfe\xfe" or f[2] != self.addr:
             return out
         cmd, data = f[4], f[5:-1]
-        if cmd == 0x05 and len(data) == 5:
+        size = 4 if self.addr == 0x04 else 5
+        if cmd == 0x05 and len(data) == size:
             hz = 0
             for x in reversed(data):
                 hz = hz * 100 + (x >> 4) * 10 + (x & 15)
@@ -111,8 +112,8 @@ class SimCIV(Sim):
             self.mode, self.data, self.sets = data[0], False, self.sets + 1
             return out + self.answer([0xFB])
         if cmd == 0x03 and not data:
-            d = f"{self.readback_hz():010d}"
-            pairs = [d[i:i + 2] for i in range(0, 10, 2)][::-1]
+            d = f"{self.readback_hz():0{2 * size}d}"
+            pairs = [d[i:i + 2] for i in range(0, len(d), 2)][::-1]
             return out + self.answer([0x03] + [int(p[0]) << 4 | int(p[1]) for p in pairs])
         if cmd == 0x04 and not data:
             return out + self.answer([0x04, self.mode, 0x01])
@@ -161,6 +162,10 @@ class SimAscii(Sim):
 
 class SimKenwood(SimAscii):
     DIGITS, MODE_CMD, DEFAULT_MODE = 11, "MD", "2"
+
+
+class SimKenwoodOM(SimAscii):
+    DIGITS, MODE_CMD, DEFAULT_MODE = 11, "OM0", "2"
 
 
 class SimYaesuAscii(SimAscii):
@@ -249,8 +254,8 @@ class SimPCR(Sim):
         return say("G001")
 
 
-SIMS = {"yaesu-5byte": SimYaesu5, "icom-civ": SimCIV, "kenwood-ascii": SimKenwood, "yaesu-ascii": SimYaesuAscii,
-        "icom-pcr": SimPCR}
+SIMS = {"yaesu-5byte": SimYaesu5, "icom-civ": SimCIV, "kenwood-ascii": SimKenwood, "kenwood-om": SimKenwoodOM,
+        "yaesu-ascii": SimYaesuAscii, "icom-pcr": SimPCR}
 
 
 class SimPort:

@@ -1,0 +1,52 @@
+{
+ "version": 1,
+ "model": "Yaesu FT-991",
+ "family": "yaesu-ascii",
+ "tested": false,
+ "tested_on": null,
+ "address": null,
+ "baud": 4800,
+ "stop_bits": 1,
+ "modes": {
+  "DIG": {
+   "code": "C",
+   "data": []
+  }
+ },
+ "read_modes": {
+  "1": "LSB",
+  "2": "USB",
+  "3": "CW-U",
+  "4": "FM",
+  "5": "AM",
+  "6": "RTTY-L",
+  "7": "CW-L",
+  "8": "DATA-L",
+  "9": "RTTY-U",
+  "A": "DATA-FM",
+  "B": "FM-N",
+  "C": "DATA-U",
+  "D": "AM-N",
+  "E": "C4FM"
+ },
+ "tune_order": [
+  "freq",
+  "mode",
+  "freq"
+ ],
+ "settle_s": {
+  "resync_idle": 0.1,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0.05
+ },
+ "quirks": {
+  "freq_digits": 9
+ },
+ "sources": [
+  "The FT-991 uses ASCII CAT like the station FT-991A profile. See Hamlib rigs/yaesu/ft991.c and newcat.c, LGPL (reference only). Select the DATA-U input and disable CAT RTS at the panel.",
+  "Untested. Check port settings, mode, tune order, replies and timing against the Yaesu FT-991 Operating Manual and CAT command reference before use."
+ ]
+}
