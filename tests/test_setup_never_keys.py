@@ -82,7 +82,7 @@ def transmit_frame(family, f):
         return len(f) == 5 and f[4] == 0x08
     if family == "icom-civ":
         return len(f) > 4 and f[4] == 0x1C
-    if family in ("kenwood-ascii", "yaesu-ascii"):
+    if family in ("kenwood-ascii", "kenwood-om", "yaesu-ascii"):
         return f[:2] in (b"TX", b"MX")
     if family == "icom-pcr":
         return False  # a receiver: it has no transmit command
@@ -131,7 +131,7 @@ class CounterCounts(NoKey):
     """Each source of the counter counts one hand-made transmit of its kind."""
 
     FRAMES = {"yaesu-5byte": b"\0\0\0\0\x08", "icom-civ": bytes.fromhex("fefe94e01c0001fd"),
-              "kenwood-ascii": b"TX;", "yaesu-ascii": b"TX1;"}
+              "kenwood-ascii": b"TX;", "kenwood-om": b"TX;", "yaesu-ascii": b"TX1;"}
 
     def test_every_family_of_the_radio_files_is_known(self):
         families = set()

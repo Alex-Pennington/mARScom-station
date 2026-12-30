@@ -1,0 +1,45 @@
+{
+ "version": 1,
+ "model": "Icom IC-735",
+ "family": "icom-civ",
+ "tested": false,
+ "tested_on": null,
+ "address": "04",
+ "baud": 1200,
+ "stop_bits": 1,
+ "modes": {
+  "DIG": {
+   "code": "01",
+   "data": []
+  }
+ },
+ "read_modes": {
+  "00": "LSB",
+  "01": "USB",
+  "02": "AM",
+  "03": "CW",
+  "05": "FM"
+ },
+ "tune_order": [
+  "freq",
+  "mode"
+ ],
+ "settle_s": {
+  "resync_idle": 0.1,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0
+ },
+ "quirks": {
+  "controller_address": "E0",
+  "freq_bytes": 4
+ },
+ "sources": [
+  "CI-V address 04, controller E0 and USB code 01 from PC-ALE-PAL 67ff773, Alex Pennington, MIT (reference only), include/pal/radios/icom_civ.h.",
+  "Four-byte frequency field (IC-731 format) and low baud rate from Hamlib rigs/icom/ic735.c, LGPL (reference only).",
+  "DIG uses USB with no separate data command, as in PAL and the station IC-746PRO profile. Check audio routing at the panel.",
+  "Untested. Check the address, serial settings, mode and filter, frequency length and timing against the Icom IC-735 instruction manual and CI-V command table before use."
+ ]
+}

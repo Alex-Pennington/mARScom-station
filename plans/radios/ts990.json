@@ -1,0 +1,50 @@
+{
+ "version": 1,
+ "model": "Kenwood TS-990S",
+ "family": "kenwood-om",
+ "tested": false,
+ "tested_on": null,
+ "address": null,
+ "baud": 9600,
+ "stop_bits": 1,
+ "modes": {
+  "DIG": {
+   "code": "D",
+   "data": []
+  }
+ },
+ "read_modes": {
+  "1": "LSB",
+  "2": "USB",
+  "3": "CW",
+  "4": "FM",
+  "5": "AM",
+  "6": "FSK",
+  "7": "CW-R",
+  "9": "FSK-R",
+  "C": "LSB-D1",
+  "D": "USB-D1",
+  "E": "FM-D1",
+  "F": "AM-D1"
+ },
+ "tune_order": [
+  "freq",
+  "mode"
+ ],
+ "settle_s": {
+  "resync_idle": 0.1,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0.05
+ },
+ "quirks": {
+  "freq_digits": 11
+ },
+ "sources": [
+  "FA frequency format from PC-ALE-PAL 67ff773, Alex Pennington, MIT (reference only), include/pal/radios/kenwood.h.",
+  "OM0 and USB-D1 code D from Hamlib rigs/kenwood/kenwood.c and ts990s.c, LGPL (reference only). Select the main band at the panel.",
+  "Untested. Check serial settings, mode codes, readback and timing against the Kenwood TS-990S PC Control Command reference before use."
+ ]
+}

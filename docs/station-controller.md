@@ -2212,14 +2212,16 @@ transmitter. Adding a radio of a known family is adding a data file and a row.
 |---|---|---|
 | `yaesu-5byte` | FT-817, FT-857, FT-897 | Four parameter bytes and an opcode. gale-rx's FT-897D CAT code, moved unchanged in what it sends [10] |
 | `icom-civ` | Icom CI-V radios | `FE FE <radio> <controller> <command> [<sub>] <data> FD`, frequency in BCD, least significant pair first, `FB` acknowledges and `FA` refuses [11] |
-| `kenwood-ascii` | Kenwood | `FA<11 digits>;`, `MD<n>;`, data mode `DA<n>;`; `?;` refuses [11] |
-| `yaesu-ascii` | FT-991A, FTDX10, FT-891, FT-710 | `FA<9 digits>;`, `MD0<c>;`; `?;` refuses |
+| `kenwood-ascii` | Kenwood and compatible Elecraft models | `FA<11 digits>;`, `MD<n>;`, optional data mode `DA<n>;`. `?;` refuses [11] |
+| `kenwood-om` | TS-890S, TS-990S | `FA<11 digits>;`, `OM0D;` for upper sideband data and `OM0;` to check it. No sub-band or separate data command. |
+| `yaesu-ascii` | FT-991, FT-991A, FTDX10, FT-891, FT-710 | `FA<9 digits>;`, `MD0<c>;`. `?;` refuses |
+| `icom-pcr` | IC-PCR1500/PCR2500 | Receive-only. The radio acknowledges a set with G000 and cannot report its dial. |
 
-**Every family sets, reads back and compares.** A tune runs the data file's tune order
+**Every family with readback sets, reads back and compares.** A tune runs the data file's tune order
 (frequency, mode, data-mode set-up, in the order that radio needs), then reads the frequency and
 mode back. The controller compares them with what it set. A mode reads back as DIG only when its
-code and every data-mode set-up read back as set: an Icom left in USB with data mode off reads
-back USB, and the tune fails. A read back that differs stops CAT on that radio until a restart
+code and every data-mode set-up read back as set. For example, an IC-7300 left in USB with data
+mode off reads back USB, and the tune fails. A read back that differs stops CAT on that radio until a restart
 (CAT-DESYNC), as on the FT-897D.
 
 **One write, one guard, for every family.** `Driver._write_frame` is the only code that writes
@@ -2246,10 +2248,9 @@ PTT stays the hardware line, through gale-key. Ports are opened with RTS and DTR
 | `sources` | Where each value comes from, and for an untested radio the document that would confirm it |
 
 No data file holds a frequency, a call or a serial number: the loader takes exactly these fields.
-Today the FT-897D is tested, on the dummy load (stage 1). The FT-857D, FT-817, IC-7300, TS-590SG and
-FT-991A files are untested. Their values come from the family's framing and from manuals not
-held here, which each file names. The adviser's per-radio material is not read for them (white
-room).
+See the [PC-ALE-PAL model list](radio-install.md#pc-ale-pal-models) for how DIG maps to each radio.
+The FT-897D and PCR2500 files record hardware tests. All other files are untested. The installer
+reports each file's hardware status separately from the family's transmit eligibility.
 
 **Ports.** The radio the schedule drives is the SCU-17's interface 00, checked by its sysfs
 identity and pinned serial number, as before. Another CAT radio's port is `cat-port.<radio>` in

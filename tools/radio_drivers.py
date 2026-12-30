@@ -15,8 +15,9 @@ Families:
   yaesu-5byte    FT-817, FT-857, FT-897: 5-byte frames. gale-rx's FT-897D CAT code, moved here
                  unchanged in what it sends (FT-897D Operating Manual EH012M105, printed p.64-65).
   icom-civ       Icom CI-V: FE FE <radio> <controller> <cmd> [<sub>] <data> FD.
-  kenwood-ascii  Kenwood: "FA<11 digits>;", "MD<n>;", data mode "DA<n>;".
-  yaesu-ascii    FT-991A, FTDX10, FT-891, FT-710: "FA<9 digits>;", "MD0<c>;".
+  kenwood-ascii  Kenwood and compatible Elecraft models: "FA<11 digits>;", "MD<n>;", optional "DA<n>;".
+  kenwood-om     TS-890S and TS-990S: "FA<11 digits>;", "OM0D;" (upper sideband data on the main band).
+  yaesu-ascii    FT-991, FT-991A, FTDX10, FT-891, FT-710: "FA<9 digits>;", "MD0<c>;".
   icom-pcr       Icom IC-PCR1500/PCR2500 (issue #172): ASCII lines ending in LF. SET-ONLY: the radio cannot
                  report its frequency, so its own G000 (accepted) or G001 (rejected) answer stands in for a
                  read back; read() and tune() refuse. Receive-only rows only: parse_radio_file refuses it on
@@ -27,8 +28,7 @@ The CI-V and Kenwood framing (preamble, addresses, end byte, BCD order, ACK and 
 FA and MD command shapes) is taken, as reference only and not as code, from PC-ALE-PAL,
 include/pal/radios/icom_civ.h and kenwood.h, Alex Pennington, MIT,
 https://github.com/Alex-Pennington/PC-ALE-PAL. Nothing of it is imported or vendored. The
-per-radio values in every data file but ft897d's are untested on hardware; each file says so
-and names the manual that would confirm it.
+per-radio files record hardware test status and sources.
 
 Safety, for every family:
   * Driver._write_frame is the only code that writes to a port. Its first act is guard(), the
@@ -918,6 +918,12 @@ class KenwoodASCII(Ascii):
     mode_set = mode_read = "MD"
 
 
+class KenwoodOM(Ascii):
+    """Main band only. OM0 reads the data selection in the mode byte itself."""
+    family = "kenwood-om"
+    mode_set = mode_read = "OM0"
+
+
 class YaesuASCII(Ascii):
     family = "yaesu-ascii"
     mode_set = mode_read = "MD0"  # P1 0: the main receiver
@@ -1171,12 +1177,13 @@ def is_set_only(spec):
     return bool(fam is not None and fam.set_only)
 
 
-FAMILIES = {c.family: c for c in (Yaesu5, IcomCIV, KenwoodASCII, YaesuASCII, IcomPCR)}
+FAMILIES = {c.family: c for c in (Yaesu5, IcomCIV, KenwoodASCII, KenwoodOM, YaesuASCII, IcomPCR)}
 QUIRKS = {
     "yaesu-5byte": {"ack_byte": lambda v: isinstance(v, bool), "mode_mask": lambda v: _hex(v, 1)},
     "icom-civ": {"controller_address": lambda v: _hex(v, 1) and v.upper() not in ("FE", "FD", "BE"),
                  "freq_bytes": lambda v: v in (4, 5)},
     "kenwood-ascii": {"freq_digits": lambda v: v in (11,)},
+    "kenwood-om": {"freq_digits": lambda v: isinstance(v, int) and v == 11},
     "yaesu-ascii": {"freq_digits": lambda v: v in (8, 9)},
     "icom-pcr": {},
 }
@@ -1203,7 +1210,7 @@ def _data_entry(family, d):
         return all(_hex(d[k]) for k in d) and d["set"][:4].upper() == "1A06" and d["read"].upper() == "1A06"
     if family == "kenwood-ascii":
         return all(isinstance(d[k], str) and re.fullmatch(r"DA[0-9]?", d[k]) for k in d)
-    return False  # the 5-byte and Yaesu ASCII families have no data-mode command
+    return False  # no separate data-mode command for the other families
 
 
 def parse_radio_file(data, name, transmit=False):
@@ -1234,6 +1241,8 @@ def parse_radio_file(data, name, transmit=False):
             bad("address")
     elif obj["address"] is not None:
         bad("address (null for this family)")
+    if fam == "kenwood-om" and obj["modes"] != {"DIG": {"code": "D", "data": []}}:
+        bad("modes (kenwood-om: DIG as USB data D, with no data set-up)")
     if fam == "icom-pcr":
         if obj["modes"] != {"DIG": {"code": PCR_MODE_USB, "data": []}}:
             bad("modes (icom-pcr: DIG as USB 01, with no data set-up)")
