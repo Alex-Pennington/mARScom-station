@@ -352,8 +352,8 @@ class Editor(gs.Setup):
             name = self.title(service)
             how = (f'select "{name}: your address"' if service in self.chosen() else
                    f'select "Add a service", then {name}')
-            return (f"the test transmits in {name} (amateur radio), and the station has no address of yours there.",
-                    f"{how}. Give your amateur call. Finish and install. {again}")
+            return (f"the test transmits in {name}, and the station has no address of yours there.",
+                    f"{how}. Give your ham radio call. Finish and install. {again}")
         if core.get("emcon") is not False:
             return ("radio silence (EMCON) is on.",
                     "cancel on the OUTBOX screen each message that you do not want to send. Then press F11 on the "
