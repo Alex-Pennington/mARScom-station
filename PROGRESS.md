@@ -1,5 +1,33 @@
 # Progress
 
+## 2026-12-30: setup faults for candidate 9 (#155, #156, #158, #159)
+
+### What changed
+
+- `scripts/install.sh` stage 7: the station screen passes when the browser's connection holds (#158).
+- `scripts/install_fresh.sh`: the refusal without the SDRplay driver names the file, version, page and command (#156).
+- A normal update downloads sources, npm packages and missing system packages before it moves a source folder (#155).
+- Stage 10: a step that an unfinished run made lapse is not new while its confirmation file is the same (#159).
+- `fix/apt-update-tries` is merged.
+
+### Verified
+
+- Unit tests on Munin: `test_install_tx` 12, `test_install_download` 30, `test_install_gaps` 41 (3 skipped),
+  `test_install_idle_cpu` 6, `test_station_values` 37 OK. `test_install_radio` has the 3 failures and 8 errors of
+  the base commit.
+- Mint 22.3 virtual machine: a first install; an update with no break; updates with the line gone at a source, at npm
+  and at apt, each with `--verify` of the old release at 0, the same command again, and `--verify` of the new one.
+
+### Not run
+
+- A silent or returning line, `--fresh` and a run with nothing to download in a machine.
+- A real monitor (#158), a real gale-key and radio (#159), a transmitter on a Pi.
+
+### Limits
+
+- A script that was copied alone does not download first.
+- An update that moves sources also downloads `chrony` and `libusb` where they are absent.
+
 ## 2026-12-24: suite targets for the unmapped child files (Refs #52)
 
 - `tools/harness_targets.json` names a target for every child file the suite needs. New cases: `unit:ale-rx`
