@@ -1,5 +1,17 @@
 # Install a station from a stock Linux Mint 22.3 computer
 
+For local installation and later edits, follow [Install or edit a station](operator-setup.md).
+Use the Station checkout for your release. If you need a source checkout, install Git
+and clone the branch or tag supplied for that release.
+
+```sh
+git clone --branch RELEASE https://github.com/Alex-Pennington/mARScom-station.git
+cd mARScom-station
+scripts/install.sh --guided
+```
+
+Replace `RELEASE` with the supplied name. Keep the checkout in place.
+
 This page records each step the code needs between a stock Linux Mint 22.3 computer and a working
 station. It is the base for one install script. The script is `S:scripts/install.sh` (section 7).
 It installs the message core, the web screen, the station controller with no radio, the records

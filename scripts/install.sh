@@ -4,6 +4,7 @@
 # Install the mARScom message core, web screen and station controller on this computer. No radio
 # hardware is needed: without station values the controller runs with no radio (radio = none). Run it on the station computer as the station user (not as root). sudo can ask for a password.
 #
+#   scripts/install.sh --guided     check this computer, install, then open the operator editor
 #   scripts/install.sh              all stages
 #   scripts/install.sh --dry-run    change nothing; print each command and file
 #   scripts/install.sh --stage N    run stage N only
@@ -22,6 +23,7 @@
 #                                   also set the operator's own values (stage 8): call, address
 #                                   book, channel plan, tables, identity and 5066 files. The channel plan
 #                                   also gets the calling, data and voice rows of each worked service
+#   --review-values                interactive review for guided setup with --station-files
 #   --peer-station-files DIR        the station files of another station: the 5066 peer map is built
 #                                   from its identity files. Give it once for each station
 #
@@ -116,7 +118,7 @@ SDR_SHA=${MARSCOM_SDRPLAY_SHA:-3a97ca764263bbe76fb0f2220e6408942357e8864c19e1408
 NAMES=([0]="Preflight" [1]="Quiet the computer" [2]="Packages" [3]="Sources" [4]="Message core"
        [5]="Web screen" [6]="Settings and service" [7]="Station screen" [8]="Radio" [9]="Receiver" [10]="Lock check")
 RESULT=()
-FRESH=0
+FRESH=0 REVIEW=0
 APT_READY=0  # --fresh read the package lists and downloaded the packages before its removal
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 PEERS=()
@@ -127,8 +129,14 @@ RADIO_PY=$STATION_SRC/scripts/station_radio.py
 TUNER_UNIT=$HOME/.config/systemd/user/ldg-tuner.service
 
 usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
+if [[ ${1-} == --guided ]]; then
+    shift
+    [[ -f $OWN/scripts/station_setup.py ]] || { echo "Use --guided in the full Station checkout." >&2; exit 2; }
+    exec python3 -IB "$OWN/scripts/station_setup.py" "$@"
+fi
 while (($#)); do
     case $1 in
+        --review-values) REVIEW=1 ;;
         --dry-run) DRY=1 ;;
         --verify) VERIFY=1 ;;
         --fresh) FRESH=1 ;;
@@ -149,6 +157,10 @@ while (($#)); do
     shift || { echo "A value is missing after the last option." >&2; exit 2; }
 done
 ((!${#PEERS[@]})) || [[ -n $VALUES ]] || { echo "--peer-station-files goes with --station-files." >&2; exit 2; }
+if ((REVIEW)) && { [[ -z $VALUES ]] || ((FRESH || ${#PEERS[@]})); }; then
+    echo "Use --review-values with one local --station-files folder only." >&2
+    exit 2
+fi
 [[ $SCREEN =~ ^(monitor|none)?$ ]] || { echo "--screen is monitor or none." >&2; exit 2; }
 for n in "$TO" "${ONLY:-0}"; do
     [[ $n =~ ^([0-9]|10)$ ]] || { echo "A stage is a number from 0 to 10." >&2; exit 2; }
@@ -426,7 +438,12 @@ apply_values() {
     say "Station values"
     if ((DRY)); then would "set the values of the station values directory (tables, identity, book, channel plan, settings)"; return 0; fi
     [[ -x $BIN/appliance-core ]] || die "The message core is not installed. Run stage 4 first."
-    values tables "$VALUES" "$STATE" "${PEERS[@]}"
+    if ((${REVIEW:-0})); then
+        # This review contains private addresses. Keep it on the operator's terminal, outside the log.
+        python3 -IB "$STATION_SRC/scripts/station_review.py" "$VALUES" "$STATE"
+    else
+        values tables "$VALUES" "$STATE" "${PEERS[@]}"
+    fi
     rc=$?
     ((rc == 0 || rc == 10)) || die "The station tables were not installed."
     if ((rc == 10)); then restart_both; fi

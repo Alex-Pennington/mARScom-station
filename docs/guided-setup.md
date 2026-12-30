@@ -1,5 +1,9 @@
 # The guided setup of the station files
 
+For initial installation, run `scripts/install.sh --guided`. To change installed values,
+open [mARScom Station Setup](operator-setup.md) again. It uses the editor described below.
+The operator installer excludes the separate transmit controls.
+
 `scripts/guided_setup.py` asks for the values of your station in plain words and writes the station files. It then
 offers to install them. You use only the keyboard. You do not edit a file.
 
