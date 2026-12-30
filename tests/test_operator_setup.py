@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Operator setup in temporary folders. Set GALE_REHEARSE_CORE to include the isolated restart test."""
 import contextlib
+import functools
 import io
+import json
 import os
 from pathlib import Path
 import socket
@@ -26,7 +28,9 @@ HEAD = "name,kind,call,service\n"
 ROW = "FAR,station,TESTB,amateur\n"
 
 
-class Operator(unittest.TestCase):
+class Station(unittest.TestCase):
+    """A station in temporary folders."""
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -87,11 +91,12 @@ class Operator(unittest.TestCase):
     def plan(self):
         return review.Review(self.files, self.state, self.api)
 
+class Operator(Station):
     def test_delete_last_peer_and_contact_and_keep_screen_entry(self):
         self.seed()
         edit = self.plan()
-        self.assertIn("Remove contact FAR (amateur)", edit.lines)
-        self.assertIn("Remove amateur peer TESTB", edit.lines)
+        self.assertIn("Remove contact FAR (ARS)", edit.lines)
+        self.assertIn("Remove ARS peer TESTB", edit.lines)
         self.assertIn("Keep station contact LOCAL", edit.lines)
         self.assertEqual(edit.apply(lambda: True), 10)
         self.assertEqual(set(self.live), {"LOCAL"})
@@ -121,12 +126,12 @@ class Operator(unittest.TestCase):
             sv.tables({PEER: self.peer.read_text() + extra}, self.state)
         self.files[PEER] = extra
         plan = self.plan()
-        self.assertIn("Remove amateur peer TESTB", plan.lines)
-        self.assertIn("Keep amateur peer TESTC", plan.lines)
+        self.assertIn("Remove ARS peer TESTB", plan.lines)
+        self.assertIn("Keep ARS peer TESTC", plan.lines)
         self.peer.write_text("ADDED 0x109\n")
         with self.assertRaises(sv.Refused):
             plan.apply(lambda: True)
-        self.assertTrue(self.plan().conflicts)
+        self.assertTrue(self.plan().asks)
         self.assertEqual(self.peer.read_text(), "ADDED 0x109\n")
 
     def test_external_peer_is_preserved_and_no_book_is_not_empty_book(self):
@@ -158,7 +163,7 @@ class Operator(unittest.TestCase):
     def test_contact_name_collision_across_services_blocks_apply(self):
         self.seed()
         self.files["book.csv"] += ROW.replace("amateur", "other")
-        with self.assertRaisesRegex(sv.Refused, "another name"):
+        with self.assertRaisesRegex(sv.Refused, "contact FAR on the station is different"):
             self.plan().apply(lambda: True)
         self.assertEqual(self.live["FAR"]["service"], "amateur")
 
@@ -197,8 +202,8 @@ class Operator(unittest.TestCase):
         del self.files[NODE]
         self.files[PEER] = "TESTB 0x102\n"
         edit = self.plan()
-        self.assertIn("Remove the address for amateur", edit.lines)
-        self.assertIn("Remove the installed amateur 5066 node address", edit.lines)
+        self.assertIn("Remove the address for ARS", edit.lines)
+        self.assertIn("Remove the installed ARS 5066 node address", edit.lines)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(edit.apply(lambda: True), 10)
         self.assertFalse(Path(review.installed(NODE)).exists())
@@ -207,7 +212,7 @@ class Operator(unittest.TestCase):
     def test_verify_after_reboot_detects_stale_values_and_emcon(self):
         self.seed()
         self.silent = False
-        problems = op.problems(self.files, self.state, self.api, lambda a: True)
+        problems = op.problems(self.files, self.state, self.api, lambda a: True, boot=True)
         self.assertTrue(any("Radio silence" in msg for msg in problems))
         self.assertTrue(any("removed contact" in msg for msg in problems))
         self.assertNotIn("book_remove", self.commands)
@@ -225,7 +230,7 @@ class Operator(unittest.TestCase):
 
     def test_a_saved_draft_is_not_confirmation_even_if_it_matches_the_station(self):
         receipt = self.home / "confirmed"
-        with (patch.object(op, "CONFIRMATION", receipt), patch.object(op, "problems", side_effect=lambda *_: []),
+        with (patch.object(op, "CONFIRMATION", receipt), patch.object(op, "problems", side_effect=lambda *_, **__: []),
               patch.object(sv, "built", return_value=(self.files, 0, [])),
               contextlib.redirect_stdout(io.StringIO()) as output):
             self.assertEqual(op.verify(), 1)
@@ -302,6 +307,327 @@ class Operator(unittest.TestCase):
         editor = op.Editor(gs.Folder(str(self.home / "new")), self.screen, core=self.api)
         for _, _, action in editor.items():
             self.assertNotIn(action, (editor.ready, editor.stop_at_start))
+
+
+SILENT_ROW = "FAR  station  TESTB"
+RADIO = {"radios": [{"radio": "FT897", "driver": "yaesu", "driver_file": "ft897.json", "transmit": True,
+                     "cat_port": "/dev/serial/by-id/usb-X-if00-port0", "ptt_port": "/dev/serial/by-id/usb-X-if01-port0",
+                     "ptt": "rts"}]}
+HEAD_RADIO = {"radios": [{"radio": "FT897", "driver": "draws-unit", "ptt": "draws-send", "transmit": True}]}
+
+
+class Faults(Station):
+    """The faults that a clean installation found (Alex-Pennington/mARScom#111)."""
+
+    def setUp(self):
+        super().setUp()
+        self.top = str(self.home / "values")
+        self.out, self.channels = [], {}
+        self.screen = gs.Screen(read=lambda _: "Y", write=self.out.append)
+
+    def api(self, req):
+        if req["cmd"] == "setup_status" and getattr(self, "new", False):
+            return {"setup_needed": True}
+        if req["cmd"] == "keying_settings":
+            return {"keying": {"ptt_line": "rts"}}
+        if req["cmd"] == "channel_put":
+            self.channels[req["name"]] = {k: v for k, v in req.items() if k != "cmd"}
+            return {"ok": True}
+        if req["cmd"] == "channels_list":
+            return {"channels": list(self.channels.values())}
+        return super().api(req)
+
+    def write(self, files):
+        for rel, text in files.items():
+            path = Path(self.top, rel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def text(self):
+        return "\n".join(self.out)
+
+    def review(self, *answers):
+        left, output = list(answers), io.StringIO()
+        with patch("builtins.input", lambda prompt="": (print(prompt), left.pop(0))[1]), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            code = review.main(self.top, self.state)
+        self.assertEqual(left, [], output.getvalue())
+        return code, output.getvalue()
+
+    def editor(self, **parts):
+        folder = gs.Folder(self.top)
+        return op.Editor(folder, self.screen, core=self.api, state=self.state, **parts)
+
+    def radio_installed(self, table=RADIO):
+        Path(sv.ETC).mkdir(parents=True, exist_ok=True)
+        Path(sv.ETC, "radios.json").write_text(json.dumps(table))
+
+    # F2
+
+    def test_ready_is_offered_only_with_a_transmitting_radio(self):
+        def offered():
+            editor = self.editor()
+            return [editor.ready == a for _, _, a in editor.items()].count(True), \
+                [editor.stop_at_start == a for _, _, a in editor.items()].count(True)
+        self.write(self.files)
+        self.assertEqual(offered(), (0, 0))
+        self.radio_installed()
+        self.assertEqual(offered(), (0, 1), "the files name no transmitter")
+        self.write({"radios.json": json.dumps(RADIO)})
+        with patch.object(sv, "check", return_value=[]):
+            self.assertEqual(offered(), (1, 1))
+            self.radio_installed(HEAD_RADIO)
+            self.assertEqual(offered(), (0, 0))
+
+    def test_the_editor_names_its_own_command(self):
+        self.assertIn("marscom-setup --edit", self.editor().again())
+
+    # F3
+
+    def screen_contact(self):
+        self.seed()
+        self.files["book.csv"] = HEAD + ROW
+        self.files[PEER] = "TESTB 0x102\n"
+        self.live["FAR"].update(call="TESTE", source="local")
+        self.write(self.files)
+
+    def settled(self):
+        files = sv.built(self.top)[0]
+        self.assertEqual(review.Review(files, self.state, self.api).differences, [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(sv.core(files, self.state), 0)
+        self.assertEqual(sv.read_kept(os.path.join(self.state, sv.KEPT)).keys() - {"station call"}, set())
+        self.assertEqual(sv.read_text(os.path.join(self.state, review.RECEIPT)), sv.State.h(files))
+
+    def test_keep_the_contact_of_the_station(self):
+        self.screen_contact()
+        code, out = self.review("1", "Y")
+        self.assertEqual(code, 0, out)
+        self.assertIn("TESTE", out)
+        self.assertIn("TESTB  ARS", out)
+        self.assertNotIn("book_remove", self.commands)
+        self.assertIn("FAR,station,TESTE,amateur", sv.built(self.top)[0]["book.csv"])
+        self.settled()
+
+    def test_use_the_contact_of_the_setup(self):
+        self.screen_contact()
+        code, out = self.review("7", "2", "Y")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("FAR", self.live)  # the next step of the installer adds the row of the setup
+        with contextlib.redirect_stdout(io.StringIO()):
+            sv.core(sv.built(self.top)[0], self.state)
+        self.assertEqual(self.live["FAR"]["call"], "TESTB")
+        self.settled()
+
+    def test_nothing_changes_without_the_y(self):
+        self.screen_contact()
+        for choice in ("1", "2"):
+            self.commands.clear()
+            self.assertEqual(self.review(choice, "N")[0], 2)
+            self.assertNotIn("book_remove", self.commands)
+            self.assertEqual(self.live["FAR"]["call"], "TESTE")
+            self.assertEqual(Path(self.top, "book.csv").read_text(), HEAD + ROW)
+
+    def changed_lists(self):
+        self.files.update({OWN: "TESTA\n", NODE: "0x011\n", PEER: "TESTB 0x102\n"})
+        with contextlib.redirect_stdout(io.StringIO()):
+            sv.tables(self.files, self.state)
+            sv.core(self.files, self.state)
+        self.address = ["TESTS"]
+        Path(review.installed(NODE)).write_text("0x022\n")
+        self.peer.write_text("TESTC 0x103\n")
+        self.write(self.files)
+
+    def test_keep_the_address_and_the_lists_of_the_station(self):
+        self.changed_lists()
+        code, out = self.review("1", "1", "1", "Y")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.address, self.peer.read_text()), (["TESTS"], "TESTC 0x103\n"))
+        self.assertEqual(Path(self.top, PEER).read_text(), "TESTC 0x103\n")
+        self.settled()
+
+    def test_use_the_address_and_the_lists_of_the_setup(self):
+        self.changed_lists()
+        code, out = self.review("2", "2", "2", "Y")
+        self.assertEqual(code, 10, out)
+        with contextlib.redirect_stdout(io.StringIO()):
+            sv.core(sv.built(self.top)[0], self.state)
+        self.assertEqual((self.address, self.peer.read_text()), (["TESTA"], "TESTB 0x102\n"))
+        self.assertEqual(Path(review.installed(NODE)).read_text(), "0x011\n")
+        self.settled()
+
+    # F4
+
+    def test_the_review_covers_each_kind_of_station_file(self):
+        self.assertEqual(set(review.COVER), set(sv.PLACES.values()), "a kind of station file is not in the review")
+        service = json.loads((ROOT / "plans/services/amateur.json").read_text())
+        service["messages"]["encryption"] = True
+        samples = {"conf": ("appliance.conf", "station = TESTB\n"), "book": ("book.csv", HEAD + ROW),
+                   "plan": ("core-channels.csv", "name,service\nTEST1,amateur\n"),
+                   "settings": ("core-settings.conf", "ptt-line = DTR\n"),
+                   "service": ("services/amateur.json", json.dumps(service)),
+                   "channel": ("channels/amateur.json", '{"channels": [{"label": "TEST1"}]}'),
+                   "identity": (OWN, "TESTA\n"), "address5066": (NODE, "0x101\n"), "peers": (PEER, "TESTB 0x102\n"),
+                   "time": ("chrony/timesync.conf", "server time.invalid\n"), "radio": ("radios.json", json.dumps(RADIO)),
+                   "tuner": ("ldg-tuner.conf", "x = 1\n"), "unused": ("core.argv", "x\n"),
+                   "manual": ("network/lan.conf", "x\n")}
+        self.assertEqual(set(samples), set(sv.PLACES.values()))
+        self.new = True
+        base = {"appliance.conf": "station = TESTA\n"}
+        before = review.Review(base, self.state, self.api).lines
+        self.assertIn("Set the station call  TESTA", before)
+        for kind, (rel, value) in samples.items():
+            with self.subTest(kind):
+                self.assertEqual(sv.kind_of(rel), kind)
+                self.assertNotEqual(review.Review({**base, rel: value}, self.state, self.api).lines, before)
+
+    def test_the_review_of_a_new_station_names_the_values(self):
+        self.new = True
+        service = json.loads((ROOT / "plans/services/amateur.json").read_text())
+        service["messages"]["encryption"] = True
+        files = {"appliance.conf": "station = TESTA\n", OWN: "TESTA\n", NODE: "0x101\n",
+                 "services/amateur.json": json.dumps(service), "radios.json": json.dumps(RADIO),
+                 "gale-key.conf": "ptt-line = rts\naudio-card = CODEC\n"}
+        lines = "\n".join(review.Review(files, self.state, self.api).lines)
+        for words in ("Set the station call  TESTA", "Set address for ARS  TESTA", "Set ARS node address  0x101",
+                      "encryption OFF to ON", "Install the radio  FT897: control port usb-X-if00-port0",
+                      "PTT line RTS, sound card CODEC", "gives no permission to transmit"):
+            self.assertIn(words, lines)
+        self.assertNotIn("amateur", lines)
+
+    # F5 and F6
+
+    def checking(self):
+        self.seed()
+        self.files = {"appliance.conf": "station = TESTA\n", "book.csv": HEAD + ROW, PEER: "TESTB 0x102\n"}
+        self.write(self.files)
+        del self.live["LOCAL"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            sv.core(sv.built(self.top)[0], self.state)
+        for name, value in (("VALUES", Path(self.top)), ("CONFIRMATION", self.home / "ok"),
+                            ("LAST_CHECK", self.home / "last")):
+            edit = patch.object(op, name, value)
+            edit.start()
+            self.addCleanup(edit.stop)
+        edit = patch.object(op, "problems", functools.partial(op.problems, run=lambda a: True, system=self.system))
+        edit.start()
+        self.addCleanup(edit.stop)
+        sv.write_private(str(self.home / "ok"), sv.State.h(sv.built(self.top)[0]))
+
+    def verify(self, boot=False):
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch.object(time, "sleep"):
+            code = op.verify(boot)
+        return code, out.getvalue()
+
+    def test_a_check_in_operation_is_not_a_fault(self):
+        self.checking()
+        self.silent = False
+        code, out = self.verify()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Radio silence (EMCON) is off", out)
+        code, out = self.verify(boot=True)
+        self.assertEqual(code, 1)
+        self.assertIn("F11", out)
+
+    def test_the_result_of_the_check_at_startup_is_shown_later(self):
+        self.checking()
+        self.silent = False
+        self.verify(boot=True)
+        self.silent = True
+        code, out = self.verify()
+        self.assertEqual(code, 0, out)
+        self.assertIn("Check at the last start", out)
+        self.assertIn("Restore EMCON", out)
+
+    def test_an_apply_waits_for_radio_silence(self):
+        self.silent = False
+        def read(prompt):
+            self.out.append(prompt)
+            self.silent = True
+            return ""
+        op.wait_silence(gs.Screen(read, self.out.append), self.api)
+        self.assertIn("F11", self.text())
+        self.assertNotIn("emcon", self.commands)
+
+    def test_the_editor_opens_with_radio_silence_off(self):
+        self.write(self.files)
+        self.silent = False
+        editor = self.editor()
+        with patch.object(gs.Setup, "run", return_value=0):
+            self.assertEqual(editor.run(), 0)
+        self.assertIn("F11", self.text())
+
+    # F7
+
+    def test_a_radio_on_a_pi(self):
+        files = {"radios.json": json.dumps(HEAD_RADIO)}
+        op.check_radio(files, self.system)
+        self.write(self.files)
+        self.radio_installed(HEAD_RADIO)
+        editor = self.editor()
+        with patch.object(gs.Setup, "run", return_value=0):
+            editor.run()
+        self.assertIn("THE RADIO OF THIS STATION IS ON A RASPBERRY PI", self.text())
+        editor.radio()
+        self.assertIsNone(editor.radio_not_installed())
+        self.assertNotIn("radios.json", editor.files)
+
+    def test_no_false_fault_for_a_radio_on_a_pi(self):
+        self.seed()
+        self.files = {"appliance.conf": "station = TESTA\n", "radios.json": json.dumps(HEAD_RADIO)}
+        self.radio_installed(HEAD_RADIO)
+        self.write({"appliance.conf": self.files["appliance.conf"]})
+        with patch.object(sv, "check", return_value=[]):
+            found = op.problems(self.files, self.state, self.api, lambda a: True, folder=self.top, system=self.system)
+        self.assertNotIn("The active radio differs", " ".join(found))
+
+    # F8
+
+    def link(self, target):
+        binary = self.home / ".local/bin" / op.APP
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.unlink(missing_ok=True)
+        binary.symlink_to(target)
+        return binary
+
+    def test_a_moved_release_folder(self):
+        old = self.home / "old/scripts/station_setup.py"
+        with patch.object(gs, "systemctl", return_value=(0, "")):
+            binary = self.link(old)
+            with self.assertRaises(sv.Refused):
+                op.shortcuts(self.home, gs.Screen(lambda _: "N", self.out.append))
+            self.assertEqual(os.readlink(binary), str(old))
+            op.shortcuts(self.home, self.screen)
+            self.assertEqual(binary.resolve(), op.SCRIPT)
+            old.parent.mkdir(parents=True)
+            old.write_text("x")
+            self.link(old)
+            with self.assertRaisesRegex(sv.Refused, "another release folder"):
+                op.shortcuts(self.home, self.screen)
+            for foreign in ("/usr/bin/true", str(self.home / "gone/tool")):
+                binary = self.link(foreign)
+                with self.assertRaisesRegex(sv.Refused, "another program"):
+                    op.shortcuts(self.home, self.screen)
+                self.assertEqual(os.readlink(binary), foreign)
+
+    # F9
+
+    def test_an_absent_usb_radio(self):
+        self.radio_installed()
+        self.system.by_id_ports.return_value = []
+        self.system.audio_cards.return_value = []
+        found = " ".join(op.problems(self.files, self.state, self.api, lambda a: "is-active" not in a or "--user" in a,
+                                     system=self.system))
+        self.assertIn("The radio is not connected", found)
+        self.assertNotIn("installer", found)
+
+    # texts
+
+    def test_the_address_book_counts_the_station(self):
+        self.seed()
+        self.write({"appliance.conf": "station = TESTA\n", "book.csv": HEAD})
+        values = {label: value for label, value, _ in self.editor().items()}
+        self.assertEqual(values["Address book"], "0 in your setup, 2 on the station")
 
 
 def free_port():
