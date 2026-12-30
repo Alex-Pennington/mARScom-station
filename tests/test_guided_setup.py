@@ -17,6 +17,7 @@ import glob
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -327,6 +328,41 @@ class Complete(Base):
         p = subprocess.run([sys.executable, "-I", os.path.join(REPO, "scripts/station_values.py"), "check", self.dir],
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stdout)
+
+    def test_the_steps_to_transmit_are_named_and_no_command_is_printed(self):
+        self.devices()
+        code, text = self.play(CALL, *SERVICE, *self.radio("1"), *BOOK, "", "1")
+        self.assertEqual(code, 0, text)
+        self.assertNotIn("--review-values", text)
+        steps = ("To transmit, do these steps in this order:", "Restart the computer.",
+                 'Select "Make the station ready to transmit".')
+        for words in steps:
+            self.assertIn(words, text)
+        self.assertIn("Message rules: the ARS rules", text)
+
+    def test_the_address_book_names_the_service_on_the_screen(self):
+        _code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), *BOOK, "9")
+        self.assertIn("  Far  TESTB  ARS", text)
+        self.assertNotIn("TESTB  amateur", text)
+
+    def test_a_radio_that_nobody_tested_is_marked(self):
+        self.devices()
+        _code, text = self.play(CALL, *SERVICE, *self.radio("1", model="ft857d"))
+        self.assertRegex(text, r"Yaesu FT-857D  \(not tested on a real radio\)")
+        self.assertRegex(text, r"Yaesu FT-897D\n")
+        self.assertEqual(text.count("Nobody has tested the Yaesu FT-857D on a real radio"), 1)
+        self.assertIn("dummy load", text.split("Nobody has tested the Yaesu FT-857D")[1].split("\n")[0])
+        _code, text = self.play("8", *self.radio("1"))
+        self.assertNotIn("Nobody has tested the Yaesu FT-897D", text)
+
+    def test_a_long_list_of_radios_fits_the_screen(self):
+        many = [{"model": f"Maker MODEL-{i:04}SG", "transmit": i < 5, "tested": i == 4} for i in range(37)]
+        lines = gs.radio_list(many)
+        shown = ["", "RADIO", "Now: (empty)", "Select your radio.", *lines, "Type the number. Enter: no change.", "> "]
+        self.assertLessEqual(len(shown), 24)
+        self.assertLessEqual(max(map(len, shown)), 80)
+        numbers = [int(n) for line in lines for n in re.findall(r"(?:^|\s)(\d+)  [MN]", line)]
+        self.assertEqual(numbers, list(range(1, 39)))
 
     def test_ars_with_no_private_module(self):
         code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "3")
@@ -877,6 +913,8 @@ class Ready(Base):
         self.assertLess(text.index("IS THE RADIO SAFE?"), text.index("The setup will start these programs"))
         self.assertLess(text.index("also when no person is there"), text.index("Do this now?"))
         self.assertIn("These steps are missing:\n  the first on-air key is not recorded", text)
+        self.assertIn("On the station screen open SETTINGS, then STEPS.", text)
+        self.assertIn('made in the engineering kiosk', text)
         self.assertIn("These programs now start at each start of the computer.", text)
 
     def test_an_enable_that_fails_restores_both_states(self):

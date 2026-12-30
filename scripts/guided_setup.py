@@ -26,7 +26,6 @@ import io
 import json
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -53,6 +52,7 @@ TREE = os.path.expanduser("~/.local/share/marscom-install/station")
 # of the others are in the table plans/message-rules.json.
 with open(os.path.join(REPO, "plans", "message-rules.json"), encoding="utf-8") as _f:
     MODULES = {None: "the ACP message forms as written", **json.load(_f)}
+MODULES["ars"] = "the ARS rules"  # the screen name of that service
 LOAD, OFF = "load", "off"
 STATE = os.path.expanduser("~/.local/state/marscom-install")  # STATE in install.sh
 NODE_FORM = "type 0x and 1 to 7 of 0-9 and A-F, from 0x1 to 0xFFFFFFE, for example "
@@ -74,6 +74,10 @@ class Stop(Exception):
 
 class Leave(Exception):
     """The person leaves one subject with no change."""
+
+
+class Interrupted(KeyboardInterrupt):
+    """Ctrl-C while the installer ran. The installer has ended and has printed its own report."""
 
 
 class Unconfirmed(Exception):
@@ -152,11 +156,11 @@ class Screen:
     def refused(self, why, do):
         self.say("", f"NOT ACCEPTED: {plain(why)}", f"WHAT TO DO: {do}", "")
 
-    def choose(self, prompt, items, keep=""):
+    def choose(self, prompt, items, keep="", lines=None):
         """The index of the item that the person selects, or None for Enter when keep says what Enter does.
-        Nothing is preselected."""
+        Nothing is preselected. lines: the list as it is shown, when it is not one numbered item on each line."""
         while True:
-            self.say("", prompt, *(f"  {i}  {t}" for i, t in enumerate(items, 1)))
+            self.say("", prompt, *(lines or [f"  {i}  {t}" for i, t in enumerate(items, 1)]))
             a = self.ask("Type the number." + (f" Enter: {keep}." if keep else ""))
             if keep and not a:
                 return None
@@ -212,6 +216,18 @@ def fsync(path):
 def own_list(service):
     """The program has a channel list for this service."""
     return os.path.isfile(os.path.join(REPO, "plans", "channels", f"{service}.json"))
+
+
+def radio_list(models):
+    """The list of the radios, each with its number. Those that can transmit have a line each. The others are in three
+    columns, so that the list stays on a screen of 24 lines."""
+    out = [f"  {n:>2}  {m['model']}" + ("" if m["tested"] else "  (not tested on a real radio)")
+           for n, m in enumerate(models, 1) if m["transmit"]]
+    others = [f"{n:>2}  {m['model']}" for n, m in enumerate(models, 1) if not m["transmit"]]
+    if others:
+        out.append("These radios are not supported to transmit:")
+        out += ["  " + "".join(f"{cell:<26}" for cell in others[i:i + 3]).rstrip() for i in range(0, len(others), 3)]
+    return out + [f"  {len(models) + 1:>2}  No transmitter: the station only receives"]
 
 
 def count(n):
@@ -308,9 +324,26 @@ def set_line(text, key, value):
     return "".join(f"{ln}\n" for ln in keep + ([f"{key} = {value}"] if value is not None else []))
 
 
+def run_installer(argv, **pipes):
+    """Run the installer and wait until it has ended by itself: (its status, its captured output). Ctrl-C reaches the
+    installer from the terminal, and it then runs its transmit lock check and reports. subprocess.run would kill it
+    0.25 s later. Each further Ctrl-C is only noted too. Raises Interrupted after a Ctrl-C."""
+    caught = []
+    # A handler, not SIG_IGN: the child gets the default action for a caught signal and can set its own.
+    old = signal.signal(signal.SIGINT, lambda n, _frame: caught.append(n))
+    try:
+        with subprocess.Popen(argv, **pipes) as child:
+            out = child.communicate()[0]
+    finally:
+        signal.signal(signal.SIGINT, old)
+    if caught:
+        raise Interrupted
+    return child.returncode, out
+
+
 def run_install(argv):
-    """The one call of the installer. The tests replace it."""
-    return subprocess.run([*argv, "--review-values"]).returncode
+    """The one call of the installer for station files. The tests replace it."""
+    return run_installer([*argv, "--review-values"])[0]
 
 
 def systemctl(*args, root=False):
@@ -459,7 +492,7 @@ class Setup:
         return sorted(r[9:-5] for r in self.files if sv.kind_of(r) == "service")
 
     def title(self, name):
-        return self.tables()[name].get("display_name") or name
+        return self.tables().get(name, {}).get("display_name") or name
 
     def add_service(self):
         tables, chosen = self.tables(), self.chosen()
@@ -657,7 +690,7 @@ class Setup:
             text = self.files.get("book.csv", "")
             rows = list(csv.DictReader(io.StringIO(text)))
             self.screen.say("", "ADDRESS BOOK", "These are the stations that you send messages to.",
-                            *(f"  {r['name']}  {r.get('call') or ''}  {r['service']}" for r in rows))
+                            *(f"  {r['name']}  {r.get('call') or ''}  {self.title(r['service'])}" for r in rows))
             n = self.screen.choose("Address book:", ["Add a station", "Remove a station", "Use an address book file"],
                                    keep="no change")
             if n is None:
@@ -738,8 +771,8 @@ class Setup:
         models = ri.load_models()
         while True:
             n = self.screen.choose(f"RADIO\nNow: {self.radio_state()}\nSelect your radio.",
-                                   [m["model"] + ("" if m["transmit"] else "  (not supported to transmit)")
-                                    for m in models] + ["No transmitter: the station only receives"], keep="no change")
+                                   [m["model"] for m in models] + ["No transmitter"], keep="no change",
+                                   lines=radio_list(models))
             if n is None:
                 return
             if n == len(models):
@@ -748,6 +781,9 @@ class Setup:
                 break
             self.screen.refused(f"this version cannot transmit with the {models[n]['model']}.",
                                 "select another radio, or select \"No transmitter\".")
+        if not models[n]["tested"]:
+            self.screen.say("", f"Nobody has tested the {models[n]['model']} on a real radio: do the first transmission "
+                            "into a dummy load.")
         try:
             self.transmitter(models[n])
         except Leave:  # back to the radio question: on a first run the radio must not be passed over
@@ -1055,7 +1091,9 @@ class Setup:
             s.say("THE STATION CAN TRANSMIT NOW.")
         if missing:
             s.say("These steps are missing:", *(f"  {w}" for w in missing),
-                  "Do the transmit steps on the STEPS screen of the station.")
+                  "On the station screen open SETTINGS, then STEPS. It has DUMMY LOAD and FIRST ON AIR.",
+                  'The bench key and the PTT line step are not on it: it says "made in the engineering kiosk".',
+                  "Ask the person who supports your station to make them. FIRST ON AIR is possible only after them.")
         if silent:
             n = sum(core.get(k) or 0 for k in ("queued", "written"))  # as the question of F11 counts them
             s.say(*([f"Messages that wait: {n}."] if n else []),
@@ -1248,8 +1286,7 @@ class Setup:
         if empty:
             s.say("", "These values are empty:", *(f"  {label}" for label in empty))
         argv = ["bash", INSTALL, "--station-files", self.folder.top]
-        s.say("", "The station files pass the checks. This command installs them:",
-              f"  {shlex.join(argv)} --review-values")
+        s.say("", "Your values pass the checks. They are saved, and not installed yet.")
         if self.no_radio_to_open():
             later = s.choose("INSTALL NOW?", ["Install", "Do not install now"]) == 1
         elif self.install_reads_the_radio():
@@ -1266,6 +1303,7 @@ class Setup:
                   "Then start this setup again.")
             return 0
         code = self.install(argv)
+        self.files = self.folder.files()  # the review can have taken a value of the station
         if code:
             s.refused(f"the installation stopped (exit {code}).",
                       "read the lines above and correct what they name. Then start this setup again.")
@@ -1291,8 +1329,11 @@ class Setup:
                 s.say("The programs that transmit start at each start of the computer. Restart the computer to use the new "
                       "files. A radio on a dummy load, or a radio that is off, is safe.")
             else:
-                s.say("To transmit: restart the computer. Start this setup again and select \"Make the station ready to "
-                      "transmit\".")
+                s.say("", "To transmit, do these steps in this order:",
+                      "  1. Connect the radio to a dummy load. Restart the computer.",
+                      f"  2. {self.again()}.",
+                      '  3. Select "Make the station ready to transmit".',
+                      "  4. Do what that choice then tells you: the STEPS screen and F11.")
         return 0
 
     def no_radio_to_open(self):
@@ -1310,10 +1351,14 @@ class Setup:
         return bool(cat and ptt and not any(r.get("transmit") for r in self.installed_rows())
                     and not ri.same_device(self.system, cat, ptt))
 
+    def again(self):
+        """How the person opens this setup again."""
+        return "Start this setup again"
+
     def radio_not_installed(self):
         """What is not true of the installed radio after an installation, and what to do, or None. install.sh installs
         a radio one time only, and ends without an error when the USB devices are not there."""
-        if sv.head_row(self.files.get("radios.json", "{}")):
+        if sv.head_row(self.files.get("radios.json", "{}")) or sv.head_row(self.installed()):
             return None
         mine, change = self.table()[1], "This version of the installation cannot change or remove an installed radio."
         ask = "ask the person who supports your station. Until then, do not transmit with this station."
@@ -1361,11 +1406,14 @@ def main(argv=None, screen=None, setup_class=Setup, **parts):
     try:
         folder.lock()
         return setup_class(folder, screen, **parts).run()
+    except Interrupted:
+        return 130
     except (Stop, KeyboardInterrupt):
         screen.say("", "Stopped. The saved values are complete. Start the setup again to continue.")
         return 3
     except sv.Refused as e:
-        screen.refused(e, "close the other window, or correct the file that the message names. Then start again.")
+        screen.refused(e, "close the other window. Then start again." if "another window" in str(e)
+                       else "correct what the message names. Then start the setup again.")
         return 2
     except Unconfirmed as e:
         screen.refused(f"the new values are saved, but the disk did not confirm them: {e}.",

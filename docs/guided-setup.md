@@ -2,7 +2,7 @@
 
 For initial installation, run `scripts/install.sh --guided`. To change installed values,
 open [mARScom Station Setup](operator-setup.md) again. It uses the editor described below.
-The operator installer excludes the separate transmit controls.
+The editor has the two transmit choices only when a USB radio that transmits is installed.
 
 `scripts/guided_setup.py` asks for the values of your station in plain words and writes the station files. It then
 offers to install them. You use only the keyboard. You do not edit a file.
@@ -69,13 +69,16 @@ The radio interface can be one USB device with two ports, or two separate USB ad
   station controller holds the control port for itself. Use an interface with two ports, or add a second adapter for
   the PTT line.
 
+The list of radios marks each model that nobody has tested on a real radio. Do the first transmission of such a radio
+into a dummy load. The models that cannot transmit are in columns under their own heading.
+
 "Go back" at a port, at the sound card or at a failed check returns to the radio question. The setup does not ask
 "IS THE RADIO SAFE" before the installation when the files name no transmitter and this computer has none installed.
 
 ## Encryption
 
 The setup writes `messages.encryption` and `messages.module` in `services/<service>.json`. SETTINGS does not show
-them. The words for each set of message rules are in `plans/message-rules.json`. The operator is responsible for the
+them. The words for each set of message rules are in `plans/message-rules.json`. The setup names the rules of ARS "the ARS rules". The operator is responsible for the
 choice. The ARS key is published. It is not secret.
 
 A service file can name a module that the program does not have. The setup says so and does not install it: this
@@ -101,7 +104,9 @@ dummy load, or a radio that is off, is safe.
 6. Examine the messages that wait on the OUTBOX screen. Cancel each message that you do not want to send.
 7. Press F11 on the station screen. The question tells how many messages wait and which automatic modes are on. Press
    `y` to turn radio silence off, or `n` to keep it on. Only this `y` lets the station transmit again.
-8. Do the missing transmit steps on the STEPS screen.
+8. Do the missing transmit steps on the STEPS screen (SETTINGS, then STEPS). DUMMY LOAD and FIRST ON AIR are there.
+   The bench key and the PTT line step are made in the engineering kiosk: ask the person who supports your station.
+   FIRST ON AIR is possible only after them.
 
 Each start of the message core turns radio silence on, also when it was off before. It stays on when the start of the
 programs fails. The setup never turns it off. The automatic permissions go off with it: give them again when you need
