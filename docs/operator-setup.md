@@ -65,7 +65,7 @@ Do the steps in this order. Before step 1 your radio must be installed: open
    off. From this time the station can transmit.
 7. Open **mARScom Station Setup** and select **Test the transmitter into the dummy
    load**. It makes the bench key and the PTT line step. The STEPS screen does not
-   have them: it says "made in the engineering kiosk". See
+   have them: it says "made in Station Setup". See
    [the transmit test](#the-transmit-test).
 8. On the STEPS screen do **FIRST ON AIR**. It transmits. Read its question first.
 

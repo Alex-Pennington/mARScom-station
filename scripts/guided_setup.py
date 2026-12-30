@@ -1095,8 +1095,7 @@ class Setup:
         if missing:
             s.say("These steps are missing:", *(f"  {w}" for w in missing),
                   "On the station screen open SETTINGS, then STEPS. It has DUMMY LOAD and FIRST ON AIR.",
-                  'The bench key and the PTT line step are not on it: it says "made in the engineering kiosk".',
-                  f'To make them, in mARScom Station Setup select "{TEST_TX}".',
+                  f'The bench key and the PTT line step are in mARScom Station Setup: select "{TEST_TX}".',
                   "First do DUMMY LOAD and turn radio silence off. FIRST ON AIR is possible only after them.")
         if silent:
             n = sum(core.get(k) or 0 for k in ("queued", "written"))  # as the question of F11 counts them

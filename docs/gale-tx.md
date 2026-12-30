@@ -657,7 +657,7 @@ choice e12 (`tools/bench_steps.py`), through the core's `step_prepare` and `step
 screen made them, the script giving the y and the typed answer itself, recorded as agent-attested.
 The core, the station controller and gale-key keep all five steps, and `steps` reports them all:
 when the bench or PTT line step is next or not done, the STEPS screen's summary line names it,
-"made in the engineering kiosk".
+"made in Station Setup" (since 2026-12-30; before that "made in the engineering kiosk").
 
 Alex's ruling, 2026-12-30: the bench key and the PTT line step are ALSO in Station Setup, where the tester looks at
 the radio's TX light and confirms it (choice "Test the transmitter into the dummy load", `scripts/station_setup.py`,

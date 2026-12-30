@@ -914,7 +914,7 @@ class Ready(Base):
         self.assertLess(text.index("also when no person is there"), text.index("Do this now?"))
         self.assertIn("These steps are missing:\n  the first on-air key is not recorded", text)
         self.assertIn("On the station screen open SETTINGS, then STEPS.", text)
-        self.assertIn('made in the engineering kiosk', text)
+        self.assertIn('Test the transmitter into the dummy load', text)
         self.assertIn("These programs now start at each start of the computer.", text)
 
     def test_an_enable_that_fails_restores_both_states(self):
