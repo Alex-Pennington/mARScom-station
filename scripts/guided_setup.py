@@ -443,9 +443,11 @@ class Setup:
         def make(a):
             if "#" in a:  # in appliance.conf the text after a '#' is a comment: a part of the call is lost
                 raise sv.Refused("a station call has no '#'")
+            if not sv.own_call_ok(a.upper()):
+                raise sv.Refused(f"a station call is {sv.OWN_CALL_WORDS}")
             return {"appliance.conf": set_line(self.files.get("appliance.conf", ""), "station", a.upper())}
         self.value("Type the station call. Enter: no change.", make,
-                   "type 1 to 16 letters, digits or '-', for example TEST-A.")
+                   "type 3 to 12 letters, digits or '-', with a letter, for example TEST-A.")
 
     # -- the services
 

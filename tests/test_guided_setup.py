@@ -406,6 +406,11 @@ class CallAndBook(Base):
         self.assertIn("a station call has no '#'", text)
         self.assertEqual(self.files()["appliance.conf"], "station = TEST-A\n")
 
+    def test_a_call_that_the_message_rules_refuse(self):
+        _code, text = self.play("t1", "abcdefghij123", CALL)
+        self.assertEqual(" ".join(text.split()).count("a station call is 3 to 12"), 2)
+        self.assertEqual(self.files()["appliance.conf"], "station = TEST-A\n")
+
     def test_a_station_that_the_message_core_refuses(self):
         for name, call in (("Far_away", "testb"), ("Far", "t"), ("Far", "testb-too-long"), ("Far away station", "")):
             self.play(CALL, *SERVICE)
