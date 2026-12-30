@@ -51,6 +51,7 @@
 # transmitter on a Raspberry Pi it installs this computer's side only and never changes the Pi.
 # MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
 # MARSCOM_GIT_BASE=URL takes the sources from URL/REPO.git instead of GitHub.
+# A run that Ctrl-C, TERM or HUP stops ends with 130, 143 or 129, after the lock check.
 # --fresh is in scripts/install_fresh.sh. Design: docs/install-from-scratch.md.
 set -uo pipefail
 
@@ -123,6 +124,8 @@ APT_READY=0  # --fresh read the package lists and downloaded the packages before
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 PEERS=()
 ARGS=("$@")  # as given, for a message that shows the command
+STOPPED='' RUNNING=0 LAST=''  # the signal that stopped the run; the stages run; the last stage that ended
+FETCHING=0  # the download of an update, before a source folder moves
 VALUES_PY=$STATION_SRC/scripts/station_values.py
 IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
 RADIO_PY=$STATION_SRC/scripts/station_radio.py
@@ -132,6 +135,8 @@ usage() { sed -n '3,/^set -uo/p' "$0" | sed '$d;s/^# \{0,1\}//'; }
 if [[ ${1-} == --guided ]]; then
     shift
     [[ -f $OWN/scripts/station_setup.py ]] || { echo "Use --guided in the full Station checkout." >&2; exit 2; }
+    MARSCOM_GUIDED_RUN=$(printf '%q ' "$0" --guided "$@")  # for the report of a stopped run
+    export MARSCOM_GUIDED_RUN
     exec python3 -IB "$OWN/scripts/station_setup.py" "$@"
 fi
 while (($#)); do
@@ -704,8 +709,9 @@ update_fetch() {
         -f $SRC/mARScom/station-pins.txt ]] || return 0
     # shellcheck source=scripts/install_fresh.sh
     . "$OWN/scripts/install_fresh.sh"
-    CURRENT=3
+    CURRENT=3 FETCHING=1
     fresh_fetch
+    FETCHING=0
 }
 
 # ---- Stage 4: message core ----
@@ -1914,13 +1920,55 @@ stage() {
     if ((n == 9)) && [[ ${RESULT[9]} != "would do" ]]; then
         RESULT[9]="records folder, health and time${GPS_STATE:+; $GPS_STATE} (${RESULT[9]})"
     fi
-    CURRENT=''
+    CURRENT='' LAST=$n
+}
+
+# ---- A run that did not complete ----
+
+# Ctrl-C, TERM and HUP. With no trap, finish() can get status 0, and the script goes on after a program that handles
+# the signal itself. In a run a second signal is ignored: the lock check and the report run to their end.
+stopped() {  # stopped NAME STATUS
+    trap '' INT TERM HUP PIPE
+    exec >&3 2>&4  # the signal can come while the output of a command goes to another place
+    STOPPED=$1
+    if ((RUNNING)); then say "Stopped by $1. Wait: the lock check runs."
+    else say "Stopped by $1. The run did not complete. Start the same command again."; fi
+    exit "$2"
+}
+end_report() {  # end_report STAGE OLD: the stage that was cut, or empty; 1 when this run left the old installation
+    local where="before stage 0" cmd
+    [[ -z $LAST ]] || where="after stage $LAST (${NAMES[LAST]})"
+    [[ -z $1 ]] || where="in stage $1 (${NAMES[$1]})"
+    if [[ -n $STOPPED ]]; then say "STOPPED $where by $STOPPED. The run did not complete."
+    else say "FAILED $where. The run did not complete."; fi
+    if (($2)); then say "The old installation was not changed. Its services were not stopped."
+    elif ((!DRY)); then
+        [[ -z $1 && -z $STOPPED ]] || say "The station is not complete."
+        ! systemctl --user is-active -q appliance-core || say "The message core runs."
+    fi
+    [[ -n $STOPPED ]] || say "Correct the fault that is named above."
+    if [[ -n ${MARSCOM_GUIDED_RUN-} ]]; then cmd=$MARSCOM_GUIDED_RUN
+    elif ((REVIEW)); then say "Then start the setup again, in the same way as before."; return 0
+    else cmd=$(printf '%q ' "$0" "${ARGS[@]}"); fi
+    say "Start the same command again to continue:"
+    say "  ${cmd% }"
 }
 
 finish() {
-    local rc=$? n call="manual"
+    local rc=$? n call="manual" cut=$CURRENT old=0
     trap - EXIT
+    trap '' INT TERM HUP PIPE
+    ((rc || !RUNNING)) || rc=1  # status 0 before the end of the run is not a success
     [[ -z $CURRENT ]] || RESULT[CURRENT]=failed
+    if [[ -n $STOPPED ]]; then
+        [[ -z $cut ]] || RESULT[cut]=stopped
+        # Stage 0 only reads, so the state now is that of the start.
+        [[ -n $LAST ]] || take_tx_start
+    fi
+    # A fresh run before its removal, with no earlier one that did not end well; or the download of an update of a
+    # complete installation.
+    ((!FRESH)) || [[ -e $FRESH_UNITS ]] || old=1
+    ((!FETCHING)) || [[ ! -e $STATE/installed.record ]] || old=1
     if ((FRESH)); then fresh_finish "$rc"; rc=$?; fi
     ((FRESH || DRY || rc)) || rm -rf "$BASE/download"  # what an update downloaded
     if [[ -z ${RESULT[10]-} ]]; then  # the lock check runs also when a stage stopped the run
@@ -1942,6 +1990,11 @@ finish() {
         say "  Each stage of this run passed. The log has the list."
     else
         for n in {0..10}; do say "$(printf '  %2d  %-22s %s' "$n" "${NAMES[n]}" "${RESULT[n]:-not run}")"; done
+    fi
+    if ((rc)); then  # nothing of the advice for a finished station
+        end_report "$cut" "$old"
+        [[ -z $LOG ]] || say "The log is $LOG"
+        exit "$rc"
     fi
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
@@ -2001,6 +2054,10 @@ finish() {
     exit "$rc"
 }
 
+exec 3>&1 4>&2  # for stopped()
+trap 'stopped Ctrl-C 130' INT
+trap 'stopped TERM 143' TERM
+trap 'stopped HUP 129' HUP
 if ((FRESH)); then
     [[ -f $STATION_SRC/scripts/install_fresh.sh ]] ||
         { echo "REFUSED: --fresh needs the whole mARScom-station checkout. Nothing was changed." >&2; exit 2; }
@@ -2022,6 +2079,7 @@ if ((UNDO)); then
     exit 0
 fi
 trap finish EXIT
+RUNNING=1
 stage 0
 if ((AGAIN)); then
     if ((DRY)); then would "remove $KEEP_MARK"; else rm -f "$KEEP_MARK"; fi
@@ -2043,3 +2101,4 @@ for n in {1..9}; do
     ((!FRESH || n != 8)) || fresh_resume system gale-rx.service
 done
 ((!FRESH)) || fresh_end
+RUNNING=0  # each stage that was asked for ran to its end
