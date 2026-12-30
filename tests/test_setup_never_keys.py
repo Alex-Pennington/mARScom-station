@@ -1620,6 +1620,16 @@ class Practice(NoKey):
         time.sleep(4)
         self.assertEqual(self.requests(), 0, self.got)
 
+    def test_a_confirmation_left_open_over_emcon_is_refused_after_the_release(self):
+        """As above, with no y during EMCON: nothing has used the confirmation up."""
+        self.station()
+        token = self.prepare(self.send()["id"])
+        self.ok(cmd="emcon", on="Y")
+        self.release()
+        rep = self.confirm(token)
+        time.sleep(4)
+        self.assertEqual((bool(rep.get("ok")), self.requests()), (False, 0), rep)
+
     def test_a_confirmation_from_before_a_restart_is_refused(self):
         self.station()
         waits = self.send()["id"]
