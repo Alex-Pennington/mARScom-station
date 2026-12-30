@@ -137,7 +137,11 @@ cannot then turn on the radio silence of the real station.
 Station Setup (`scripts/station_setup.py`) has this choice, not `guided_setup.py` alone (Alex, 2026-12-30). It is the
 one choice of the setup that transmits.
 
-1. It reads the station. If DUMMY LOAD is not confirmed, radio silence is on, the transmit programs are off or another
+The key is in ARS (the one service table with `keying.step0_bench`), and gale-key keys no service in which the station
+has no address. A PTT line changed in SETTINGS on the station screen keys at once; the setup keeps it at a later
+install, and then reports it (`kept`).
+
+1. It reads the station. If your address in ARS is missing, DUMMY LOAD is not confirmed, radio silence is on, the transmit programs are off or another
    key runs, it names that one thing and changes nothing.
 2. Only Y after "Transmit the tone now?" keys. The key is `tools/bench_steps.py`'s bench step, through the core's
    `step_prepare` and `step_confirm`, with every gate. Ctrl+C sends the unkey and waits.

@@ -329,7 +329,7 @@ class Editor(gs.Setup):
         import bench_steps
         return bench_steps, bench_steps.StationIO(), lambda: bench_steps.s0.station_facts(need_sdr=False)
 
-    def not_ready_to_test(self, bench, io):
+    def not_ready_to_test(self, bench, io, service):
         """The one thing that prevents the test now and what to do, or None. Reads only: the station checks again."""
         again = "Then select this again."
         if os.path.exists(gs.ENG_MARKER):
@@ -346,11 +346,18 @@ class Editor(gs.Setup):
                     f"end the practice on the TRAINING screen. If it is off, restart the computer. {again}")
         if (steps.get("dummy_load") or {}).get("ok") is not True:
             return "DUMMY LOAD is not confirmed.", f"on the station screen open SETTINGS, then STEPS. Do DUMMY LOAD. {again}"
+        status = io.gale_key_status()
+        if (((status or {}).get("services") or {}).get(service) or {}).get("listen_only"):
+            # gale-key keys nothing for a service that has no address of this station (measured: ARS).
+            name = self.title(service)
+            how = (f'select "{name}: your address"' if service in self.chosen() else
+                   f'select "Add a service", then {name}')
+            return (f"the test transmits in {name} (amateur radio), and the station has no address of yours there.",
+                    f"{how}. Give your amateur call. Finish and install. {again}")
         if core.get("emcon") is not False:
             return ("radio silence (EMCON) is on.",
                     "cancel on the OUTBOX screen each message that you do not want to send. Then press F11 on the "
                     f"station screen and press y. {again}")
-        status = io.gale_key_status()
         if isinstance(status, dict) and status.get("keyed") is True:
             return "another transmission is in progress.", f"wait for its end. {again}"
         interlock = ((status or {}).get("interlock") or {}).get("dummy_load") or {}
@@ -375,9 +382,10 @@ class Editor(gs.Setup):
             s.refused("a program that this test needs is not installed.", "run the installer again.")
             return
         except bench.s0.Refused as e:
-            s.refused(f"this station cannot be tested: {e}.", "ask the person who supports your station.")
+            s.refused(f"this station cannot be tested: {e}.",
+                      "run the installer again. If this stays, send the text above to the person who supports you.")
             return
-        fault = self.not_ready_to_test(bench, io)
+        fault = self.not_ready_to_test(bench, io, facts["service"])
         if fault:
             s.refused(*fault)
             return
@@ -391,9 +399,10 @@ class Editor(gs.Setup):
             try:
                 bench.bench(io, facts, said.append)
             except bench.s0.Interrupted:
-                with gs.signals_noted():  # a second Ctrl+C must not end the wait for the unkey
-                    if (io.gale_key_status() or {}).get("keyed") is not False:
-                        bench.s0.abort(io, said.append)
+                # Again, whatever the station says now: bench() sends no unkey for a Ctrl+C that comes while it still
+                # starts the key, and a second Ctrl+C can have ended its wait.
+                with gs.signals_noted():
+                    bench.s0.abort(io, said.append)
                 s.say("", "Stopped. The station reports that it does not transmit.", off)
                 raise KeyboardInterrupt from None
         except bench.s0.PttUnconfirmed:
@@ -404,7 +413,8 @@ class Editor(gs.Setup):
                 s.refused(f"the tone was sent, but the station cannot be read: {e}.", "select this again.")
             else:
                 s.say("", "Nothing was transmitted.")
-                s.refused(*(self.not_ready_to_test(bench, io) or (f"{e}.", "correct this. Then select this again.")))
+                s.refused(*(self.not_ready_to_test(bench, io, facts["service"])
+                            or (f"{e}.", "correct this. Then select this again.")))
             return
         except (bench.s0.Failed, bench.s0.Driver, OSError) as e:
             s.refused(f"the test failed: {e}.", f"{off} Then select this again.")
@@ -432,6 +442,8 @@ class Editor(gs.Setup):
             "If the TX light is ON NOW: switch the radio off.",
             "If it did not come on, or did not go off:",
             f"  1. On the station screen open SETTINGS. Change PTT line to {other}.",
+            "     The station uses it at once. Do not change Radio in this setup for it.",
+            "     A later install here says that the station keeps its PTT line. This is correct.",
             "     If your interface has an RTS/DTR switch, set it to the same line.",
             "  2. Examine the plug of the PTT adapter.",
             "Then select this test again.",

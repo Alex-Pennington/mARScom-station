@@ -1465,10 +1465,12 @@ class TransmitTest(NoKey):
             "TRAINING": lambda: setattr(self.st, "training", True),
             "does not hold its PTT port": lambda: self.io.gk.update(ptt_port="gone"),
             "its dummy load check": lambda: self.io.gk.update(interlock={}),
+            'select "Add a service", then ARS': lambda: self.io.gk.update(services={"amateur": {"listen_only": True}}),
         }
         for words, arrange in cases.items():
             with self.subTest(words):
                 self.io, self.active, self.st.silent, self.st.training = ST.BenchIO(), "active", False, False
+                self.io.gk = dict(ST.GOOD_GK)
                 del self.st.out[:], self.asked[:]
                 with contextlib.suppress(FileNotFoundError):
                     os.remove(gs.ENG_MARKER)
@@ -1477,6 +1479,13 @@ class TransmitTest(NoKey):
                 self.assertIn(words, " ".join(text.split()))
                 self.assertEqual((self.io.calls, self.asked), ([], []))
                 self.nothing_keyed()
+
+    def test_a_chosen_ars_with_no_address_names_that_row(self):
+        self.st.write({"services/amateur.json": pathlib.Path(REPO, "plans", "services", "amateur.json").read_text()})
+        self.editor = self.make()
+        self.io.gk = dict(ST.GOOD_GK, services={"amateur": {"listen_only": True}})
+        self.assertIn('select "ARS: your address"', " ".join(self.run_test("Y", "Y").split()))
+        self.assertEqual((self.io.calls, self.asked), ([], []))
 
     def test_the_station_checks_again_after_the_y(self):
         def lose_the_dummy_load():
@@ -1514,23 +1523,32 @@ class TransmitTest(NoKey):
         self.assertEqual((len(self.asked), self.io.rows["ptt_line"]["ok"]), (1, False))
 
     def during_the_tone(self):
-        """One Ctrl+C while the step_confirm is out: it answers only when the unkey comes."""
+        """One Ctrl+C 0.3 s into the step_confirm, which answers only when the unkey comes."""
         unkeyed = threading.Event()
         unkey, confirm = self.io.unkey, ST.FakeSession.confirm
 
         def key(session, pid, answer):
             reply = confirm(session, pid, answer)
+            time.sleep(0.3)
             os.kill(os.getpid(), signal.SIGINT)
             unkeyed.wait(10)
             return dict(reply, ok=False, exit=1)
         self.io.unkey = lambda: (unkeyed.set(), unkey())[1]
         return mock.patch.object(ST.FakeSession, "confirm", key)
 
-    def test_ctrl_c_during_the_tone_sends_the_unkey(self):
-        with self.during_the_tone(), self.assertRaises(KeyboardInterrupt):
+    def cut(self, when, unkeys):
+        with when, self.assertRaises(KeyboardInterrupt):
             self.run_test("Y", "Y")
-        self.assertEqual((self.io.unkeys, len(self.asked), self.io.rows["ptt_line"]["ok"]), (1, 1, False))
+        self.assertEqual((self.io.unkeys, len(self.asked), self.io.rows["ptt_line"]["ok"]), (unkeys, 1, False))
         self.assertIn("does not transmit", self.st.text())
+
+    def test_ctrl_c_during_the_tone_sends_the_unkey(self):
+        self.cut(self.during_the_tone(), 2)  # bench()'s abort, then the setup's
+
+    def test_ctrl_c_while_bench_still_starts_the_key_sends_the_unkey(self):
+        """bench() has no abort yet there (tools/bench_steps.py): the setup's own call of it must send the unkey."""
+        self.cut(mock.patch.object(bench_steps.walk.Confirmer, "start",
+                                   side_effect=bench_steps.s0.Interrupted("SIGINT")), 1)
 
     def test_a_second_ctrl_c_does_not_end_the_wait_for_the_unkey(self):
         waits = []

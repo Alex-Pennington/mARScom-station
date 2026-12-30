@@ -86,8 +86,14 @@ The radio must be on and on the dummy load. You must see its TX light.
 
 If you do not answer Y, the step is not made. If the TX light stays on, switch the
 radio off. If it did not come on, open **SETTINGS** on the station screen and change
-**PTT line** to the other one (RTS or DTR). Examine the plug of the PTT adapter.
-Then do the test again.
+**PTT line** to the other one (RTS or DTR). The station uses it at once. Do not change
+**Radio** in the setup for this: it cannot change an installed radio. A later install
+says that the station keeps its PTT line, and it ends as not complete for that line
+only. Examine the plug of the PTT adapter. Then do the test again.
+
+The test transmits in ARS, the amateur service. The station must have your amateur
+call as your address in ARS. If it does not, the setup says which row of the list
+to select. Then finish, install, and do the test again.
 
 The list has this choice only when a USB radio that transmits is installed.
 
