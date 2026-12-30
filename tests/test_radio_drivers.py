@@ -38,6 +38,7 @@ NET2_HZ = 7_123_450
 BAD_08_HZ = 10_850_000  # 5-byte packed BCD 01 08 50 00: carries byte 08
 KEYING = {"icom-civ": lambda f: len(f) > 4 and f[4] == 0x1C,
           "kenwood-ascii": lambda f: f[:2] in (b"TX", b"RX", b"VX"),
+          "kenwood-om": lambda f: f[:2] in (b"TX", b"RX", b"VX", b"MX"),
           "yaesu-ascii": lambda f: f[:2] in (b"TX", b"RX", b"VX"),
           "yaesu-5byte": lambda f: 0x08 in f,
           "icom-pcr": lambda f: f.startswith(b"K1")}  # no keying command: K1, the sub receiver, is the refusal
@@ -75,7 +76,7 @@ class DataFiles(unittest.TestCase):
         for n, s in specs.items():
             self.assertEqual(set(s["modes"]), {"DIG"}, n)
 
-    def test_only_the_ft897d_is_tested(self):
+    def test_hardware_test_status(self):
         for n, s in all_specs().items():
             self.assertEqual(s["tested"], n in ("ft897d.json", "pcr2500.json"), n)
             if not s["tested"]:
@@ -98,6 +99,8 @@ class DataFiles(unittest.TestCase):
         for n in os.listdir(FILES):
             text = pathlib.Path(FILES, n).read_text()
             obj = json.loads(text)
+            if n == "k3s.json":  # The exact product name looks like a call. Still check every other field.
+                self.assertEqual(obj.pop("model"), "Elecraft K3S")
             nums = [v for v in _walk(obj) if isinstance(v, (int, float)) and not isinstance(v, bool)]
             self.assertTrue(all(v in rd.BAUDS or v <= 11 for v in nums), (n, "a number outside the schema"))
             for v in _walk(obj):
@@ -212,6 +215,8 @@ class Families(unittest.TestCase):
                                bytes.fromhex("FEFE94E01A0501FD"), bytes.fromhex("FEFE94E00701FD"),
                                bytes.fromhex("FEFE00E00501FD"), bytes.fromhex("FEFE94E0BEFD")],
                   "kenwood-ascii": [b"TX;", b"TX0;", b"RX;", b"VX1;", b"FA00014234560;TX;", b"EX0010000;"],
+                  "kenwood-om": [b"TX;", b"TX1;", b"RX;", b"VX1;", b"MX1;", b"OM0D;TX;", b"OM1D;",
+                                 b"OM02;", b"MD2;", b"DA1;", b"PC100;", b"AN1;"],
                   "yaesu-ascii": [b"TX1;", b"TX;", b"VX1;", b"EX0620;", b"MD0C;TX1;"],
                   "yaesu-5byte": [bytes([0, 0, 0, 0, 0x08]), bytes([0x08, 0, 0, 0, 0x03]), bytes([0, 0, 0, 0, 0x88]),
                                   bytes([0x0A, 0, 0, 0, 0xBE])],
@@ -231,9 +236,9 @@ class Families(unittest.TestCase):
             d, sim, port = drv_on(s)
             fam = s["family"]
             for _ in range(4000):
-                if fam in ("kenwood-ascii", "yaesu-ascii"):
-                    f = (rnd.choice(["TX", "RX", "VX", "FA", "MD", "DA", "EX", "IF", "AI"])
-                         + "".join(rnd.choice("0123456789ABC") for _ in range(rnd.randrange(0, 12))) + ";").encode()
+                if fam in ("kenwood-ascii", "kenwood-om", "yaesu-ascii"):
+                    f = (rnd.choice(["TX", "RX", "VX", "FA", "MD", "OM", "DA", "EX", "IF", "AI"])
+                         + "".join(rnd.choice("0123456789ABCD") for _ in range(rnd.randrange(0, 12))) + ";").encode()
                 elif fam == "icom-pcr":
                     f = (rnd.choice(["K0", "K1", "H1", "G0", "G3", "J41", "I0", "I1", "\xbe"])
                          + "".join(rnd.choice("0123456789ABF?") for _ in range(rnd.randrange(0, 17)))
@@ -283,6 +288,76 @@ class Families(unittest.TestCase):
         d.read_rx_status()
         self.assertEqual(bytes(port.written), bytes.fromhex("0142345601" "0A00000007" "0000000003" "00000000E7"))
         self.assertEqual(d.acks, 2)
+
+
+class PalProfiles(unittest.TestCase):
+    """Wire expectations independent of the data files and of the simulators."""
+
+    def test_icom_addresses_frequency_width_and_data_readback(self):
+        # PC-ALE-PAL 67ff773, IcomRadioAddress, restricted to HF radios.
+        addresses = {"ic735": "04", "ic706": "48", "ic706mkii": "4E", "ic706mkiig": "58", "ic718": "5E",
+                     "ic746": "56", "ic756": "50", "ic756pro": "5C", "ic7000": "70", "ic7100": "88",
+                     "ic7200": "76", "ic7300": "94", "ic7600": "7A", "ic7610": "98", "ic7700": "74",
+                     "ic7800": "6A", "ic7850": "8E", "ic7851": "8E"}
+        for name, addr in addresses.items():
+            with self.subTest(name=name):
+                d, sim, _ = drv_on(spec(name + ".json"))
+                self.assertEqual(d.tune(14_250_000, "DIG"), (14_250_000, "DIG"))
+                freq = "0500002514" if name == "ic735" else "050000251400"
+                data = name in ("ic7100", "ic7300", "ic7600", "ic7610", "ic7700", "ic7800", "ic7850", "ic7851")
+                bodies = [freq, "0601", "1A060101", "03", "04", "1A06"] if data else [freq, "0601", "03", "04"]
+                self.assertEqual(sim.frames, [bytes.fromhex(f"FEFE{addr}E0{body}FD") for body in bodies])
+                if data:
+                    sim.data = False
+                    self.assertEqual(d.read(), (14_250_000, "USB"))
+
+    def test_yaesu_dial_mode_and_read(self):
+        for name in ("ft817", "ft857", "ft897", "ft991"):
+            with self.subTest(name=name):
+                d, sim, _ = drv_on(spec(name + ".json"))
+                self.assertEqual(d.tune(14_250_000, "DIG"), (14_250_000, "DIG"))
+                if name == "ft991":
+                    self.assertEqual(sim.frames, [b"FA014250000;", b"MD0C;", b"FA014250000;", b"FA;", b"MD0;"])
+                else:
+                    self.assertEqual(sim.frames, [bytes.fromhex(f) for f in
+                                                  ("0142500001", "0A00000007", "0142500001", "0000000003")])
+
+    def test_kenwood_and_elecraft_commands(self):
+        for name in ("ts480", "ts590", "ts890", "ts990", "k2", "k3", "k3s", "kx2", "kx3"):
+            with self.subTest(name=name):
+                s = spec(name + ".json")
+                d, sim, port = drv_on(s)
+                self.assertEqual(d.tune(14_250_000, "DIG"), (14_250_000, "DIG"))
+                if name in ("ts890", "ts990"):
+                    rest = [b"OM0D;", b"FA;", b"OM0;"]
+                elif name == "ts590":
+                    rest = [b"MD2;", b"DA1;", b"FA;", b"MD;", b"DA;"]
+                else:
+                    rest = [b"MD2;", b"FA;", b"MD;"]
+                self.assertEqual(sim.frames, [b"FA00014250000;"] + rest)
+                if name.startswith("k"):
+                    settings = (4800, 2) if name == "k2" else (38400, 1)
+                    self.assertEqual((s["baud"], s["stop_bits"]), settings)
+                    port.written.clear()
+                    for f in (b"PC100;", b"AN1;", b"DA1;", b"OM0D;", b"TX;", b"RX;"):
+                        with self.assertRaises(rd.Refused):
+                            d._write_frame(f)
+                    self.assertEqual(port.written, b"")
+
+    def test_main_band_mode_is_checked(self):
+        s = spec("ts990.json")
+        d, sim, _ = drv_on(s)
+        self.assertEqual(d.read()[1], "USB")
+        sim.mode = "C"
+        self.assertEqual(d.read()[1], "LSB-D1")
+        with unittest.mock.patch.object(sim, "handle", side_effect=[b"FA00014250000;", b"OM1D;"]), \
+                self.assertRaisesRegex(rd.CatError, "read mode"):
+            d.read()
+        for change in ({"modes": {"DIG": {"code": "2", "data": []}}},
+                       {"modes": spec("ts590.json")["modes"], "tune_order": ["freq", "mode", "data"]},
+                       {"quirks": {"freq_digits": 9}}, {"quirks": {"freq_digits": 11.0}}):
+            with self.assertRaises(rd.Refused):
+                rd.parse_radio_file(json.dumps(dict(s, **change)), "bad.json")
 
 
 class IC746PRO(unittest.TestCase):
@@ -676,7 +751,7 @@ class TxMeter(unittest.TestCase):
             if s["family"] != "yaesu-5byte":
                 continue
             d, sim, port = drv_on(s)
-            meter = n in ("ft857d.json", "ft897d.json")
+            meter = n in ("ft857.json", "ft857d.json", "ft897.json", "ft897d.json")
             self.assertEqual(d.offers_tx_meter, meter, n)
             for f in (self.F7, self.BD):
                 if meter:
@@ -756,7 +831,7 @@ class TxKeyedAndGuard(unittest.TestCase):
             if s["family"] != "yaesu-5byte":
                 continue
             d, sim, port = drv_on(s)
-            if n in ("ft857d.json", "ft897d.json"):
+            if n in ("ft857.json", "ft857d.json", "ft897.json", "ft897d.json"):
                 self.assertEqual(d.check_frame(self.K), self.K, n)
                 for bad in ("0100000010", "0000000110", "FF00000010", "0800000010"):
                     with self.assertRaises(rd.Refused, msg=(n, bad)):

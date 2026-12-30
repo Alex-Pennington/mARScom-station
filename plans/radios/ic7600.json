@@ -1,0 +1,54 @@
+{
+ "version": 1,
+ "model": "Icom IC-7600",
+ "family": "icom-civ",
+ "tested": false,
+ "tested_on": null,
+ "address": "7A",
+ "baud": 9600,
+ "stop_bits": 1,
+ "modes": {
+  "DIG": {
+   "code": "01",
+   "data": [
+    {
+     "set": "1A060101",
+     "read": "1A06",
+     "expect": "1A060101"
+    }
+   ]
+  }
+ },
+ "read_modes": {
+  "00": "LSB",
+  "01": "USB",
+  "02": "AM",
+  "03": "CW",
+  "04": "RTTY",
+  "05": "FM",
+  "07": "CW-R",
+  "08": "RTTY-R"
+ },
+ "tune_order": [
+  "freq",
+  "mode",
+  "data"
+ ],
+ "settle_s": {
+  "resync_idle": 0.1,
+  "ack": 0.3,
+  "reply_quiet": 0.05,
+  "reply": 0.5,
+  "write": 0.5,
+  "after_set": 0
+ },
+ "quirks": {
+  "controller_address": "E0",
+  "freq_bytes": 5
+ },
+ "sources": [
+  "CI-V address 7A, controller E0 and USB code 01 from PC-ALE-PAL 67ff773, Alex Pennington, MIT (reference only), include/pal/radios/icom_civ.h. Port setting from src/radios/icom_civ.cpp.",
+  "USB plus DATA with filter one, using the station IC-7300 command and readback. Confirm the radio supports 1A 06 and this filter selection.",
+  "Untested. Check the address, serial settings, mode and filter, frequency length and timing against the Icom IC-7600 instruction manual and CI-V command table before use."
+ ]
+}

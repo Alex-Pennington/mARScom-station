@@ -43,8 +43,8 @@ changed. With `--json` an error is `{"ok": false, "exit": N, "error": "..."}`.
 ## What it does
 
 1. Reads the system: the serial ports, the sound card and the SDRplay (its USB device and its API).
-2. Asks the radio for its frequency and mode on the CAT port, at the data file's settings. It sends one read
-   frame. It keys nothing. It refuses any CAT port that is not USB interface 00 (or a device with no interface
+2. Asks a radio that supports readback for its frequency and mode on the CAT port, at the data file's settings.
+   The number of queries depends on the protocol and data mode. It keys nothing. It refuses any CAT port that is not USB interface 00 (or a device with no interface
    number): the kernel raises RTS and DTR for a moment when a serial port opens, and on the PTT interface that
    could key the radio. The same applies to a dry run.
 3. Writes the radio table `/etc/greybeard-ale/radios.json` with one row for the radio, the data file beside it
@@ -59,6 +59,36 @@ It never keys a radio and writes none of the step markers (`DUMMY_LOAD_CONFIRMED
 `ON_AIR_ENABLED`). It ends at "ready for the steps" in `docs/gale-tx.md`: the services start at the next plug-in
 of the radio's USB cable or the next boot, with the radio on a dummy load. Rerunning it with the same flags
 changes nothing.
+
+## PC-ALE-PAL models
+
+Run `python3 -I tools/radio_install.py --list --json` to see the model names, families, hardware test
+status and transmit eligibility. Use the identifier in the first column below with `--radio`. A station
+table uses the same identifier followed by `.json` as its `driver_file`. The installer creates the row.
+Guided setup selects transmitters. Use the radio installer for a receive-only CAT row.
+
+| Model identifiers | CAT operation for station mode DIG |
+| --- | --- |
+| `ic735` | CI-V USB with four frequency bytes. Check the IC-731 compatibility setting and baud rate. |
+| `ic706`, `ic706mkii`, `ic706mkiig`, `ic718`, `ic746`, `ic756`, `ic756pro`, `ic7000`, `ic7200` | CI-V USB with five frequency bytes. The IC-7200's separate 1A 04 data command is outside the station allow-list. |
+| `ic7100`, `ic7300`, `ic7600`, `ic7610`, `ic7700`, `ic7800`, `ic7850`, `ic7851` | CI-V USB with data mode and filter one. Both must read back. The IC-7850 and IC-7851 share address 8E. |
+| `ft817`, `ft857`, `ft897` | Five-byte CAT. Select USER-U at the panel. The D variants have their own `ft857d` and `ft897d` files. |
+| `ft991` | Yaesu ASCII CAT with DATA-U, as on the FT-991A. |
+| `ts480`, `k2`, `k3`, `k3s`, `kx2`, `kx3` | Kenwood-compatible VFO A and USB. The K2 uses 4800 baud and two stop bits. Other Elecraft files use 38400 baud and one stop bit. |
+| `ts590` | TS-590S USB with DA1 data mode. Use `ts590sg` for the SG. |
+| `ts890`, `ts990` | TS-890S USB-D and TS-990S USB-D1 via OM0. Select VFO A or the main operating band before use. |
+
+**All new files are untested on hardware.** Compare the file's settings with the radio manual and panel,
+including the serial rate, flow control, CI-V address, active VFO and audio input. For profiles using plain
+USB, CAT verifies the sideband only. Check audio routing separately. Confirm tuning and readback on receive
+before any transmit setup. The FT-857 and FT-897 inherit the five-byte family's transmit eligibility.
+All other new profiles install receive-only under the current family rule.
+
+The model list and framing come from [PC-ALE-PAL](https://github.com/Alex-Pennington/PC-ALE-PAL/tree/67ff773ea9a70ccbf908f6c5d2399dc32c446ae4/include/pal/radios)
+and the [PC-ALE headers](https://github.com/Alex-Pennington/PC-ALE/tree/8061faf3d3f1476b502ca7cbab21c8480db348d8/include/PAL/radios).
+The station tunes HF only. The VHF/UHF/SHF IC-9700 has no compatible band and is omitted.
+The station uses its own [driver interface](station-controller.md#radio-drivers-physical) and readback.
+PAL's CAT PTT, power, split and antenna commands are excluded. No PAL library or radio service is required.
 
 ## Things to know
 
