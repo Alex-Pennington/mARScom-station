@@ -174,6 +174,24 @@ class ListAndRefusals(Base):
         self.assertFalse(rows["ic7300"]["transmit"])      # an unwalked family: receive only
         self.assertEqual(rows["ic7300"]["family"], "icom-civ")
 
+    def test_pal_profiles_follow_family_eligibility(self):
+        code, res, _ = self.goj("--list", root=False)
+        self.assertEqual(code, 0)
+        rows = {r["radio"]: r for r in res["radios"]}
+        self.assertNotIn("ic9700", rows)  # outside HF
+        for family, names in (
+            ("yaesu-5byte", ("ft857", "ft897")),
+            ("yaesu-ascii", ("ft991",)),
+            ("icom-civ", ("ic735", "ic706mkiig", "ic7200", "ic7851")),
+            ("kenwood-ascii", ("ts480", "ts590", "k2", "k3", "k3s", "kx2", "kx3")),
+            ("kenwood-om", ("ts890", "ts990")),
+        ):
+            for name in names:
+                row = rows[name]
+                self.assertEqual(row["family"], family, name)
+                self.assertFalse(row["tested"], name)
+                self.assertEqual(row["transmit"], family == "yaesu-5byte", name)
+
     def test_unknown_model_is_refused_with_nothing_changed(self):
         code, res, _ = self.goj("--radio", "no-such-radio", "--ptt-line", "rts")
         self.assertEqual(code, 2)

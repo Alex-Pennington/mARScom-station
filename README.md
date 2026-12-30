@@ -6,18 +6,17 @@ The station owns the receive scheduler, scanner, radio drivers, capture routing 
 
 ## Install a station
 
-Use a computer with Linux Mint and an account that can use `sudo`. In a terminal, as that user:
+Use an x86-64 computer with Linux Mint 22.3 or Ubuntu 24.04. Read the
+[requirements and operator instructions](docs/operator-setup.md) first.
+In the Station release folder, sign in as the station user and run
 
 ```sh
-sudo apt install -y git
-git clone https://github.com/Alex-Pennington/mARScom-station.git
-cd mARScom-station
-scripts/install.sh
-python3 scripts/guided_setup.py
+scripts/install.sh --guided
 ```
 
-`install.sh` installs the programs. The [guided setup](docs/guided-setup.md) then asks for the values of your station and
-installs them. No radio is necessary. Details: [install from scratch](docs/install-from-scratch.md).
+The installer checks the computer and starts guided setup after installation.
+Reopen **mARScom Station Setup** from the desktop menu to edit the values.
+For source installation and maintenance see [install from scratch](docs/install-from-scratch.md).
 
 ## Replay build
 

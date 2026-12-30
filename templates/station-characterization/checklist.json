@@ -5,7 +5,12 @@
  "conditions": {
   "radio_cat": [
    {"field": "radio.data_file",
-    "in": ["ft817.json", "ft857d.json", "ft897d.json", "ft991a.json", "ic7300.json", "ic746pro.json", "pcr2500.json", "ts590sg.json"],
+    "in": ["ft817.json", "ft857.json", "ft857d.json", "ft897.json", "ft897d.json", "ft991.json", "ft991a.json",
+           "ic7000.json", "ic706.json", "ic706mkii.json", "ic706mkiig.json", "ic7100.json", "ic718.json",
+           "ic7200.json", "ic7300.json", "ic735.json", "ic746.json", "ic746pro.json", "ic756.json",
+           "ic756pro.json", "ic7600.json", "ic7610.json", "ic7700.json", "ic7800.json", "ic7850.json",
+           "ic7851.json", "k2.json", "k3.json", "k3s.json", "kx2.json", "kx3.json", "pcr2500.json",
+           "ts480.json", "ts590.json", "ts590sg.json", "ts890.json", "ts990.json"],
     "else": "no-script", "why": "no data file in plans/radios for this radio (tools/radio_drivers.py)"},
    {"field": "cat.interface", "in": ["scu-17", "radio-usb", "usb-serial", "radio-head"],
     "else": "no-script", "why": "no CAT interface the engineering kiosk reads through (the CAT port, opened directly in the take-over, or a radio head's rigctld)"}
@@ -147,7 +152,7 @@
      "use": ["keyed", "radio_cat", "own_sdr"]},
     {"name": "ALC onset by the radio's meter over CAT, the drive stepped up", "choice": "e10",
      "use": ["keyed", "radio_cat", "own_sdr"],
-     "requires": [{"field": "radio.data_file", "in": ["ft857d.json", "ft897d.json"], "else": "no-script",
+     "requires": [{"field": "radio.data_file", "in": ["ft857.json", "ft857d.json", "ft897.json", "ft897d.json"], "else": "no-script",
                    "why": "e10 reads the TX meter of an FT-857 or FT-897 only (tools/radio_drivers.py offers_tx_meter)"}]}
    ]},
   {"id": "whole_chain", "group": "radio_keyed", "title": "The whole chain",
