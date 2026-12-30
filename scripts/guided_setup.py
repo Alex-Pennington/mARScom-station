@@ -310,7 +310,7 @@ def set_line(text, key, value):
 
 def run_install(argv):
     """The one call of the installer. The tests replace it."""
-    return subprocess.run(argv).returncode
+    return subprocess.run([*argv, "--review-values"]).returncode
 
 
 def systemctl(*args, root=False):
@@ -1249,7 +1249,7 @@ class Setup:
             s.say("", "These values are empty:", *(f"  {label}" for label in empty))
         argv = ["bash", INSTALL, "--station-files", self.folder.top]
         s.say("", "The station files pass the checks. This command installs them:",
-              f"  {shlex.join(argv)}")
+              f"  {shlex.join(argv)} --review-values")
         if self.no_radio_to_open():
             later = s.choose("INSTALL NOW?", ["Install", "Do not install now"]) == 1
         elif self.install_reads_the_radio():
@@ -1341,7 +1341,7 @@ class Setup:
         return None
 
 
-def main(argv=None, screen=None, **parts):
+def main(argv=None, screen=None, setup_class=Setup, **parts):
     p = argparse.ArgumentParser(description="Guided setup of the station files (docs/guided-setup.md).")
     p.add_argument("--dir", default=DEFAULT_DIR, help=f"the station files folder (default {DEFAULT_DIR})")
     args = p.parse_args(argv)
@@ -1360,7 +1360,7 @@ def main(argv=None, screen=None, **parts):
         return 2
     try:
         folder.lock()
-        return Setup(folder, screen, **parts).run()
+        return setup_class(folder, screen, **parts).run()
     except (Stop, KeyboardInterrupt):
         screen.say("", "Stopped. The saved values are complete. Start the setup again to continue.")
         return 3
