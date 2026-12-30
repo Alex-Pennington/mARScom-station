@@ -60,6 +60,8 @@ The radio interface can be one USB device with two ports, or two separate USB ad
   and connected to a dummy load. There is no "Save the values without this check". If you cannot do this, nothing is
   saved. You can select "No transmitter" and add the radio later. The one exception: the station uses exactly these
   two ports already.
+- On a new computer your account cannot open the control port yet. The setup then says so, and the computer can ask
+  for your password. You do not have to sign out.
 - The installation reads the radio too. It refuses a radio with two adapters that does not answer. This applies also
   to station files that you wrote yourself.
 - An adapter needs no serial number of its own. Two adapters of the same type with no serial number of their own, or
