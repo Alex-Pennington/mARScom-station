@@ -152,11 +152,11 @@ class Screen:
     def refused(self, why, do):
         self.say("", f"NOT ACCEPTED: {plain(why)}", f"WHAT TO DO: {do}", "")
 
-    def choose(self, prompt, items, keep=""):
+    def choose(self, prompt, items, keep="", lines=None):
         """The index of the item that the person selects, or None for Enter when keep says what Enter does.
-        Nothing is preselected."""
+        Nothing is preselected. lines: the list as it is shown, when it is not one numbered item on each line."""
         while True:
-            self.say("", prompt, *(f"  {i}  {t}" for i, t in enumerate(items, 1)))
+            self.say("", prompt, *(lines or [f"  {i}  {t}" for i, t in enumerate(items, 1)]))
             a = self.ask("Type the number." + (f" Enter: {keep}." if keep else ""))
             if keep and not a:
                 return None
@@ -212,6 +212,18 @@ def fsync(path):
 def own_list(service):
     """The program has a channel list for this service."""
     return os.path.isfile(os.path.join(REPO, "plans", "channels", f"{service}.json"))
+
+
+def radio_list(models):
+    """The list of the radios, each with its number. Those that can transmit have a line each. The others are in three
+    columns, so that the list stays on a screen of 24 lines."""
+    out = [f"  {n:>2}  {m['model']}" + ("" if m["tested"] else "  (not tested on a real radio)")
+           for n, m in enumerate(models, 1) if m["transmit"]]
+    others = [f"{n:>2}  {m['model']}" for n, m in enumerate(models, 1) if not m["transmit"]]
+    if others:
+        out.append("These radios are not supported to transmit:")
+        out += ["  " + "".join(f"{cell:<26}" for cell in others[i:i + 3]).rstrip() for i in range(0, len(others), 3)]
+    return out + [f"  {len(models) + 1:>2}  No transmitter: the station only receives"]
 
 
 def count(n):
@@ -738,8 +750,8 @@ class Setup:
         models = ri.load_models()
         while True:
             n = self.screen.choose(f"RADIO\nNow: {self.radio_state()}\nSelect your radio.",
-                                   [m["model"] + ("" if m["transmit"] else "  (not supported to transmit)")
-                                    for m in models] + ["No transmitter: the station only receives"], keep="no change")
+                                   [m["model"] for m in models] + ["No transmitter"], keep="no change",
+                                   lines=radio_list(models))
             if n is None:
                 return
             if n == len(models):
@@ -748,6 +760,9 @@ class Setup:
                 break
             self.screen.refused(f"this version cannot transmit with the {models[n]['model']}.",
                                 "select another radio, or select \"No transmitter\".")
+        if not models[n]["tested"]:
+            self.screen.say("", f"Nobody has tested the {models[n]['model']} on a real radio: do the first transmission "
+                            "into a dummy load.")
         try:
             self.transmitter(models[n])
         except Leave:  # back to the radio question: on a first run the radio must not be passed over

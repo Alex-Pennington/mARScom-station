@@ -17,6 +17,7 @@ import glob
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -343,6 +344,25 @@ class Complete(Base):
         _code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), *BOOK, "9")
         self.assertIn("  Far  TESTB  ARS", text)
         self.assertNotIn("TESTB  amateur", text)
+
+    def test_a_radio_that_nobody_tested_is_marked(self):
+        self.devices()
+        _code, text = self.play(CALL, *SERVICE, *self.radio("1", model="ft857d"))
+        self.assertRegex(text, r"Yaesu FT-857D  \(not tested on a real radio\)")
+        self.assertRegex(text, r"Yaesu FT-897D\n")
+        self.assertEqual(text.count("Nobody has tested the Yaesu FT-857D on a real radio"), 1)
+        self.assertIn("dummy load", text.split("Nobody has tested the Yaesu FT-857D")[1].split("\n")[0])
+        _code, text = self.play("8", *self.radio("1"))
+        self.assertNotIn("Nobody has tested the Yaesu FT-897D", text)
+
+    def test_a_long_list_of_radios_fits_the_screen(self):
+        many = [{"model": f"Maker MODEL-{i:04}SG", "transmit": i < 5, "tested": i == 4} for i in range(37)]
+        lines = gs.radio_list(many)
+        shown = ["", "RADIO", "Now: (empty)", "Select your radio.", *lines, "Type the number. Enter: no change.", "> "]
+        self.assertLessEqual(len(shown), 24)
+        self.assertLessEqual(max(map(len, shown)), 80)
+        numbers = [int(n) for line in lines for n in re.findall(r"(?:^|\s)(\d+)  [MN]", line)]
+        self.assertEqual(numbers, list(range(1, 39)))
 
     def test_ars_with_no_private_module(self):
         code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "3")
