@@ -2,7 +2,7 @@
 
 For initial installation, run `scripts/install.sh --guided`. To change installed values,
 open [mARScom Station Setup](operator-setup.md) again. It uses the editor described below.
-The editor has the two transmit choices only when a USB radio that transmits is installed.
+The editor has the transmit choices only when a USB radio that transmits is installed.
 
 `scripts/guided_setup.py` asks for the values of your station in plain words and writes the station files. It then
 offers to install them. You use only the keyboard. You do not edit a file.
@@ -105,7 +105,7 @@ dummy load, or a radio that is off, is safe.
 7. Press F11 on the station screen. The question tells how many messages wait and which automatic modes are on. Press
    `y` to turn radio silence off, or `n` to keep it on. Only this `y` lets the station transmit again.
 8. Do the missing transmit steps on the STEPS screen (SETTINGS, then STEPS). DUMMY LOAD and FIRST ON AIR are there.
-   The bench key and the PTT line step are made in the engineering kiosk: ask the person who supports your station.
+   The bench key and the PTT line step are not: in Station Setup, select "Test the transmitter into the dummy load".
    FIRST ON AIR is possible only after them.
 
 Each start of the message core turns radio silence on, also when it was off before. It stays on when the start of the
@@ -132,6 +132,21 @@ cannot then turn on the radio silence of the real station.
 - A program that ran before is not started again and not stopped. A unit that was enabled before stays enabled.
 - A station with its transmitter on a Raspberry Pi does not use this choice.
 
+## Test the transmitter into the dummy load
+
+Station Setup (`scripts/station_setup.py`) has this choice, not `guided_setup.py` alone (Alex, 2026-12-30). It is the
+one choice of the setup that transmits.
+
+The key is in ARS (the one service table with `keying.step0_bench`), and gale-key keys no service in which the station
+has no address. A PTT line changed in SETTINGS on the station screen keys at once; the setup keeps it at a later
+install, and then reports it (`kept`).
+
+1. It reads the station. If your address in ARS is missing, DUMMY LOAD is not confirmed, radio silence is on, the transmit programs are off or another
+   key runs, it names that one thing and changes nothing.
+2. Only Y after "Transmit the tone now?" keys. The key is `tools/bench_steps.py`'s bench step, through the core's
+   `step_prepare` and `step_confirm`, with every gate. Ctrl+C sends the unkey and waits.
+3. It asks if the TX light came on for the tone and went off after it. Only Y makes the PTT line step.
+
 ## Stop the transmit programs, also at each start
 
 The choice "Stop the transmit programs, also at each start" stops the programs of the table (1 to 3) and disables them.
@@ -144,7 +159,8 @@ If a port rule of the computer starts `gale-key` when the USB cable is connected
 - A radio can transmit for a moment when a program opens its port. Before each such step the setup asks if the radio is
   on a dummy load or off. With another answer it opens no port and does not run the installation.
 - The setup writes no transmit marker. It starts and enables services only in the choice "Make the station ready to
-  transmit". The transmit steps are in `gale-tx.md`.
+  transmit". It keys the radio only in Station Setup's choice "Test the transmitter into the dummy load", after a Y. The
+  transmit steps are in `gale-tx.md`.
 
 ## How it works
 
@@ -167,6 +183,6 @@ If a port rule of the computer starts `gale-key` when the USB cable is connected
 ## Not included
 
 - The copy of a module from outside the program.
-- The transmit steps, and the start of the station controller.
+- The DUMMY LOAD and FIRST ON AIR steps, and the start of the station controller.
 - The change or the removal of an installed radio.
 - A test with a real radio, a real sound card, real services or a real installation.

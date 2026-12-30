@@ -63,14 +63,39 @@ Do the steps in this order. Before step 1 your radio must be installed: open
 5. Look at the OUTBOX screen. Cancel each message that you do not want to send.
 6. Press F11 on the station screen. Read the question. Press y to turn radio silence
    off. From this time the station can transmit.
-7. The bench key and the PTT line step are not on the operator screen. The STEPS
-   screen says "made in the engineering kiosk". Ask the person who supports your
-   station to make them. You cannot finish these steps alone.
+7. Open **mARScom Station Setup** and select **Test the transmitter into the dummy
+   load**. It makes the bench key and the PTT line step. The STEPS screen does not
+   have them: it says "made in the engineering kiosk". See
+   [the transmit test](#the-transmit-test).
 8. On the STEPS screen do **FIRST ON AIR**. It transmits. Read its question first.
 
 The station is ready when the STEPS screen shows these steps as done. Each start of
 the computer turns radio silence on again. To stop the programs that transmit, also
 after a restart, select **Stop the transmit programs, also at each start**.
+
+## The transmit test
+
+The radio must be on and on the dummy load. You must see its TX light.
+
+1. The setup says what it will do. If something is missing, it names it and the
+   screen or key that corrects it. It changes nothing.
+2. Type Y to transmit. The radio sends a 1000 Hz tone for 5 seconds. Another answer,
+   or Enter alone, transmits nothing. Ctrl+C cuts the tone.
+3. The setup asks if the TX light came on for the tone and went off after it. Type Y
+   only if you saw this. The station then records the PTT line step.
+
+If you do not answer Y, the step is not made. If the TX light stays on, switch the
+radio off. If it did not come on, open **SETTINGS** on the station screen and change
+**PTT line** to the other one (RTS or DTR). The station uses it at once. Do not change
+**Radio** in the setup for this: it cannot change an installed radio. A later install
+says that the station keeps its PTT line, and it ends as not complete for that line
+only. Examine the plug of the PTT adapter. Then do the test again.
+
+The test transmits in ARS, the amateur service. The station must have your amateur
+call as your address in ARS. If it does not, the setup says which row of the list
+to select. Then finish, install, and do the test again.
+
+The list has this choice only when a USB radio that transmits is installed.
 
 ## Edit or check
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The installation, the setup and the recovery do not order a radio to key.
+"""The installation, the setup and the recovery do not order a radio to key. The one exception is Station Setup's choice
+"Test the transmitter into the dummy load", after a typed Y (class TransmitTest).
 
   python3 -I tests/test_setup_never_keys.py       (in the assembled station tree)
 
@@ -49,12 +50,15 @@ REPO = os.path.dirname(HERE)
 sys.path[:0] = [HERE, os.path.join(REPO, "tools"), os.path.join(REPO, "scripts")]
 
 # Imported as modules, so that their tests are not collected a second time.
+import bench_steps  # noqa: E402
 import ci  # noqa: E402
 import test_gale_key as GK  # noqa: E402
 import test_gale_rx as GR  # noqa: E402
 import test_install_radio as IR  # noqa: E402
+import test_operator_setup as OP  # noqa: E402
 import test_radio_head as RH  # noqa: E402
 import test_radio_install as RI  # noqa: E402
+import test_step0_keyed as ST  # noqa: E402
 
 import gale_key  # noqa: E402
 import guided_setup as gs  # noqa: E402
@@ -62,6 +66,7 @@ import radio_drivers  # noqa: E402
 import radio_sims  # noqa: E402
 import sis  # noqa: E402
 import station_radio as sr  # noqa: E402
+import station_setup as op  # noqa: E402
 import station_values as sv  # noqa: E402
 from socket_scratch import socket_scratch  # noqa: E402
 
@@ -1372,6 +1377,220 @@ trap 'echo "$ACTIVE" >"$T/active"; echo "$ENABLED" >"$T/enabled"' EXIT
 
 
 # ---- (f) the practice exercise (TRAINING) ------------------------------------------------------------------------
+
+class TransmitTest(NoKey):
+    """Station Setup's one choice that keys, on a simulated core and gale-key (test_step0_keyed.BenchIO). A key order
+    is the bench step's step_confirm."""
+
+    def setUp(self):
+        self.st = st = OP.Faults("test_the_editor_names_its_own_command")
+        st.setUp()
+        self.addCleanup(st.doCleanups)
+        st.silent = False
+        st.write({**st.files, "radios.json": json.dumps(OP.RADIO)})
+        st.radio_installed()
+        for target, name, new in ((sv, "check", lambda *a, **k: []), (gs, "ENG_MARKER", os.path.join(st.top, "eng"))):
+            edit = mock.patch.object(target, name, new)
+            edit.start()
+            self.addCleanup(edit.stop)
+        self.io, self.answers, self.asked, self.active = ST.BenchIO(), [], [], "active"
+        st.screen = gs.Screen(self.read, st.out.append)
+        self.editor = self.make()
+
+    def make(self):
+        def systemctl(verb, *names, root=False):
+            self.assertEqual(verb, "show", "the test changed a unit")
+            return 0, f"LoadState=loaded\nActiveState={self.active}\nUnitFileState=enabled\nMainPID=1\n"
+        editor = self.st.editor(systemctl=systemctl)
+        editor.bench_tools = lambda: (bench_steps, self.io, ST.facts(sdr=None))
+        return editor
+
+    def read(self, prompt):
+        self.asked.append(prompt)
+        if not self.answers:
+            raise EOFError
+        a = self.answers.pop(0)
+        if isinstance(a, BaseException):
+            raise a
+        return a() if callable(a) else a
+
+    def run_test(self, *answers):
+        self.answers = list(answers)
+        self.editor.test_transmitter()
+        return self.st.text()
+
+    def keys(self):
+        keys = Keys()
+        keys.seen = [("bench key", c["prepare_id"]) for c in self.io.calls
+                     if c["cmd"] == "step_confirm" and c["answer"] == "y"]
+        return keys
+
+    def steps_sent(self):
+        return [(c["cmd"], c.get("step") or c.get("answer")) for c in self.io.calls]
+
+    def nothing_keyed(self):
+        self.zero(self.keys())
+        self.assertEqual((self.io.unkeys, self.io.rows["ptt_line"]["ok"]), (0, False))
+        self.assertNotIn("emcon", self.st.commands)
+
+    def test_y_keys_once_and_y_for_the_light_makes_the_ptt_line_step(self):
+        text = self.run_test("Y", "Y")
+        self.assertEqual(self.steps_sent(), [("step_prepare", "bench"), ("step_confirm", "y"),
+                                             ("step_prepare", "ptt_line"), ("step_confirm", "IT KEYED")])
+        self.assertEqual((len(self.asked), self.io.rows["ptt_line"]["ok"]), (2, True))
+        self.assertIn("THE TRANSMIT TEST IS DONE", text)
+        for word in ("agent", "PASS", "bench_steps"):
+            self.assertNotIn(word, text)
+
+    def test_without_the_y_nothing_is_sent(self):
+        for answers in (("",), ("n",), ("yes",), ()):
+            with self.subTest(answers=answers), contextlib.suppress(gs.Stop):
+                self.run_test(*answers)
+        for answers in (("stop",), (KeyboardInterrupt(), KeyboardInterrupt())):
+            with self.subTest(answers=answers), self.assertRaises((gs.Stop, KeyboardInterrupt)):
+                self.run_test(*answers)
+        self.assertEqual(self.io.calls, [])
+        self.nothing_keyed()
+
+    def test_each_missing_thing_is_named_and_nothing_is_keyed_or_asked(self):
+        def marker():
+            os.makedirs(self.st.top, exist_ok=True)
+            pathlib.Path(gs.ENG_MARKER).touch()
+        cases = {
+            "DUMMY LOAD is not confirmed": lambda: setattr(self.io, "dummy_ok", False),
+            "press F11": lambda: setattr(self.st, "silent", True),
+            "the transmit programs are off": lambda: setattr(self, "active", "inactive"),
+            "another transmission": lambda: self.io.gk.update(keyed=True),
+            "a test uses the radio": marker,
+            "TRAINING": lambda: setattr(self.st, "training", True),
+            "does not hold its PTT port": lambda: self.io.gk.update(ptt_port="gone"),
+            "its dummy load check": lambda: self.io.gk.update(interlock={}),
+            'select "Add a service", then ARS': lambda: self.io.gk.update(services={"amateur": {"listen_only": True}}),
+        }
+        for words, arrange in cases.items():
+            with self.subTest(words):
+                self.io, self.active, self.st.silent, self.st.training = ST.BenchIO(), "active", False, False
+                self.io.gk = dict(ST.GOOD_GK)
+                del self.st.out[:], self.asked[:]
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(gs.ENG_MARKER)
+                arrange()
+                text = self.run_test("Y", "Y")
+                self.assertIn(words, " ".join(text.split()))
+                self.assertEqual((self.io.calls, self.asked), ([], []))
+                self.nothing_keyed()
+
+    def test_a_chosen_ars_with_no_address_names_that_row(self):
+        self.st.write({"services/amateur.json": pathlib.Path(REPO, "plans", "services", "amateur.json").read_text()})
+        self.editor = self.make()
+        self.io.gk = dict(ST.GOOD_GK, services={"amateur": {"listen_only": True}})
+        self.assertIn('select "ARS: your address"', " ".join(self.run_test("Y", "Y").split()))
+        self.assertEqual((self.io.calls, self.asked), ([], []))
+
+    def test_the_station_checks_again_after_the_y(self):
+        def lose_the_dummy_load():
+            self.io.dummy_ok = False
+            return "Y"
+        text = self.run_test(lose_the_dummy_load, "Y")
+        self.assertIn("Nothing was transmitted.", text)
+        self.assertEqual(self.io.calls, [])
+        self.nothing_keyed()
+
+    def test_a_prepare_that_is_not_the_bench_tone_is_cancelled(self):
+        self.io.bench_prepare["confirm"]["tone_s"] = 60
+        self.run_test("Y", "Y")
+        self.assertEqual([c["cmd"] for c in self.io.calls], ["step_prepare", "step_cancel"])
+        self.nothing_keyed()
+
+    def test_no_light_makes_no_ptt_line_step(self):
+        for answer in ("", "n"):
+            self.io = ST.BenchIO()
+            del self.st.out[:]
+            text = " ".join(self.run_test("Y", answer).split())
+            self.assertEqual(self.steps_sent(), [("step_prepare", "bench"), ("step_confirm", "y")])
+            self.assertFalse(self.io.rows["ptt_line"]["ok"])
+            self.assertIn("switch the radio off", text)
+            self.assertIn("Change PTT line to DTR", text)
+        self.io = ST.BenchIO()
+        with self.assertRaises(gs.Stop):
+            self.run_test("Y", "stop")
+        self.assertFalse(self.io.rows["ptt_line"]["ok"])
+
+    def test_ptt_off_not_confirmed_says_switch_the_radio_off(self):
+        self.io.bench_reply = {"ok": False, "exit": 5, "unkey": None}
+        text = self.run_test("Y", "Y")
+        self.assertIn("SWITCH THE RADIO OFF NOW", text)
+        self.assertEqual((len(self.asked), self.io.rows["ptt_line"]["ok"]), (1, False))
+
+    def during_the_tone(self):
+        """One Ctrl+C 0.3 s into the step_confirm, which answers only when the unkey comes."""
+        unkeyed = threading.Event()
+        unkey, confirm = self.io.unkey, ST.FakeSession.confirm
+
+        def key(session, pid, answer):
+            reply = confirm(session, pid, answer)
+            time.sleep(0.3)
+            os.kill(os.getpid(), signal.SIGINT)
+            unkeyed.wait(10)
+            return dict(reply, ok=False, exit=1)
+        self.io.unkey = lambda: (unkeyed.set(), unkey())[1]
+        return mock.patch.object(ST.FakeSession, "confirm", key)
+
+    def cut(self, when, unkeys):
+        with when, self.assertRaises(KeyboardInterrupt):
+            self.run_test("Y", "Y")
+        self.assertEqual((self.io.unkeys, len(self.asked), self.io.rows["ptt_line"]["ok"]), (unkeys, 1, False))
+        self.assertIn("does not transmit", self.st.text())
+
+    def test_ctrl_c_during_the_tone_sends_the_unkey(self):
+        self.cut(self.during_the_tone(), 2)  # bench()'s abort, then the setup's
+
+    def test_ctrl_c_while_bench_still_starts_the_key_sends_the_unkey(self):
+        """bench() has no abort yet there (tools/bench_steps.py): the setup's own call of it must send the unkey."""
+        self.cut(mock.patch.object(bench_steps.walk.Confirmer, "start",
+                                   side_effect=bench_steps.s0.Interrupted("SIGINT")), 1)
+
+    def test_a_second_ctrl_c_does_not_end_the_wait_for_the_unkey(self):
+        waits = []
+
+        def sleep(s):
+            if self.io.unkeys:
+                waits.append(s)
+                if len(waits) == 1:
+                    os.kill(os.getpid(), signal.SIGINT)
+                if len(waits) == 3:
+                    self.io.gk_after_unkey = dict(ST.GOOD_GK)
+        self.io.sleep, self.io.now = sleep, lambda: len(waits)
+        self.io.gk_after_unkey = dict(ST.GOOD_GK, keyed=True)
+        with self.during_the_tone(), self.assertRaises(KeyboardInterrupt):
+            self.run_test("Y", "Y")
+        self.assertEqual((self.io.unkeys, len(waits)), (2, 3))
+
+    def test_no_other_choice_of_the_editor_and_not_the_check_reaches_the_key(self):
+        def never(*a, **k):
+            raise AssertionError("the path to the key was used")
+        self.editor.ask = lambda path: {}
+        reached = []
+        self.editor.bench_tools = lambda: reached.append(1) or never()
+        others = [(label, a) for label, _, a in self.editor.items() if a != self.editor.test_transmitter]
+        self.assertEqual(len(self.editor.items()), len(others) + 1)
+        with mock.patch.object(bench_steps, "bench", never), mock.patch.object(bench_steps, "StationIO", never), \
+                mock.patch.object(gs.time, "sleep"):
+            for label, action in others:
+                self.answers = ["1", "Y", "1", "Y"]
+                with self.subTest(label), contextlib.suppress(Exception):
+                    action()
+            values, state = pathlib.Path(self.st.top), pathlib.Path(self.st.state)
+            ran = types.SimpleNamespace(returncode=0)
+            with mock.patch.multiple(op, VALUES=values, STATE=state, LAST_CHECK=state / "check",
+                                     CONFIRMATION=state / "confirmed"), \
+                    mock.patch.object(op.subprocess, "run", return_value=ran), \
+                    mock.patch.object(op.ri, "System", return_value=self.st.system), \
+                    mock.patch.object(sys, "argv", ["station_setup.py", "--check"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                op.main()
+        self.assertEqual((reached, [c for c in self.st.commands if c.startswith("step")]), ([], []))
+
 
 def core_binary():
     """GALE_REHEARSE_CORE, else the program that scripts/rehearse_sis.sh built from this tree's core commit. The copy at
