@@ -124,6 +124,7 @@ APT_READY=0  # --fresh read the package lists and downloaded the packages before
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 PEERS=()
 ARGS=("$@")  # as given, for a message that shows the command
+INDEX_GIVEN=${MARSCOM_INDEX_REF-}  # as given: the run changes the variable
 STOPPED='' RUNNING=0 LAST=''  # the signal that stopped the run; the stages run; the last stage that ended
 FETCHING=0  # the download of an update, before a source folder moves
 VALUES_PY=$STATION_SRC/scripts/station_values.py
@@ -1950,6 +1951,7 @@ end_report() {  # end_report STAGE OLD: the stage that was cut, or empty; 1 when
     if [[ -n ${MARSCOM_GUIDED_RUN-} ]]; then cmd=$MARSCOM_GUIDED_RUN
     elif ((REVIEW)); then say "Then start the setup again, in the same way as before."; return 0
     else cmd=$(printf '%q ' "$0" "${ARGS[@]}"); fi
+    [[ -z $INDEX_GIVEN ]] || cmd="MARSCOM_INDEX_REF=$(printf '%q' "$INDEX_GIVEN") $cmd"
     say "Start the same command again to continue:"
     say "  ${cmd% }"
 }
@@ -2005,6 +2007,7 @@ finish() {
     ((!APPLIED)) || chans="plan from the station values and the service channel tables; check your licence"
     for n in $(all_services); do
         own="manual (sends are refused without it)"
+        ! grep -qs '^[[:space:]]*[^#[:space:]]' "$HOME/greybeard-ale/local/$n/own_address.txt" || own="already set"
         ((!APPLIED)) || [[ ! -f $VALUES/identity/$n/own_address.txt ]] || own="from the station values"
         say "$(printf '      %-22s %s' "$(service_label "$n") own address" "$own")"
     done

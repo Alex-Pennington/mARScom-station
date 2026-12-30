@@ -496,10 +496,17 @@ class Editor(gs.Setup):
                                 "installed,", "press F11 on the station screen to turn radio silence on.")
         return super().run()
 
+    def unfinished(self):
+        try:
+            if not sv.station_of(self.files) or not self.chosen() or "radios.json" not in self.files and not self.head():
+                raise sv.Refused("select a station call, a service and a radio or No transmitter before finishing.")
+            check_radio(self.files, self.system)
+        except sv.Refused as e:
+            self.screen.refused(e, "correct it with the list below, or type stop. The saved values stay.")
+            return True
+        return False
+
     def finish(self):
-        if not sv.station_of(self.files) or not self.chosen() or "radios.json" not in self.files and not self.head():
-            raise sv.Refused("select a station call, a service and a radio or No transmitter before finishing.")
-        check_radio(self.files, self.system)
         self.screen.say("REVIEW YOUR SETTINGS", *(f"{k}  {v}" for k, v, _ in self.items() if v))
         files = sv.built(self.folder.top)[0]
         if "core-channels.csv" in files:

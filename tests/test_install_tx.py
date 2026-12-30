@@ -286,6 +286,25 @@ class Stopped(unittest.TestCase):
         self.assertIn("This station has no call yet. Start the guided setup.", out)
         self.assertIn("http://127.0.0.1:4101/", out)
 
+    def test_the_command_to_continue_keeps_the_version_list_that_the_person_gave(self):
+        code, out = self.run_setup(FAIL="4", MARSCOM_INDEX_REF="pre release")
+        self.assertEqual(code, 1, out)
+        self.assertRegex(out, r"to continue:\n  MARSCOM_INDEX_REF=pre\\ release \S+run\.sh\n")
+        _, out = self.run_setup(FAIL="4", MARSCOM_INDEX_REF="abc", MARSCOM_GUIDED_RUN="install.sh --guided ")
+        self.assertIn("to continue:\n  MARSCOM_INDEX_REF=abc install.sh --guided\n", out)
+        _, out = self.run_setup(FAIL="4")
+        self.assertNotIn("MARSCOM_INDEX_REF", out)
+
+    def test_a_repeated_run_reports_an_own_address_that_is_set(self):
+        script = os.path.join(self.t, "checkout/scripts/run.sh")
+        with open(script, encoding="utf-8") as f:
+            self.put(script, f.read().replace("all_services() { :; }", "all_services() { echo invented; }"))
+        _, out = self.run_setup()
+        self.assertIn("own address manual (sends are refused without it)", " ".join(out.split()).replace("invented ", ""))
+        self.put("home/greybeard-ale/local/invented/own_address.txt", "TESTA\n")
+        _, out = self.run_setup()
+        self.assertIn("own address already set", " ".join(out.split()))
+
     def test_each_signal_in_a_stage(self):
         for sig, name, status in SIGNALS:
             for child, group in (("die", True), ("handles", True), ("die", False)):

@@ -26,6 +26,7 @@ import glob
 import io
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -414,6 +415,15 @@ def radio_check(argv):
         return p.returncode, json.loads(p.stdout)
     except ValueError:
         return p.returncode or 1, {}
+
+
+def may_open(port):
+    return os.access(port, os.R_OK | os.W_OK)
+
+
+def grant_port(port):
+    """Gives this user the port until it is unplugged, as the installer does. It opens nothing. sudo asks at the terminal."""
+    return subprocess.run(["sudo", "setfacl", "-m", f"u:{pwd.getpwuid(os.getuid()).pw_name}:rw", port]).returncode == 0
 
 
 # ---- the subjects --------------------------------------------------------------------------------------------
@@ -907,6 +917,8 @@ class Setup:
                     break
                 self.screen.say("Switch the radio on and connect it to a dummy load. Then select \"Try again\". If you "
                                 "cannot do this now, select \"Go back\", then \"No transmitter\".")
+            elif not self.reach_port(cat):
+                pass
             elif self.dry_run(argv, changes):
                 break
             elif apart:
@@ -1021,6 +1033,22 @@ class Setup:
                                "\"No transmitter\" first."}.get(code, "start the setup again. If the message stays, "
                                                                "report it.")
         self.screen.refused(result.get("error", "the radio check failed"), do)
+        return False
+
+    def reach_port(self, cat):
+        """True when this user can open the control port, or there is no such file to judge. On a new computer the user
+        is not in the group dialout, and a new group needs a new login: permit this port now."""
+        port = os.path.realpath(self.system.p(cat))
+        if not os.path.exists(port) or may_open(port):
+            return True
+        self.screen.say("", "This user account cannot open the control port yet. The computer can ask for your password "
+                        "to permit it.")
+        if grant_port(port) and may_open(port):
+            return True
+        self.screen.refused("this user account has no permission to open the control port. The radio and the cable are "
+                            "not the cause.", "select \"Try again\" and type the password of this account. If the message "
+                            "stays, ask the person who supports your station to permit this user to open serial ports "
+                            "(group dialout).")
         return False
 
     def safe(self):
@@ -1327,11 +1355,15 @@ class Setup:
             n = s.choose("YOUR VALUES. Select a value to change it, or a task.",
                          [f"{label}: {state}" if state else label for label, state, _ in items], keep="finish")
             if n is None:
-                if self.doubles_note():
+                if self.doubles_note() or self.unfinished():
                     continue
                 break
             items[n][2]()
         return self.finish()
+
+    def unfinished(self):
+        """True after it says what must be chosen before finishing: the list is shown again."""
+        return False
 
     def finish(self):
         s = self.screen

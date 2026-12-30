@@ -359,6 +359,42 @@ class Faults(Station):
         folder = gs.Folder(self.top)
         return op.Editor(folder, self.screen, core=self.api, state=self.state, **parts)
 
+    def test_each_missing_value_at_finish_returns_to_the_list(self):
+        editor = self.editor()
+        missing = "select a station call, a service and a radio or No transmitter"
+        self.write(self.files)
+        editor.chosen = lambda: ["invented"]
+        for rel in ("radios.json", "core-settings.conf"):
+            editor.files = editor.folder.files()
+            editor.files.pop(rel, None)
+            self.out.clear()
+            self.assertTrue(editor.unfinished(), rel)
+            self.assertIn(missing, " ".join(self.text().split()))
+        self.write({"radios.json": json.dumps(RADIO)})  # its ports are not on this computer
+        editor.files = editor.folder.files()
+        self.out.clear()
+        with patch.object(op, "devices", return_value=([], [])):
+            self.assertTrue(editor.unfinished())
+        self.assertIn("USB ports are missing", " ".join(self.text().split()))
+
+    def test_enter_at_the_radio_question_does_not_end_the_setup(self):
+        self.write(self.files)
+        editor = self.editor()
+        editor.files.pop("radios.json", None)
+        asked = []
+
+        def choose(prompt, items, keep="", lines=None):
+            asked.append(prompt)
+            if len(asked) > 4:
+                raise gs.Stop
+            return None
+
+        editor.screen.choose = choose
+        with patch.object(editor, "call"), patch.object(editor, "add_service"), patch.object(editor, "radio"), \
+                patch.object(editor, "first_book"), self.assertRaises(gs.Stop):
+            editor.run()
+        self.assertIn("NOT ACCEPTED", self.text())
+
     def radio_installed(self, table=RADIO):
         Path(sv.ETC).mkdir(parents=True, exist_ok=True)
         Path(sv.ETC, "radios.json").write_text(json.dumps(table))

@@ -756,6 +756,42 @@ class TwoAdapters(Base):
         self.installed = json.dumps({"radios": [{"transmit": True, "cat_port": ri.BY_ID + cat,
                                                  "ptt_port": ri.BY_ID + ptt}]})
 
+    def closed_port(self, opens_after_grant):
+        """This user cannot open the port until the grant works."""
+        granted = []
+
+        def grant(port):
+            granted.append((port, sum(e[0] == "open" for e in self.events)))  # with the reads before it
+            return opens_after_grant
+
+        return granted, mock.patch.multiple(gs, create=True, grant_port=grant,
+                                            may_open=lambda port: opens_after_grant and bool(granted))
+
+    def test_a_port_that_this_user_cannot_open_is_permitted_before_the_read(self):
+        granted, patched = self.closed_port(True)
+        with patched:
+            _, text = self.run_radio("1", "Y", "Y", "1", "1", *BOOK, "", "1")
+        self.assertIn("cannot open the control port yet", text)
+        self.assertIn("radios.json", self.files())
+        cat = os.path.realpath(os.path.join(self.byid, self.a))
+        self.assertEqual(granted, [(cat, 0)])  # before the read; the control port only, never the PTT port
+        self.assertEqual([e[0] for e in self.events].count("open"), 1)
+
+    def test_a_port_that_stays_closed_is_a_permission_and_not_the_cable(self):
+        _, patched = self.closed_port(False)
+        with patched:
+            _, text = self.run_radio("1", "Y", "Y", "1", "1", "2", "")
+        self.assertIn("no permission to open the control port", text)
+        self.assertNotIn("examine the cable", text)
+        self.assertNotIn("open", [e[0] for e in self.events])
+        self.assertNotIn("radios.json", self.files())
+
+    def test_no_permission_is_asked_before_the_radio_is_safe(self):
+        granted, patched = self.closed_port(True)
+        with patched:
+            self.run_radio("1", "Y", "Y", "1", "3", "2", "")
+        self.assertEqual(granted, [])
+
     def test_the_wrong_order_is_not_saved_by_go_back(self):
         _, text = self.run_radio("2", "Y", "Y", "1", "1", "2", "")
         self.assertIn("no radio answered", text)
