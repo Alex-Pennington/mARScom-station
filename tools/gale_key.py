@@ -2356,8 +2356,8 @@ class Service:
         """Raises Interlock unless PTT_CONFIRMED holds for the PTT method in use."""
         if not self.marker_ok(m[PTT_CONFIRMED_NAME], PTT_CONFIRMED_NAME, method):
             raise Interlock(f"the PTT method in use ({method}) has not been confirmed on the dummy-load bench "
-                            "(the bench step, then the PTT line step, made in the engineering kiosk: "
-                            "test-menu choice e12)")
+                            "(the bench step, then the PTT line step: in mARScom Station Setup, "
+                            "\"Test the transmitter into the dummy load\")")
 
     def check_on_air(self, m):
         """Raises Interlock unless ON_AIR_ENABLED holds."""

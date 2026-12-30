@@ -14,6 +14,7 @@ It starts and enables services in one choice only, "Make the station ready to tr
 start with the computer (Alex, 2026-12-29). Before that start it makes sure that radio silence (EMCON) is on, and it
 never turns it off: that is the operator's own act. "Stop the transmit programs" (Setup.stop_at_start) stops and
 disables them.
+Nothing in this file keys. Station Setup (scripts/station_setup.py) adds one choice that does: TEST_TX, after a Y.
 
 Exit: 0 complete, 1 a step failed, 2 refused, 3 the person stopped. Each saved value stays whole in each case."""
 import argparse
@@ -62,6 +63,8 @@ CONTROLLER, KEYER, APPA = "gale-rx.service", "gale-key.service", "gale-appa-tx.s
 KEYING = {KEYER: "controls the transmit line of the radio",
           "gale-key-approver.service": "records the transmit steps that you do on the station screen",
           APPA: "makes the audio of STANAG 5066 data"}
+# The one choice of Station Setup that keys (Alex, 2026-12-30): the bench key and the PTT line step.
+TEST_TX = "Test the transmitter into the dummy load"
 ENG_MARKER = "/run/greybeard-eng/active"  # the engineering take-over holds the radio (scripts/install_fresh.sh)
 ANSWER_TRIES, SETTLE_S, STOP_TRIES = 60, 3, 3
 STOP_SIGNALS = (signal.SIGINT, signal.SIGHUP, signal.SIGTERM)
@@ -1012,7 +1015,7 @@ class Setup:
                 s.say("First the setup makes sure that radio silence (EMCON) is on. The station then sends nothing, also",
                       "no message that waits, until you turn radio silence off on the station screen. The automatic",
                       "permissions go off. The settings do not change.")
-            s.say("This setup does no transmit step. The computer can ask for your password.")
+            s.say("This choice does no transmit step. The computer can ask for your password.")
             if not s.confirm("Do this now?"):
                 s.say("Nothing was changed.")
                 return
@@ -1092,8 +1095,8 @@ class Setup:
         if missing:
             s.say("These steps are missing:", *(f"  {w}" for w in missing),
                   "On the station screen open SETTINGS, then STEPS. It has DUMMY LOAD and FIRST ON AIR.",
-                  'The bench key and the PTT line step are not on it: it says "made in the engineering kiosk".',
-                  "Ask the person who supports your station to make them. FIRST ON AIR is possible only after them.")
+                  f'The bench key and the PTT line step are in mARScom Station Setup: select "{TEST_TX}".',
+                  "First do DUMMY LOAD and turn radio silence off. FIRST ON AIR is possible only after them.")
         if silent:
             n = sum(core.get(k) or 0 for k in ("queued", "written"))  # as the question of F11 counts them
             s.say(*([f"Messages that wait: {n}."] if n else []),
@@ -1251,9 +1254,12 @@ class Setup:
                       ("Make the station ready to transmit", "", self.ready),
                       ("Stop the transmit programs, also at each start", "", self.stop_at_start)]
 
+    def transmit_note(self):
+        return "It does not transmit."
+
     def run(self):
         s = self.screen
-        s.say("STATION SETUP", "This setup writes your station files. It does not transmit.",
+        s.say("STATION SETUP", f"This setup writes your station files. {self.transmit_note()}",
               "Type stop at any question to stop. The saved values stay.", f"Folder: {self.folder.top}")
         now, runs = sv.station_of(self.files), self.running_call()
         if not now or runs and runs != now:

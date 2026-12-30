@@ -657,7 +657,13 @@ choice e12 (`tools/bench_steps.py`), through the core's `step_prepare` and `step
 screen made them, the script giving the y and the typed answer itself, recorded as agent-attested.
 The core, the station controller and gale-key keep all five steps, and `steps` reports them all:
 when the bench or PTT line step is next or not done, the STEPS screen's summary line names it,
-"made in the engineering kiosk".
+"made in Station Setup" (since 2026-12-30; before that "made in the engineering kiosk").
+
+Alex's ruling, 2026-12-30: the bench key and the PTT line step are ALSO in Station Setup, where the tester looks at
+the radio's TX light and confirms it (choice "Test the transmitter into the dummy load", `scripts/station_setup.py`,
+`docs/guided-setup.md`). The 2026-12-04 ruling stays for the rest: the operator kiosk's STEPS screen does not get
+these steps, and the engineering kiosk keeps e12. The approver still writes `attested = agent` for a step made there:
+it has no form for a person.
 
 The layers: the kiosk shows each step and takes the act (Application); the core passes it on and
 holds nothing of it (Network management); the station controller claims and tunes the radio for a
@@ -693,8 +699,8 @@ approver writes the markers (Network management, the root-held approvals).
 | `first_on_air` | This keys the radio ON AIR on LABEL (S), PTT rts, the first time on this station. | `ON AIR` | on air | `PTT_CONFIRMED`, and no `ON_AIR_ENABLED` yet | `ON_AIR_ENABLED`, when the key ends with PTT off sent |
 
 `dummy_load`, `dummy_load_clear` and `first_on_air` are made on the operator kiosk's STEPS screen;
-`bench` and `ptt_line` in the engineering kiosk (test-menu choice e12). The questions above are the
-controller's either way.
+`bench` and `ptt_line` in the engineering kiosk (test-menu choice e12) or in Station Setup's transmit test. The
+questions above are the controller's either way.
 
 - **Two requests per step.** A prepare runs every gate the step has and answers a one-shot token,
   with the question and the answer it wants. The act carries the token and the typed answer. The
@@ -753,7 +759,8 @@ from the one before:
     walk"). It needs DUMMY LOAD confirmed, and its key passes every gate a bench key passes.
   - `tools/bench_steps.py` takes the `bench` step, then the `ptt_line` step: the engineering
     kiosk's choice e12 (`scripts/test-menu.sh`), since the two left the operator kiosk (Alex,
-    2026-12-04). The engineering kiosk's keyed measurements (choices e7 to e11, e13 and e14) take no
+    2026-12-04). Station Setup's transmit test takes the same two through the same functions, the person's Y before
+    the key and the person's word on the TX light before `ptt_line` (Alex, 2026-12-30). The engineering kiosk's keyed measurements (choices e7 to e11, e13 and e14) take no
     step: they key through `tools/eng_gates.py` under the engineering take-over
     (`tools/eng_direct.py`).
 - The approver takes requests only from gale-key's unit.
