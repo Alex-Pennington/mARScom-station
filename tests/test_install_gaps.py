@@ -435,6 +435,48 @@ class StageEight(Base):
         self.assertEqual(core, 1, out)
 
 
+class Kiosk(Base):
+    """install.sh stage 7: the check of the station screen, with `ss` answers as the test gives them. The browser
+    loses its connection for a moment when it goes from its waiting page to the station page."""
+
+    STUBS = r'''
+SCREEN=monitor KIOSK_DIR=$T/kiosk KIOSK_UNIT=$T/kiosk.service KIOSK_FALLBACK=$T/kiosk-fallback.service
+KIOSK_DESCRIPTION=invented KIOSK_FILES=() URL=invented
+sleep() { :; }
+cmp() { true; }
+diff() { true; }
+systemctl() { true; }
+# One character of $T/readings for each look: 1 the browser is connected, 0 it is not. The last one stays.
+sudo() {
+    local r
+    [[ $1 == ss && $2 == -tnpH ]] || return 0
+    r=$(<"$T/readings")
+    ((${#r} == 1)) || echo "${r:1}" >"$T/readings"
+    [[ ${r:0:1} == 0 ]] || echo 'ESTAB 0 0 x y users:(("chromium",pid=1,fd=1))'
+}
+'''
+
+    def check(self, readings, body="check_7"):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            part = f.read().split("\n# ---- Stage 7: ")[1].split("\n# ---- Stage 8, ")[0]
+        self.put("readings", readings + "\n")
+        return self.sh(self.STUBS + part.partition("\n")[2] + "\n" + body + "\n")[0]
+
+    def test_a_connection_that_holds_passes(self):
+        self.assertEqual(self.check("1"), 0)
+
+    def test_a_connection_lost_after_the_first_success_passes(self):
+        # The first look is that of work_7, which returns at the first success.
+        for readings in ("101", "1001"):
+            self.assertEqual(self.check(readings, "kiosk_shows && check_7"), 0, readings)
+
+    def test_no_connection_stops(self):
+        self.assertNotEqual(self.check("0"), 0)
+
+    def test_a_connection_that_does_not_hold_stops(self):
+        self.assertNotEqual(self.check("10" * 30 + "0"), 0)
+
+
 class InstalledCopy(unittest.TestCase):
     """install.sh started from the tree that it installs, which stage 8 deletes and copies from its own source. Only the
     part of the script before its first function runs here, then a line that says that the run would go on."""

@@ -1,5 +1,44 @@
 # Progress
 
+## 2026-12-30: setup faults for candidate 9 (#155, #156, #158, #159)
+
+### What changed
+
+- `scripts/install.sh` stage 7: the station screen passes when the browser's connection holds (#158).
+- `scripts/install_fresh.sh`: the refusal without the SDRplay driver names the file, version, page and command (#156).
+- A normal update downloads sources, npm packages and missing system packages before it moves a source folder (#155).
+- Stage 10: a step that an unfinished run made lapse is not new while its confirmation file is the same (#159).
+- `fix/apt-update-tries` is merged.
+
+### Verified
+
+- Unit tests on Munin: `test_install_tx` 12, `test_install_download` 30, `test_install_gaps` 41 (3 skipped),
+  `test_install_idle_cpu` 6, `test_station_values` 37 OK. `test_install_radio` has the 3 failures and 8 errors of
+  the base commit.
+- Mint 22.3 virtual machine: a first install; an update with no break; updates with the line gone at a source, at npm
+  and at apt, each with `--verify` of the old release at 0, the same command again, and `--verify` of the new one.
+
+### Not run
+
+- A silent or returning line, `--fresh` and a run with nothing to download in a machine.
+- A real monitor (#158), a real gale-key and radio (#159), a transmitter on a Pi.
+
+### Limits
+
+- A script that was copied alone does not download first.
+- An update that moves sources also downloads `chrony` and `libusb` where they are absent.
+
+## 2026-12-30: a new station call follows the message rules (mARScom-apps#57)
+
+- Change: the guided setup and `station_values.py check` take a new call of 3 to 12 of A-Z, 0-9 and -, with a letter,
+  no - first or last, not ALL. A call that the station on the computer already has is kept. The same change is on
+  branch `fix/call-rule-c9` of mARScom-apps (core) and mARScom-web (first start screen, UI audit records).
+- Checked on Munin in a sandbox, on a patched copy of candidate 8: core `ctest` 82 of 82; web `npm run build` and
+  `npx vitest run` 1772 of 1772 with `MARSCOM_STATION` set; `python3 -I tests/test_station_values.py` 39,
+  `test_guided_setup.py` 105, `test_install_gaps.py` 37, `test_setup_never_keys.py` 57 (9 skipped),
+  `test_no_service_names.py` 13; the UI audit `--check` runs pass.
+- Not done: no live install, no station, no T6. Contact calls in the address book stay 2 to 12.
+
 ## 2026-12-24: suite targets for the unmapped child files (Refs #52)
 
 - `tools/harness_targets.json` names a target for every child file the suite needs. New cases: `unit:ale-rx`
@@ -162,3 +201,36 @@ No issue is filed for these: Gangleri has no `gh`, and the job's brief bars issu
 - `adopt_decoder` in `tools/gale_rx.py` skips the thaw at gale-rx's start when systemctl cannot report the freezer
   state.
 - `tools/eng_takeover.py`, "The decode transient", still says gale-rx's stop does not thaw the unit. It does.
+
+## 2026-12-29 - broken and stalled downloads (tyr-marscom worker, download-c8)
+
+### What changed
+
+`scripts/install.sh` and `scripts/install_fresh.sh`: a download that fails for the network is tried again, ends in a
+bounded time and says in plain words that the connection broke. npm, apt and git have their own time limits.
+`tests/test_install_download.py` covers each rule. `docs/install-from-scratch.md`, "A download that fails", gives the
+rules and the times.
+
+Branches, not pushed: `fix/broken-download-c8`, `fix/git-stall-c8`, `fix/apt-stall-c8` (candidate 8), and
+`fix/apt-update-tries` (candidate 9: a lost line during `apt-get update` gets the tries once).
+
+### What was verified
+
+- On the tree of the `fix/apt-update-tries` code commit, a clean copy on Munin, `NoNewPrivileges=yes`,
+  `python3 -B tests/<name>.py`: `test_install_download` 23 run, OK; `test_install_gaps` 37 run, OK, 3 skipped;
+  `test_install_idle_cpu` 6 run, OK; `test_station_values` 36 run, OK, 2 skipped; `test_install_radio` 21 run,
+  2 failures and 8 errors, as on the base commit, which lacks a sibling module there.
+- `bash -n scripts/install.sh scripts/install_fresh.sh`: exit 0.
+- Break cases in Mint 22.3 virtual machines on Munin: the line lost, stalled, or back after 30 s, during the index,
+  source, apt and npm downloads; updates of a working station with `install.sh` and with `--fresh`.
+
+### What is next
+
+No issue is filed: the job's brief bars issue changes.
+
+- The normal update moves source checkouts before all downloads are there. The station runs on, and `--verify` of
+  the old release then fails until the plain command finishes. `--fresh` downloads all first.
+- `--fresh` without an SDRplay driver refuses and names two options, not what file `--sdrplay-run` takes.
+- Not run in a machine: a power cut during a download; npm stalled with the final rules (13 minutes is calculated);
+  a line that returns after 30 s during a source or apt download with the final rules; downloads of the monitor,
+  Pi and receiver parts.

@@ -120,6 +120,7 @@ FRESH=0
 APT_READY=0  # --fresh read the package lists and downloaded the packages before its removal
 DRY=0 VERIFY=0 CHANGED=0 KEEP=0 AGAIN=0 UNDO=0 ONLY='' TO=10 LOG='' CURRENT='' FETCHED='' VALUES='' APPLIED=0
 PEERS=()
+ARGS=("$@")  # as given, for a message that shows the command
 VALUES_PY=$STATION_SRC/scripts/station_values.py
 IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
 RADIO_PY=$STATION_SRC/scripts/station_radio.py
@@ -307,9 +308,11 @@ apt_lists() {
     APT_OUT=$DOWNLOAD_OUT
     return "$rc"
 }
-# "apt-get update" exits 0 with no network, so its lines count too. When it exits 0 after the last try, the lists
-# that are there are used and the download of the packages decides: one dead package source does not stop a run.
-lists_try() {  # rc is that of apt_update
+# "apt-get update" exits 0 with no network, so its lines count too. It has three tries and never ends a run for the
+# network: the download of the packages reads the lists again at each try and decides. So one dead package source
+# does not stop a run, and a stalled line does not get the tries twice.
+lists_try() {
+    local rc
     apt_lists
     rc=$?
     ! network_fault "$GIT_APT_NET" "$APT_OUT" || return 1
@@ -318,8 +321,13 @@ lists_try() {  # rc is that of apt_update
 apt_update() {
     ((!APT_READY)) || return 0
     if ((DRY)); then would "run: sudo apt-get -o DPkg::Lock::Timeout=600 update"; return 0; fi
-    local rc=0
-    retry "the package lists" lists_try || ((rc == 0)) || download_failed 1 "the package lists"
+    local wait
+    for wait in 10 20 ''; do
+        ! lists_try || return 0
+        [[ -n $wait ]] || return 0
+        say "  The download of the package lists failed. The next try starts in $wait seconds."
+        sleep "$wait"
+    done
 }
 # The packages are downloaded before apt installs one, so a broken download installs nothing.
 packages_try() {  # packages_try OPTION... PACKAGE...; again is that of apt_download
@@ -672,6 +680,17 @@ work_3() {
     ((DRY)) || log "index $(git -C "$SRC/mARScom" rev-parse HEAD)"
 }
 
+# An update of an installation: every download comes before the first source folder moves (scripts/install_fresh.sh).
+# A first install has nothing to keep working, and a script that was copied alone has no install_fresh.sh of its own.
+update_fetch() {
+    ((!FRESH && !DRY)) && [[ $STATION_SRC == "$OWN" && -f $OWN/scripts/install_fresh.sh &&
+        -f $SRC/mARScom/station-pins.txt ]] || return 0
+    # shellcheck source=scripts/install_fresh.sh
+    . "$OWN/scripts/install_fresh.sh"
+    CURRENT=3
+    fresh_fetch
+}
+
 # ---- Stage 4: message core ----
 
 core_pins() { echo "$(pin mARScom-apps) $(pin mARScom-network) $(pin mARScom-contracts)"; }
@@ -864,6 +883,16 @@ kiosk_shows() {
     open=$(sudo ss -tnpH state established 'dport = :4101') && listening=$(sudo ss -ltnpH) &&
         grep -q '"chromium' <<<"$open" && ! grep -qE '"(chromium|cage)' <<<"$listening"
 }
+# The connection holds: five looks in a row, 0.5 s apart (2 s), of at most twelve. The browser can lose it for a
+# moment when it goes from its waiting page to the station page.
+kiosk_holds() {
+    local i good=0
+    for ((i = 0; i < 12; i++)); do
+        if kiosk_shows; then ((++good < 5)) || return 0; else good=0; fi
+        sleep 0.5
+    done
+    return 1
+}
 put() {  # put FILE MODE: write standard input as root
     if ((DRY)); then cat >/dev/null; would "write $1"; return 0; fi
     log "write $1"
@@ -881,7 +910,7 @@ check_7() {
     done
     diff -q <(kiosk_unit) "$KIOSK_UNIT" >/dev/null 2>&1 &&
         diff -q <(kiosk_fallback) "$KIOSK_FALLBACK" >/dev/null 2>&1 &&
-        systemctl is-enabled -q gale-kiosk 2>/dev/null && systemctl is-active -q gale-kiosk && kiosk_shows
+        systemctl is-enabled -q gale-kiosk 2>/dev/null && systemctl is-active -q gale-kiosk && kiosk_holds
 }
 kiosk_remove() {
     local entry name place mode record i
@@ -1613,21 +1642,76 @@ tx_state() {
 # Set up to transmit before this run: a marker, a step, a grant, or the Pi's tx-enabled file. A state that cannot be
 # read counts as not set up, and stage 10 is then the strict check.
 TX_START='' TX_PREPARED=0
+
+# A run that does not complete can make a step lapse: a new core names no PTT port until stage 8 has entered it. The
+# next run would then see that step as new. So such a run saves the steps that counted at its start and not at its end,
+# each with the hash of its confirmation file. A later start takes a saved step into its state only while that same file
+# is there. Nothing else is saved: a unit, a grant or the Pi's file that is new stops a run as before.
+TX_CARRY=$STATE/tx.carry
+declare -A STEP_MARKER=([dummy_load]=DUMMY_LOAD_CONFIRMED [ptt_line]=PTT_CONFIRMED [on_air]=ON_AIR_ENABLED)
+CARRIED=() CARRIED_AT=''
+step_marker() {  # step_marker STEP STATE: the marker line of STEP in STATE; fails when there is none
+    grep -E "^marker ${STEP_MARKER[$1]} [0-9a-f]{64}$" <<<"$2"
+}
+# Takes the saved steps into TX_START. A file that is not there, not this user's own mode 600 file, or not complete in
+# its form gives nothing.
+carry_read() {
+    local lines line step sum i
+    CARRIED=() CARRIED_AT=''
+    [[ -f $TX_CARRY && ! -L $TX_CARRY && -O $TX_CARRY && $(stat -c %a "$TX_CARRY") == 600 ]] || return 0
+    mapfile -t lines <"$TX_CARRY"
+    [[ ${lines[0]-} == "carry 1" && ${lines[1]-} =~ ^time\ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] ||
+        return 0
+    for line in "${lines[@]:2}"; do
+        [[ $line =~ ^step\ (dummy_load|ptt_line|on_air)\ [0-9a-f]{64}$ ]] || return 0
+    done
+    CARRIED_AT=${lines[1]#time }
+    for line in "${lines[@]:2}"; do
+        read -r i step sum <<<"$line"
+        [[ $(step_marker "$step" "$TX_START") == "marker ${STEP_MARKER[$step]} $sum" ]] &&
+            ! grep -qxF "step $step" <<<"$TX_START" || continue
+        TX_START+=$'\n'"step $step"
+        CARRIED+=("$step")
+    done
+}
+carry_write() {  # carry_write RC: at the end of a run
+    local now step marker body=''
+    ((!DRY)) || return 0
+    # Only a run of all stages that ended well ends the wait.
+    if (($1 == 0 && TO == 10)) && [[ -z $ONLY ]]; then rm -f "$TX_CARRY"; return 0; fi
+    # Without gale-key's own answer nothing is known about a step: what was saved stays.
+    [[ -n $TX_START ]] && now=$(tx_state) && grep -qx 'active gale-key' <<<"$now" || return 0
+    for step in dummy_load ptt_line on_air; do
+        grep -qxF "step $step" <<<"$TX_START" && ! grep -qxF "step $step" <<<"$now" || continue
+        marker=$(step_marker "$step" "$TX_START") && [[ $(step_marker "$step" "$now") == "$marker" ]] || continue
+        body+=$'\n'"step $step ${marker##* }"
+    done
+    if [[ -z $body ]]; then rm -f "$TX_CARRY"; return 0; fi
+    rm -f "$TX_CARRY.new"
+    (umask 077; printf '%s\n' "carry 1" "time ${CARRIED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}${body}" >"$TX_CARRY.new") &&
+        mv "$TX_CARRY.new" "$TX_CARRY" || say "  Cannot write $TX_CARRY."
+}
+
 take_tx_start() {
     TX_START=$(tx_state) || { TX_START=''; return 0; }
+    carry_read
     ! grep -qE '^(marker |step |grant |ready$|pi )' <<<"$TX_START" || TX_PREPARED=1
     # A test's change in the middle of a run.
     [[ ${MARSCOM_DISPOSABLE-} != 1 || -z ${MARSCOM_TEST_AFTER_START-} ]] || bash -c "$MARSCOM_TEST_AFTER_START"
 }
 # For a station that was set up: nothing is keyed, and nothing is new or looser than at the start.
 tx_unchanged() {
-    local now new steps
+    local now new steps step
     now=$(tx_state) || { say "  The transmit state cannot be read now." >&2; return 1; }
     ! grep -qx keyed <<<"$now" || { say "  Something is keyed, or an order to key runs." >&2; return 1; }
     new=$(comm -13 <(sort <<<"$TX_START") <(sort <<<"$now") | sed -E '/^$/d;s/^(marker [A-Z_]+) .*/\1 (new or changed)/')
     [[ -z $new ]] || { say "  New or looser than at the start of this run: ${new//$'\n'/; }" >&2; return 1; }
     steps=$(sed -nE -e 's/^marker ([A-Z_]+) .*/\1/p' -e "s/^pi tx-enabled$/the Pi's tx-enabled file/p" \
         -e 's/^step (.*)/\1 step/p' -e 's/^grant (.*)/standing grant \1/p' <<<"$TX_START" | paste -sd ';' | sed 's/;/, /g')
+    for step in "${CARRIED[@]}"; do
+        ! grep -qxF "step $step" <<<"$now" ||
+            say "  The step $step counted before the unfinished run of $CARRIED_AT, which made it lapse: it is not new."
+    done
     say "  This station was set up to transmit before this run (steps confirmed: ${steps:-gale-key is ready})."
     say "  This run did not change that."
 }
@@ -1821,6 +1905,7 @@ finish() {
     trap - EXIT
     [[ -z $CURRENT ]] || RESULT[CURRENT]=failed
     if ((FRESH)); then fresh_finish "$rc"; rc=$?; fi
+    ((FRESH || DRY || rc)) || rm -rf "$BASE/download"  # what an update downloaded
     if [[ -z ${RESULT[10]-} ]]; then  # the lock check runs also when a stage stopped the run
         say "Stage 10: ${NAMES[10]}"
         if ! check_10; then RESULT[10]=failed
@@ -1831,6 +1916,7 @@ finish() {
         say "STOP: TRANSMIT IS NOT LOCKED. Look at this computer before a radio is connected." >&2
         rc=1
     fi
+    carry_write "$rc"
     say ""
     say "$( ((DRY)) && echo 'Dry run: nothing was changed.' || echo 'Result:')"
     # On a terminal a good result stays short enough for one screen: the log has the list.
@@ -1934,6 +2020,7 @@ if ((${ONLY:-0} == 7)) || { [[ -z $ONLY ]] && ((TO >= 7)); }; then screen_plan; 
 ((!FRESH)) || fresh_begin
 for n in {1..9}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
+    ((n != 3)) || update_fetch
     stage "$n"
     # The controller is needed again for the stages after the radio.
     ((!FRESH || n != 8)) || fresh_resume system gale-rx.service

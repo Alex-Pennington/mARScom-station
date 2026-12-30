@@ -312,7 +312,7 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 | 4 Core | Assemble and install | `ctest` passes | `A:assemble.py`, `A:appliance/packaging/install.sh` |
 | 5 Web | Build | `check-offline.mjs` passes | `npm run build` |
 | 6 Service | Settings, linger, start | Unit active, API `status` ok, HTTP 200 | `appliance-core --check` |
-| 7 Station screen (option) | Kiosk on tty1 | Unit active, chromium connected to the core | `W:kiosk/` and the unit of `install_gale_kiosk.sh --image-root` |
+| 7 Station screen (option) | Kiosk on tty1 | Unit active, chromium connected to the core for 2 s without a break | `W:kiosk/` and the unit of `install_gale_kiosk.sh --image-root` |
 | 8 Radio (option) | Assemble the full tree, tables, units, decoders | `radio_install.py --dry-run` shows no change | `radio_install.py --build`, after step 39 is fixed |
 | 9 Receiver (option) | Operator installs SDRplay, then scanner units | `scan_status` reads scanning | `install_scan_unit.sh`, after step 43 is fixed |
 | 10 Lock | Read only | No keying unit active. No `DUMMY_LOAD_CONFIRMED`, `PTT_CONFIRMED` or `ON_AIR_ENABLED` marker | New |
@@ -489,6 +489,11 @@ Stage 8, first part:
   not ready, no grant and no step, and no step marker is there. Else the run ends with "TRANSMIT IS
   NOT LOCKED". This reads more than the old "no keying unit is active" test: an active unit passes
   only on its own answer, and a unit that does not answer fails.
+- A run that does not complete can make a confirmation step stop counting: a new core names no PTT port until stage 8
+  has entered it. Such a run saves those steps, each with the hash of its confirmation file, in
+  `~/.local/state/marscom-install/tx.carry`. The next run does not count such a step as new while the same file is
+  there, and stage 10 says so. Units, grants and the Pi's `tx-enabled` file are not saved. A run of all stages that
+  ends well removes the file.
 - On a computer with no radio, stage 10 lets `gale-rx.service` run only when it is this user's, is set to `radio = none`, says so
   on its socket, and holds no serial port and no sound device open.
 - Stage 10 also lets the controller's own work on recordings run: the user units
@@ -749,14 +754,24 @@ again. For a fresh run that had not yet stopped or removed anything, it also say
 changed. Each try is in the run log.
 
 No download waits without end, but the message can take minutes. Git ends a transfer after 60 s below 1000 bytes/s;
-a connection that gets no answer ends after about 134 s, which is not a limit of ours. The longest times measured on
-a stalled line are 509 s for the npm packages (measured) and about 7 minutes for a source (calculated: three waits of 134 s).
-npm uses three
-connections, so that a line of 100 kB/s is enough. On a stalled line the npm message can take about 12 minutes.
-apt does not retry by itself, and it ends a connection that sends nothing
-for 30 s. apt downloads the packages before it installs one, so a broken download installs
-nothing. `apt-get update` can fail
-for one dead package source and the run goes on: the download of the packages decides.
+a connection that gets no answer ends after about 134 s, which is not a limit of ours. npm uses three connections, so
+that a line of 100 kB/s is enough. apt does not retry by itself, and it ends a connection that sends nothing for 30 s.
+apt downloads the packages before it installs one, so a broken download installs nothing. `apt-get update` has three
+tries; when it still fails, the run goes on and the download of the packages decides: it reads the lists again at
+each try.
+
+| The line, from the middle of a download | apt, lists | npm packages | A source |
+|---|---|---|---|
+| Is lost: time to the message | 3 minutes | 2.5 minutes | 2 minutes |
+| Sends nothing: time to the message | 8 minutes | about 13 minutes (calculated) | 6 minutes |
+
+The other times are measured.
+
+A normal update of an installation downloads first, as a fresh run does: the sources that it will move, the web
+screen's npm packages when its pin changes, and the missing system packages. Only then is a source folder changed.
+When a download fails there, the installed release stays as it was, `--verify` still passes and the same command can be
+started again. A run that moves no source downloads nothing more. A first install and a script that was copied alone
+do not download first.
 
 ### Sources from another place
 

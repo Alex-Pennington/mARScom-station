@@ -94,6 +94,32 @@ class Calls(Base):
             sv.core({"appliance.conf": "station = TEST-B\n"}, d)
             self.assertIn("The call is the reason if this run ends with an error", sv.not_in_use(d)[1][-1])
 
+    def test_a_new_station_call(self):  # the cases of the message core's test_firststart
+        for good in ("A1B", "ABCDEFGHIJ12", "STA-B", "TEST-A"):
+            self.assertTrue(sv.own_call_ok(good), good)
+        for bad in ("A", "A1", "ABCDEFGHIJ123", "1234", "-AB1", "AB1-", "ALL", "AB_1", ""):
+            self.assertFalse(sv.own_call_ok(bad), bad)
+
+    def test_a_new_call_that_the_message_core_refuses(self):
+        files = {"appliance.conf": "station = AB\n"}
+        sv.check(files)  # the station files of a station that has this call stay good
+        with tempfile.TemporaryDirectory(dir=REPO) as d:
+            conf, db = os.path.join(d, "appliance.conf"), os.path.join(d, "db")
+            os.mkdir(db)
+            with mock.patch.object(sv, "CONF", conf), mock.patch.object(sv, "HOME", d), \
+                    mock.patch.object(sv, "api", mock.Mock(side_effect=ConnectionRefusedError)):
+                with self.assertRaises(sv.Refused) as caught:
+                    sv.refuse_new_call(files)
+                self.assertIn("3 to 12", str(caught.exception))
+                for path, text in ((conf, "station = AB\n"), (os.path.join(db, "station-call"), "AB\n")):
+                    put_file(conf, f"db-dir = {db}\n")
+                    put_file(path, text)
+                    sv.refuse_new_call(files)
+                    os.remove(path)
+            with mock.patch.object(sv, "CONF", conf), \
+                    mock.patch.object(sv, "api", lambda req: {"ok": True, "call": "AB"}):
+                sv.refuse_new_call(files)
+
     def test_an_address_matches_the_call_pattern(self):
         self.refused({"identity/amateur/own_address.txt": "TEST@\n"}, "1 to 15 letters or digits", hide=("TEST@",))
 

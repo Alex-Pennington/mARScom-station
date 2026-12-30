@@ -37,6 +37,21 @@ refuse() {
     exit 2
 }
 
+# No SDRplay driver on the computer and no file of it given: what to get, and the command of this run with the file.
+refuse_no_driver() {
+    local a cmd
+    cmd=$(printf '%q' "$0")
+    for a in "${ARGS[@]}"; do [[ $a == --accept-sdrplay-licence ]] || cmd+=" $(printf '%q' "$a")"; done
+    cat >&2 <<EOF
+REFUSED: The receiver programs cannot be built: the SDRplay driver is not installed. Nothing was changed.
+Get the file SDRplay_RSP_API-Linux-3.15.2.run from SDRplay, the maker: https://www.sdrplay.com/api/
+It is the installer of the SDRplay API, version 3.15.2, for Linux. Read its licence.
+Then start the setup again with this command. Put the path of your file in place of FILE:
+  $cmd --sdrplay-run FILE --accept-sdrplay-licence
+EOF
+    exit 2
+}
+
 # The controller's own answer: a send or a keyed radio. No answer is not a transmission.
 controller_sends() {
     python3 -I -c 'import json, socket, sys
@@ -147,8 +162,7 @@ fresh_preflight() {
     (($(df -Pk "$HOME" | awk 'NR==2 {print $4}') >= FRESH_NEED_KB + 2 * db_kb)) ||
         refuse "There is no room for a copy of the core's database."
     [[ -e $STATE/owns-radio || ! -e $RX_UNIT ]] || refuse "A controller that this script did not install is here."
-    driver_there || [[ -n $SDR_RUN ]] ||
-        refuse "The receiver programs cannot be built: no SDRplay driver. Give --sdrplay-run and --accept-sdrplay-licence."
+    driver_there || [[ -n $SDR_RUN ]] || refuse_no_driver
     [[ -e $STATE/owns-receiver ]] || [[ ! -e $RECV/scripts && ! -e $RECV/build && ! -e $RECV/tools ]] ||
         refuse "A receiver that this script did not install is in ~/greybeard-ale."
     for r in "$SRC"/*/; do
@@ -200,34 +214,59 @@ fresh_mirror() {  # fresh_mirror REPO REF [download_source]: REF of REPO into th
     must git -C "$at" update-ref refs/heads/pin FETCH_HEAD
 }
 
-# Everything that the stages take from the network, before anything is stopped or removed. The stages then take
-# the sources and the npm packages from the download folder. git checks each commit, npm each hash of the lock file.
+# A fresh run fetches every source: it removes them first. An update fetches those that will move, and the web screen's
+# when its build is of another pin.
+source_wanted() {  # source_wanted REPO PIN
+    ((!FRESH)) || return 0
+    [[ $(git -C "$SRC/$1" rev-parse HEAD 2>/dev/null) != "$2" ]] ||
+        [[ $1 == mARScom-web && $(cat "$STATE/web.pin" 2>/dev/null) != "$2" ]]
+}
+
+# Everything that the stages take from the network, before anything is stopped or removed (a fresh run) or a source
+# folder moves (an update). The stages then take the sources and the npm packages from the download folder. git checks
+# each commit, npm each hash of the lock file.
 fresh_fetch() {
-    local r ref sha index repos=("${REPOS[@]}")
-    say "Fresh run: download (nothing is stopped or removed before this is done)"
+    local r ref sha='' pins web=0 want=() repos=("${REPOS[@]}")
+    ((!FRESH)) || say "Fresh run: download (nothing is stopped or removed before this is done)"
     must rm -rf "$FRESH_DL"  # nothing of an earlier run
     must mkdir -p "$FRESH_DL/git"
-    fresh_packages
-    fresh_mirror mARScom "${MARSCOM_INDEX_REF:-main}"
-    index=$FRESH_DL/git/mARScom.git
-    sha=$(git -C "$index" rev-parse refs/heads/pin) || refuse "The pins cannot be read."
+    ((!FRESH)) || fresh_packages
+    # An update with no MARSCOM_INDEX_REF keeps the pins that the installation has.
+    if ((FRESH)) || [[ -n ${MARSCOM_INDEX_REF-} ]]; then
+        fresh_mirror mARScom "${MARSCOM_INDEX_REF:-main}"
+        sha=$(git -C "$FRESH_DL/git/mARScom.git" rev-parse refs/heads/pin) || refuse "The pins cannot be read."
+        pins=$(git -C "$FRESH_DL/git/mARScom.git" show "$sha:station-pins.txt")
+    else
+        pins=$(<"$SRC/mARScom/station-pins.txt")
+    fi
     # A transmitter on a Pi: stage 8 also takes the DRAWS helpers.
     ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=("$DRAWS_REPO")
     for r in "${repos[@]}"; do
         if [[ $r == "$DRAWS_REPO" ]]; then ref=$DRAWS_PIN
-        else ref=$(git -C "$index" show "$sha:station-pins.txt" | awk -v r="$r" '$1 == r {print $2}'); fi
-        fresh_mirror "$r" "$ref" download_source
+        else ref=$(awk -v r="$r" '$1 == r {print $2}' <<<"$pins"); fi
+        ! source_wanted "$r" "$ref" || want+=("$r $ref")
     done
-    # A new npm cache, filled from the lock file of the pin. No script of a package runs here.
-    export npm_config_cache=$FRESH_DL/npm-cache npm_config_prefer_offline=true
-    must git init -q "$FRESH_DL/web"
-    must git -C "$FRESH_DL/web" fetch -q --depth=1 "$FRESH_DL/git/mARScom-web.git" refs/heads/pin
-    must git -C "$FRESH_DL/web" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
-    npm_ci "$FRESH_DL/web" --ignore-scripts
-    must rm -rf "$FRESH_DL/web"
-    export MARSCOM_INDEX_REF=$sha
+    if ((!FRESH && ${#want[@]})); then
+        say "Update: download (no source folder is changed before this is done)"
+        fresh_packages
+    fi
+    for r in "${want[@]}"; do
+        fresh_mirror "${r% *}" "${r#* }" download_source
+        [[ ${r% *} != mARScom-web ]] || web=1
+    done
+    if ((web)); then
+        # A new npm cache, filled from the lock file of the pin. No script of a package runs here.
+        export npm_config_cache=$FRESH_DL/npm-cache npm_config_prefer_offline=true
+        must git init -q "$FRESH_DL/web"
+        must git -C "$FRESH_DL/web" fetch -q --depth=1 "$FRESH_DL/git/mARScom-web.git" refs/heads/pin
+        must git -C "$FRESH_DL/web" -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+        npm_ci "$FRESH_DL/web" --ignore-scripts
+        must rm -rf "$FRESH_DL/web"
+    fi
+    ((FRESH || ${#want[@]})) || [[ -n $sha ]] || return 0  # nothing was downloaded
+    [[ -z $sha ]] || export MARSCOM_INDEX_REF=$sha
     GIT_BASE=$FRESH_DL/git
-    fresh_busy  # the downloads take time: a test or a transmission can have started
+    ((!FRESH)) || fresh_busy  # the downloads take time: a test or a transmission can have started
 }
 
 # "scope unit active" and "scope unit enabled|disabled" lines; a unit that was not there has none.
