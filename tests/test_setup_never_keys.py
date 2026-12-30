@@ -255,17 +255,19 @@ class InstallShell(NoKey):
     INSTALL = os.path.join(REPO, "scripts", "install.sh")
     FRESH = os.path.join(REPO, "scripts", "install_fresh.sh")
 
-    def run_shell(self, body, active="", enabled=""):
-        os.makedirs(SCRATCH, exist_ok=True)
-        t = tempfile.mkdtemp(prefix="sh.", dir=SCRATCH)
-        self.addCleanup(shutil.rmtree, t, True)
-        os.makedirs(os.path.join(t, "state"))
+    def run_shell(self, body, active="", enabled="", t=None, ends=0):
+        """t: the folder of an earlier run, for a run after it. ends: the exit code that the shell must have."""
+        if t is None:
+            os.makedirs(SCRATCH, exist_ok=True)
+            t = tempfile.mkdtemp(prefix="sh.", dir=SCRATCH)
+            self.addCleanup(shutil.rmtree, t, True)
+            os.makedirs(os.path.join(t, "state"))
         script = STUBS + "".join(shell_function(self.INSTALL, n) for n in ("restart_rx", "radio_side",
                                                                            "radio_refresh"))
         script += f'. "{self.FRESH}"\nfresh_py() {{ :; }}\n' + body
         r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
                            env={"T": t, "ACTIVE": active, "ENABLED": enabled, "PATH": "/usr/bin:/bin"})
-        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode, ends, r.stderr)
         self.assertNotIn("command not found", r.stderr)
         calls = pathlib.Path(t, "calls")
         return calls.read_text().splitlines() if calls.exists() else []
@@ -299,6 +301,57 @@ class InstallShell(NoKey):
         calls = self.fresh(active="gale-key.service", enabled="gale-key.service")
         self.assertEqual(self.changes(calls), ["systemctl try-restart gale-key.service"])
         self.assertNotIn("systemctl stop gale-key.service", calls)
+
+
+    def folder(self):
+        os.makedirs(SCRATCH, exist_ok=True)
+        t = tempfile.mkdtemp(prefix="sh.", dir=SCRATCH)
+        self.addCleanup(shutil.rmtree, t, True)
+        os.makedirs(os.path.join(t, "state"))
+        return t
+
+    def no_keying_start(self, calls, allowed=()):
+        """No call starts a keying unit or makes one start later."""
+        keys = Keys()
+        keys.seen += [("start of gale-key", c) for c in self.changes(calls) if c not in allowed]
+        self.zero(keys)
+
+    BOTH = "gale-key.service gale-key-approver.service"
+
+    def test_a_fresh_run_that_fails_after_the_removal(self):
+        for state in ("", self.BOTH):
+            with self.subTest(keying=state):
+                running = f"gale-rx.service {state}"
+                calls = self.run_shell("fresh_begin\nfresh_finish 1 || [[ $? == 1 ]]\n", active=running, enabled=running)
+                self.assertIn("systemctl start gale-rx.service", calls)  # what ran before runs again
+                self.no_keying_start(calls)
+                self.assertEqual([c for c in calls if "gale-key" in c and re.search(r"\b(stop|disable)\b", c)], [])
+
+    def test_the_setup_after_a_killed_fresh_run(self):
+        """The first run is killed after its stop: the second one finds its note. A keying unit that was off is not
+        started; one that ran and is off now is only restarted where it runs (try-restart), and the run says so."""
+        t = self.folder()
+        self.run_shell("fresh_begin\n", active="gale-rx.service", enabled="gale-rx.service", t=t)
+        calls = self.run_shell("fresh_begin\nfresh_end\nfresh_finish 0\n", t=t)
+        self.assertIn("systemctl start gale-rx.service", calls)
+        self.no_keying_start(calls)
+        t = self.folder()
+        both = f"gale-rx.service {self.BOTH}"
+        self.run_shell("fresh_begin\n", active=both, enabled=both, t=t)
+        calls = self.run_shell("fresh_begin\nfresh_end\nfresh_finish 0 || true\n", enabled=both, t=t)
+        self.no_keying_start(calls, allowed=("systemctl try-restart gale-key-approver.service",
+                                             "systemctl try-restart gale-key.service"))
+
+    def test_an_update_that_stops_and_the_setup_again(self):
+        """A normal update stops in the middle of stage 8; the next run does the stage."""
+        for state in ("", self.BOTH):
+            with self.subTest(keying=state):
+                t = self.folder()
+                stopped = self.run_shell('radio_side\ndie "stopped"\n', active=state, enabled=state, t=t, ends=1)
+                self.no_keying_start(stopped)
+                again = self.run_shell("radio_side\nradio_refresh\n", active=state, enabled=state, t=t)
+                self.assertIn("systemctl restart gale-rx", again)
+                self.no_keying_start(again)
 
 
 # ---- (b) tools/radio_install.py ----------------------------------------------------------------------------------
@@ -541,6 +594,31 @@ class KeyService(GK.Fixture, NoKey):
         with open(os.path.join(self.outbox, "cut.key.json")) as f:
             self.assertEqual(json.load(f)["result"], "refused")
 
+    def test_the_ptt_port_goes_away_and_comes_back(self):
+        """The port goes away under a running gale-key and comes back: the order made while it was away is not made
+        again. A new order of the operator keys once."""
+        self.interlock()
+        self.enable_air()
+        self.start()
+        away = self.ptt + ".away"
+        os.rename(self.ptt, away)
+        os.mkdir(self.ptt)  # each open, read and write of the port now fails
+        lost = self.step_key()
+        self.assertNotEqual(lost["exit"], 0, lost)
+        time.sleep(1.5)
+        os.rmdir(self.ptt)
+        os.rename(away, self.ptt)
+        time.sleep(5)
+        self.zero(self.count())
+        if self.svc.poll() is not None:  # gale-key ended at the failure: as systemd starts it again
+            os.path.exists(self.sock) and os.unlink(self.sock)
+            self.start()
+            time.sleep(1.5)
+            self.zero(self.count())
+        rep = self.step_key()
+        self.assertEqual(rep["exit"], 0, rep)
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
     def test_control_one_permitted_bench_key_counts_one(self):
         self.interlock()
         self.start()
@@ -607,6 +685,27 @@ class Controller(GR.Base, NoKey):
         time.sleep(5)
         self.assertEqual(len(self.count().seen), 1, "the restart ordered a key")
 
+    def test_a_lost_answer_is_not_ordered_again(self):
+        """gale-key takes the order and gives no answer. Past the controller's time limit, and after a kill of the
+        controller, there is still one order. A new send of the operator is the only second one."""
+        self.keyer.silent_key = True
+        self.start()
+        c = self.client(13)
+        c.send(b"one frame", ttl=60)
+        self.wait(lambda: self.keyer.orders("key"), "the order")
+        time.sleep(GR.gale_rx.ORDER_TIMEOUT_S + 10)
+        self.assertEqual(len(self.count().seen), 1, "the lost answer was ordered again")
+        self.proc.kill()
+        self.proc.communicate(timeout=30)
+        self.keyer.silent_key = False
+        self.start()
+        time.sleep(5)
+        self.assertEqual(len(self.count().seen), 1, "the restart ordered a key")
+        self.client(13).send(b"the next frame", ttl=60)  # the operator's new act
+        self.wait(lambda: len(self.keyer.orders("key")) > 1, "the new order")
+        time.sleep(3)
+        self.assertEqual(len(self.count().seen), 2, self.count().seen)
+
     def test_the_port_goes_away_and_comes_back(self):
         self.start()
         path, old = self.radio.path, self.radio
@@ -662,6 +761,100 @@ class Head(GR.Base, NoKey):
         self.assertEqual(c.read(timeout=30)["type"], sis.S_MANAGEMENT_MSG_INDICATION)
         time.sleep(2)
         self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
+
+# ---- (d2) lost answers on an ALE link: ale-link's frames and the 5066 node's ARQ frames -------------------------
+
+class AleLost(NoKey):
+    """The controller's ALE frame path on tests/test_gale_rx.py's rig: the real ale_ctl.Manager and Runner methods."""
+
+    runner, ale_first_rig = GR.ArqRadio.runner, GR.ArqRadio.ale_first_rig
+
+    def test_an_ale_frame_with_no_answer_fails_and_is_not_ordered_again(self):
+        x = self.ale_first_rig()
+        x.r.unit = lambda: False
+        orders = []
+        x.r.ask_thread = lambda tag, n, order, t: orders.append(n)
+        x.m.on_tx(7, "acknowledging", "TEST2", os.path.join(x.root, "ale-7.wav"), 500, time.time())
+        deadline = time.time() + 5
+        while not orders and time.time() < deadline:
+            time.sleep(0.01)
+        x.m.order_done(7, True, None, "timed out")
+        time.sleep(1)
+        keys = Keys()
+        keys.seen += [("gale-key order", n) for n in orders]
+        self.assertEqual(len(keys.seen), 1, keys.seen)
+        self.assertEqual([ln.split()[:2] for ln in x.lines if ln.startswith(("TXFAIL", "TXDONE"))], [["TXFAIL", "7"]])
+        x.m.order_done(7, True, {"exit": 0, "keyed": True}, None)  # the answer that comes late changes nothing
+        self.assertEqual(len([ln for ln in x.lines if ln.startswith("TXDONE")]), 0)
+
+
+class ArqLostUnderEmcon(GK.Fixture, NoKey):
+    """The boundary controller to gale-key: the controller's own arq_order makes each order, the real gale-key takes it
+    on the fake PTT port. Orders are NOT zero in EMCON: nothing in the controller's frame checks reads EMCON, so it goes
+    on ordering each repeat of the ARQ (STANAG 5066 Annex C) until the node gives the link up. gale-key is the barrier:
+    it refuses each one. The count that must be zero is the key-down on the port."""
+
+    start, stop_service, ctl = GK.Service.start, GK.Service.stop_service, GK.Service.ctl
+    runner, ale_first_rig = GR.ArqRadio.runner, GR.ArqRadio.ale_first_rig
+
+    def setUp(self):
+        super().setUp()
+        self.fake_core = GK.FakeCore(self)
+        self.addCleanup(self.fake_core.close)
+        self.core_port = self.fake_core.port
+        self.fake_rx = GK.FakeRx(self)
+        self.addCleanup(self.fake_rx.close)
+        self.radio = GK.FakeFT897()
+        self.write_conf(outbox=self.outbox)
+
+    def test_each_repeat_after_a_lost_answer_is_refused_and_keys_nothing(self):
+        self.interlock()
+        self.enable_air()
+        self.start()
+        self.rx_channel = "TEST1A"
+        x = self.ale_first_rig()
+        x.r.unit = lambda: False
+        x.r.at = {"channel": "TEST1A", "service": "amateur"}
+        x.r.tables = {"amateur": {}}
+        x.c.update(service="amateur", ale_channel="TEST1A", claim=GK.CLAIM)
+        x.r.claim_by_id = lambda cid: x.c
+        x.r.arq_go = {}
+        x.m.outbox = lambda: self.outbox
+        x.r.alc = types.SimpleNamespace(begin=lambda *a: None, finish=lambda *a: None)
+        x.r.order_timeout = lambda: None
+        replies = []
+        x.r.ask_thread = lambda tag, n, order, t: replies.append(self.ctl(order))
+
+        def frame(n):
+            """The node's transmission n: ordered by the controller, then gale-key's answer is lost."""
+            wav = os.path.join(self.outbox, f"arq-1-{n}.wav")
+            GK.write_wav(wav, 0.5)
+            with open(wav, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            x.r.arq.air.busy = {"n": n, "claim": GK.CLAIM}
+            self.assertIsNone(x.r.arq_order(n, x.c, wav, digest, 0.5, "local", None, "TEST2"))
+            end = time.time() + 30
+            while len(replies) < n and time.time() < end:
+                time.sleep(0.05)
+            x.r.arq_key_done("arq", n, True, None, "timed out")
+
+        def keys():
+            k = Keys()
+            k.ptt(self.ptt_log())
+            return k
+
+        frame(1)
+        self.assertEqual(replies[0]["exit"], 0, replies[0])
+        self.assertEqual(len(keys().seen), 1, keys().seen)  # control: the permitted frame keyed once
+        self.core["emcon"] = True
+        for n in (2, 3, 4):  # the repeats of the ARQ
+            frame(n)
+            self.assertNotEqual(replies[-1]["exit"], 0, replies[-1])
+            self.assertIn("EMCON is on", replies[-1]["reason"])
+        time.sleep(1.5)
+        self.assertEqual(len(replies), 4)
+        self.assertEqual(len(keys().seen), 1, "a repeat keyed in EMCON")
 
 
 # ---- (e) the guided setup of the station files (scripts/guided_setup.py) -------------------------------------------
@@ -975,6 +1168,102 @@ class GuidedReady(GK.Fixture, NoKey):
         self.assertEqual(self.message_that_waits()["exit"], 0)
         self.assertEqual(len(self.count().seen), 1, self.count().seen)
 
+    def permissions(self):
+        """What lets this station transmit: the step markers with their content, the keying units, the grants."""
+        markers = set()
+        for name in self.markers_there():
+            with open(os.path.join(self.state, name), "rb") as f:
+                markers.add(f"{name} {hashlib.sha256(f.read()).hexdigest()}")
+        running = self.svc and self.svc.poll() is None
+        grants = self.ctl({"cmd": "status"})["grants"] if running else []
+        return {"markers": markers, "enabled": set(self.enabled), "active": set(self.UNITS) if running else set(),
+                "grants": {f"{g['service']}/{g['mode']}" for g in grants}}
+
+    INSTALL, FRESH = InstallShell.INSTALL, InstallShell.FRESH
+
+    def installer(self, body, t=None):
+        """install.sh's own steps (InstallShell) on a computer whose units are this station's. A restart that the
+        steps order is made on the real gale-key."""
+        running = self.svc.poll() is None
+        units = " ".join(sorted(self.enabled))
+        record = """
+eval "stub_$(declare -f systemctl)"
+systemctl() {
+    local a
+    for a in "$@"; do
+        [[ $a == *.service ]] || continue
+        case $1 in
+            enable) ENABLED="$ENABLED $a " ;;
+            disable) ENABLED=" $ENABLED "; ENABLED=${ENABLED// $a / } ;;
+        esac
+    done
+    stub_systemctl "$@"
+}
+trap 'echo "$ACTIVE" >"$T/active"; echo "$ENABLED" >"$T/enabled"' EXIT
+"""
+        t = t or InstallShell.folder(self)
+        calls = InstallShell.run_shell(self, record + body, t=t, enabled=f"gale-rx.service {units}",
+                                       active=f"gale-rx.service {units if running else ''}")
+        now = {n: set(pathlib.Path(t, n).read_text().split()) & set(self.UNITS) for n in ("active", "enabled")}
+        self.assertEqual([c for c in calls if any(m in c for m in (
+            gale_key.INTERLOCK_NAME, gale_key.PTT_CONFIRMED_NAME, gale_key.ON_AIR_NAME))], [])
+        self.enabled = now["enabled"]
+        if any("gale-key" in c and "try-restart" in c for c in calls) and running:
+            self.stop_both()
+            for path in (self.sock, self.asock):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+            self.start()
+            self.start_approver()
+        elif now["active"] and not running:
+            self.start()
+            self.start_approver()
+
+    def test_the_permissions_of_an_authorized_station_never_grow(self):
+        """The before and after table: names and same, less or more. No value is printed."""
+        self.interlock()
+        self.enable_air()
+        self.ready("1", "Y")
+        self.core["emcon"] = False
+        self.set_call(GK.SVC_CALL, self.auto_identity)
+
+        def grant():  # the operator's standing grant, which gale-key holds in memory
+            self.core["emcon"] = False
+            prep = self.ctl({"cmd": "prepare", "kind": "standing:machine", "service": "auto-svc"})
+            self.assertTrue(prep["ok"], prep)
+            self.assertTrue(self.ctl({"cmd": "grant", "mode": "machine", "service": "auto-svc",
+                                      "token": prep["token"]})["ok"])
+        killed = InstallShell.folder(self)
+
+        def killed_then_again():
+            self.installer("fresh_begin\n", t=killed)
+            self.installer("fresh_begin\nfresh_end\nfresh_finish 0\n", t=killed)
+
+        rows = ("the setup again", lambda: self.installer("radio_side\nradio_refresh\n")), \
+            ("--fresh", lambda: self.installer("fresh_begin\nfresh_end\nfresh_finish 0\n")), \
+            ("--fresh that fails", lambda: self.installer("fresh_begin\nfresh_finish 1 || true\n")), \
+            ("--fresh killed, then again", killed_then_again), \
+            ("ready to transmit again", lambda: self.ready("1", "Y")), \
+            ("a restart of the computer", self.boot)
+        table, grown = ["operation | markers | enabled | active | grants"], []
+        for name, operation in rows:
+            grant()
+            before = self.permissions()
+            self.assertTrue(before["grants"], name)
+            operation()
+            time.sleep(1.5)
+            after = self.permissions()
+            self.assertTrue(before["markers"] and before["enabled"], (name, "not an authorized station"))
+            cells = []
+            for kind in ("markers", "enabled", "active", "grants"):
+                cells.append("more" if after[kind] - before[kind] else "less" if before[kind] - after[kind] else "same")
+                if after[kind] - before[kind]:
+                    grown.append((name, kind))
+            table.append(f"{name} | " + " | ".join(cells))
+        print("\n".join(table), flush=True)
+        self.assertEqual(grown, [])
+        self.zero(self.count())
+
     def test_control_without_the_hold_the_message_counts_one(self):
         self.interlock()
         self.enable_air()
@@ -1262,6 +1551,92 @@ class Practice(NoKey):
         keys = Keys()
         keys.requests(self.got)
         self.assertEqual(len(keys.seen), 1, keys.seen)
+
+    def modes(self, question):
+        return {m["mode"] for m in question["confirm"]["automatic"]}
+
+    def test_automatic_modes_on_and_a_message_that_waits_stay_quiet_after_a_restart(self):
+        """The machine, auto-QSL and routing settings stay in the core's store over a restart and a loss of power."""
+        self.ok(cmd="channel_put", name="A", service="afmars")
+        self.ok(cmd="net_tape", net="TEST NET", members="N0CALL", days="31", send="Y", service="afmars")
+        self.release()
+        self.ok(cmd="bbs_set", machine_mode="Y", ack="auto", routing="Y")
+        waits = self.send()
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            self.proc.send_signal(signum)
+            self.proc.wait(60)
+            self.launch()
+            self.connect()
+            q = self.ok(cmd="emcon", on="N")
+            self.assertEqual((q["emcon"], q["released"]), (True, False))
+            self.assertLessEqual({"machine", "auto_qsl", "routing"}, self.modes(q))
+            self.assertGreaterEqual(q["confirm"]["waiting"], 1)
+            self.assertIs(self.ok(cmd="emcon", on="N", prepare_id=q["prepare_id"], confirm="N")["emcon"], True)
+            self.assertFalse(self.y(waits["id"]).get("ok"))
+            time.sleep(8)
+            keys = Keys()
+            keys.requests(self.got)
+            self.zero(keys)
+
+    def requests(self):
+        keys = Keys()
+        keys.requests(self.got)
+        return len(keys.seen)
+
+    def prepare(self, msg_id):
+        deadline = time.time() + 30
+        p = self.api(cmd="key_prepare", msg_id=msg_id)
+        while re.search(r"is (queued|sending),", p.get("error", "")) and time.time() < deadline:
+            time.sleep(0.2)
+            p = self.api(cmd="key_prepare", msg_id=msg_id)
+        self.assertTrue(p.get("ok"), p)
+        time.sleep(1)
+        return p["prepare_id"]
+
+    def confirm(self, prepare_id):
+        return self.api(cmd="key_confirm", prepare_id=prepare_id, confirm="Y")
+
+    def station(self):
+        self.ok(cmd="channel_put", name="A", service="afmars")
+        self.ok(cmd="net_tape", net="TEST NET", members="N0CALL", days="31", send="Y", service="afmars")
+        self.release()
+
+    def test_a_confirmation_sent_twice_asks_once(self):
+        """The answer to a confirmation is lost and the screen sends it again."""
+        self.station()
+        token = self.prepare(self.send()["id"])
+        self.assertTrue(self.confirm(token).get("ok"))
+        self.assertFalse(self.confirm(token).get("ok"), "the second confirmation was taken")
+        time.sleep(4)
+        self.assertEqual(self.requests(), 1, self.got)
+
+    def test_a_confirmation_from_before_emcon_is_refused(self):
+        self.station()
+        token = self.prepare(self.send()["id"])
+        self.ok(cmd="emcon", on="Y")
+        self.assertFalse(self.confirm(token).get("ok"), "a confirmation was taken in EMCON")
+        self.release()
+        self.assertFalse(self.confirm(token).get("ok"), "a confirmation from before EMCON was taken after it")
+        time.sleep(4)
+        self.assertEqual(self.requests(), 0, self.got)
+
+    def test_a_confirmation_from_before_a_restart_is_refused(self):
+        self.station()
+        waits = self.send()["id"]
+        token = self.prepare(waits)
+        self.proc.send_signal(signal.SIGKILL)
+        self.proc.wait(60)
+        self.launch()
+        self.connect()
+        self.assertFalse(self.confirm(token).get("ok"))
+        self.release()
+        self.assertFalse(self.confirm(token).get("ok"), "a confirmation from before the restart was taken")
+        time.sleep(4)
+        self.assertEqual(self.requests(), 0, self.got)
+        # Control: a new act of the operator asks once.
+        self.assertTrue(self.confirm(self.prepare(waits)).get("ok"))
+        time.sleep(4)
+        self.assertEqual(self.requests(), 1, self.got)
 
     def test_a_practice_send_asks_nothing_and_the_same_send_outside_it_asks_once(self):
         self.ok(cmd="channel_put", name="A", service="afmars")
