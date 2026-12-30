@@ -233,6 +233,21 @@ def radio_list(models):
     return out + [f"  {len(models) + 1:>2}  No transmitter: the station only receives"]
 
 
+def name_key(name):
+    """A contact name as the station compares it: capitals, one space between the words."""
+    return " ".join(name.upper().split())
+
+
+def book_rows(files):
+    return list(csv.DictReader(io.StringIO(files.get("book.csv", ""))))
+
+
+def double_names(rows):
+    """The names that the address book holds two times or more. The station takes each name one time."""
+    keys = [name_key(r["name"]) for r in rows]
+    return list(dict.fromkeys(k for k in keys if keys.count(k) > 1))
+
+
 def count(n):
     return f"{n} station" + ("" if n == 1 else "s")
 
@@ -688,23 +703,43 @@ class Setup:
 
     # -- the address book
 
+    def book_line(self, row):
+        return f"{row['name']}  {row.get('call') or ''}  {self.title(row['service'])}"
+
+    def doubles_note(self):
+        """Say which names are there two times. True: there is one."""
+        names = double_names(book_rows(self.files))
+        if names:
+            self.screen.say("", f"The address book has a name two times: {', '.join(names)}.",
+                            'To correct it, select "Address book", then "Remove a station".',
+                            "Your values are not installed until then.")
+        return bool(names)
+
+    def book_file(self, path):
+        text = read_file(path)
+        names = double_names(sv.rows(text, "book.csv", sv.BOOK_COLUMNS, ("name", "service")))
+        if names:
+            raise sv.Refused(f"the file has a name two times: {', '.join(names)}. Give each station a different name")
+        return {"book.csv": text}
+
     def book(self):
         while True:
             text = self.files.get("book.csv", "")
-            rows = list(csv.DictReader(io.StringIO(text)))
+            rows = book_rows(self.files)
             self.screen.say("", "ADDRESS BOOK", "These are the stations that you send messages to.",
-                            *(f"  {r['name']}  {r.get('call') or ''}  {self.title(r['service'])}" for r in rows))
+                            *(f"  {self.book_line(r)}" for r in rows))
             n = self.screen.choose("Address book:", ["Add a station", "Remove a station", "Use an address book file"],
                                    keep="no change")
             if n is None:
                 return
             if n == 2:
-                self.value("Type the full name of the file. Enter: go back.", lambda a: {"book.csv": read_file(a)},
+                self.value("Type the full name of the file. Enter: go back.", self.book_file,
                            "correct the file. The installation guide, section 8, shows its form.")
                 continue
             if n == 1:
                 if rows:
-                    k = self.screen.choose("Select the station to remove.", [r["name"] for r in rows], keep="no change")
+                    k = self.screen.choose("Select the station to remove.", [self.book_line(r) for r in rows],
+                                           keep="no change")
                     if k is not None:
                         self.save_book(text, rows[:k] + rows[k + 1:])
                 continue
@@ -722,16 +757,32 @@ class Setup:
         name = self.screen.ask("Type the name of a station that you send messages to. Enter: no more stations.")
         if not name:
             return False
+        text = self.files.get("book.csv", "")
+        rows = book_rows(self.files)
+        same = [i for i, r in enumerate(rows) if name_key(r["name"]) == name_key(name)]
+        if len(same) > 1:
+            self.doubles_note()
+            return True
+        if same:  # one name is one station: a second row would stop the installation
+            self.screen.say("", "The address book has this name already:", f"  {self.book_line(rows[same[0]])}")
+            if not self.screen.confirm("Replace it with new values?"):
+                self.screen.say("Nothing was changed.")
+                return True
         call = self.screen.ask("Type its address in the service, for example TESTB.").upper()
         services = self.chosen() or sorted(self.tables())
         n = 0 if len(services) == 1 else self.screen.choose("Select the service.", [self.title(s) for s in services])
-        text, svc = self.files.get("book.csv", ""), services[n]
+        svc = services[n]
         # An address that the book itself refuses is left to save_book, which says what the book takes.
         if re.fullmatch(r"[A-Z0-9-]{2,12}", call) and svc in self.arq() and not self.can_have_node(svc, call):
             self.screen.say("Nothing was saved. Add the station again.")
             return True
-        rows = list(csv.DictReader(io.StringIO(text)))
-        if self.save_book(text, rows + [{"name": name, "kind": "station", "call": call, "service": svc}]):
+        new = {"name": name, "kind": "station", "call": call, "service": svc}
+        if same:  # its place, its name and its other columns stay; a station has no members
+            old = rows[same[0]]
+            rows[same[0]] = {**old, **new, "name": old["name"], **({"members": ""} if "members" in old else {})}
+        else:
+            rows.append(new)
+        if self.save_book(text, rows):
             if call and svc in self.arq() and call not in [c for c, _ in self.peer_rows(svc)]:
                 self.peer_node(svc, call)
         return True
@@ -1270,11 +1321,14 @@ class Setup:
             self.radio()
         if "book.csv" not in self.files:
             self.first_book()
+        self.doubles_note()
         while True:
             items = self.items()
             n = s.choose("YOUR VALUES. Select a value to change it, or a task.",
                          [f"{label}: {state}" if state else label for label, state, _ in items], keep="finish")
             if n is None:
+                if self.doubles_note():
+                    continue
                 break
             items[n][2]()
         return self.finish()

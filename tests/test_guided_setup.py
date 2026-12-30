@@ -364,6 +364,34 @@ class Complete(Base):
         numbers = [int(n) for line in lines for n in re.findall(r"(?:^|\s)(\d+)  [MN]", line)]
         self.assertEqual(numbers, list(range(1, 39)))
 
+    def add_again(self, *answers):
+        """A station with two contacts, then Address book (9), Add a station (1) and the name of the first."""
+        self.play(CALL, *SERVICE, str(len(models()) + 1), "Far", "testb", "", "Near", "testc", "", "")
+        before = self.files()["book.csv"]
+        _code, text = self.play("9", "1", " far ", *answers)
+        return before, self.files()["book.csv"], text
+
+    def test_a_name_that_is_there_already_replaces_its_row(self):
+        before, after, text = self.add_again("Y", "testd", "")
+        self.assertIn("The address book has this name already:\n  Far  TESTB  ARS", text)
+        self.assertLess(text.index("Replace it with new values?"), text.index("Type its address in the service"))
+        self.assertEqual(after, before.replace("TESTB", "TESTD"))
+        self.assertEqual(after.count("Far"), 1)
+
+    def test_a_name_that_is_there_already_stays_with_no_y(self):
+        before, after, text = self.add_again("n")
+        self.assertEqual(after, before)
+        self.assertIn("Nothing was changed.", text)
+
+    def test_an_address_book_file_with_a_double_name_is_not_saved(self):
+        path = os.path.join(self.root, "book.csv")
+        put(path, "name,kind,call,service\nFar,station,TESTB,amateur\nfar,station,TESTC,amateur\n")
+        self.play(CALL, *SERVICE, str(len(models()) + 1), *BOOK)
+        before = self.files()["book.csv"]
+        _code, text = self.play("9", "3", path, "")
+        self.assertIn("the file has a name two times: FAR", text)
+        self.assertEqual(self.files()["book.csv"], before)
+
     def test_ars_with_no_private_module(self):
         code, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "", "", "3")
         self.assertEqual((code, self.left), (0, []), text)

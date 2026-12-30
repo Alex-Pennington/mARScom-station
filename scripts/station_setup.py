@@ -90,6 +90,12 @@ def problems(files, state, api, run=checked, folder=VALUES, boot=False, notes=No
         errors.append("Installed files or services differ. Run the installer again and check the station call.")
     if len(errors) > absent:
         return errors
+    twice = gs.double_names(gs.book_rows(files))
+    if twice:
+        # The startup service prints no station values, so it names no contact.
+        errors.append(("The address book of your setup has a name two times" + ("" if boot else f": {', '.join(twice)}"))
+                      + ". Open Station Setup, select Address book, and remove one of the two.")
+        files = {rel: text for rel, text in files.items() if rel != "book.csv"}
     plan = review.Review(files, state, api)
     if plan.new or not sv.station_of(files):
         return ["Station setup is incomplete. Open Station Setup and apply the station call."]
@@ -314,8 +320,8 @@ class Editor(gs.Setup):
                 value = "on a Raspberry Pi"
             live = self.live_contacts() if action == self.book else None
             if live is not None:
-                mine = review.contacts(self.files) if "book.csv" in self.files else {}
-                if set(mine) != set(live):
+                mine = {gs.name_key(r["name"]) for r in gs.book_rows(self.files)}
+                if mine != set(live):
                     value = f"{len(mine)} in your setup, {len(live)} on the station"
             out.append((label, value, action))
             if action == self.ready:
@@ -453,7 +459,7 @@ class Editor(gs.Setup):
     def book(self):
         live = self.live_contacts()
         if live:
-            mine = review.contacts(self.files) if "book.csv" in self.files else {}
+            mine = {gs.name_key(r["name"]) for r in gs.book_rows(self.files)}
             other = [n for n in live if n not in mine]
             if other:
                 self.screen.say("", f"Also on the station: {', '.join(other)}.")
@@ -473,7 +479,10 @@ class Editor(gs.Setup):
                             "You cannot change the radio or the Raspberry Pi, and you cannot start or stop the",
                             "transmit programs. For these, ask the person who supports your station.")
         if self.running_call():
-            active = review.Review(self.files, self.state, self.core)
+            files = self.files
+            if gs.double_names(gs.book_rows(files)):  # run() says it and the address book corrects it
+                files = {rel: text for rel, text in files.items() if rel != "book.csv"}
+            active = review.Review(files, self.state, self.core)
             channels = self.core({"cmd": "channels_list"})["channels"]
             radio = "on a Raspberry Pi" if self.head() else next(
                 (r.get("radio") or "installed" for r in self.installed_rows() if r.get("transmit")), "no transmitter")
