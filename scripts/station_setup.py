@@ -296,8 +296,13 @@ class Editor(gs.Setup):
         except (OSError, ValueError, KeyError, sv.Refused):
             return None
 
+    def transmit_note(self):
+        if any(a == self.test_transmitter for _, _, a in self.items()):
+            return f'It transmits only in "{gs.TEST_TX}", after your Y.'
+        return super().transmit_note()
+
     def items(self):
-        """The two transmit choices are there only with a transmitting USB radio on this computer."""
+        """The three transmit choices are there only with a transmitting USB radio on this computer."""
         installed = not self.head() and any(r.get("transmit") for r in self.installed_rows())
         out = []
         for label, value, action in super().items():
@@ -313,7 +318,125 @@ class Editor(gs.Setup):
                 if set(mine) != set(live):
                     value = f"{len(mine)} in your setup, {len(live)} on the station"
             out.append((label, value, action))
+            if action == self.ready:
+                out.append((gs.TEST_TX, "", self.test_transmitter))
         return out
+
+    # -- the bench key and the PTT line step (Alex, 2026-12-30), by the path of tools/bench_steps.py
+
+    def bench_tools(self):
+        """(bench_steps, the station as it reaches it, its facts). Imported here: the editor needs no numpy."""
+        import bench_steps
+        return bench_steps, bench_steps.StationIO(), lambda: bench_steps.s0.station_facts(need_sdr=False)
+
+    def not_ready_to_test(self, bench, io):
+        """The one thing that prevents the test now and what to do, or None. Reads only: the station checks again."""
+        again = "Then select this again."
+        if os.path.exists(gs.ENG_MARKER):
+            return "a test uses the radio now.", f"wait for the end of the test. {again}"
+        if self.unit(gs.KEYER)["ActiveState"] != "active":
+            return "the transmit programs are off.", f'select "Make the station ready to transmit". {again}'
+        core = self.core_status()
+        try:
+            steps = bench.rows(io)
+        except bench.s0.Refused:
+            core = None
+        if core is None:
+            return ("the message core does not answer, or the practice (TRAINING) is on.",
+                    f"end the practice on the TRAINING screen. If it is off, restart the computer. {again}")
+        if (steps.get("dummy_load") or {}).get("ok") is not True:
+            return "DUMMY LOAD is not confirmed.", f"on the station screen open SETTINGS, then STEPS. Do DUMMY LOAD. {again}"
+        if core.get("emcon") is not False:
+            return ("radio silence (EMCON) is on.",
+                    "cancel on the OUTBOX screen each message that you do not want to send. Then press F11 on the "
+                    f"station screen and press y. {again}")
+        status = io.gale_key_status()
+        if isinstance(status, dict) and status.get("keyed") is True:
+            return "another transmission is in progress.", f"wait for its end. {again}"
+        interlock = ((status or {}).get("interlock") or {}).get("dummy_load") or {}
+        ok, detail = bench.walk.gale_key_healthy(status)
+        if not ok or interlock.get("ok") is not True:
+            return (f"the transmit program is not ready: {detail if not ok else 'its dummy load check does not hold'}.",
+                    f"examine the USB cables and the power of the radio. Restart the computer. {again}")
+        return None
+
+    def test_transmitter(self):
+        """One 5 s tone after the person's Y, then the PTT line step after the person saw the TX light. The key and
+        both steps are bench_steps': the core's step_prepare and step_confirm, with every gate of the station."""
+        s = self.screen
+        s.say("", gs.TEST_TX.upper(),
+              "The radio will transmit a 1000 Hz tone for 5 seconds into the dummy load.",
+              "Look at the TX light of the radio: it must come on for the tone, then go off.",
+              "To cut the tone, press Ctrl+C.")
+        try:
+            bench, io, facts_fn = self.bench_tools()
+            facts = facts_fn()
+        except ImportError:
+            s.refused("a program that this test needs is not installed.", "run the installer again.")
+            return
+        except bench.s0.Refused as e:
+            s.refused(f"this station cannot be tested: {e}.", "ask the person who supports your station.")
+            return
+        fault = self.not_ready_to_test(bench, io)
+        if fault:
+            s.refused(*fault)
+            return
+        if not s.confirm("Transmit the tone now?"):
+            s.say("Nothing was transmitted.")
+            return
+        s.say("", "Look at the TX light now.")
+        said = []  # bench_steps' own lines are for the engineering menu: the person does not see them
+        off = "If the TX light is on, switch the radio off."
+        try:
+            try:
+                bench.bench(io, facts, said.append)
+            except bench.s0.Interrupted:
+                with gs.signals_noted():  # a second Ctrl+C must not end the wait for the unkey
+                    if (io.gale_key_status() or {}).get("keyed") is not False:
+                        bench.s0.abort(io, said.append)
+                s.say("", "Stopped. The station reports that it does not transmit.", off)
+                raise KeyboardInterrupt from None
+        except bench.s0.PttUnconfirmed:
+            s.say("", "SWITCH THE RADIO OFF NOW.", "The station cannot confirm that the radio stopped transmitting.")
+            return
+        except bench.s0.Refused as e:
+            if any(line.startswith("PASS key:") for line in said):
+                s.refused(f"the tone was sent, but the station cannot be read: {e}.", "select this again.")
+            else:
+                s.say("", "Nothing was transmitted.")
+                s.refused(*(self.not_ready_to_test(bench, io) or (f"{e}.", "correct this. Then select this again.")))
+            return
+        except (bench.s0.Failed, bench.s0.Driver, OSError) as e:
+            s.refused(f"the test failed: {e}.", f"{off} Then select this again.")
+            return
+        if not s.confirm("Did the TX light come on during the tone, and go off after it?"):
+            self.no_tx_light(bench, io)
+            return
+        try:
+            bench.ptt_line(io, said.append)
+        except (bench.s0.Refused, bench.s0.Failed, bench.s0.Driver) as e:
+            s.refused(f"the PTT line step was not made: {e}.", "select this again.")
+            return
+        s.say("", "THE TRANSMIT TEST IS DONE. The station has recorded it.",
+              "Next: on the station screen open SETTINGS, then STEPS. Do FIRST ON AIR.",
+              "It transmits on the antenna. Read its question first.")
+
+    def no_tx_light(self, bench, io):
+        try:
+            steps = bench.rows(io)
+        except bench.s0.Refused:
+            steps = {}
+        other = {"rts": "DTR", "dtr": "RTS"}.get(str(steps.get("ptt")).lower(), "the other one")
+        self.screen.say(
+            "", "THE PTT LINE STEP WAS NOT MADE.",
+            "If the TX light is ON NOW: switch the radio off.",
+            "If it did not come on, or did not go off:",
+            f"  1. On the station screen open SETTINGS. Change PTT line to {other}.",
+            "     If your interface has an RTS/DTR switch, set it to the same line.",
+            "  2. Examine the plug of the PTT adapter.",
+            "Then select this test again.",
+            *(["An earlier PTT line step stays recorded. Do not transmit until this test is good."]
+              if (steps.get("ptt_line") or {}).get("ok") is True else []))
 
     def book(self):
         live = self.live_contacts()

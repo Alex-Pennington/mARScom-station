@@ -307,7 +307,7 @@ class Operator(Station):
     def test_no_transmitter_action_in_editor(self):
         editor = op.Editor(gs.Folder(str(self.home / "new")), self.screen, core=self.api)
         for _, _, action in editor.items():
-            self.assertNotIn(action, (editor.ready, editor.stop_at_start))
+            self.assertNotIn(action, (editor.ready, editor.stop_at_start, editor.test_transmitter))
 
 
 SILENT_ROW = "FAR  station  TESTB"
@@ -368,8 +368,9 @@ class Faults(Station):
     def test_ready_is_offered_only_with_a_transmitting_radio(self):
         def offered():
             editor = self.editor()
-            return [editor.ready == a for _, _, a in editor.items()].count(True), \
-                [editor.stop_at_start == a for _, _, a in editor.items()].count(True)
+            found = [a for _, _, a in editor.items()]
+            self.assertEqual(found.count(editor.test_transmitter), found.count(editor.ready))
+            return found.count(editor.ready), found.count(editor.stop_at_start)
         self.write(self.files)
         self.assertEqual(offered(), (0, 0))
         self.radio_installed()
