@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -274,8 +275,8 @@ class Operator(Station):
 
     def test_preflight_failure_does_not_install(self):
         args = ["--keep-desktop", "--screen", "none"]
-        with patch.object(os, "geteuid", return_value=1000), patch.object(subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 1, "STOP: unsupported computer")
+        with patch.object(os, "geteuid", return_value=1000), patch.object(gs, "run_installer") as run:
+            run.return_value = (1, "STOP: unsupported computer")
             with self.assertRaises(sv.Refused):
                 op.preflight(args, False, self.screen, self.system)
             self.assertEqual(run.call_count, 1)
@@ -628,6 +629,45 @@ class Faults(Station):
         self.write({"appliance.conf": "station = TESTA\n", "book.csv": HEAD})
         values = {label: value for label, value, _ in self.editor().items()}
         self.assertEqual(values["Address book"], "0 in your setup, 2 on the station")
+
+
+class CtrlC(unittest.TestCase):
+    """A real SIGINT to a real process group: the installer's stop work runs to its end."""
+
+    PARENT = ("import sys; sys.path[:0] = [sys.argv[1], sys.argv[2]]\n"
+              "import guided_setup as gs\n"
+              "try:\n    sys.exit(gs.run_install(['bash', sys.argv[3], sys.argv[4]]))\n"
+              "except KeyboardInterrupt:\n    sys.exit(130)\n")
+    # The installer: after Ctrl-C it needs 1.5 s, as for its lock check, then it ends with 130.
+    CHILD = ("trap 'trap \"\" INT; sleep 1.5; echo checked >\"$1\"; exit 130' INT\n"
+             "echo ready\nwhile :; do sleep 0.1; done\n")
+
+    def stop(self, times):
+        with tempfile.TemporaryDirectory() as tmp:
+            child, done = Path(tmp, "install.sh"), Path(tmp, "done")
+            child.write_text(self.CHILD)
+            with subprocess.Popen([sys.executable, "-IB", "-c", self.PARENT, str(ROOT / "scripts"), str(ROOT / "tools"),
+                                   str(child), str(done)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                  start_new_session=True) as parent:
+                self.assertEqual(parent.stdout.readline(), "ready\n")
+                for _ in range(times):
+                    os.killpg(parent.pid, signal.SIGINT)
+                    time.sleep(0.5)
+                out = parent.communicate(timeout=20)[0]
+            self.assertTrue(done.exists(), "the installer was killed before the end of its stop work: " + out)
+            self.assertEqual((parent.returncode, out), (130, ""))
+
+    def test_one_control_c(self):
+        self.stop(1)
+
+    def test_a_second_control_c(self):
+        self.stop(2)
+
+    def test_no_further_advice_after_a_stopped_installer(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out, patch.object(sys, "argv", ["marscom-setup"]), \
+                patch.object(op, "operate", side_effect=gs.Interrupted):
+            self.assertEqual(op.main(), 130)
+        self.assertEqual(out.getvalue(), "")
 
 
 def free_port():

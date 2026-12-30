@@ -76,6 +76,10 @@ class Leave(Exception):
     """The person leaves one subject with no change."""
 
 
+class Interrupted(KeyboardInterrupt):
+    """Ctrl-C while the installer ran. The installer has ended and has printed its own report."""
+
+
 class Unconfirmed(Exception):
     """The new files are in place, but the disk did not confirm them."""
 
@@ -320,9 +324,26 @@ def set_line(text, key, value):
     return "".join(f"{ln}\n" for ln in keep + ([f"{key} = {value}"] if value is not None else []))
 
 
+def run_installer(argv, **pipes):
+    """Run the installer and wait until it has ended by itself: (its status, its captured output). Ctrl-C reaches the
+    installer from the terminal, and it then runs its transmit lock check and reports. subprocess.run would kill it
+    0.25 s later. Each further Ctrl-C is only noted too. Raises Interrupted after a Ctrl-C."""
+    caught = []
+    # A handler, not SIG_IGN: the child gets the default action for a caught signal and can set its own.
+    old = signal.signal(signal.SIGINT, lambda n, _frame: caught.append(n))
+    try:
+        with subprocess.Popen(argv, **pipes) as child:
+            out = child.communicate()[0]
+    finally:
+        signal.signal(signal.SIGINT, old)
+    if caught:
+        raise Interrupted
+    return child.returncode, out
+
+
 def run_install(argv):
-    """The one call of the installer. The tests replace it."""
-    return subprocess.run([*argv, "--review-values"]).returncode
+    """The one call of the installer for station files. The tests replace it."""
+    return run_installer([*argv, "--review-values"])[0]
 
 
 def systemctl(*args, root=False):
@@ -1385,6 +1406,8 @@ def main(argv=None, screen=None, setup_class=Setup, **parts):
     try:
         folder.lock()
         return setup_class(folder, screen, **parts).run()
+    except Interrupted:
+        return 130
     except (Stop, KeyboardInterrupt):
         screen.say("", "Stopped. The saved values are complete. Start the setup again to continue.")
         return 3

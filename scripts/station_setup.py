@@ -192,10 +192,10 @@ def preflight(options, usb, screen, system):
         screen.say(f"Found {len(pairs)} possible port pair(s) and {len(cards)} USB audio card(s).",
                    "Select the correct devices in the editor. No port has been opened.")
     # Reuse the installer's OS, space, monitor, ownership and lock checks before creating any files.
-    result = subprocess.run(["bash", gs.INSTALL, "--dry-run", *options],
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if result.returncode:
-        for line in result.stdout.splitlines():
+    code, out = gs.run_installer(["bash", gs.INSTALL, "--dry-run", *options],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if code:
+        for line in out.splitlines():
             if "STOP:" in line or "REFUSED:" in line:
                 screen.say(line)
         raise sv.Refused("correct the problem above and retry. Use a supported system with 3 GiB free in your home "
@@ -384,7 +384,7 @@ def operate(args, screen):
             return 0
         if not screen.confirm("Install the station programs and the startup check on this computer?"):
             return 3
-        code = retry(["bash", gs.INSTALL, *options], screen, lambda cmd: subprocess.run(cmd).returncode)
+        code = retry(["bash", gs.INSTALL, *options], screen, lambda cmd: gs.run_installer(cmd)[0])
         if code:
             return code
         shortcuts(Path.home(), screen)
@@ -427,6 +427,8 @@ def main():
     screen = gs.Screen()
     try:
         return operate(args, screen)
+    except gs.Interrupted:
+        return 130
     except (gs.Stop, EOFError, KeyboardInterrupt):
         print("Stopped. Run Station Setup again to continue.")
         return 3
