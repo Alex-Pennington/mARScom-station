@@ -632,6 +632,79 @@ class Faults(Station):
         self.assertEqual(values["Address book"], "0 in your setup, 2 on the station")
 
 
+class Names(Station):
+    """One contact name two times, and other saved values that must not end the editor at its start."""
+
+    TWICE = HEAD + ROW + "far,station,TESTC,amateur\n"
+
+    def setUp(self):
+        super().setUp()
+        self.top = str(self.home / "values")
+        self.out = []
+        self.seed()
+
+    def write(self, files):
+        for rel, text in files.items():
+            path = Path(self.top, rel)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+
+    def editor(self, *answers):
+        left = list(answers)
+
+        def read(prompt):
+            self.out.append(prompt)
+            if not left:
+                raise EOFError
+            return left.pop(0)
+
+        screen = gs.Screen(read, self.out.append)
+        return op.Editor(gs.Folder(self.top), screen, core=self.api, state=self.state), left
+
+    def api(self, req):
+        if req["cmd"] == "channels_list":
+            return {"channels": []}
+        return super().api(req)
+
+    def test_the_editor_opens_and_the_address_book_corrects_it(self):
+        self.write({"appliance.conf": "station = TESTA\n", "book.csv": self.TWICE, "radios.json": "{}\n",
+                    "services/amateur.json": (ROOT / "plans/services/amateur.json").read_text()})
+        # finish: refused, back to the list. Then Address book (9), Remove (2), the second row (2), no change.
+        probe, _ = self.editor()
+        book = str([a == probe.book for _, _, a in probe.items()].index(True) + 1)
+        editor, left = self.editor("", book, "2", "2", "", "stop")
+        with self.assertRaises(gs.Stop):
+            editor.run()
+        text = "\n".join(self.out)
+        self.assertEqual(left, [], text)
+        self.assertIn("a name two times: FAR.", text)
+        self.assertEqual(text.count("a name two times: FAR."), 2)  # at the start and at the finish
+        self.assertEqual(Path(self.top, "book.csv").read_text(), HEAD + ROW)
+
+    def test_the_check_names_the_cause(self):
+        files = {"appliance.conf": "station = TESTA\n", "book.csv": self.TWICE, PEER: "TESTB 0x102\n"}
+        found = " ".join(op.problems(files, self.state, self.api, lambda a: True))
+        self.assertIn("has a name two times: FAR. Open Station Setup", found)
+        at_start = " ".join(op.problems(files, self.state, self.api, lambda a: True, boot=True))
+        self.assertIn("has a name two times. Open Station Setup", at_start)
+        self.assertNotIn("FAR", at_start)
+
+    def test_a_new_service_with_an_address_does_not_end_the_editor(self):
+        def api(req):
+            if req["cmd"] == "identity_get" and req["service"] == "added":
+                raise sv.Refused("the message core refused the call identity_get")
+            return self.api(req)
+
+        files = {"appliance.conf": "station = TESTA\n", "identity/added/own_address.txt": "TESTA\n"}
+        lines = review.Review(files, self.state, api).lines
+        self.assertIn("Set address for added  TESTA", lines)
+        table = Path(sv.ETC, "services", "added.json")  # an installed service that does not answer is a fault
+        table.parent.mkdir(parents=True)
+        table.write_text("{}")
+        with self.assertRaises(sv.Refused):
+            review.Review(files, self.state, api)
+
+
 class CtrlC(unittest.TestCase):
     """A real SIGINT to a real process group: the installer's stop work runs to its end."""
 

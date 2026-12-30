@@ -367,7 +367,14 @@ class Review:
         if rel not in self.files and self.state.h(["own address", name]) not in self.state.old:
             return
         t = self.title(name)
-        current = [] if self.new else self.api({"cmd": "identity_get", "service": name})["addresses"]
+        current = []
+        if not self.new:
+            try:
+                current = self.api({"cmd": "identity_get", "service": name})["addresses"]
+            except sv.Refused:
+                # The station refuses a service that it does not have. One that the apply adds has no address yet.
+                if sv.read_text(os.path.join(sv.ETC, "services", f"{name}.json")) is not None:
+                    raise
         self.snapshot[rel] = current
         want = addresses(self.files.get(rel, ""))
         self.lines.append(f"Active address for {t}  {' '.join(current) or '(none)'}")
