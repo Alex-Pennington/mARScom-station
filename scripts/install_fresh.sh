@@ -397,16 +397,18 @@ fresh_finish() {  # fresh_finish RC; returns the exit code
     local rc=$1 out
     ((FRESH_BEGUN)) || return "$rc"
     FRESH_BEGUN=0
-    if ((rc)); then
+    if ((rc)) && [[ -e $FRESH_UNITS ]]; then  # with no note of the units, nothing was stopped
         fresh_resume user "${FRESH_USER[@]}"
         fresh_resume system "${FRESH_SYSTEM[@]}" "$FRESH_SCREEN"
         fresh_disabled
     fi
-    say "Fresh run: the records"
-    out=$(sudo -n python3 -IB "$FRESH_PY" compare "$HOME" "$FRESH_BASELINE" "$VALUES") || rc=1
-    say "$out"
-    sudo -n chown "$(id -u):$(id -g)" "$FRESH_BASELINE.breach" 2>/dev/null
-    rm -f "$FRESH_BASELINE"
+    if [[ -z ${STOPPED-} || -f $FRESH_BASELINE ]]; then  # a stop before the note: there is nothing to compare
+        say "Fresh run: the records"
+        out=$(sudo -n python3 -IB "$FRESH_PY" compare "$HOME" "$FRESH_BASELINE" "$VALUES") || rc=1
+        say "$out"
+        sudo -n chown "$(id -u):$(id -g)" "$FRESH_BASELINE.breach" 2>/dev/null
+        rm -f "$FRESH_BASELINE"
+    fi
     # After a failure the next run takes the state before this one with it.
     ((rc)) || rm -f "$FRESH_UNITS" "$FRESH_TX"
     ((rc)) || rm -rf "$FRESH_DL"
