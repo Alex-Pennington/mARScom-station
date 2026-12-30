@@ -201,6 +201,36 @@ def station_of(files):
     return call or None
 
 
+# A new station's own call: what the message core takes (mARScom-apps first_start_core.cpp). 3 to 12 is the program's own
+# rule, with no quoted source. A station that has another call keeps it (station_of takes up to 16).
+OWN_CALL_WORDS = "3 to 12 of A-Z, 0-9 and -, with at least one letter, no - first or last, not ALL"
+
+
+def own_call_ok(call):
+    return bool(re.fullmatch(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9-]{1,10}[A-Z0-9]", call)) and call != "ALL"
+
+
+def computer_has_call(call):
+    """Whether the station on this computer has this call now: the core answers it, or its files hold it."""
+    try:
+        if str(api({"cmd": "setup_status"}).get("call") or "").upper() == call:
+            return True
+    except (OSError, ValueError, Refused):
+        pass
+    kv = key_values(read_text(CONF) or "", "appliance.conf")
+    # With no db-dir: the folder of appliance.conf.example, named as CONF's folder is.
+    db = kv.get("db-dir") or os.path.join(".local/share", os.path.basename(os.path.dirname(CONF)))
+    kept = read_text(os.path.join(HOME, db.removeprefix("~/"), "station-call")) or ""
+    return call in (kv.get("station", "").upper(), kept.strip())
+
+
+def refuse_new_call(files):
+    """Refuse, before the first change, a call that the message core does not take as a new one."""
+    call = station_of(files)
+    if call and not own_call_ok(call) and not computer_has_call(call):
+        raise Refused(f"appliance.conf: a station call is {OWN_CALL_WORDS}")
+
+
 def tools(name):
     """A module of this checkout's tools/: the loader that reads the file at run time."""
     path = os.path.join(REPO, "tools")
@@ -1358,7 +1388,9 @@ def main(argv):
         if argv == ["head-table"]:
             return 0 if head_row(installed_table()) else 3
         if len(argv) >= 2 and argv[0] == "check":
-            for note in built(argv[1], argv[2:])[2]:
+            files, _, notes = built(argv[1], argv[2:])
+            refuse_new_call(files)
+            for note in notes:
                 print(f"  note: {note}")
             return 0
         if len(argv) == 2 and argv[0] == "loaders":

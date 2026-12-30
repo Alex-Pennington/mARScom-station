@@ -28,6 +28,17 @@
 - A script that was copied alone does not download first.
 - An update that moves sources also downloads `chrony` and `libusb` where they are absent.
 
+## 2026-12-30: a new station call follows the message rules (mARScom-apps#57)
+
+- Change: the guided setup and `station_values.py check` take a new call of 3 to 12 of A-Z, 0-9 and -, with a letter,
+  no - first or last, not ALL. A call that the station on the computer already has is kept. The same change is on
+  branch `fix/call-rule-c9` of mARScom-apps (core) and mARScom-web (first start screen, UI audit records).
+- Checked on Munin in a sandbox, on a patched copy of candidate 8: core `ctest` 82 of 82; web `npm run build` and
+  `npx vitest run` 1772 of 1772 with `MARSCOM_STATION` set; `python3 -I tests/test_station_values.py` 39,
+  `test_guided_setup.py` 105, `test_install_gaps.py` 37, `test_setup_never_keys.py` 57 (9 skipped),
+  `test_no_service_names.py` 13; the UI audit `--check` runs pass.
+- Not done: no live install, no station, no T6. Contact calls in the address book stay 2 to 12.
+
 ## 2026-12-24: suite targets for the unmapped child files (Refs #52)
 
 - `tools/harness_targets.json` names a target for every child file the suite needs. New cases: `unit:ale-rx`
