@@ -43,29 +43,95 @@ reads USB device names, properties and sound card information. It never opens a 
    A stopped setup keeps the draft. A draft alone does not change the running station.
    If the check reports an unconfirmed draft, review it before you apply it.
 7. Restart the computer. Check that radio silence (EMCON) is on. Open **mARScom
-   Station Setup** again to see the checks. Leave transmission disabled during setup.
+   Station Setup** again to see the checks.
+
+A station with no transmitter is now complete.
+
+## Make a station with a radio ready to transmit
+
+Do the steps in this order. Before step 1 your radio must be installed: open
+**mARScom Station Setup**, select **Radio**, give its values, finish and type Y.
+
+1. Connect the radio to a dummy load. Restart the computer.
+2. Open **mARScom Station Setup** again.
+3. Select **Make the station ready to transmit**. The setup asks about the dummy load
+   first. Then it asks before it starts the programs. The list has this choice only
+   when a USB radio that transmits is installed on this computer.
+4. On the station screen open **SETTINGS**, then **STEPS**. Do **DUMMY LOAD**.
+5. Look at the OUTBOX screen. Cancel each message that you do not want to send.
+6. Press F11 on the station screen. Read the question. Press y to turn radio silence
+   off. From this time the station can transmit.
+7. The bench key and the PTT line step are not on the operator screen. The STEPS
+   screen says "made in the engineering kiosk". Ask the person who supports your
+   station to make them. You cannot finish these steps alone.
+8. On the STEPS screen do **FIRST ON AIR**. It transmits. Read its question first.
+
+The station is ready when the STEPS screen shows these steps as done. Each start of
+the computer turns radio silence on again. To stop the programs that transmit, also
+after a restart, select **Stop the transmit programs, also at each start**.
 
 ## Edit or check
 
-First, check that radio silence is on and close other address book editors.
-Open **mARScom Station Setup** from the desktop menu or run
-`~/.local/bin/marscom-setup --edit`. On the dedicated monitor, use Ctrl+Alt+F2
-and sign in as the station user. The editor shows active values and lists the
-saved choices under **Your Values**. Select a row to edit it, then finish and review.
+Close other address book editors. Open **mARScom Station Setup** from the desktop menu
+or run `~/.local/bin/marscom-setup --edit`. On the dedicated monitor, use Ctrl+Alt+F2
+and sign in as the station user. The editor shows active values and lists the saved
+choices under **Your Values**. Select a row to edit it, then finish and review.
 A station call already in use stays in use. For details see [guided setup](guided-setup.md).
 
-Review **Keep** and **Remove** carefully. The editor uses the previous install
-record and the live address book. It preserves contacts added on the station
-screen. A changed or ambiguous entry can stop the edit. Reopen setup and compare
-the live and saved entries. If you remove the last managed peer, confirm removal
-of its installed list. A later reinstallation can restore an entry still in the draft.
+You can edit with radio silence off. Before your values are installed, the editor asks
+you to press F11 on the station screen.
 
-The user service `marscom-check.service` checks the station at startup. To repeat
-the check, run `~/.local/bin/marscom-setup --check`. It compares the installed
-program record, service status, radio silence, station call, addresses, contacts,
-node files, channel plan and selected radio with the saved setup. It sends nothing.
-Correct any differences in the editor and check again. If a service is down or the
-program record differs, rerun the guided installer in the original release folder.
+### A value that was changed on the station screen
+
+A contact, your address, your node address or the node addresses of the other stations
+can be changed on the station. When your setup has another value, the setup shows both
+and asks:
+
+- **1** keeps the one of the station. Your setup takes it.
+- **2** uses the one of your setup. It replaces the one of the station.
+
+Nothing changes before you type Y at the end of the review.
+
+### The review
+
+The review lists each change that the apply makes, including the station call, the
+addresses, the channels, encryption and the radio. Review **Keep** and **Remove**
+carefully. The editor preserves contacts added on the station screen. If you remove the
+last managed peer, confirm removal of its installed list. A later reinstallation can
+restore an entry still in the draft.
+
+### The check
+
+The user service `marscom-check.service` checks the station at startup. The next time
+you open the editor or run the check, you see its result. To check now, run
+`~/.local/bin/marscom-setup --check`. It compares the installed program record, service
+status, station call, addresses, contacts, node files, channel plan and selected radio
+with the saved setup. It sends nothing.
+
+At startup radio silence must be on. During operation the check only tells you if it is
+on or off.
+
+| The check says | What to do |
+| --- | --- |
+| The radio is not connected | Connect its USB cables and sound card. Switch it on. Wait one minute and check again. If it still fails, restart the computer |
+| The controller stopped | Check the radio interface. Restart the computer and check again |
+| A value differs | Open the editor, finish and review |
+| The installed files or services differ | Run the guided installer again in the release folder |
 
 This check cannot prove reception or hardware keying safety. Those need separate
-receiver and supervised bench tests. The setup editor cannot enable transmission.
+receiver and supervised bench tests.
+
+## A radio on a separate Raspberry Pi
+
+The editor says this at its start. You can change the services, addresses, node
+addresses, channels and contacts of this computer. You cannot change the radio or the
+Raspberry Pi, and you cannot start or stop the transmit programs. Ask the person who
+supports your station for these.
+
+## A moved or new release folder
+
+The command, the menu entry and the startup check run from the release folder. If you
+moved it, or use a new one, run `scripts/install.sh --guided` in that folder. At the end
+the setup asks before it uses the new folder. It does this only when the old folder is
+gone. If the old folder is still there, move it away first. A command of another program
+is never replaced.
