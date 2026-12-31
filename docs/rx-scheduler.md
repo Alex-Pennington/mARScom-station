@@ -352,9 +352,9 @@ decoder then runs these passes:
       right bytes with every window `real` came out `content wrong`, with no `why`.
     - The verdict is **`content ok on the whole blocks only`** when the same holds for every whole
       block, but a last block that is not whole was never compared. Only the first
-      `checked_bytes` are verified.
+      `verified_bytes` are verified.
     - The verdict is **`content ok on a prefix`** when the check decoded a strict prefix of gale-rx's
-      bytes and every checked block passes. Only the first `checked_bytes` are verified.
+      bytes and every checked block passes. Only the first `verified_bytes` are verified.
     - The verdict is **`content wrong`** when a checked block fails, on the whole payload or on a
       prefix.
     - The verdict is **`not checked`** when:
@@ -381,9 +381,13 @@ decoder then runs these passes:
       it: the verdict is `content ok`, and `verified_bytes` equals `payload_bytes`. An overlapping
       overrun is marked separately (`"unreliable": "overrun"`), beside the verdict.
       - `verified_bytes` is how many bytes, from the first, the check vouches for: all of them on
-        `content ok`; `checked_bytes` on `content ok on the whole blocks only` and on
-        `content ok on a prefix`; 0 on `content wrong`. A reader shows that prefix as verified and
-        the rest as unverified, never the message as real.
+        `content ok`; 0 on `content wrong`. On `content ok on the whole blocks only`,
+        `content ok on a prefix` and `content not verifiable`, a byte counts only if all its coded
+        bits are in blocks that were judged. The K=7 code carries a data bit into the coded bits of
+        its own step and the next 6, so the last byte of a block is also coded into the next one:
+        when that next block was not judged, the count stops before that byte. It is never more
+        than `checked_bytes`. A reader shows that prefix as verified and the rest as unverified,
+        never the message as real.
       - Superseded 2026-11-24: until then `real` was set on `content ok` with a last block left
         unchecked, and vouched for `checked_bytes` only. An adversarial review of a candidate modem
         build (59818c2, not deployed) produced, through gale-rx's own decode, a 300 B 300L message
@@ -402,7 +406,7 @@ decoder then runs these passes:
       - Here the two decodes of one copy disagree: the check's decoder, on gale-rx's own samples,
         gave fewer bytes. That is a reason to doubt the decode, not a limit of the check, and it
         can leave whole blocks unchecked, not only a partial one.
-      - A reader may trust the first `checked_bytes` bytes, and no more.
+      - A reader may trust the first `verified_bytes` bytes, and no more.
     - **A fade inside a checked block is NOT caught today.** The check prints one probe and one data
       agreement per interleaver block (4.8 s in a long mode), averaged over the block. A fade
       lowers both together, and a few wrong bytes move the data agreement by about 0.001 to 0.01.
@@ -454,9 +458,9 @@ decoder then runs these passes:
         this was written) means the block shows no far-off symbols, but at that block's SNR a
         one-byte error would not have shown either. With no `NOT REAL` anywhere, any such block
         makes the message **`content not verifiable`**: not real, and not wrong, because the bytes
-        may well be right. `why` names the blocks. `verified_bytes` is the whole blocks before the
-        first such block. `NOT REAL` anywhere still makes it `content wrong`. So `real` from the
-        window check means that a small error would have shown.
+        may well be right. `why` names the blocks. `verified_bytes` is the bytes coded wholly into
+        the blocks before the first such block. `NOT REAL` anywhere still makes it
+        `content wrong`. So `real` from the window check means that a small error would have shown.
       - A verdict word other than `real`, `NOT REAL: ...` and `NOT VERIFIABLE: ...`, or a block with
         two verdicts, fails the message as `check failed`. That holds even when it is the only
         block, so an unknown verdict is never read as a pass.
