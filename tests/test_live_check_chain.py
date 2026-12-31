@@ -62,23 +62,31 @@ class LiveCheckChain(stand.Rehearsal):
         self.wait(lambda: self.state(mid) == "waiting", f"{mid} waiting")
         return mid
 
-    def check(self, number, data, verdict, verified):
+    def check(self, number, data, verdict, verified, why=None):
         rep = self.live({"radio": RADIO, "burst": number, "sha256": hashlib.sha256(data).hexdigest(),
-                         "check": {"verdict": verdict, "payload_bytes": len(data), "verified_bytes": verified}})
+                         "check": {"verdict": verdict, "payload_bytes": len(data), "verified_bytes": verified,
+                                   **({"why": why} if why else {})}})
         self.assertTrue(rep.get("ok"), rep)
 
     def test_the_mark_follows_the_check(self):
-        for number, (text, verdict, verified, want) in enumerate(
-                ((b"CHECK CHAIN GOOD\r\n", "content ok", None, "good"),
-                 (b"CHECK CHAIN WRONG\r\n", "content wrong", 0, "wrong")), start=1):
+        # The last one as content_check gives it where only the last data bits are open: not verified, not wrong.
+        for number, (text, verdict, verified, want, why) in enumerate(
+                ((b"CHECK CHAIN GOOD\r\n", "content ok", None, "good", None),
+                 (b"CHECK CHAIN WRONG\r\n", "content wrong", 0, "wrong", "last bits check NOT REAL"),
+                 (b"CHECK CHAIN OPEN\r\n", "content not verifiable", 16, "part",
+                  "last bits check NOT VERIFIABLE in the last 12 data bits")), start=1):
             with self.subTest(want=want):
                 mid = self.heard(number, text)
                 before = self.api(cmd="status").get("checks")
                 sent = time.monotonic()
-                self.check(number, text, verdict, len(text) if verified is None else verified)
+                self.check(number, text, verdict, len(text) if verified is None else verified, why)
                 self.wait(lambda: self.state(mid) == want, f"{mid} {want}", timeout=20)
                 took = time.monotonic() - sent  # read each 0.2 s by the stand
                 self.assertGreater(self.api(cmd="status")["checks"], before)
+                check = self.row(mid)["check"]
+                self.assertIn(why or "verified every byte", check.get("why", ""))
+                if want == "part":
+                    self.assertEqual((check.get("verified"), check.get("bytes")), (verified, len(text)))
                 self.assertEqual(self.message(mid)["state"], "unverified")  # the mark is all that changed
                 self.note(f"{mid}: waiting, then {want}, {took:.1f} s after the record")
 

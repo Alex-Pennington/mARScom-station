@@ -155,6 +155,22 @@ class Appa(Base):
         self.assertNotIn("s5066-air", self.sh("rx_wanted")[1])
 
 
+class CheckPair(Base):
+    def test_the_reader_takes_the_commit_of_the_check_scripts(self):
+        """Stage 9 alone installs a new reencode_check.py; each content_check.py that is there goes with it."""
+        lib = ".local/lib/greybeard-ale/rx-sched"
+        for rel in ("tree/tools/content_check.py", lib + "/content_check.py"):
+            self.put(rel, "old\n")
+        rc, out = self.sh('at_pin() { true; }; build_programs')
+        self.assertEqual(rc, 0, out)
+        calls = self.calls()
+        self.assertIn(f"must install -m 644 {self.t}/src/mARScom-modem/third_party/m110-modem/test/rx/"
+                      f"reencode_check.py {self.t}/{lib}/bin/reencode_check.py", calls)
+        new = f"must install -m 644 {self.t}/src/mARScom-modem/tools/content_check.py {self.t}/"
+        self.assertEqual([c for c in calls if "content_check.py" in c],
+                         [new + "tree/tools/content_check.py", new + lib + "/content_check.py"])
+
+
 class Records(Base):
     def test_units_run_scripts_that_are_there(self):
         out = self.sh('receiver_units | while read -r u f; do sdr_table() { echo none; }; "$f"; done')[1]
