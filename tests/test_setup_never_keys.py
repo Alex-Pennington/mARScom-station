@@ -865,7 +865,12 @@ class ArqLostUnderEmcon(GK.Fixture, NoKey):
             self.assertIn("EMCON is on", why or "")
         time.sleep(1.5)
         self.assertEqual(len(orders), 1)
-        reply = self.ctl(orders[0])  # an order that reaches gale-key in EMCON all the same
+        # An order that reaches gale-key in EMCON all the same, with audio of its own: it has no result yet.
+        wav = os.path.join(self.outbox, "arq-1-5.wav")
+        GK.write_wav(wav, 0.5)
+        with open(wav, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        reply = self.ctl(dict(orders[0], wav=wav, wav_sha256=digest))
         self.assertNotEqual(reply["exit"], 0, reply)
         self.assertIn("EMCON is on", reply["reason"])
         self.assertEqual(len(keys().seen), 1, "a repeat keyed in EMCON")
