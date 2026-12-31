@@ -7,12 +7,14 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -315,6 +317,45 @@ class Operator(Station):
         self.assertNotIn("gale-key", unit.read_text())
         self.assertIn("--edit", (self.home / ".local/share/applications/marscom-setup.desktop").read_text())
         self.assertEqual((self.home / ".local/bin/marscom-setup").resolve(), op.SCRIPT)
+
+    def menu_entry(self):
+        """The command of the menu entry after shortcuts() ran over the entry of an earlier version."""
+        entry = self.home / ".local/share/applications/marscom-setup.desktop"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text("# mARScom station setup\n[Desktop Entry]\nTerminal=true\nExec=marscom-setup --edit\n")
+        with patch.object(gs, "systemctl", return_value=(0, "")):
+            op.shortcuts(self.home)
+        line = next(x for x in entry.read_text().splitlines() if x.startswith("Exec="))
+        argv = shlex.split(line[len("Exec="):])
+        self.assertEqual(argv[2:], [str(self.home / ".local/bin/marscom-setup"), "--edit"])
+        return argv[:2]
+
+    def test_the_menu_window_stays_open_until_enter(self):
+        """Issue 175: at a good end, at a stop, at Ctrl+C and when the setup does not start."""
+        window = self.menu_entry()
+        ctrl_c = ("import signal, sys, time\nsignal.signal(signal.SIGINT, lambda *_: sys.exit(3))\n"
+                  "print('up', flush=True)\ntime.sleep(30)\n")
+        for status, command in ((0, ["/bin/true"]), (1, ["/bin/false"]), (127, [str(self.home / "gone")]),
+                                (3, [sys.executable, "-c", ctrl_c])):
+            with self.subTest(status=status):
+                p = subprocess.Popen([*window, *command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+                self.addCleanup(p.stdout.close)
+                self.addCleanup(p.kill)
+                if status == 3:
+                    self.assertEqual(p.stdout.readline(), b"up\n")
+                    os.killpg(p.pid, signal.SIGINT)
+                said = b""
+                while b"Press Enter to close this window." not in said:
+                    line = p.stdout.readline()
+                    self.assertTrue(line, said)  # it ended and did not wait
+                    said += line
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    p.wait(0.3)
+                p.stdin.write(b"\n")
+                p.stdin.close()
+                self.assertEqual(p.wait(10), status)
+                self.assertEqual(b"did not start" in said, status == 127, said)
 
     def test_no_transmitter_action_in_editor(self):
         editor = op.Editor(gs.Folder(str(self.home / "new")), self.screen, core=self.api)
@@ -805,6 +846,74 @@ class PttLine(Station):
         self.line = "DTR"
         self.complete(self.finish())
         self.assertEqual(self.check_at_startup(), [])
+
+
+    def test_values_of_the_last_installation_are_not_said_to_be_not_installed(self):
+        """Issue 171: Station Setup closed with nothing changed, after the values were installed."""
+        receipt = self.home / "confirmed"
+        with patch.object(op, "CONFIRMATION", receipt):
+            code, text = self.finish()  # no record of an installation yet
+            self.assertIn("They are saved, and not installed yet.", text)
+            sv.write_private(receipt, sv.State.h(sv.built(self.top)[0]))
+            for answer, installs in (("N", False), ("Y", True)):
+                self.screen = gs.Screen(read=lambda _: answer, write=self.out.append)
+                self.installer_text = ""
+                code, text = self.finish()
+                self.assertEqual(code, 0, text)
+                self.assertIn("the same as at the last installation", text)
+                self.assertNotIn("not installed yet", text)
+                self.assertEqual("The installation is complete." in text, installs, text)
+            self.screen = gs.Screen(read=lambda _: "N", write=self.out.append)
+            self.installer_text = ""
+            self.write({"gale-key.conf": "ptt-line = rts\naudio-card = OTHER\n"})
+            self.assertIn("They are saved, and not installed yet.", self.finish()[1])
+            sv.write_private(receipt, sv.State.h(sv.built(self.top)[0]))  # recorded, and the radio differs
+            self.assertIn("They are saved, and not installed yet.", self.finish()[1])
+
+
+class TransmitTestEnd(Station):
+    """Issue 171: what the setup says after a good transmit test."""
+
+    write, editor = Faults.write, Faults.editor
+
+    def setUp(self):
+        super().setUp()
+        self.top, self.out = str(self.home / "values"), []
+        self.screen = gs.Screen(read=lambda _: "Y", write=self.out.append)
+        self.write(self.files)
+
+    def said(self, first_on_air):
+        def rows(_io):
+            if first_on_air is None:
+                raise s0.Refused("the steps cannot be read")
+            return {"first_on_air": {"ok": first_on_air}}
+        s0 = SimpleNamespace(**{n: type(n, (Exception,), {}) for n in
+                                ("Refused", "Failed", "Driver", "Interrupted", "PttUnconfirmed")})
+        bench = SimpleNamespace(s0=s0, bench=lambda *_: None, ptt_line=lambda *_: None, rows=rows)
+        editor = self.editor()
+        editor.bench_tools = lambda: (bench, None, lambda: {"service": "amateur"})
+        editor.not_ready_to_test = lambda *_: None
+        del self.out[:]
+        editor.test_transmitter()
+        text = " ".join(" ".join(self.out).split())
+        self.assertIn("THE TRANSMIT TEST IS DONE.", text)
+        return text
+
+    def test_first_on_air_is_not_done(self):
+        text = self.said(False)
+        self.assertIn("Do FIRST ON AIR.", text)
+        self.assertIn("counts for one hour", text)
+
+    def test_first_on_air_is_done(self):
+        text = self.said(True)
+        self.assertIn("FIRST ON AIR is done already.", text)
+        for words in ("Do FIRST ON AIR", "one hour", "bench key"):
+            self.assertNotIn(words, text)
+
+    def test_the_steps_cannot_be_read(self):
+        text = self.said(None)
+        self.assertIn("It shows the next step.", text)
+        self.assertNotIn("Do FIRST ON AIR", text)
 
 
 class Names(Station):

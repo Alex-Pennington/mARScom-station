@@ -351,7 +351,8 @@ live_units_ok() {
 # or decodes; it has no CAT, no PTT and no path to gale-key's orders.
 receive_only_unit() {  # NAME.service
     local u=${1%.service}
-    grep -qxF "$u" <(live_units) && diff -q <(live_unit "$u") "$SYSTEM_UNITS/$u.service" >/dev/null 2>&1 &&
+    # Not a pipe into grep -q: it ends at its first match, and printf then fails.
+    grep -qxF "$u" <<<"$(live_units)" && diff -q <(live_unit "$u") "$SYSTEM_UNITS/$u.service" >/dev/null 2>&1 &&
         [[ -z $(systemctl show "$u" -p DropInPaths --value) ]]
 }
 

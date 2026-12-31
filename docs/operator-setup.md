@@ -122,7 +122,8 @@ plug of the PTT adapter. Then do the test again. The next install asks about the
 PTT lines: choose **1** to keep the line of the station.
 
 This test counts for one hour. Do **FIRST ON AIR** in this time. After that, **STEPS**
-shows the bench key as the next step, and you must do the test again.
+shows the bench key as the next step, and you must do the test again. When **FIRST ON AIR** is
+done already, you do not need it again.
 
 The test transmits in ARS, the amateur service. The station must have your amateur
 call as your address in ARS. If it does not, the setup says which row of the list
@@ -133,8 +134,8 @@ The list has this choice only when a USB radio that transmits is installed.
 ## Edit or check
 
 Close other address book editors. Open **mARScom Station Setup** from the desktop menu
-or run `~/.local/bin/marscom-setup --edit`. On the dedicated monitor, use Ctrl+Alt+F2
-and sign in as the station user. The editor shows active values and lists the saved
+or run `~/.local/bin/marscom-setup --edit`. A window that the menu opens stays open until you
+press Enter. On the dedicated monitor, use Ctrl+Alt+F2 and sign in as the station user. The editor shows active values and lists the saved
 choices under **Your Values**. Select a row to edit it, then finish and review.
 A station call already in use stays in use. For details see [guided setup](guided-setup.md).
 

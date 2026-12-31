@@ -616,6 +616,19 @@ command() { [[ "$*" != "-v git" ]] && builtin command "$@"; }
         self.assertIn("git is not installed. This folder is compared with the version list after stage 3.", out)
         self.assertIn("The programs were not built.", out)
 
+    def test_a_late_refusal_of_a_folder_with_no_version_gives_both_choices(self):
+        """No .git and no git on the computer: the folder has no version, and the person has the index version."""
+        self.assembled()
+        code, out, stages = self.start(extra='''
+command() { [[ "$*" != "-v git" ]] && builtin command "$@"; }
+finish() { end_report "" 0; }
+''')
+        self.assertEqual((code, stages), (2, ["0", "1", "2", "3"]), out)
+        self.assertIn("To install the version that the list names, type:", out)
+        self.assertIn("  export MARSCOM_INDEX_REF=INDEX_VERSION\n", out)
+        self.assertIn("The same command alone is refused again.", out)
+        self.assertNotIn("Start the same command again", out)
+
     def test_a_dry_run_says_it_and_changes_nothing(self):
         before = self.installed(self.index_a)
         self.folder(self.b)
@@ -668,6 +681,8 @@ command() { [[ "$*" != "-v git" ]] && builtin command "$@"; }
         self.assertIn(said, out)
         with open(cause, encoding="utf-8") as f:
             self.assertIn(said, f.read())
+        self.assertIn("Verify: FAILED. The cause is above.", out)
+        self.assertNotIn("match the record", out)  # one result
         self.folder(self.a)
         code, out = self.run_install("verify", extra=stubs)
         self.assertEqual((code, os.path.exists(cause)), (0, False), out)

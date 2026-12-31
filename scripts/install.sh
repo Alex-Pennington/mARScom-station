@@ -130,6 +130,7 @@ INDEX_GIVEN=${MARSCOM_INDEX_REF-}  # as given: the run changes the variable
 STOPPED='' RUNNING=0 LAST=''  # the signal that stopped the run; the stages run; the last stage that ended
 FETCHING=0  # the download of an update, before a source folder moves
 VERSION_LATE=0  # git was not there: the version of this folder is compared after stage 3
+VERSION_REFUSED=0
 VALUES_PY=$STATION_SRC/scripts/station_values.py
 IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
 RADIO_PY=$STATION_SRC/scripts/station_radio.py
@@ -503,7 +504,7 @@ version_refused() {  # version_refused PIN LAST_SENTENCE
     fi
     echo "To install the version that the list names, type:"
     version_of_list "$1"
-    [[ -z $INDEX_GIVEN && -n $head ]] || return 0
+    [[ -z $INDEX_GIVEN ]] || return 0  # a folder with no version gets this choice too
     echo "To install the version of this folder, type this. Put the index version that came with your station"
     echo "version in place of INDEX_VERSION:"
     version_lines "export MARSCOM_INDEX_REF=INDEX_VERSION"
@@ -529,6 +530,7 @@ version_check() {  # version_check PIN [LAST_SENTENCE]
         say "$text" >&2
         [[ -z $LOG ]] || say "The log is $LOG" >&2
         rm -rf "$STATE/version-check" "$STATE/fresh-index"
+        VERSION_REFUSED=1  # the same command is refused again: end_report does not offer it
         exit 2
     fi
 }
@@ -1789,7 +1791,8 @@ verify() {
     not_in_use || bad=1
     version_verify || bad=1
     if diff <(cat "$STATE/installed.record") <(installed_record) >"$STATE/verify.diff"; then
-        echo "Verify: the installed files and units match the record."
+        if ((bad)); then echo "Verify: FAILED. The cause is above."
+        else echo "Verify: the installed files and units match the record."; fi
         return "$bad"
     fi
     echo "Verify: differences (< recorded, > now):"
@@ -2176,6 +2179,7 @@ end_report() {  # end_report STAGE OLD: the stage that was cut, or empty; 1 when
         [[ -z $1 && -z $STOPPED ]] || say "The station is not complete."
         ! systemctl --user is-active -q appliance-core || say "The message core runs."
     fi
+    if ((VERSION_REFUSED)); then say "Type the lines of your choice above. The same command alone is refused again."; return 0; fi
     [[ -n $STOPPED ]] || say "Correct the fault that is named above."
     if [[ -n ${MARSCOM_GUIDED_RUN-} ]]; then cmd=$MARSCOM_GUIDED_RUN
     elif ((REVIEW)); then say "Then start the setup again, in the same way as before."; return 0

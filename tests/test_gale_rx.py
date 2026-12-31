@@ -8052,6 +8052,19 @@ class StepsOnARadioHead(unittest.TestCase):
         self.assertEqual(out[:2], ("ask", {"cmd": "steps"}))
 
 
+def fail_on_thread_errors(case):
+    """An error that ends a thread is only printed, and the test still passes. Here it fails CASE."""
+    errors, before, hook = [], set(threading.enumerate()), threading.excepthook
+    threading.excepthook = errors.append
+
+    def check():
+        for thread in set(threading.enumerate()) - before:
+            thread.join(1)
+        threading.excepthook = hook
+        case.assertEqual([repr(e.exc_value) for e in errors], [], "an error in a thread")
+    case.addCleanup(check)
+
+
 class UnitAleGrant(unittest.TestCase):
     """A radio head's grant of ale (Alex, 2026-12-01): the controller makes ALE ANSWER and holds the grant,
     gated by the operator's DUMMY LOAD attestation read back from the Pi, the held-open ssh connection, the
@@ -8066,6 +8079,7 @@ class UnitAleGrant(unittest.TestCase):
                        "@?@,@A@", "@@?,@AB")
 
     def setUp(self):
+        fail_on_thread_errors(self)
         self.d = tempfile.mkdtemp(prefix="gale-rx-ale-unit-", dir=os.environ.get("TMPDIR"))
         self.addCleanup(shutil.rmtree, self.d, True)
         r = StepsOnARadioHead.runner(self, "radios-har.json")
@@ -8081,7 +8095,7 @@ class UnitAleGrant(unittest.TestCase):
         r.tables = {SVC_A: {"service": SVC_A, "transmit": True, "messages": {"automatic_modes": ["ale"]},
                             "keying": {}, "priority": {"automatic": 5}}}
         self.emcon, self.attest, self.events = None, None, []
-        r.emcon_refusal = lambda: self.emcon
+        r.emcon_refusal = lambda short=False: self.emcon
         self.reads = []
         r.gate_sync = lambda op, text=None: (self.reads.append(op), (None, None))[1]
         r.gate_why = lambda g=None, err=None, now=None: self.attest

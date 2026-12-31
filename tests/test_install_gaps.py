@@ -702,6 +702,40 @@ class StationTools(Base):
                 self.assertIn("ok", json.loads(r.stdout.strip().splitlines()[-1]))
 
 
+class LiveUnits(Base):
+    def test_the_check_of_a_live_unit_writes_no_pipe_error(self):
+        """grep -q ends at its first match. The list must not come to it by a pipe: with PIPE ignored, as in the
+        report at the end of a run, the list's printf then says "write error" (issue 172)."""
+        self.put("units/gale-rtp-send.service", "unit\n")
+        code, out = self.sh(r'''
+trap '' PIPE
+exec 2>&1
+live_units() { printf '%s\n' gale-rtp-send; sleep 0.5; printf '%s\n' gale-live-110a; }
+live_unit() { echo unit; }
+systemctl() { :; }
+receive_only_unit gale-rtp-send.service && echo OURS
+''')
+        self.assertEqual((code, out), (0, "OURS\n"))
+
+    def test_only_a_unit_exactly_as_written_here_counts_as_receive_only(self):
+        """Stage 10 leaves such a unit out of its list of what could transmit."""
+        unit = "[Service]\nExecStart=/usr/bin/true %s\nNice=-5\n"
+        for name, text in (("gale-rtp-send", unit), ("gale-live-110a", unit.replace("Nice=-5", "Nice=-6")),
+                           ("gale-live-110d", unit), ("gale-other", unit)):
+            self.put(f"units/{name}.service", text % name)
+        out = self.sh(r'''
+live_units() { printf '%s\n' gale-rtp-send gale-live-110a gale-live-110d; }
+live_unit() { printf '[Service]\nExecStart=/usr/bin/true %s\nNice=-5\n' "$1"; }
+systemctl() { [[ $2 != gale-live-110d ]] || echo /etc/systemd/system/gale-live-110d.service.d/x.conf; }
+for u in gale-rtp-send gale-live-110a gale-live-110d gale-other; do
+    if receive_only_unit "$u.service"; then echo "$u accepted"; else echo "$u refused"; fi
+done
+''')[1]
+        self.assertEqual(out.splitlines(), ["gale-rtp-send accepted", "gale-live-110a refused",  # one line changed
+                                            "gale-live-110d refused",  # a drop-in
+                                            "gale-other refused"])  # not a name of ours
+
+
 class ResultTexts(unittest.TestCase):
     """The result of the installer: the services that the operator added, and the way to give the values."""
 
