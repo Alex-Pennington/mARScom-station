@@ -34,6 +34,8 @@ reads USB device names, properties and sound card information. It never opens a 
    option also changes startup services. Confirm with Y. Watch stages 0 through 10.
    If a stage fails, keep the radio off. Correct the reported problem. Choose retry
    to check completed stages again and do the missing work. Never skip a test.
+   While a long command runs, the screen shows from time to time that the installer
+   still works. Do not close the window.
    If you press Ctrl+C while the installer runs, wait. It first checks that transmit
    is locked, reports, and then names the command to start again.
 5. Guided setup opens automatically. Supply the station call, service and service
