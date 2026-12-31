@@ -3796,6 +3796,7 @@ class BareSources(BareSaga):
         repos = " ".join(self.REPOS + ("mARScom-station",))
         script = (f"set -u\n{base}\nSRC=$HOME/src REPOS=({repos}) FETCHED='' DRY=0\n"
                   "must() { \"$@\" || exit 1; }\nlog() { echo \"$*\"; }\ndie() { echo \"$*\"; exit 1; }\n"
+                  "net_get() { shift; \"$@\" || exit 1; }\n"  # the installer's own tries again; one try here
                   f"{stage}\nwork_3 && fetch phoenix_nest_mars {self.draws}\n")
         return subprocess.run(["bash", "-c", script], env=dict(os.environ, **env), capture_output=True, text=True,
                               timeout=60)
