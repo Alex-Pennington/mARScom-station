@@ -42,6 +42,7 @@ No output names a call, an address or a frequency.
 """
 import argparse
 import os
+import signal
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -206,7 +207,18 @@ def run(o, io, facts_fn=s0.station_facts, out=print):
     try:
         if o.what in ("both", "bench"):
             facts = facts_fn(need_sdr=False)
-            bench(io, facts, out)
+            try:
+                bench(io, facts, out)
+            except s0.Interrupted:
+                # Again, as Station Setup does: bench() sends no unkey for a Ctrl+C that comes while it still starts the
+                # key, and a second Ctrl+C can have ended its wait. No signal ends this one.
+                old = {n: signal.signal(n, lambda *_: None) for n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+                try:
+                    s0.abort(io, out)
+                finally:
+                    for n, handler in old.items():
+                        signal.signal(n, handler)
+                raise
             done.append("bench")
         if o.what in ("both", "ptt-line"):
             ptt_line(io, out)
