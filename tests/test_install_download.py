@@ -7,8 +7,8 @@ Git or apt) is tried again (docs/install-from-scratch.md, "A download that fails
 
 Real git and npm, against invented repositories and a package registry on this computer (127.0.0.1). The functions
 and the main flow are those of install.sh and install_fresh.sh, with a test HOME. Stand-ins take the place of sudo,
-systemctl, the stages other than 3 and 5, and the waits, so nothing of this computer changes. No standard governs
-an installer."""
+systemctl, the stages other than 3 and 5, and the waits, so nothing of this computer changes. The class Version also
+holds the comparison of the installer's folder with the version list. No standard governs an installer."""
 import base64
 import hashlib
 import io
@@ -414,6 +414,263 @@ git() { [[ " $* " != *" fetch "*"$T/origins"* ]] || echo "$*" >>"$T/fetches"; co
         code, out = self.update(extra=self.FETCHES)
         self.assertEqual(code, 0, out)
         self.assertEqual((len(self.fetches()), self.registry.requests), (1, 0), out)
+
+
+class Version(Base):
+    """The installer's folder and the version list must be of one version (issue #170). The main lines of
+    install.sh run with stand-ins for the stages other than 3, so "no stage ran" means nothing was changed."""
+
+    FILES = {"tools/gale_rx.py": "one\n", "plans/p.txt": "p\n", "integration/tools/health_sample.py": "h\n",
+             "tools/harness_targets.json": "{}\n", "docs/d.md": "d\n", "tests/t.py": "t\n"}
+    MAIN_STUBS = r'''
+stage() { echo "$1" >>"$T/stages"; case $1 in 3) check_3 || work_3 ;; esac; }
+finish() { :; }
+screen_plan() { :; }
+'''
+
+    def setUp(self):
+        super().setUp()
+        work = os.path.join(self.t, "work/mARScom-station")
+        files = dict(self.FILES, **{"scripts/install_fresh.sh": sh_text("install_fresh.sh")})
+        self.a = self.origin("mARScom-station", files)
+        self.b = self.commit("mARScom-station", {"tools/gale_rx.py": "two\n"})
+        self.work = work
+        pins = self.git("-C", os.path.join(self.origins, "mARScom.git"), "show", "main:station-pins.txt") + "\n"
+        self.pins = pins
+        self.index_a = self.commit("mARScom", {"station-pins.txt": pins + f"mARScom-station {self.a}\n",
+                                               "station-files.txt": "harness x tools/harness_targets.json\n"})
+        self.index_b = self.commit("mARScom", {"station-pins.txt": pins + f"mARScom-station {self.b}\n"})
+        self.checkout = os.path.join(self.t, "checkout")
+
+    def commit(self, name, files):
+        work = os.path.join(self.t, "work", name)
+        for rel, text in files.items():
+            self.put(f"work/{name}/{rel}", text)
+        self.git("-C", work, "add", "--", *files)
+        self.git("-C", work, "commit", "-q", "-m", "invented")
+        self.git("-C", work, "push", "-q", os.path.join(self.origins, name + ".git"), "HEAD:main")
+        return self.git("-C", work, "rev-parse", "HEAD")
+
+    def folder(self, commit):
+        """The installer's folder: a clone of the station repository at COMMIT."""
+        shutil.rmtree(self.checkout)
+        self.git("clone", "-q", os.path.join(self.origins, "mARScom-station.git"), self.checkout)
+        self.git("-C", self.checkout, "checkout", "-q", "--detach", commit)
+
+    def installed(self, index):
+        """An installation whose version list is that of INDEX."""
+        self.install_old()
+        src = os.path.join(self.base, "src/mARScom")
+        shutil.rmtree(os.path.join(self.base, "src"))
+        self.git("clone", "-q", os.path.join(self.origins, "mARScom.git"), src)
+        self.git("-C", src, "checkout", "-q", "--detach", index)
+        return self.snapshot()
+
+    def start(self, *argv, ref="", extra=""):
+        main = sh_text("install.sh").partition("\n# ---- Run ----\n")[2]
+        self.put("stages", "")
+        export = f"export MARSCOM_INDEX_REF={ref}\nINDEX_GIVEN={ref}\n" if ref else ""
+        gate = "\n((FRESH)) || version_gate"
+        main = main.replace(gate, "\n" + self.MAIN_STUBS + export + extra + gate)
+        code, out = self.run_install(main, argv=argv)
+        with open(os.path.join(self.t, "stages"), encoding="utf-8") as f:
+            return code, out, f.read().split()
+
+    def listed(self):
+        return self.git("-C", os.path.join(self.base, "src/mARScom"), "rev-parse", "HEAD")
+
+    def assert_refused(self, got, folder, listed, before=None):
+        code, out, stages = got
+        self.assertEqual((code, stages), (2, []), out)
+        self.assertIn("REFUSED: This folder and the version list are not of the same version. Nothing was changed.", out)
+        self.assertIn(f"version {folder[:12]} of mARScom-station: {self.checkout}", out)
+        self.assertIn(f"The version list names version {listed[:12]}.", out)
+        if before is not None:
+            self.assertEqual(self.snapshot(), before, out)
+
+    def test_the_forgotten_line_is_refused_and_names_the_line(self):
+        before = self.installed(self.index_a)
+        self.folder(self.b)
+        got = self.start()
+        self.assert_refused(got, self.b, self.a, before)
+        self.assertEqual(self.listed(), self.index_a)
+        self.assertIn(f"To install the version of this folder, type:\n  cd {self.checkout}\n"
+                      f"  export MARSCOM_INDEX_REF={self.index_b}\n  scripts/install.sh\n", got[1])
+        self.assertIn(f"To install the version that the list names, type:\n  cd {self.checkout}\n  git fetch\n"
+                      f"  git checkout {self.a[:12]}\n  scripts/install.sh\n", got[1])
+
+    def test_a_folder_version_with_no_index_version_gets_a_placeholder(self):
+        self.installed(self.index_a)
+        self.folder(self.b)
+        self.commit("mARScom-station", {"tools/gale_rx.py": "three\n"})
+        self.folder(self.commit("mARScom-station", {"tools/gale_rx.py": "four\n"}))
+        code, out, _ = self.start()
+        self.assertEqual(code, 2, out)
+        self.assertIn("in place of INDEX_VERSION:", out)
+        self.assertIn("  export MARSCOM_INDEX_REF=INDEX_VERSION\n", out)
+
+    def test_the_command_of_the_guided_setup_is_named(self):
+        self.installed(self.index_a)
+        self.folder(self.b)
+        _, out, _ = self.start(extra="MARSCOM_GUIDED_RUN='scripts/install.sh --guided '\n")
+        self.assertIn(f"  export MARSCOM_INDEX_REF={self.index_b}\n  scripts/install.sh --guided\n", out)
+
+    def test_a_correct_update_goes_on(self):
+        self.installed(self.index_a)
+        self.folder(self.b)
+        code, out, stages = self.start(ref=self.index_b)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(stages, [str(n) for n in range(10)], out)
+        self.assertEqual(self.listed(), self.index_b)
+        self.assertNotIn("Version:", out)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "version-check")))
+
+    def test_a_line_with_no_checkout_is_refused(self):
+        before = self.installed(self.index_a)
+        self.folder(self.a)
+        got = self.start(ref=self.index_b)
+        self.assert_refused(got, self.a, self.b, before)
+        self.assertIn(f"  git fetch\n  git checkout {self.b[:12]}\n  export MARSCOM_INDEX_REF={self.index_b}\n", got[1])
+        self.assertNotIn("To install the version of this folder", got[1])
+
+    def test_a_first_installation_goes_on(self):
+        self.folder(self.b)
+        code, out, stages = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(stages), 10, out)
+        self.assertEqual(self.listed(), self.index_b)
+
+    def test_a_first_installation_of_another_version_is_refused_before_any_change(self):
+        self.folder(self.a)
+        got = self.start()
+        self.assert_refused(got, self.a, self.b)
+        self.assertFalse(os.path.exists(os.path.join(self.base, "src")))
+        self.assertIn(f"  export MARSCOM_INDEX_REF={self.index_a}\n", got[1])
+
+    def test_a_clone_of_the_main_line_with_the_same_files_goes_on(self):
+        merge = self.commit("mARScom-station", {"docs/d.md": "more\n", "tests/t.py": "more\n",
+                                                "tools/harness_targets.json": "[]\n"})
+        self.folder(merge)
+        code, out, stages = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"this folder is version {merge[:12]}. The version list names version {self.b[:12]}", out)
+        self.assertIn("The files that the installer uses are the same. The run goes on.", out)
+
+    def test_each_file_that_the_installer_uses_counts(self):
+        for rel in ("tools/gale_rx.py", "plans/p.txt", "integration/tools/health_sample.py",
+                    "scripts/install_fresh.sh"):
+            with self.subTest(rel=rel):
+                self.folder(self.commit("mARScom-station", {rel: "# changed\n"}))
+                code, out, stages = self.start()
+                self.assertEqual((code, stages), (2, []), out)
+                self.commit("mARScom-station", {rel: self.git("-C", self.work, "show", f"{self.b}:{rel}") + "\n"})
+
+    def test_a_script_alone_has_no_version_and_says_so(self):
+        os.remove(os.path.join(self.checkout, "tools/gale_rx.py"))
+        self.commit("mARScom", {"station-pins.txt": self.pins + f"mARScom-station {self.a}\n"})
+        code, out, stages = self.start()
+        self.assertEqual(code, 0, out)
+        self.assertIn("this script is alone, with no mARScom-station folder, so it has no version of its own.", out)
+        self.assertEqual(self.git("-C", os.path.join(self.base, "src/mARScom-station"), "rev-parse", "HEAD"), self.a)
+
+    def assembled(self):
+        """A tree put together from the station files of version A: its commit is not in the station repository."""
+        shutil.rmtree(self.checkout)
+        for rel, text in dict(self.FILES, **{"scripts/install_fresh.sh": sh_text("install_fresh.sh"),
+                                             "tools/of_another_repository.py": "x\n"}).items():
+            self.put("checkout/" + rel, text)
+
+    def test_an_assembled_tree_is_compared_by_its_files(self):
+        self.assembled()
+        self.git("init", "-q", self.checkout)
+        self.git("-C", self.checkout, "add", "--", "tools")
+        self.git("-C", self.checkout, "commit", "-q", "-m", "assembled")
+        head = self.git("-C", self.checkout, "rev-parse", "HEAD")
+        code, out, _ = self.start(ref=self.index_a)
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"this folder is version {head[:12]}.", out)
+        self.assertIn("The files that the installer uses are the same.", out)
+        shutil.rmtree(os.path.join(self.base, "src"))
+        code, out, stages = self.start(ref=self.index_b)
+        self.assertEqual((code, stages), (2, []), out)
+        self.assertIn("  git clone ", out)
+        self.assertNotIn("git fetch", out)
+
+    def test_a_folder_that_is_not_a_git_folder_says_so(self):
+        self.assembled()
+        code, out, _ = self.start(ref=self.index_a)
+        self.assertEqual(code, 0, out)
+        self.assertIn("this folder is a folder with no version (it is not a git folder).", out)
+        shutil.rmtree(os.path.join(self.base, "src"))
+        code, out, stages = self.start(ref=self.index_b)
+        self.assertEqual((code, stages), (2, []), out)
+        self.assertIn(f"  git checkout {self.b[:12]}\n", out)
+        self.assertNotIn("INDEX_VERSION", out)
+
+    def test_with_no_git_the_folder_is_compared_after_stage_3(self):
+        self.folder(self.a)
+        code, out, stages = self.start(extra='''
+command() { [[ "$*" != "-v git" ]] && builtin command "$@"; }
+''')
+        self.assertEqual((code, stages), (2, ["0", "1", "2", "3"]), out)
+        self.assertIn("git is not installed. This folder is compared with the version list after stage 3.", out)
+        self.assertIn("The programs were not built.", out)
+
+    def test_a_dry_run_says_it_and_changes_nothing(self):
+        before = self.installed(self.index_a)
+        self.folder(self.b)
+        code, out, _ = self.start(extra="DRY=1\n")
+        self.assertEqual(code, 0, out)
+        self.assertIn(f"A run stops here: this folder is version {self.b[:12]}", out)
+        self.assertNotIn("REFUSED", out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_stages_that_take_nothing_of_the_folder_are_not_compared(self):
+        self.installed(self.index_a)
+        self.folder(self.b)
+        code, out, stages = self.start("--stage", "1")
+        self.assertEqual((code, stages), (0, ["0", "1"]), out)
+        code, out, stages = self.start("--to", "2")
+        self.assertEqual((code, stages), (0, ["0", "1", "2"]), out)
+        # A later stage uses the installed list, whatever MARSCOM_INDEX_REF says.
+        self.assert_refused(self.start("--stage", "8", ref=self.index_b), self.b, self.a)
+
+    def test_a_list_that_cannot_be_read_stops_before_any_change(self):
+        before = self.installed(self.index_a)
+        self.folder(self.b)
+        code, out, stages = self.start(ref=self.index_b, extra="GIT_BASE=http://127.0.0.1:1\n")
+        self.assertEqual((code, stages), (1, []), out)
+        self.assertIn(BROKE, out)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_fresh_run_is_refused_before_any_change(self):
+        before = self.installed(self.index_a)
+        self.folder(self.a)
+        code, out = self.run_install("fresh_pins; echo GOES ON", fresh=True)
+        self.assertEqual(code, 2, out)
+        self.assertNotIn("GOES ON", out)
+        self.assertIn(f"The version list names version {self.b[:12]}.", out)
+        self.assertEqual(self.snapshot(), before)
+        self.folder(self.b)
+        code, out = self.run_install("fresh_pins; echo GOES ON", fresh=True)
+        self.assertEqual((code, "GOES ON" in out), (0, True), out)
+
+    def test_verify_names_the_cause(self):
+        self.installed(self.index_a)
+        self.put("home/.local/state/marscom-install/installed.record", "same\n")
+        stubs = "not_in_use() { :; }; installed_record() { echo same; }\n"
+        cause = os.path.join(self.state, "version.cause")
+        self.folder(self.b)
+        code, out = self.run_install("verify", extra=stubs)
+        self.assertEqual(code, 1, out)
+        said = (f"The versions do not agree. This folder is version {self.b[:12]}. The installed version list names "
+                f"version {self.a[:12]}.")
+        self.assertIn(said, out)
+        with open(cause, encoding="utf-8") as f:
+            self.assertIn(said, f.read())
+        self.folder(self.a)
+        code, out = self.run_install("verify", extra=stubs)
+        self.assertEqual((code, os.path.exists(cause)), (0, False), out)
 
 
 class Retry(Base):

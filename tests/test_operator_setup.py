@@ -229,6 +229,18 @@ class Operator(Station):
         self.assertEqual(len(problems), 3)
         self.assertEqual(self.commands, [])
 
+    def test_the_check_names_two_versions_as_the_cause(self):
+        run = lambda a: "--verify" not in a
+        self.seed()
+        self.assertIn("Installed files or services differ", " ".join(
+            op.problems(self.files, self.state, self.api, run)))
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.state, "version.cause"), "w", encoding="utf-8") as f:
+            f.write("The versions do not agree. Invented.\n")
+        found = op.problems(self.files, self.state, self.api, run)
+        self.assertIn("The versions do not agree. Invented.", found)
+        self.assertNotIn("Installed files or services differ", " ".join(found))
+
     def test_a_saved_draft_is_not_confirmation_even_if_it_matches_the_station(self):
         receipt = self.home / "confirmed"
         with (patch.object(op, "CONFIRMATION", receipt), patch.object(op, "problems", side_effect=lambda *_, **__: []),

@@ -51,6 +51,31 @@ reads USB device names, properties and sound card information. It never opens a 
 
 A station with no transmitter is now complete.
 
+## Update a station
+
+Keep the station folder of the first installation. You need two values from the person who gives you the update: the
+station version and the index version. Put them in place of `STATION_VERSION` and `INDEX_VERSION`.
+
+```sh
+cd mARScom-station
+git fetch
+git checkout STATION_VERSION
+export MARSCOM_INDEX_REF=INDEX_VERSION
+scripts/install.sh --guided
+```
+
+- The computer must have a working internet connection. You need your sudo password.
+- An update takes time. On one test machine it took about 20 minutes. This is an example, not a promise.
+- sudo can ask for the password again during the build. Stay near the computer.
+- Your station values, contacts, settings and waiting messages stay.
+- After the installation, restart the computer.
+- The station then starts in EMCON (radio silence). To release it, press F11 on the station screen. The question
+  gives the number of waiting messages. Read it, then press y.
+
+The two versions belong together. If they do not agree, the installer stops before it changes anything. It names both
+versions and gives the lines that correct the fault. If you see this, type those lines. `--check` also names this
+fault.
+
 ## Make a station with a radio ready to transmit
 
 Do the steps in this order. Before step 1 your radio must be installed: open
@@ -151,6 +176,7 @@ on or off.
 | The radio is not connected | Connect its USB cables and sound card. Switch it on. Wait one minute and check again. If it still fails, restart the computer |
 | The controller stopped | Check the radio interface. Restart the computer and check again |
 | A value differs | Open the editor, finish and review |
+| The versions do not agree | Do the steps of [Update a station](#update-a-station) |
 | The installed files or services differ | Run the guided installer again in the release folder |
 
 This check cannot prove reception or hardware keying safety. Those need separate
