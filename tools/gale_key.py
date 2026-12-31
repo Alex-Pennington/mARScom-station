@@ -1561,6 +1561,13 @@ def key_and_play(o, ptt, wav48, seconds, log, fields):
             if code == EXIT_OK and not audio_done and player.returncode != 0:
                 tail = (player.stderr.read().decode("utf-8", "replace").strip().splitlines() or ["no message"])[-1]
                 reason, code = f"player exited {player.returncode}: {tail[:160]}", EXIT_CUT
+            elif code == EXIT_OK and not audio_done and time.monotonic() - played_mono < seconds - KEY_MARGIN_S:
+                # A card cannot take the audio faster than its own length. KEY_MARGIN_S is the slack that the playback
+                # deadline gives a slow player; a fast one gets the same.
+                card = re.search(r"CARD=(\w+)", o.device)
+                reason, code = (f"cut: the sound card {card[1] if card else o.device} played too fast: it ended after "
+                                f"{time.monotonic() - played_mono:.1f} s of {seconds:.1f} s of audio. Examine the sound "
+                                "card."), EXIT_CUT
     except BaseException as e:  # noqa: BLE001 - anything while keyed ends in the unkey below
         reason, code = f"cut: {type(e).__name__}: {e}"[:200], EXIT_CUT if keyed else EXIT_FAILED
     # Cleanup. Signals are blocked, so nothing is raised into it; each step is guarded anyway.

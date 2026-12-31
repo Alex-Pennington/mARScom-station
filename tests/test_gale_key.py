@@ -149,7 +149,7 @@ runpy.run_path(TOOL, run_name="__main__")
 '''
 
 FAKE_APLAY = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, sys, time, wave
 rec = os.environ["FAKE_APLAY_LOG"]
 def log(d):
     try:
@@ -168,7 +168,14 @@ if pcm:
     with open(pcm, "w") as f:
         f.write(f"state: RUNNING\nowner_pid   : {owner}\ntrigger_time: {trig:.9f}\ntstamp      : {trig:.9f}\n")
     log({"trigger": trig, "wall": wall, "trigger_wall": time.time()})
-time.sleep(float(os.environ.get("FAKE_APLAY_SLEEP", "0.3")))
+length = os.environ.get("FAKE_APLAY_SLEEP")
+if length is None:  # as a sound card: the audio takes its own length (gale-key refuses a player that ends early)
+    try:
+        with wave.open(sys.argv[-1], "rb") as w:
+            length = w.getnframes() / w.getframerate()
+    except (OSError, EOFError, wave.Error):
+        length = 0.3
+time.sleep(float(length))
 if pcm:
     with open(pcm, "w") as f:
         f.write("closed\n")
@@ -3445,9 +3452,28 @@ class Service(Fixture):
         self.start()
         for seconds in (34, 121):
             write_wav(self.wav, seconds)
-            rep = gale_key.ask(self.sock, self.sis_order(), 60)
+            rep = gale_key.ask(self.sock, self.sis_order(), seconds + 60)
             self.assertEqual(rep["exit"], 0, rep)
             self.assertTrue(rep["keyed"])
+
+    def test_a_player_that_ends_much_too_early_is_a_fault_of_the_sound_card(self):
+        """A sound card that plays too fast ends the player before the audio can have left it. One that ends up to
+        KEY_MARGIN_S early, or at any later time, is "played"."""
+        self.enable_air()
+        self.rx_channel = "TEST1A"
+        write_wav(self.wav, 5.0)
+        self.start(FAKE_APLAY_SLEEP=2.1)
+        rep = gale_key.ask(self.sock, self.sis_order(), 60)
+        self.assertEqual((rep["exit"], rep["ok"], rep["unkey"]), (4, False, "sent"), rep)
+        self.assertIn("the sound card FAKECARD played too fast", rep["reason"])
+        self.assertNotIn("played_end", rep)
+        down = [r for r in self.keylog() if r["event"] == "key-down"][-1]
+        self.assertFalse(gale_key.ended_clean(down), down)
+        self.assert_lines_low()
+        self.stop_service()
+        self.start(FAKE_APLAY_SLEEP=rep["seconds"] - 0.6)
+        rep = gale_key.ask(self.sock, self.sis_order(), 60)
+        self.assertEqual((rep["exit"], rep["ok"]), (0, True), rep)
 
     def test_a_tokenless_controller_order_keys(self):
         """feat/sis-server's keyer_order for an operator send: no token, no prepare."""
@@ -3851,7 +3877,7 @@ class Service(Fixture):
         """Alex, "Keep the guard": gale-rx defers a tune while gale-key says keyed, so status is
         answered during a key, within 200 ms, keyed true; anything else is refused as busy."""
         self.enable_air()
-        self.start(FAKE_APLAY_SLEEP=4)
+        self.start()
         out = {}
         t = threading.Thread(target=lambda: out.update(r=self.key()))
         t.start()
