@@ -2361,12 +2361,13 @@ class Decode(Base):
 
     def test_content_partial_last_block_is_not_real(self):
         # 450 B of 300L: two whole blocks of 180 B are compared, the last 90 B never are. Real means
-        # every byte verified, so the message is not real; the first 360 B are.
+        # every byte verified, so the message is not real; the first 359 B are (see
+        # test_verified_bytes_by_verdict: byte 360 is also coded into the third block).
         res, m, _ = self.keyup_message_decoded(FAKE_M110A_BYTES="450")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"]), ("content ok on the whole blocks only", False), c)
         self.assertEqual((c["checked_bytes"], c["payload_bytes"], c["checked_blocks"], c["payload_blocks"],
-                          c["partial_last_block_bytes"], c["verified_bytes"]), (360, 450, 2, 3, 90, 360))
+                          c["partial_last_block_bytes"], c["verified_bytes"]), (360, 450, 2, 3, 90, 359))
         self.assertEqual((res["m110a"]["real"], res["m110a"]["content_verdicts"]),
                          (0, {"content ok on the whole blocks only": 1}))
 
@@ -2378,13 +2379,17 @@ class Decode(Base):
         c = m["content"]
         self.assertEqual((m["real"], res["m110a"]["real"]), (False, 0), c)
         self.assertEqual((c["verdict"], c["checked_bytes"], c["payload_bytes"], c.get("verified_bytes")),
-                         ("content ok on the whole blocks only", 180, 300, 180), c)
+                         ("content ok on the whole blocks only", 180, 300, 179), c)
 
+    # verified_bytes where not every block was judged: a byte counts only if all its coded bits are in
+    # judged blocks. The K=7 code carries a data bit into the coded bits of its own step and the next 6,
+    # so the last byte of a block is also coded into the next block. A 300L block holds 180 B, so k
+    # judged blocks from the first verify 180 k - 1 B (none for k = 0), while checked_bytes is 180 k.
     def test_verified_bytes_by_verdict(self):
         _, m, _ = self.keyup_message_decoded()
         self.assertEqual((m["content"]["verified_bytes"], m["real"]), (540, True))
         _, m, _ = self.keyup_message_decoded(FAKE_RC_TRUNC="360")
-        self.assertEqual((m["content"]["verified_bytes"], m["real"]), (360, False))
+        self.assertEqual((m["content"]["verified_bytes"], m["real"]), (359, False))
         _, m, _ = self.keyup_message_decoded(FAKE_RC_ROWS="0.968,0.982;0.930,0.850")
         self.assertEqual((m["content"]["verdict"], m["content"]["verified_bytes"], m["real"]), ("content wrong", 0, False))
 
@@ -2420,7 +2425,7 @@ class Decode(Base):
         res, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="450", FAKE_RC_TAIL="none")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"], c["checked_bytes"], c["verified_bytes"], c["tail"]),
-                         ("content ok on the whole blocks only", False, 360, 360, "not checked"), c)
+                         ("content ok on the whole blocks only", False, 360, 359, "not checked"), c)
 
     def test_tail_under_one_block_makes_it_real(self):
         # 100 B of 300L with eom=1: no whole block; the old "not checked (no whole block)" head, then the
@@ -2438,11 +2443,11 @@ class Decode(Base):
     NR = "NOT REAL: data symbols far off where the probes are not (bit errors)"
 
     def test_not_verifiable_is_neither_real_nor_wrong(self):
-        # 540 B, three whole blocks: real, NOT VERIFIABLE, real. The first block's 180 B are verified.
+        # 540 B, three whole blocks: real, NOT VERIFIABLE, real. The first block's first 179 B are verified.
         res, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_WINDOW=f"real;{self.NV};real")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"], c["why"], c["verified_bytes"]),
-                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 2", 180), c)
+                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 2", 179), c)
         self.assertEqual(res["m110a"]["content_verdicts"], {"content not verifiable": 1})
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_WINDOW=f"{self.NV};real;{self.NV}")
         c = m["content"]
@@ -2454,7 +2459,7 @@ class Decode(Base):
                                              FAKE_RC_WINDOW=f";;{self.NV}")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"], c["why"], c["verified_bytes"]),
-                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 3", 360), c)
+                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 3", 359), c)
 
     def test_not_real_wins_over_not_verifiable(self):
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_WINDOW=f"{self.NV};{self.NR};real")
@@ -2483,11 +2488,11 @@ class Decode(Base):
     def test_window_real_with_flat_fail_on_a_prefix_or_whole_blocks_only(self):
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_ROWS=self.FLAT_FAIL, FAKE_RC_TRUNC="360")
         self.assertEqual((m["content"]["verdict"], m["real"], m["content"]["verified_bytes"]),
-                         ("content ok on a prefix", False, 360), m["content"])
+                         ("content ok on a prefix", False, 359), m["content"])
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_ROWS=self.FLAT_FAIL,
                                              FAKE_M110A_BYTES="450", FAKE_RC_TAIL="none")
         self.assertEqual((m["content"]["verdict"], m["real"], m["content"]["verified_bytes"]),
-                         ("content ok on the whole blocks only", False, 360), m["content"])
+                         ("content ok on the whole blocks only", False, 359), m["content"])
 
     def test_window_real_overrides_the_flat_fit_in_the_tail(self):
         # The tail block's own rows fail the flat rule (0.08 under); its window verdict is real.
@@ -2514,7 +2519,7 @@ class Decode(Base):
                                              FAKE_RC_WINDOW=f"real;{self.NV};real")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"], c.get("why"), c["verified_bytes"]),
-                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 2", 180), c)
+                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 2", 179), c)
 
     def test_window_not_real_with_flat_fail_is_wrong(self):
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_ROWS=self.FLAT_FAIL,
@@ -2542,7 +2547,7 @@ class Decode(Base):
         self.assertNotIn("tail_blocks", c)
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="450", FAKE_RC_TAIL="covered",
                                              FAKE_RC_WINDOW=f";{self.NV}")
-        self.assertEqual((m["content"]["verdict"], m["content"]["verified_bytes"]), ("content not verifiable", 180))
+        self.assertEqual((m["content"]["verdict"], m["content"]["verified_bytes"]), ("content not verifiable", 179))
         # Under one whole block nothing can cover the tail: the line does not add up.
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="100", FAKE_RC_TAIL="covered")
         self.assertEqual((m["content"]["verdict"], m["real"], m["content"]["why"]),
