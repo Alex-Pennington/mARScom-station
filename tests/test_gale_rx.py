@@ -10215,7 +10215,8 @@ class EmconEndsArq(unittest.TestCase):
             failed = next((ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")), None)
             if failed and not self.twas_ended:
                 self.twas_ended = True
-                self.r.ale.on_ended("UNLINKED", self.PEER, f"released (TWAS not keyed: {failed[9:]})")
+                self.r.ale.on_ended("UNLINKED", self.PEER, f"released (the end of the link was not "
+                                              f"transmitted: {failed[9:]})")
             time.sleep(0.02)
 
     def emcon_order(self):
