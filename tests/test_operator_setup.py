@@ -668,6 +668,132 @@ class Faults(Station):
         self.assertEqual(values["Address book"], "0 in your setup, 2 on the station")
 
 
+class PttLine(Station):
+    """The PTT line has one place (mARScom-station#164): the station's value goes into the setup files."""
+
+    write, text, editor, radio_installed = Faults.write, Faults.text, Faults.editor, Faults.radio_installed
+
+    def setUp(self):
+        super().setUp()
+        self.top, self.out = str(self.home / "values"), []
+        self.screen = gs.Screen(read=lambda _: "Y", write=self.out.append)
+        self.line, self.channels = None, {}
+        self.installed_conf = "ptt-line = rts\naudio-card = CODEC\n"
+        self.files = {"appliance.conf": "station = TESTA\n", "radios.json": json.dumps(RADIO),
+                      "gale-key.conf": self.installed_conf, "core-settings.conf": "ptt-line = RTS\n"}
+        self.write(self.files)
+        loaders = patch.object(sv, "run_loaders")  # the radio table itself is not examined here
+        loaders.start()
+        self.addCleanup(loaders.stop)
+        self.asked = []
+        self.install()  # the first installation
+        self.radio_installed()
+
+    def api(self, req):
+        if req["cmd"] == "keying_settings":
+            return {"keying": {"ptt_line": self.line and self.line.lower()}}
+        if req["cmd"] == "settings_set":
+            self.assertEqual(req["key"], "ptt-line")
+            self.line = req["value"]
+            return {"ok": True}
+        if req["cmd"] == "channel_put":
+            self.channels[req["name"]] = {k: v for k, v in req.items() if k != "cmd"}
+            return {"ok": True}
+        if req["cmd"] == "channels_list":
+            return {"channels": list(self.channels.values())}
+        return super().api(req)
+
+    def install(self, argv=None, choice="1"):
+        """Stage 8 of the installer: the review, then the core values."""
+        def answer(prompt=""):
+            self.asked.append(prompt)
+            return choice if prompt.startswith("Type 1 or 2") else "Y"
+        out = io.StringIO()
+        with patch("builtins.input", answer), contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = review.main(self.top, self.state)
+            if not code:
+                code = sv.core(sv.built(self.top)[0], self.state)
+        self.installer_text = out.getvalue()
+        return code
+
+    def finish(self, choice="1"):
+        editor = self.editor(install=functools.partial(self.install, choice=choice),
+                             key_conf=lambda: self.installed_conf)
+        editor.unit = lambda name: {"LoadState": "loaded", "UnitFileState": "disabled"}
+        editor.screen.choose = lambda prompt, items, **kw: 0
+        del self.out[:]
+        code = gs.Setup.finish(editor)
+        return code, " ".join((self.installer_text + self.text()).split())
+
+    def values(self):
+        files = sv.built(self.top)[0]
+        return [sv.key_values(files[rel], rel).get("ptt-line") for rel in ("core-settings.conf", "gale-key.conf")]
+
+    def complete(self, result):
+        code, text = result
+        self.assertEqual(code, 0, text)
+        self.assertIn("The installation is complete.", text)
+        for words in ("are not installed", "are not in use", "keeps it", "does not install them"):
+            self.assertNotIn(words, text)
+        self.assertEqual(sv.read_kept(os.path.join(self.state, sv.KEPT)).keys() - {"station call"}, set())
+
+    def test_a_line_changed_on_the_station_goes_into_the_setup_files(self):
+        self.line = "DTR"
+        result = self.finish()
+        self.complete(result)
+        self.assertIn("The PTT line on the station is different from your setup. On the station: DTR", result[1])
+        self.assertEqual((self.values(), self.line), (["DTR", "dtr"], "DTR"))
+        self.complete(self.finish())  # the next run has nothing to ask
+        self.assertNotIn("different from your setup", self.installer_text)
+
+    def test_the_person_can_keep_the_line_of_the_setup(self):
+        self.line = "DTR"
+        self.complete(self.finish(choice="2"))
+        self.assertEqual((self.values(), self.line), (["RTS", "rts"], "RTS"))
+
+    def test_the_same_line_chosen_under_radio_is_complete(self):
+        self.line = "DTR"
+        self.write({"core-settings.conf": "ptt-line = DTR\n", "gale-key.conf": "ptt-line = dtr\naudio-card = CODEC\n"})
+        self.complete(self.finish())
+        self.assertEqual(self.line, "DTR")
+
+    def test_another_line_chosen_under_radio_is_set_and_complete(self):
+        self.write({"core-settings.conf": "ptt-line = DTR\n", "gale-key.conf": "ptt-line = dtr\naudio-card = CODEC\n"})
+        self.complete(self.finish())
+        self.assertEqual(self.line, "DTR")
+
+    def test_another_sound_card_is_still_not_installed(self):
+        self.write({"gale-key.conf": "ptt-line = rts\naudio-card = OTHER\n"})
+        code, text = self.finish()
+        self.assertEqual(code, 1, text)
+        self.assertIn("your radio values are not installed", text)
+
+    def test_a_line_only_in_gale_key_conf_is_compared_with_the_installed_one(self):
+        Path(self.top, "core-settings.conf").unlink()
+        self.write({"gale-key.conf": "ptt-line = dtr\naudio-card = CODEC\n"})
+        code, text = self.finish()
+        self.assertEqual(code, 1, text)
+        self.assertIn("your radio values are not installed", text)
+
+    def check_at_startup(self):
+        Path(sv.ETC, "gale-key.conf").write_text(self.installed_conf)
+        self.system.by_id_ports.return_value = [RADIO["radios"][0][k] for k in ("cat_port", "ptt_port")]
+        self.system.audio_cards.return_value = ["CODEC"]
+        with patch.object(gs.Setup, "unit", lambda editor, name: {"LoadState": "loaded"}), \
+                patch.object(op, "check_radio"):
+            return op.problems(sv.built(self.top)[0], self.state, self.api, run=lambda a: True, system=self.system)
+
+    def test_the_startup_check_names_the_line_and_not_the_radio(self):
+        self.line = "DTR"
+        self.assertEqual(self.check_at_startup(),
+                         ["Check PTT line in Station Setup. Review the active values and apply the corrections."])
+
+    def test_the_startup_check_passes_after_the_setup_took_the_line(self):
+        self.line = "DTR"
+        self.complete(self.finish())
+        self.assertEqual(self.check_at_startup(), [])
+
+
 class Names(Station):
     """One contact name two times, and other saved values that must not end the editor at its start."""
 

@@ -127,7 +127,7 @@ def problems(files, state, api, run=checked, folder=VALUES, boot=False, notes=No
                 break
     if "radios.json" in files and not absent:
         # Use the same installed table, audio card and PTT checks as the editor.
-        editor = gs.Setup(gs.Folder(str(folder)), gs.Screen())
+        editor = gs.Setup(gs.Folder(str(folder)), gs.Screen(), core=api)
         fault = editor.radio_not_installed()
         try:
             check_radio(files, editor.system)
@@ -435,7 +435,9 @@ class Editor(gs.Setup):
             return
         s.say("", "THE TRANSMIT TEST IS DONE. The station has recorded it.",
               "Next: on the station screen open SETTINGS, then STEPS. Do FIRST ON AIR.",
-              "It transmits on the antenna. Read its question first.")
+              "It transmits on the antenna. Read its question first.",
+              "This test counts for one hour. Do FIRST ON AIR in this time. After that, STEPS shows the bench key",
+              "as the next step, and you must do this test again.")
 
     def no_tx_light(self, bench, io):
         try:
@@ -448,8 +450,8 @@ class Editor(gs.Setup):
             "If the TX light is ON NOW: switch the radio off.",
             "If it did not come on, or did not go off:",
             f"  1. On the station screen open SETTINGS. Change PTT line to {other}.",
-            "     The station uses it at once. Do not change Radio in this setup for it.",
-            "     A later install here says that the station keeps its PTT line. This is correct.",
+            "     The station uses it at once. The next install here shows the two PTT lines: choose 1 to keep",
+            "     the line of the station.",
             "     If your interface has an RTS/DTR switch, set it to the same line.",
             "  2. Examine the plug of the PTT adapter.",
             "Then select this test again.",

@@ -75,6 +75,15 @@ def keep_contact(files, name, entry):
     return {"book.csv": out.getvalue()}
 
 
+def keep_line(files, line):
+    """core-settings.conf, and gale-key.conf where it names a line, with the PTT line of the station."""
+    from guided_setup import set_line
+    out = {"core-settings.conf": set_line(files["core-settings.conf"], "ptt-line", line)}
+    if sv.key_values(files.get("gale-key.conf", ""), "gale-key.conf").get("ptt-line"):
+        out["gale-key.conf"] = set_line(files["gale-key.conf"], "ptt-line", line.lower())
+    return out
+
+
 def radio_rows(text):
     try:
         return json.loads(text or "{}").get("radios") or []
@@ -122,6 +131,7 @@ class Review:
         self.use_setup, self.asks = frozenset(use_setup), {}
         self.lines, self.conflicts, self.differences = [], [], []
         self.remove, self.swap, self.clear, self.replace = {}, {}, {}, {}
+        self.station_line = self.new_line = None  # the PTT line of the station, and the one that apply() sets
         self.snapshot = {}
         self.status = api({"cmd": "setup_status"})
         call = sv.station_of(files)
@@ -238,7 +248,16 @@ class Review:
         if not self.new:
             keying = self.api({"cmd": "keying_settings"}).get("keying") or {}
             current = str(keying.get("ptt_line") or "").upper() or None
+        self.station_line = self.snapshot["ptt-line"] = current
         what = self.will("core settings", "ptt-line", current, want)
+        if current and current != want:
+            self.differences.append("PTT line")
+        if what == "kept":
+            if ("ptt-line",) not in self.use_setup:
+                self.ask(("ptt-line",), "The PTT line on the station is different from your setup.", [current], [want],
+                         lambda files, current=current: keep_line(files, current))
+                return
+            what, self.new_line = "set", want
         self.lines.append(f"Set the PTT line of the message service  {want}" if what == "set" else
                           f"Keep the PTT line of the message service  {current}")
 
@@ -269,15 +288,21 @@ class Review:
         elif rel == "gale-key.conf":
             new = sv.key_values(self.files[rel], rel)
             now = sv.key_values(sv.read_text(os.path.join(sv.ETC, rel)) or "", rel)
-            facts = (f"PTT line {new.get('ptt-line', '(none)').upper()}, sound card "
-                     f"{new.get('audio-card', '(none)')}")
+            card = f"sound card {new.get('audio-card', '(none)')}"
+            facts = f"PTT line {new.get('ptt-line', '(none)').upper()}, {card}"
+            what = "PTT line and sound card"
+            # The line of an installed radio is the setting of the station: settings_line (core-settings.conf, which
+            # sorts before this file) shows it. The installed file keeps the first line only.
+            if old is not None and self.station_line:
+                new = {k: v for k, v in new.items() if k != "ptt-line"}
+                facts, what = card, "sound card"
             if old is None:
                 self.lines.append(f"Set for the radio: {facts}")
             elif all(now.get(k, "").lower() == v.lower() for k, v in new.items()):
                 self.lines.append(f"Keep for the radio: {facts}")
             else:
-                self.lines.append("Keep the installed PTT line and sound card. Those of your setup are not installed "
-                                  "by this version.")
+                self.lines.append(f"Keep the installed {what}. Your setup has other values, and this version does "
+                                  "not install them.")
         else:
             part = rel.split("/")[0]
             self.once({"radios": "Radio data from your files, for the radio installation",
@@ -461,6 +486,8 @@ class Review:
             if self.api({"cmd": "identity_get", "service": name})["addresses"] != old:
                 raise sv.Refused("the station address changed. Review it again.")
             self.api({"cmd": "identity_set", "service": name, "addresses": ""})
+        if self.new_line:
+            self.api({"cmd": "settings_set", "key": "ptt-line", "value": self.new_line})
         for rel, old in self.replace.items():
             path = installed(rel)
             if os.path.islink(path) or sv.read_text(path) != old:

@@ -787,15 +787,28 @@ class Setup:
             self.screen.say("Nothing was saved. Add the station again.")
             return True
         new = {"name": name, "kind": "station", "call": call, "service": svc}
+        old = None
         if same:  # its place, its name and its other columns stay; a station has no members
             old = rows[same[0]]
             rows[same[0]] = {**old, **new, "name": old["name"], **({"members": ""} if "members" in old else {})}
         else:
             rows.append(new)
         if self.save_book(text, rows):
+            if old:
+                self.drop_node(old, rows)
             if call and svc in self.arq() and call not in [c for c, _ in self.peer_rows(svc)]:
                 self.peer_node(svc, call)
         return True
+
+    def drop_node(self, old, rows):
+        """After a contact was replaced: the node address line of its old address goes, unless a row still has it."""
+        call, svc = str(old.get("call") or "").upper(), old.get("service")
+        if call not in [c for c, _ in self.peer_rows(svc)]:
+            return
+        if any(str(r.get("call") or "").upper() == call and r.get("service") == svc for r in rows):
+            return
+        rel = f"peer/{svc}/{sv.S5066_PEERS}"
+        self.save({rel: self.peer_text(rel, call)})
 
     def save_book(self, text, rows):
         head = next(csv.reader(io.StringIO(text)), [])
@@ -1447,6 +1460,13 @@ class Setup:
         """How the person opens this setup again."""
         return "Start this setup again"
 
+    def station_line(self):
+        """The PTT line that the station keys on, or None: it does not answer, or has none."""
+        try:
+            return (self.core({"cmd": "keying_settings"}).get("keying") or {}).get("ptt_line")
+        except (OSError, ValueError, sv.Refused):
+            return None
+
     def radio_not_installed(self):
         """What is not true of the installed radio after an installation, and what to do, or None. install.sh installs
         a radio one time only, and ends without an error when the USB devices are not there."""
@@ -1470,8 +1490,12 @@ class Setup:
         want = sv.key_values(self.files.get("gale-key.conf", ""), "gale-key.conf")
         want.setdefault("ptt-line", sv.key_values(self.files.get("core-settings.conf", ""),
                                                   "core-settings.conf").get("ptt-line", ""))
-        if (table != json.loads(self.files["radios.json"])
-                or conf.get("ptt-line", "").lower() != want["ptt-line"].lower()
+        # The line that keys is the setting of the station; the installed file keeps the first one only. With the line
+        # in core-settings.conf, the review and the list of kept values say where the station's line is different.
+        line = conf.get("ptt-line", "").lower() != want["ptt-line"].lower()
+        if line and sv.key_values(self.files.get("core-settings.conf", ""), "core-settings.conf").get("ptt-line"):
+            line = not self.station_line()
+        if (table != json.loads(self.files["radios.json"]) or line
                 or want.get("audio-card", conf.get("audio-card")) != conf.get("audio-card")):
             return (f"your radio values are not installed. The station uses the earlier radio values. {change}",
                     f"to keep the installed radio, select it again in this setup. To use the new radio, {ask}")

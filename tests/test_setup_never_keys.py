@@ -1439,6 +1439,8 @@ class TransmitTest(NoKey):
                                              ("step_prepare", "ptt_line"), ("step_confirm", "IT KEYED")])
         self.assertEqual((len(self.asked), self.io.rows["ptt_line"]["ok"]), (2, True))
         self.assertIn("THE TRANSMIT TEST IS DONE", text)
+        self.assertEqual(GK.gale_key.BENCH_CONFIRM_MAX_AGE_S, 3600)
+        self.assertIn("This test counts for one hour.", " ".join(text.split()))
         for word in ("agent", "PASS", "bench_steps"):
             self.assertNotIn(word, text)
 
