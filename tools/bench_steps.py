@@ -9,6 +9,7 @@ in one exit code and asks nothing.
   python3 -I tools/bench_steps.py [both]     the bench key, then the PTT line
   python3 -I tools/bench_steps.py bench      the bench key alone
   python3 -I tools/bench_steps.py ptt-line   the PTT line alone, on the last bench key
+  python3 -I tools/bench_steps.py ptt-line-clear   clears the PTT line step: the TX light did not show
 
 On the station, from its checkout, as the station user, as tools/ptt_timing.py runs (tools/step0_keyed.py
 has the shared parts). Nothing here keys: the bench key is gale-key's, ordered by the station controller
@@ -35,6 +36,10 @@ ptt-line, in order:
   3. step_confirm with IT KEYED after the arming time. The controller writes its PTT_CONFIRMED marker,
      attested by an agent.
   4. The core's steps reads the PTT line row done, on the line in use.
+ptt-line-clear, in order (nothing keys; it only takes a permission away):
+  1. step_prepare ptt_line_clear, then step_confirm with CLEAR after the arming time. The root approver
+     removes PTT_CONFIRMED, for both lines, also when no step is recorded.
+  2. The core's steps reads the PTT line row not done, with no marker. Else the clear failed.
 
 Exit: 0 done; 1 failed (the key ran or the answer was given, and the step is not done); 2 refused before
 anything keyed or was written; 3 driver error (a socket); 5 PTT off not confirmed.
@@ -56,6 +61,8 @@ TONE_S = 5.0
 CONFIRM_SLACK_S = 60.0 - TONE_S
 PTT_STEP = "ptt_line"
 PTT_PHRASE = "IT KEYED"
+CLEAR_STEP = "ptt_line_clear"
+CLEAR_PHRASE = "CLEAR"
 
 
 class PlainSession(walk.StepSession):
@@ -202,8 +209,54 @@ def ptt_line(io, out=print):
     out(f"PASS PTT line: the core's steps reads it done (PTT {p.get('ptt')}, attested {p.get('attested') or '?'})")
 
 
+def ptt_line_clear(io, out=print):
+    """Clears the PTT line step, for both lines. Returns only when the core's steps reads no PTT line step;
+    else raises Refused, Failed or Driver, and an earlier step can still be recorded."""
+    sess = None
+    try:
+        try:
+            sess = io.step_session()
+            prep = sess.prepare_plain(CLEAR_STEP)
+        except (OSError, ValueError) as e:
+            raise s0.Driver(f"the core's step_prepare did not answer ({type(e).__name__})") from None
+        if not isinstance(prep, dict) or prep.get("ok") is not True or not prep.get("prepare_id"):
+            raise s0.Refused("the clear of the PTT line step was refused: "
+                             f"{(prep or {}).get('error') or (prep or {}).get('reason') or 'no prepare_id'}")
+        c = prep.get("confirm") if isinstance(prep.get("confirm"), dict) else {}
+        if c.get("step", prep.get("step")) != CLEAR_STEP or c.get("phrase", prep.get("phrase")) != CLEAR_PHRASE:
+            try:
+                sess.cancel(prep["prepare_id"])
+            except (OSError, ValueError):
+                pass
+            raise s0.Refused("the prepare is not the clear of the PTT line step")
+        io.sleep(s0.ARM_S)
+        try:
+            rep = sess.confirm(prep["prepare_id"], CLEAR_PHRASE)
+        except (OSError, ValueError) as e:
+            raise s0.Driver(f"the clear of the PTT line step did not answer ({type(e).__name__})") from None
+        if not isinstance(rep, dict) or rep.get("ok") is not True:
+            raise s0.Failed("the clear of the PTT line step was refused: "
+                            f"{(rep or {}).get('error') or (rep or {}).get('reason') or 'no answer'}")
+    finally:
+        if sess is not None:
+            sess.close()
+    p = rows(io).get("ptt_line")
+    if not isinstance(p, dict) or p.get("ok") is not False or p.get("written"):
+        raise s0.Failed("the core's steps does not read the PTT line step as not made")
+    out("PASS PTT line cleared: the core's steps reads it not made")
+
+
 def run(o, io, facts_fn=s0.station_facts, out=print):
     done = []
+    if o.what == "ptt-line-clear":
+        try:
+            ptt_line_clear(io, out)
+        except (s0.Refused, s0.Failed, s0.Driver) as e:
+            out("THE PTT LINE STEP IS NOT CLEARED. Switch the radio off. Do not transmit.")
+            code = (s0.EXIT_REFUSED if isinstance(e, s0.Refused) else
+                    s0.EXIT_DRIVER if isinstance(e, s0.Driver) else s0.EXIT_FAIL)
+            return s0.finish(NAME, code, f"failed: {e}", out)
+        return s0.finish(NAME, s0.EXIT_OK, "done: PTT line cleared", out)
     try:
         if o.what in ("both", "bench"):
             facts = facts_fn(need_sdr=False)
@@ -240,7 +293,7 @@ def run(o, io, facts_fn=s0.station_facts, out=print):
 
 def main(argv=None, io=None, **kw):
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
-    ap.add_argument("what", nargs="?", default="both", choices=("both", "bench", "ptt-line"))
+    ap.add_argument("what", nargs="?", default="both", choices=("both", "bench", "ptt-line", "ptt-line-clear"))
     return run(ap.parse_args(argv), io or StationIO(), **kw)
 
 

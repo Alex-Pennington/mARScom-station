@@ -1523,7 +1523,7 @@ class TransmitTest(NoKey):
             self.io = ST.BenchIO()
             del self.st.out[:]
             text = " ".join(self.run_test("Y", answer).split())
-            self.assertEqual(self.steps_sent(), [("step_prepare", "bench"), ("step_confirm", "y")])
+            self.assertEqual(self.steps_sent(), [("step_prepare", "bench"), ("step_confirm", "y")] + self.CLEAR)
             self.assertFalse(self.io.rows["ptt_line"]["ok"])
             self.assertIn("switch the radio off", text)
             self.assertIn("Change PTT line to DTR", text)
@@ -1531,6 +1531,71 @@ class TransmitTest(NoKey):
         with self.assertRaises(gs.Stop):
             self.run_test("Y", "stop")
         self.assertFalse(self.io.rows["ptt_line"]["ok"])
+
+    CLEAR = [("step_prepare", "ptt_line_clear"), ("step_confirm", "CLEAR")]
+    NO = (("n",), ("",), ("yes",), ("stop",), (), (KeyboardInterrupt(), KeyboardInterrupt()),
+          (KeyboardInterrupt(), "n"))
+
+    def earlier_yes(self):
+        self.io = ST.BenchIO()
+        self.run_test("Y", "Y")
+        self.assertTrue(self.io.rows["ptt_line"]["ok"])
+        del self.st.out[:], self.io.calls[:]
+
+    def answer_no(self, answers):
+        with contextlib.suppress(gs.Stop, KeyboardInterrupt):
+            self.run_test("Y", *answers)
+        return " ".join(self.st.text().split())
+
+    def test_each_answer_that_is_not_y_takes_back_an_earlier_ptt_line_step(self):
+        for answers in self.NO:
+            with self.subTest(answers=answers):
+                self.earlier_yes()
+                text = self.answer_no(answers)
+                self.assertEqual(self.steps_sent()[2:], self.CLEAR)
+                self.assertFalse(self.io.rows["ptt_line"]["ok"])
+                self.assertIn("now has no PTT line step", text)
+                self.assertNotIn("COULD NOT CLEAR", text)
+                self.assertNotIn("stays recorded", text)
+
+    def test_the_clear_is_sent_after_a_changed_line_and_with_no_step_recorded(self):
+        for row in ({"ok": False, "why": "other line", "ptt": "rts", "written": "x"},
+                    {"ok": False, "why": "not confirmed", "ptt": None, "written": None}):
+            with self.subTest(row=row):
+                self.io = ST.BenchIO()
+                self.io.rows["ptt_line"] = dict(row)
+                text = self.answer_no(("n",))
+                self.assertEqual(self.steps_sent()[2:], self.CLEAR)
+                self.assertIsNone(self.io.rows["ptt_line"]["written"])
+                self.assertIn("now has no PTT line step", text)
+
+    def test_a_clear_that_fails_says_switch_the_radio_off(self):
+        faults = {"prepare": lambda: self.io.clear_prepare.update(ok=False, error="training"),
+                  "confirm": lambda: self.io.clear_reply.update(ok=False, error="no approver"),
+                  "silent": lambda: setattr(self.io, "clear_error", OSError("gone")),
+                  "stays": lambda: setattr(self.io, "clear_removes", False),
+                  "a defect": lambda: setattr(self.io, "clear_error", KeyError("x"))}
+        for name, fault in faults.items():
+            for answers in (("n",), ("stop",)):
+                with self.subTest(name, answers=answers):
+                    self.earlier_yes()
+                    fault()
+                    text = self.answer_no(answers)
+                    self.assertIn("THE STATION COULD NOT CLEAR THE PTT LINE STEP.", text)
+                    self.assertIn("SWITCH THE RADIO OFF. DO NOT TRANSMIT.", text)
+                    self.assertNotIn("now has no PTT line step", text)
+
+    def test_a_ctrl_c_during_the_clear_does_not_stop_it(self):
+        self.earlier_yes()
+        confirm = ST.FakePlainSession.confirm
+
+        def cut(session, pid, answer):
+            os.kill(os.getpid(), signal.SIGINT)
+            return confirm(session, pid, answer)
+        with mock.patch.object(ST.FakePlainSession, "confirm", cut):
+            self.answer_no(("n",))
+        self.assertFalse(self.io.rows["ptt_line"]["ok"])
+        self.assertIn("now has no PTT line step", " ".join(self.st.text().split()))
 
     def test_ptt_off_not_confirmed_says_switch_the_radio_off(self):
         self.io.bench_reply = {"ok": False, "exit": 5, "unkey": None}
