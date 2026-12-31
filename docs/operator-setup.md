@@ -84,7 +84,11 @@ The radio must be on and on the dummy load. You must see its TX light.
 3. The setup asks if the TX light came on for the tone and went off after it. Type Y
    only if you saw this. The station then records the PTT line step.
 
-If you do not answer Y, the step is not made. If the TX light stays on, switch the
+If you do not answer Y, the step is not made. The station also clears an earlier PTT
+line step, for RTS and for DTR. STEPS then shows it as not made, and the station does
+not send a message until this test is good. The same occurs if you type stop or press
+Ctrl+C two times at the question. If the setup says that it could not clear the step,
+switch the radio off and do not transmit. If the TX light stays on, switch the
 radio off. If it did not come on, open **SETTINGS** on the station screen and change
 **PTT line** to the other one (RTS or DTR). The station uses it at once. Examine the
 plug of the PTT adapter. Then do the test again. The next install asks about the two

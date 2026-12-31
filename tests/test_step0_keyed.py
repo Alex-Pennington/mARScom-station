@@ -531,13 +531,19 @@ class FakePlainSession:
 
     def prepare_plain(self, step):
         self.io.calls.append({"cmd": "step_prepare", "step": step})
-        return self.io.ptt_prepare
+        return self.io.clear_prepare if step == "ptt_line_clear" else self.io.ptt_prepare
 
     def confirm(self, pid, answer):
         io = self.io
         io.calls.append({"cmd": "step_confirm", "prepare_id": pid, "answer": answer})
+        if pid == io.clear_prepare.get("prepare_id"):
+            if io.clear_error:
+                raise io.clear_error
+            if io.clear_reply.get("ok") and io.clear_removes:
+                io.rows["ptt_line"] = {"ok": False, "why": "not confirmed", "ptt": None, "written": None}
+            return io.clear_reply
         if io.ptt_reply.get("ok"):
-            io.rows["ptt_line"] = {"ok": True, "why": "", "ptt": io.rows["ptt"], "attested": "agent"}
+            io.rows["ptt_line"] = {"ok": True, "why": "", "ptt": io.rows["ptt"], "written": "x", "attested": "agent"}
         return io.ptt_reply
 
     def cancel(self, pid):
@@ -561,6 +567,11 @@ class BenchIO(FakeIO):
                             "confirm": {"kind": "step", "step": "ptt_line", "phrase": "IT KEYED",
                                         "question": "On the bench key, the radio went to transmit and back."}}
         self.ptt_reply = {"ok": True, "step": "ptt_line", "marker": {"name": "PTT_CONFIRMED", "written": "x"}}
+        self.clear_prepare = {"ok": True, "prepare_id": "SP-4",
+                              "confirm": {"kind": "step", "step": "ptt_line_clear", "phrase": "CLEAR",
+                                          "question": "Clear the PTT line step."}}
+        self.clear_reply = {"ok": True, "step": "ptt_line_clear"}
+        self.clear_removes, self.clear_error = True, None
 
     def steps(self):
         self.rows["dummy_load"] = {"ok": self.dummy_ok}
@@ -591,7 +602,7 @@ class BenchSteps(unittest.TestCase):
             seen.update(kw)
             return (f or facts(sdr=None))()
         rc = bench_steps.main(list(args), io=io, facts_fn=facts_fn, out=out)
-        if args[:1] != ("ptt-line",):
+        if args[:1] not in (("ptt-line",), ("ptt-line-clear",)):
             self.assertEqual(seen.get("need_sdr"), False)
         self.assertNotIn(TO, out.text())
         return rc, out
@@ -671,6 +682,41 @@ class BenchSteps(unittest.TestCase):
         self.assertEqual((rc, io.unkeys), (1, 1), out.text())
         self.assertIn("unkey sent", out.text())
         self.assertNotIn(("step_prepare", "ptt_line"), self.steps_made(io))
+
+    def recorded(self):
+        io = BenchIO()
+        io.rows["ptt_line"] = {"ok": True, "why": "", "ptt": "rts", "written": "x"}
+        return io
+
+    def test_ptt_line_clear_takes_the_step_back_and_keys_nothing(self):
+        io = self.recorded()
+        rc, out = self.run_bs(io, "ptt-line-clear")
+        self.assertEqual(rc, 0, out.text())
+        self.assertEqual(self.steps_made(io), [("step_prepare", "ptt_line_clear"), ("step_confirm", "CLEAR")])
+        self.assertFalse(io.rows["ptt_line"]["ok"])
+        self.assertEqual(out[-1], "bench-steps: exit 0: done: PTT line cleared")
+
+    def test_a_ptt_line_clear_that_fails_says_switch_the_radio_off(self):
+        for name, fault, code in (
+                ("prepare refused", lambda io: io.clear_prepare.update(ok=False, error="training"), 2),
+                ("confirm refused", lambda io: io.clear_reply.update(ok=False, error="no approver"), 1),
+                ("no answer", lambda io: setattr(io, "clear_error", OSError("gone")), 3),
+                ("the step stays", lambda io: setattr(io, "clear_removes", False), 1)):
+            with self.subTest(name):
+                io = self.recorded()
+                fault(io)
+                rc, out = self.run_bs(io, "ptt-line-clear")
+                self.assertEqual(rc, code, out.text())
+                self.assertIn("NOT CLEARED. Switch the radio off. Do not transmit.", out.text())
+                if name.endswith("refused"):
+                    self.assertIn("training" if name == "prepare refused" else "no approver", out[-1])
+
+    def test_a_prepare_that_is_not_the_ptt_line_clear_is_cancelled(self):
+        io = self.recorded()
+        io.clear_prepare["confirm"]["step"] = "dummy_load_clear"
+        rc, out = self.run_bs(io, "ptt-line-clear")
+        self.assertEqual(rc, 2, out.text())
+        self.assertEqual(self.steps_made(io), [("step_prepare", "ptt_line_clear"), ("step_cancel", None)])
 
     def test_ptt_line_refused_with_no_bench_key(self):
         io = BenchIO()

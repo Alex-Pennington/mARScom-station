@@ -963,6 +963,11 @@ class Run(T.Base):
             self.assertEqual((r["ok"], r["reason"]), (False, gale_rx.UNIT_STEP_WHY[step]), step)
             r = self.ask({"cmd": "step", "step": step, "token": "T", "phrase": "y"})
             self.assertEqual((r["ok"], r["reason"]), (False, gale_rx.UNIT_STEP_WHY[step]), step)
+        for req in ({"cmd": "step_prepare", "step": "ptt_line_clear"},
+                    {"cmd": "step", "step": "ptt_line_clear", "token": "T", "phrase": "CLEAR"}):
+            r = self.ask(req)
+            self.assertEqual((r["ok"], r["reason"]), (False, gale_rx.UNIT_STEP_WHY["ptt_line"]), req)
+        self.assertTrue(os.path.exists(self.f.tx_file))
         self.assertNotIn("note", st)
         self.assert_no_frequency([("steps", json.dumps(st))])
         self.stop()

@@ -2905,6 +2905,68 @@ class Steps(InProcess):
             self.assertNotIn(str(hz[0]), text)
 
 
+class PttLineClearStep(InProcess):
+    """ptt_line_clear on gale-key's socket (typed CLEAR): taken with no step recorded and with a bad keying
+    file; it ends the standing grants, also when the approver then fails."""
+
+    def setUp(self):
+        super().setUp()
+        self.enable_air()
+        self.set_call(SVC_CALL, self.auto_identity)
+        self.set_call(SVC_CALL, self.svc_identity)
+        self.asked, self.reply = [], {"ok": True, "cleared": {"name": gale_key.PTT_CONFIRMED_NAME, "was": True}}
+        for p in (unittest.mock.patch.dict(os.environ, {"GALE_KEY_TEST_CONFIRM_MIN_S": "0"}),
+                  unittest.mock.patch.object(gale_key, "approver_ask",
+                                             lambda hc, step: self.asked.append(step) or self.reply)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def clear(self, phrase="CLEAR"):
+        prep = self.h({"cmd": "prepare", "kind": "step:ptt_line_clear"})
+        self.assertTrue(prep["ok"], prep)
+        self.assertEqual((prep["confirm"]["step"], prep["confirm"]["phrase"], prep["confirm"]["question"]),
+                         ("ptt_line_clear", "CLEAR", gale_key.PTT_CLEAR_QUESTION))
+        return self.h({"cmd": "step", "step": "ptt_line_clear", "token": prep["token"], "phrase": phrase})
+
+    def grant(self):
+        prep = self.h({"cmd": "prepare", "kind": "standing:machine", "service": "auto-svc"})
+        self.assertTrue(self.h({"cmd": "grant", "mode": "machine", "service": "auto-svc", "token": prep["token"]})["ok"])
+        self.assertTrue(self.s.grants)
+
+    def test_the_answer_is_clear_and_the_approver_is_asked(self):
+        self.assertEqual(self.clear("IT KEYED")["exit"], gale_key.EXIT_REFUSED)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.clear(), {"ok": True, "exit": 0, "step": "ptt_line_clear"})
+        self.assertEqual(self.asked, ["ptt_line_clear"])
+        self.assertNotIn("key-up", self.events())
+
+    def test_a_token_of_another_step_is_refused(self):
+        prep = self.h({"cmd": "prepare", "kind": "step:dummy_load"})
+        rep = self.h({"cmd": "step", "step": "ptt_line_clear", "token": prep["token"], "phrase": "CLEAR"})
+        self.assertIn("another question", rep["reason"])
+        self.assertEqual(self.asked, [])
+
+    def test_it_is_taken_with_no_step_and_a_bad_keying_file(self):
+        os.unlink(os.path.join(self.state, gale_key.PTT_CONFIRMED_NAME))
+        self.assertTrue(self.clear()["ok"])
+        self.keying(cat_ptt=True)
+        self.assertTrue(self.clear()["ok"])
+        self.assertEqual(self.asked, ["ptt_line_clear"] * 2)
+
+    def test_it_ends_the_standing_grants(self):
+        self.grant()
+        self.assertTrue(self.clear()["ok"])
+        self.assertEqual(self.s.grants, {})
+
+    def test_a_failed_clear_says_so_and_still_ends_the_standing_grants(self):
+        self.grant()
+        self.reply = {"ok": False, "reason": "the approver did not answer"}
+        rep = self.clear()
+        self.assertEqual((rep["ok"], rep["exit"], rep["reason"]),
+                         (False, gale_key.EXIT_FAILED, "the approver did not answer"))
+        self.assertEqual(self.s.grants, {})
+
+
 class ApproverChecks(InProcess):
     """The root approver (docs/gale-tx.md, "The approver"): only gale-key's own unit asks it, and it
     checks the key log and the markers itself before it writes."""
@@ -2976,6 +3038,53 @@ class ApproverChecks(InProcess):
         self.assertIn("not confirmed", str(cm.exception))
         self.assertEqual(self.keylog()[-1]["event"], "interlock-cleared")
         self.assertFalse(self.ask("dummy_load_clear")["cleared"]["was"])
+
+    def confirmed(self, ptt="rts"):
+        self.marker(gale_key.PTT_CONFIRMED_NAME, ptt=ptt)
+        self.s.check_ptt_line(self.s.markers(), ptt)
+
+    def test_the_ptt_line_clear_removes_the_step_for_both_lines_and_nothing_else(self):
+        self.confirmed("rts")
+        self.marker(gale_key.ON_AIR_NAME)
+        self.assertTrue(self.ask("dummy_load")["ok"])
+        rep = self.ask("ptt_line_clear")
+        self.assertEqual((rep["ok"], rep["cleared"]["name"], rep["cleared"]["was"]),
+                         (True, gale_key.PTT_CONFIRMED_NAME, True))
+        self.assertEqual(self.keylog()[-1]["event"], "ptt-cleared")
+        self.assertEqual(sorted(n for n in os.listdir(self.state) if n.isupper()),
+                         [gale_key.INTERLOCK_NAME, gale_key.ON_AIR_NAME])
+        for line in ("rts", "dtr"):
+            with self.subTest(line), self.assertRaises(gale_key.Interlock):
+                self.s.check_ptt_line(self.s.markers(), line)
+
+    def test_the_ptt_line_clear_removes_a_step_of_the_line_that_is_not_in_use(self):
+        """A changed line and back: the step of the other line must not count again."""
+        self.confirmed("dtr")  # the keying file is on rts
+        self.assertTrue(self.ask("ptt_line_clear")["cleared"]["was"])
+        with self.assertRaises(gale_key.Interlock):
+            self.s.check_ptt_line(self.s.markers(), "dtr")
+
+    def test_the_ptt_line_clear_with_no_step_recorded(self):
+        rep = self.ask("ptt_line_clear")
+        self.assertEqual((rep["ok"], rep["cleared"]["was"]), (True, False))
+
+    def test_a_ptt_line_clear_that_fails_says_so(self):
+        self.confirmed()
+        with unittest.mock.patch.object(gale_key.os, "unlink", side_effect=PermissionError(13, "Permission denied")):
+            rep = self.ask("ptt_line_clear")
+        self.assertFalse(rep["ok"], rep)
+        self.assertIn("Permission denied", rep["reason"])
+        self.s.check_ptt_line(self.s.markers(), "rts")
+
+    def test_the_ptt_line_clear_takes_no_other_use(self):
+        self.confirmed()
+        with unittest.mock.patch.dict(os.environ, {"GALE_KEY_TEST_PEER_CGROUP": CONTROLLER_CGROUP}):
+            self.assertIn("approvals come from gale-key.service only", self.ask("ptt_line_clear")["reason"])
+        for step in ("ptt_line_clearx", "PTT_LINE_CLEAR", "clear", "on_air_clear", "PTT_CONFIRMED"):
+            self.assertIn("one request", self.ask(step)["reason"])
+        self.assertIn("one request",
+                      self.a.handle({"cmd": "remove", "step": "ptt_line_clear"}, os.getpid())["reason"])
+        self.s.check_ptt_line(self.s.markers(), "rts")
 
     def test_ptt_line_checks_the_key_log_itself(self):
         self.assertIn("no bench key", self.ask("ptt_line")["reason"])
@@ -3361,6 +3470,38 @@ class Service(Fixture):
         by = {r["event"]: r["by"] for r in self.keylog()}
         self.assertEqual((by["interlock-written"], by["ptt-confirmed"], by["on-air-enabled"]),
                          ("gale-key-approver",) * 3)
+
+    def test_after_the_ptt_line_clear_no_air_key_also_after_a_restart_and_a_changed_line(self):
+        self.enable_air()
+        self.start()
+        self.start_approver()
+        self.assertEqual(self.key()[0], 0)
+        rep = self.act("ptt_line_clear", "CLEAR")
+        self.assertEqual(rep, {"ok": True, "exit": 0, "step": "ptt_line_clear"})
+
+        def refused():
+            code, rep, err = self.key()
+            self.assertEqual(code, 3, (rep, err))
+            self.assertIn("has not been confirmed", rep["reason"])
+            st = self.ctl({"cmd": "steps"})
+            self.assertEqual((st["ptt_line"]["ok"], st["ptt_line"]["written"]), (False, None), st)
+        refused()
+        self.stop_service()
+        self.start()
+        refused()
+        self.keying(ptt_line="DTR")
+        refused()
+        self.keying(ptt_line="RTS")
+        refused()
+        self.assertEqual(self.events().count("key-up"), 1)
+
+    def test_without_the_approver_a_ptt_line_clear_fails(self):
+        self.enable_air()
+        self.start()
+        rep = self.act("ptt_line_clear", "CLEAR")
+        self.assertEqual(rep["exit"], 1, rep)
+        self.assertIn("approver", rep["reason"])
+        self.assertTrue(os.path.exists(os.path.join(self.state, gale_key.PTT_CONFIRMED_NAME)))
 
     def test_without_the_approver_a_step_writes_nothing(self):
         self.start()

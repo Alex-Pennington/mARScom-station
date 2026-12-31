@@ -748,7 +748,7 @@ class FakeKeyer:
                 return {"ok": True, "exit": 0, "token": "T-" + step, "expires_s": 120,
                         "confirm": {"kind": "step", "step": step, "question": "Q " + step,
                                     "phrase": {"dummy_load": "DUMMY LOAD", "dummy_load_clear": "CLEAR",
-                                               "ptt_line": "IT KEYED"}[step]}}
+                                               "ptt_line": "IT KEYED", "ptt_line_clear": "CLEAR"}[step]}}
             return {"ok": True, "exit": 0, "token": "T-" + kind, "expires_s": 120,
                     "confirm": {"kind": kind, "service": req.get("service"), "channel": req.get("channel"),
                                 "control": "local", "id": False, "ptt": "rts", "question": "Q " + kind,
@@ -7652,7 +7652,8 @@ class StepsOnScreen(Controller):
     def test_the_steps_that_key_nothing_go_to_gale_key_as_they_are(self):
         self.start(until=lambda: self.radio.freq == NET_HZ)
         n = len(self.radio.frames)
-        for step, phrase in (("dummy_load", "DUMMY LOAD"), ("dummy_load_clear", "CLEAR"), ("ptt_line", "IT KEYED")):
+        for step, phrase in (("dummy_load", "DUMMY LOAD"), ("dummy_load_clear", "CLEAR"), ("ptt_line", "IT KEYED"),
+                             ("ptt_line_clear", "CLEAR")):
             r = self.ask({"cmd": "step_prepare", "step": step})
             self.assertTrue(r["ok"], r)
             self.assertEqual((r["step"], r["token"], r["question"], r["phrase"]), (step, "T-" + step, "Q " + step, phrase))
@@ -7661,9 +7662,10 @@ class StepsOnScreen(Controller):
         self.assertEqual([json.loads(x) for x in self.keyer.requests if b'"step"' in x and b'"cmd": "step"' in x],
                          [{"cmd": "step", "step": "dummy_load", "token": "T-dummy_load", "phrase": "DUMMY LOAD"},
                           {"cmd": "step", "step": "dummy_load_clear", "token": "T-dummy_load_clear", "phrase": "CLEAR"},
-                          {"cmd": "step", "step": "ptt_line", "token": "T-ptt_line", "phrase": "IT KEYED"}])
+                          {"cmd": "step", "step": "ptt_line", "token": "T-ptt_line", "phrase": "IT KEYED"},
+                          {"cmd": "step", "step": "ptt_line_clear", "token": "T-ptt_line_clear", "phrase": "CLEAR"}])
         self.assertEqual([o["kind"] for o in self.keyer.orders("prepare")],
-                         ["step:dummy_load", "step:dummy_load_clear", "step:ptt_line"])
+                         ["step:dummy_load", "step:dummy_load_clear", "step:ptt_line", "step:ptt_line_clear"])
         self.assertIsNone(self.ft897()["claim"])  # no claim, no tune
         self.assertEqual([f for f in self.radio.frames[n:] if f[4] in (0x01, 0x07)], [], "no tune")
         self.assertIn("the token of its prepare", self.ask({"cmd": "step", "step": "dummy_load"})["reason"])

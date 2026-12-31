@@ -1975,6 +1975,7 @@ STEP_NAMES = ("dummy_load", "bench", "ptt_line", "first_on_air")
 # The clear step: not a row of steps, a step of its own that keys nothing (gale-key's CLEAR_STEP;
 # docs/gale-tx.md, "The dummy-load interlock").
 CLEAR_STEP = "dummy_load_clear"
+PTT_CLEAR_STEP = "ptt_line_clear"  # gale-key's PTT_CLEAR_STEP: keys nothing
 # ALE ANSWER (docs/station-controller.md, "Local requests: the steps"): grants ale, as DUMMY LOAD confirms
 # the dummy load. Its prepare is gale-key's standing prepare of ale for the service; its act, the grant.
 ALE_STEP = "ale_answer"
@@ -1994,8 +1995,9 @@ UNIT_EMCON_EVERY_S = 5.0  # a radio head's ale grant: EMCON asked this often whi
 ALE_STEP_PHRASE = "ALE ANSWER"
 ALE_STEP_QUESTION = ("Answer ALE calls to this station's own address, under automatic control, until the run ends "
                      "or it is turned off.")
-STEP_ACTS = STEP_NAMES + (CLEAR_STEP, ALE_STEP)
-STEP_ACTS_TEXT = "step is dummy_load, dummy_load_clear, bench, ptt_line, first_on_air or ale_answer"
+STEP_ACTS = STEP_NAMES + (CLEAR_STEP, PTT_CLEAR_STEP, ALE_STEP)
+STEP_ACTS_TEXT = ("step is dummy_load, dummy_load_clear, bench, ptt_line, ptt_line_clear, first_on_air or "
+                  "ale_answer")
 STEP_KEYS = {"bench": "bench", "first_on_air": "first"}  # the step -> gale-key's key kind
 STEP_TONE_HZ, STEP_TONE_S = 1000, 5
 STEP_ASK_S = 30.0  # a step's prepare or act that keys nothing: gale-key answers at once
@@ -2011,6 +2013,7 @@ UNIT_STEP_WHY = {
     "first_on_air": "not on the 857Draws unit: it is tested on the dummy load only (Alex, 2026-11-28), so every "
                     "key on it needs the dummy-load interlock",
 }
+UNIT_STEP_WHY[PTT_CLEAR_STEP] = UNIT_STEP_WHY["ptt_line"]
 UNIT_INTERLOCK = "DUMMY_LOAD_CONFIRMED"  # gale-key's marker name, kept on the Pi as its tx-enabled file
 # No age limit and no day limit: the interlock holds until it is cleared or the antenna setup
 # changes (Alex, 2026-11-30). The date and written lines are still written, well formed, for the Pi.

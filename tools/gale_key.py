@@ -118,7 +118,8 @@ service only reads them, and believes a marker only when it is a plain file owne
   PTT_CONFIRMED         the confirm-PTT step (typed IT KEYED): the PTT line (rts or dtr) of the last
                         bench key in the service's key log, within the hour, ended with PTT off
                         sent, and an agent saw the station report it. An on-air key needs it to
-                        name the line in use.
+                        name the line in use. The clear step of the PTT line (ptt_line_clear,
+                        typed CLEAR) removes it, after an answer that the TX light did not show.
   ON_AIR_ENABLED        the first on-air step (typed ON AIR): written when its key ends with PTT
                         off sent. Until it is there, no on-air key is made but that one.
 The approver's markers carry attested = agent (Alex, 2026-11-29).
@@ -248,10 +249,14 @@ APPROVER_TIMEOUT_S = 10.0
 # The steps on the screen (docs/gale-tx.md): the two that key nothing are prepare kinds of their own;
 # bench and first are key kinds. The tone a step keys is fixed (install step 6's).
 STEP_PREPARE_KINDS = {"step:dummy_load": "dummy_load", "step:dummy_load_clear": "dummy_load_clear",
-                      "step:ptt_line": "ptt_line"}
+                      "step:ptt_line": "ptt_line", "step:ptt_line_clear": "ptt_line_clear"}
 CLEAR_STEP = "dummy_load_clear"  # clears DUMMY_LOAD_CONFIRMED (docs/gale-tx.md, "The dummy-load interlock")
 CLEAR_QUESTION = "Clear the dummy-load confirmation: nothing keys into the dummy load until it is confirmed again."
 NOTHING_TO_CLEAR = "the dummy load is not confirmed: there is nothing to clear"
+# Clears PTT_CONFIRMED, for both lines: the answer to "did the TX light come on" was not yes. It is taken
+# when no step is recorded too (it only takes a permission away).
+PTT_CLEAR_STEP = "ptt_line_clear"
+PTT_CLEAR_QUESTION = "Clear the PTT line step: nothing is sent on a PTT line until the step is made again."
 STEP_KEY_KINDS = ("bench", "first")
 # The bench step's item shapes (flat fields, the bench key only): each field, its default and its
 # limits. "tone" is the bench tone itself (tone, tone_s), and carries no item field.
@@ -2044,7 +2049,7 @@ class Approver:
     only by a peer in gale-key's own unit (keyer-unit), and only after its own check of the files.
     It opens no port, plays nothing and asks no other program anything."""
 
-    STEPS = ("dummy_load", CLEAR_STEP, "ptt_line", "on_air")
+    STEPS = ("dummy_load", CLEAR_STEP, "ptt_line", PTT_CLEAR_STEP, "on_air")
 
     def __init__(self, hc):
         self.hc = hc
@@ -2066,7 +2071,7 @@ class Approver:
         why = self.peer_refusal(pid)
         if why is None and (not isinstance(req, dict) or req.get("cmd") != "approve"
                             or req.get("step") not in self.STEPS):
-            why = "one request: approve, with step dummy_load, dummy_load_clear, ptt_line or on_air"
+            why = "one request: approve, with step dummy_load, dummy_load_clear, ptt_line, ptt_line_clear or on_air"
         if why is None:
             why = keylog_refusal(self.log_path)
         if why is None:
@@ -2099,6 +2104,14 @@ class Approver:
             w = utc_text()
             self.log.write("interlock-cleared", was=was, attested="agent")
             return {"ok": True, "cleared": {"name": INTERLOCK_NAME, "at": w, "was": was}}
+        if step == PTT_CLEAR_STEP:  # before Keying: a bad keying file does not keep the step
+            path = os.path.join(d, PTT_CONFIRMED_NAME)
+            was = os.path.lexists(path)
+            if was:
+                os.unlink(path)
+            w = utc_text()
+            self.log.write("ptt-cleared", was=was, attested="agent")
+            return {"ok": True, "cleared": {"name": PTT_CONFIRMED_NAME, "at": w, "was": was}}
         method = Keying(self.hc).method
         if step == "ptt_line":
             last, why = bench_fact(self.log_path, method)
@@ -2803,6 +2816,8 @@ class Service:
             if not os.path.lexists(os.path.join(self.hc.state_dir, INTERLOCK_NAME)):
                 raise Refused(NOTHING_TO_CLEAR)
             return self.step_binding(step, None), CLEAR_QUESTION, PHRASES["clear"]
+        if step == PTT_CLEAR_STEP:
+            return self.step_binding(step, None), PTT_CLEAR_QUESTION, PHRASES["clear"]
         k = Keying(self.hc)
         if step == "dummy_load":
             _, why = antenna_now(self.hc.radio_table, self.hc.channels_dir)
@@ -2829,9 +2844,9 @@ class Service:
         entry = self.tokens.pop(tok, None) if isinstance(tok, str) else None
         step = req.get("step")
         try:
-            if step not in ("dummy_load", CLEAR_STEP, "ptt_line"):
-                raise Refused("step is dummy_load, dummy_load_clear or ptt_line (the bench and first on-air steps "
-                              "are keys)")
+            if step not in ("dummy_load", CLEAR_STEP, "ptt_line", PTT_CLEAR_STEP):
+                raise Refused("step is dummy_load, dummy_load_clear, ptt_line or ptt_line_clear (the bench and "
+                              "first on-air steps are keys)")
             if entry is None:
                 raise Refused("no operator confirmation: prepare the step, show its question, and act with its "
                               "token only after the answer")
@@ -2852,12 +2867,14 @@ class Service:
         except Refused as e:
             self.log.write("step-refused", step=str(step)[:20], reason=str(e))
             return {"ok": False, "exit": EXIT_REFUSED, "reason": str(e)}
+        if step == PTT_CLEAR_STEP:  # first, so a grant ends even when the approver fails
+            self.revoke("the PTT line step is cleared")
         rep = approver_ask(self.hc, step)
         self.log.write("step", step=step, ok=bool(rep.get("ok")), **({} if rep.get("ok") else
                                                                     {"reason": str(rep.get("reason"))[:200]}))
         if not rep.get("ok"):
             return {"ok": False, "exit": EXIT_FAILED, "reason": str(rep.get("reason") or "the approver refused")}
-        if step == CLEAR_STEP:  # ok, exit and step only: the core passes no other member on (core docs/api.md)
+        if step in (CLEAR_STEP, PTT_CLEAR_STEP):  # ok, exit and step only: the core passes no other member on (core docs/api.md)
             return {"ok": True, "exit": EXIT_OK, "step": step}
         return {"ok": True, "exit": EXIT_OK, "step": step, "marker": rep.get("marker")}
 
