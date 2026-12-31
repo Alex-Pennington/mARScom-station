@@ -686,6 +686,22 @@ class StationTools(Base):
                 self.assertIn("ok", json.loads(r.stdout.strip().splitlines()[-1]))
 
 
+class LiveUnits(Base):
+    def test_the_check_of_a_live_unit_writes_no_pipe_error(self):
+        """grep -q ends at its first match. The list must not come to it by a pipe: with PIPE ignored, as in the
+        report at the end of a run, the list's printf then says "write error" (issue 172)."""
+        self.put("units/gale-rtp-send.service", "unit\n")
+        code, out = self.sh(r'''
+trap '' PIPE
+exec 2>&1
+live_units() { printf '%s\n' gale-rtp-send; sleep 0.5; printf '%s\n' gale-live-110a; }
+live_unit() { echo unit; }
+systemctl() { :; }
+receive_only_unit gale-rtp-send.service && echo OURS
+''')
+        self.assertEqual((code, out), (0, "OURS\n"))
+
+
 class ResultTexts(unittest.TestCase):
     """The result of the installer: the services that the operator added, and the way to give the values."""
 

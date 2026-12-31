@@ -249,14 +249,29 @@ def command_link(binary, screen):
     binary.symlink_to(SCRIPT)
 
 
+# The menu entry's terminal closes when its program ends, so this script waits for Enter: after a good end, after each
+# stop, and when the setup does not start. A terminal that the person opened runs the command without this script.
+# The trap keeps the script alive at Ctrl+C; the setup still gets the signal.
+MENU_WINDOW = """trap : INT QUIT
+"$@"
+status=$?
+case $status in 126|127) echo "Station Setup did not start. Run scripts/install.sh --guided in the release folder." ;; esac
+printf '\\nPress Enter to close this window.\\n'
+read -r _
+exit "$status"
+"""
+
+
 def shortcuts(home, screen=None):
     """Give the logged-in user one editor and a read-only boot check."""
     binary = home / ".local/bin" / APP
     binary.parent.mkdir(parents=True, exist_ok=True)
     command_link(binary, screen)
+    window = home / ".local/bin" / (APP + "-window")
+    write_launcher(window, MENU_WINDOW)
     write_launcher(home / ".local/share/applications" / (APP + ".desktop"),
                    "[Desktop Entry]\nType=Application\nName=mARScom Station Setup\nTerminal=true\n"
-                   f"Exec={binary} --edit\nCategories=Settings;\n")
+                   f'Exec=/bin/sh "{window}" "{binary}" --edit\nCategories=Settings;\n')
     write_launcher(home / ".config/systemd/user" / CHECK,
                    "[Unit]\nDescription=Check mARScom station after startup\nAfter=appliance-core.service\n"
                    "[Service]\nType=oneshot\nExecStart=%h/.local/bin/marscom-setup --boot-check\n"
@@ -291,6 +306,12 @@ class Editor(gs.Setup):
 
     def again(self):
         return AGAIN
+
+    def installed_already(self):
+        """True when these values are those of the last installation that ended well, and the radio of the files is
+        installed. CONFIRMATION is written by operate()."""
+        return (sv.read_text(CONFIRMATION) == sv.State.h(sv.built(self.folder.top)[0])
+                and not self.radio_not_installed())
 
     def channels_text(self, rows):
         return ", ".join(f"{c['name']} ({review.title(self.files, c['service'])})"
@@ -440,8 +461,18 @@ class Editor(gs.Setup):
         except (bench.s0.Refused, bench.s0.Failed, bench.s0.Driver) as e:
             s.refused(f"the PTT line step was not made: {e}.", "select this again.")
             return
-        s.say("", "THE TRANSMIT TEST IS DONE. The station has recorded it.",
-              "Next: on the station screen open SETTINGS, then STEPS. Do FIRST ON AIR.",
+        try:
+            on_air = (bench.rows(io).get("first_on_air") or {}).get("ok")
+        except bench.s0.Refused:
+            on_air = None
+        s.say("", "THE TRANSMIT TEST IS DONE. The station has recorded it.")
+        if on_air is True:
+            s.say("FIRST ON AIR is done already. You do not need to do it again.")
+            return
+        if on_air is None:
+            s.say("Next: on the station screen open SETTINGS, then STEPS. It shows the next step.")
+            return
+        s.say("Next: on the station screen open SETTINGS, then STEPS. Do FIRST ON AIR.",
               "It transmits on the antenna. Read its question first.",
               "This test counts for one hour. Do FIRST ON AIR in this time. After that, STEPS shows the bench key",
               "as the next step, and you must do this test again.")
