@@ -1719,14 +1719,17 @@ Send to the peer's 5066 address on the station's outgoing ALE link. The same lin
 EMCON checks apply. The controller's record port and the core's per-service Unix sockets stay private.
 Leave the appliance-core launcher settings alone.
 
-**EMCON (#160).** On a station with `gale-key`, EMCON ends this station's 5066 link with nothing on the air. A radio
-head's grants and gates are in "The called station's answer on a radio head".
+**EMCON (#160, #168).** EMCON ends this station's 5066 link with nothing on the air, on a station with `gale-key` and
+on a radio head. A radio head's grants and gates are in "The called station's answer on a radio head".
 
 - The controller asks the core for EMCON before it orders each transmission. Under EMCON it orders none. `gale-key`
   refuses one too.
 - While a 5066 link or request is held, it also asks every second, and at once when the core revokes every grant.
 - Under a link this station started: the node's requests are rejected with EMCON as the reason, the node is stopped
-  and starts again with nothing queued, and the ALE link is released. Its TWAS is not given to `gale-key`.
+  and starts again with nothing queued, and the ALE link is released. Its TWAS is not keyed, also when EMCON is off
+  again by then.
+- On a station with `gale-key`, an ALE link or call this station started is released in the same way when it has no
+  5066 link on it. On a radio head, such a link stays. The gates refuse its frames while EMCON is on.
 - A link the far station started stays, so what that station sends is still received. A request of this station's on
   it is rejected as above, and the node is stopped.
 - A core that does not answer ends no link. Nothing is ordered meanwhile.

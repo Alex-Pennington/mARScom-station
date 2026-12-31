@@ -2052,7 +2052,7 @@ UNIT_GO_PTT_S = 0.030
 UNIT_GO_LEAD_SET_MS = 100
 UNIT_GO_POLL_S = 0.005
 DEFAULT_CORE_API = "127.0.0.1:4100"  # the core's local API, for EMCON, as gale-key's core-api
-ARQ_EMCON_EVERY_S = 1.0  # gale-key's station: EMCON asked this often while a 5066 link or request is held
+ARQ_EMCON_EVERY_S = 1.0  # EMCON asked this often while EMCON has a link or a 5066 request to end (arq_emcon_watch)
 EMCON_ON_WHY = "EMCON is on: nothing is sent"
 EMCON_LINK_WHY = "EMCON is on: the link is ended"
 # What the operator reads for a message the node held when EMCON ended its link.
@@ -5504,10 +5504,10 @@ class Runner:
             w = fwd.pop("world")
             if fwd.setdefault("service", w) != w:
                 raise Refused("request carries `service` and `world` with different values")
-        if self.unit():
-            return self.unit_keyer(fwd)
         if fwd.get("cmd") == "revoke" and fwd.get("mode") == "all":
             self.arq_emcon_next = 0.0  # the core's EMCON order revokes every grant: EMCON is asked at once
+        if self.unit():
+            return self.unit_keyer(fwd)
         return ("ask", fwd, None if fwd.get("cmd") == "key" else ORDER_TIMEOUT_S, self.note_grants if fwd.get("cmd") in ("grant", "revoke") else None)
 
     def note_keyer(self, rep):
@@ -5909,7 +5909,9 @@ class Runner:
         reply = order.get("ale_follow_on") or {}
 
         def gates():
-            why = None
+            why = self.emcon_ended_why("ale", order)
+            if why:
+                return why
             if call:
                 try:
                     seconds = radio_head.wav_seconds(path)
@@ -6115,7 +6117,7 @@ class Runner:
         # The same rule on both radios: under EMCON no key is ordered at all (gale-key refuses one too).
         why = self.unit_arq_gate(c, order, seconds) if self.unit() else self.emcon_refusal(short=True)
         if why:
-            if why == EMCON_ON_WHY and not self.unit():
+            if why == EMCON_ON_WHY:
                 self.arq_emcon_on = True  # the link ends on the loop's next pass
             return why
         go = None
@@ -7735,29 +7737,38 @@ class Runner:
             return None
         return "127.0.0.1", int(port)
 
-    # -- EMCON and the 5066 node on gale-key's radio (issue #160). A radio head's grants end in unit_grant_watch.
+    # -- EMCON and this station's links (issues #160 and #168). A radio head's grants also end in unit_grant_watch.
     arq_emcon_busy, arq_emcon_next, arq_emcon_on = False, 0.0, False
     emcon_ended = frozenset()  # the ALE link claims EMCON ended: nothing more is ordered under one
 
     def arq_link_held(self):
-        """True while gale-key's station holds what an EMCON order may have to end: a 5066 physical link, a request
-        with the node, or a transmission."""
+        """True while the 5066 node holds what an EMCON order may have to end: a physical link, a request, or a
+        transmission."""
         arq = getattr(self, "arq", None)
-        if arq is None or self.unit():
+        if arq is None:
             return False
         air = arq.air if arq.air is not None and arq.air.kind == "radio" else None
         return bool(arq.pending or (air is not None and (air.busy or air.queue))
                     or any(ph["state"] != "idle" and not ph.get("ended") for ph in arq.phys.values()))
 
+    def emcon_own_links(self):
+        """On gale-key's station, the claims of the ALE links and calls this station started, with or without ARQ. A
+        radio head's gates refuse the frames of a link with no ARQ, so none of those is listed there."""
+        if getattr(self, "ale", None) is None:
+            return []
+        own = [c for c in list(getattr(self, "claims", {}).values()) if c.get("to") and c.get("owner") != "ale"
+               and c.get("ale") in ("linking", "linked", "moving")]
+        return own if own and not self.unit() else []
+
     def arq_emcon_watch(self, mono):
-        """Each pass of the loop: end what EMCON ends once the core says it is on. Asked while a link is held, and at
-        once when the core's EMCON order revokes every grant (req_keyer). A core that does not answer ends nothing:
-        arq_order and gale-key key nothing meanwhile."""
+        """Each pass of the loop: end what EMCON ends once the core says it is on. Asked while there is something to
+        end, and at once when the core's EMCON order revokes every grant (req_keyer). A core that does not answer ends
+        nothing: nothing is keyed meanwhile."""
         if self.arq_emcon_on:
             self.arq_emcon_on = False
             self.arq_emcon_end()
             return
-        if not self.arq_link_held() or self.arq_emcon_busy or mono < self.arq_emcon_next:
+        if not (self.arq_link_held() or self.emcon_own_links()) or self.arq_emcon_busy or mono < self.arq_emcon_next:
             return
         self.arq_emcon_busy, self.arq_emcon_next = True, mono + ARQ_EMCON_EVERY_S
 
@@ -7769,23 +7780,34 @@ class Runner:
                 self.arq_emcon_busy = False
         threading.Thread(target=ask, daemon=True).start()
 
+    def emcon_end_link(self, c):
+        """End the ALE link of claim c at EMCON. ale-link's last frame for it is refused before it is ordered
+        (emcon_ended_why), also when EMCON is off again by then."""
+        self.emcon_ended = self.emcon_ended | {c["claim"]}
+        c.pop("arq_break", None)  # the end key's BREAK would key: no longer waited for
+        self.ale.release(c, EMCON_LINK_WHY)
+
     def arq_emcon_end(self):
-        """EMCON is on: end this station's 5066 link with nothing on the air, and the node with what it holds, so that
-        nothing of it goes out by itself later. Under a link this station started, its ALE link ends too: ale-link's
-        TWAS is refused before gale-key is asked (emcon_ended_why). A link the far station started, with no request of
-        ours, stays: it goes on receiving, and arq_order keys nothing on it."""
-        if not self.arq_link_held():
-            return
-        arq = self.arq
-        peer, _, c, role = arq.link()
-        ours = peer is not None and role != "called"
-        if not ours and not arq.pending:
+        """EMCON is on: end this station's links with nothing on the air, and with a 5066 link the node and what it
+        holds, so that nothing of it goes out by itself later. A link the far station started stays: it goes on
+        receiving, and nothing is keyed on it. A request of this station's on such a link is rejected."""
+        links = self.emcon_own_links()
+        arq = getattr(self, "arq", None)
+        if self.arq_link_held():
+            peer, _, c, role = arq.link()
+            ours = peer is not None and role != "called"
+            if ours and c not in links:
+                links.append(c)
+            node = ours or bool(arq.pending)
+        else:
+            node = False
+        if not links and not node:
             return
         self.log("arq-emcon", why=EMCON_LINK_WHY)
-        if ours:
-            self.emcon_ended = self.emcon_ended | {c["claim"]}
-            c.pop("arq_break", None)  # the end key's BREAK would key: no longer waited for
-            self.ale.release(c, EMCON_LINK_WHY)
+        for c in links:
+            self.emcon_end_link(c)
+        if not node:
+            return
         # Answered here, with EMCON as the reason: the node's own answers then match no request.
         pending, arq.pending = arq.pending, []
         for q in pending:
@@ -7798,7 +7820,7 @@ class Runner:
         arq.stop(EMCON_LINK_WHY)  # it starts again with nothing queued
 
     def emcon_ended_why(self, tag, order):
-        """Why ale-link's or the node's order is not given to gale-key: EMCON ended its link."""
+        """Why ale-link's or the node's frame is not keyed, on either radio: EMCON ended its link."""
         return EMCON_ON_WHY if tag in ("ale", "arq") and order.get("claim") in self.emcon_ended else None
 
     def emcon_refusal(self, short=False):

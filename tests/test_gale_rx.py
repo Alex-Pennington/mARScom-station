@@ -10064,6 +10064,7 @@ class EmconEndsArq(unittest.TestCase):
     runner = ArqRadio.runner
     OWN, FAR = 1, 2
     PEER = "TEST2"
+    ASKS = {"emcon"}  # gale-key's station: not the whole status
 
     def setUp(self):
         import ale_ctl
@@ -10190,6 +10191,9 @@ class EmconEndsArq(unittest.TestCase):
             self.a.air.done(n, False, why)
         return why, entry
 
+    def twas(self):
+        self.r.ale.on_tx(9, "terminating", self.PEER, os.path.join(self.root, "ale-9.wav"), 500, time.time())
+
     def turns(self, seconds=1.5, until=None):
         """The loop: what the threads finished, and the node's link watch. ale-link answers a RELEASE with its TWAS
         frame, and a TXFAIL of it with the link's end."""
@@ -10200,7 +10204,7 @@ class EmconEndsArq(unittest.TestCase):
                 self.a.link_watch()
             if not self.twas_sent and f"RELEASE {self.PEER}" in self.ale_lines:
                 self.twas_sent = True
-                self.r.ale.on_tx(9, "terminating", self.PEER, os.path.join(self.root, "ale-9.wav"), 500, time.time())
+                self.twas()
             failed = next((ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")), None)
             if failed and not self.twas_ended:
                 self.twas_ended = True
@@ -10231,7 +10235,7 @@ class EmconEndsArq(unittest.TestCase):
         self.assertIsNone(self.transmission(1)[0])
         self.turns(until=lambda: self.a.air.busy is None)
         self.assertEqual([o["claim"] for o in self.orders], ["C1"], "part sent: one transmission keyed")
-        self.assertEqual(set(self.core_asked), {"emcon"}, "the core's short request, not its whole status")
+        self.assertEqual(set(self.core_asked), self.ASKS, "the watch asks the core's short request")
         self.emcon_order()
         self.turns(until=lambda: not self.r.claims)
         self.assert_link_ended()
@@ -10330,6 +10334,126 @@ class EmconEndsArq(unittest.TestCase):
             self.turns(1.5)
         self.assertEqual(self.orders, [])
         self.assertIsNotNone(self.a.proc)
+
+    # -- after the release (issue #168)
+    def test_nothing_goes_out_by_itself_after_the_release(self):
+        self.link()
+        self.message()
+        self.core["emcon"] = True
+        why, _ = self.transmission(1)
+        self.assertIn("EMCON is on", why or "")
+        self.turns(until=lambda: not self.r.claims)
+        self.core["emcon"] = False
+        if self.a.proc is not None:  # a link that stayed: the node's ARQ repeats the message
+            self.transmission(2)
+        self.turns(0.6)
+        self.assertEqual(self.orders, [], "the message went out after the release, with no new order")
+        self.assert_link_ended()
+        self.assert_message_not_sent()
+
+    def test_the_last_frame_of_an_ended_link_is_not_keyed_after_a_quick_release(self):
+        self.link()
+        self.message()
+        self.twas_sent = True  # ale-link's TWAS comes only after EMCON is off again
+        self.emcon_order()
+        self.turns(until=lambda: f"RELEASE {self.PEER}" in self.ale_lines)
+        self.core["emcon"] = False
+        self.twas()
+        self.turns(until=lambda: not self.r.claims)
+        self.assertEqual(self.orders, [])
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
+
+    # -- an ALE link with no ARQ on it, on gale-key's station (issue #168)
+    def ale_link_only(self, role="caller", state="linked"):
+        c = self.link(role)
+        self.a.phys, self.a.made = {}, {}
+        c["ale"] = state
+        return c
+
+    def assert_call_ended(self):
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "the ALE link is ended at EMCON")
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
+        self.assertEqual(self.orders, [], "no key order for its last frame")
+        self.assertEqual(self.r.claims, {})
+
+    def test_emcon_ends_an_ale_link_with_no_arq(self):
+        self.ale_link_only()
+        self.emcon_order()
+        self.turns(until=lambda: not self.r.claims)
+        self.assert_call_ended()
+        self.assertIsNotNone(self.a.proc, "the node holds nothing of this link: it stays")
+
+    def test_emcon_ends_an_ale_link_on_a_station_with_no_5066_node(self):
+        self.ale_link_only()
+        self.r.arq = None
+        self.core["emcon"] = True
+        self.turns(3, until=lambda: not self.r.claims)
+        self.assert_call_ended()
+
+    def test_emcon_ends_a_call_still_linking(self):
+        self.ale_link_only(state="linking")
+        self.r.ale.links = {}
+        self.emcon_order()
+        self.turns(until=lambda: f"RELEASE {self.PEER}" in self.ale_lines)
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines)
+        self.assertEqual(self.orders, [])
+
+    def test_an_ale_link_the_far_station_started_stays(self):
+        self.ale_link_only("called")
+        self.emcon_order()
+        self.turns(1.5)
+        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
+        self.assertEqual(self.orders, [])
+
+
+class EmconEndsArqRadioHead(EmconEndsArq):
+    """The same on a radio head (issue #168): the unit's own gates and order, draws-send recorded."""
+
+    ASKS = {"emcon", "status"}  # the unit's gates read the whole status; the watch asks the short request
+    # An ALE link with no ARQ on it is ended at EMCON on gale-key's station only.
+    test_emcon_ends_an_ale_link_with_no_arq = None
+    test_emcon_ends_an_ale_link_on_a_station_with_no_5066_node = None
+    test_emcon_ends_a_call_still_linking = None
+    test_an_ale_link_the_far_station_started_stays = None
+
+    def setUp(self):
+        super().setUp()
+        test = self
+
+        class Unit(gale_rx.radio_head.DrawsUnit):
+            def __init__(self):
+                pass
+
+            def send(self, path, sha, dry=False, ale_answer=False, go=None, go_wait=False):
+                test.orders.append({"claim": "C1", "wav": path})
+                test.gk_hold.wait(5)
+                if (go and not os.path.exists(go)) or (test.core or {}).get("emcon") is not False:
+                    return gale_rx.radio_head.Outcome(False, 2, "not keyed")
+                return gale_rx.radio_head.Outcome(True, 0, "", dry=dry)
+
+            def hold_refusal(self):
+                return None
+
+        r = self.r
+        r.unit = lambda: True
+        r.cat = Unit()
+        r.conf["draws-dry-run"] = "yes"
+        r.unit_halt, r.unit_ale_t, r.unit_ale_call, r.unit_tokens, r.grants_changed = None, {}, {}, {}, 0.0
+        r.unit_ale_refusal = lambda: None
+        r.tables = {SVC_A: {"transmit": True, "messages": {"automatic_modes": ["ale"]}}}
+        for target, name, value in ((gale_rx, "sha256_file", lambda path: ("ab" * 32, 1)),
+                                    (gale_rx.radio_head, "wav_seconds", lambda path: 0.5)):
+            patch = unittest.mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_emcon_ends_an_idle_link_and_its_order_waiting_for_the_tuner(self):
+        self.link()
+        self.emcon_order()
+        self.turns(until=lambda: not self.r.claims)
+        self.assertIsNone(self.a.proc)
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "an idle 5066 link is ended too")
+        self.assertEqual(self.orders, [])
 
 
 class LiveRxLog(unittest.TestCase):
