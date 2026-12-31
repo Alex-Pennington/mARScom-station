@@ -708,6 +708,8 @@ class BenchSteps(unittest.TestCase):
                 rc, out = self.run_bs(io, "ptt-line-clear")
                 self.assertEqual(rc, code, out.text())
                 self.assertIn("NOT CLEARED. Switch the radio off. Do not transmit.", out.text())
+                if name.endswith("refused"):
+                    self.assertIn("training" if name == "prepare refused" else "no approver", out[-1])
 
     def test_a_prepare_that_is_not_the_ptt_line_clear_is_cancelled(self):
         io = self.recorded()

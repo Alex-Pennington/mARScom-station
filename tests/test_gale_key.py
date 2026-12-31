@@ -3057,6 +3057,13 @@ class ApproverChecks(InProcess):
             with self.subTest(line), self.assertRaises(gale_key.Interlock):
                 self.s.check_ptt_line(self.s.markers(), line)
 
+    def test_the_ptt_line_clear_removes_a_step_of_the_line_that_is_not_in_use(self):
+        """A changed line and back: the step of the other line must not count again."""
+        self.confirmed("dtr")  # the keying file is on rts
+        self.assertTrue(self.ask("ptt_line_clear")["cleared"]["was"])
+        with self.assertRaises(gale_key.Interlock):
+            self.s.check_ptt_line(self.s.markers(), "dtr")
+
     def test_the_ptt_line_clear_with_no_step_recorded(self):
         rep = self.ask("ptt_line_clear")
         self.assertEqual((rep["ok"], rep["cleared"]["was"]), (True, False))
