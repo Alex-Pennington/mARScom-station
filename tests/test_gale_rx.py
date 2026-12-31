@@ -748,7 +748,7 @@ class FakeKeyer:
                 return {"ok": True, "exit": 0, "token": "T-" + step, "expires_s": 120,
                         "confirm": {"kind": "step", "step": step, "question": "Q " + step,
                                     "phrase": {"dummy_load": "DUMMY LOAD", "dummy_load_clear": "CLEAR",
-                                               "ptt_line": "IT KEYED"}[step]}}
+                                               "ptt_line": "IT KEYED", "ptt_line_clear": "CLEAR"}[step]}}
             return {"ok": True, "exit": 0, "token": "T-" + kind, "expires_s": 120,
                     "confirm": {"kind": kind, "service": req.get("service"), "channel": req.get("channel"),
                                 "control": "local", "id": False, "ptt": "rts", "question": "Q " + kind,
@@ -2361,12 +2361,13 @@ class Decode(Base):
 
     def test_content_partial_last_block_is_not_real(self):
         # 450 B of 300L: two whole blocks of 180 B are compared, the last 90 B never are. Real means
-        # every byte verified, so the message is not real; the first 360 B are.
+        # every byte verified, so the message is not real; the first 359 B are (see
+        # test_verified_bytes_by_verdict: byte 360 is also coded into the third block).
         res, m, _ = self.keyup_message_decoded(FAKE_M110A_BYTES="450")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"]), ("content ok on the whole blocks only", False), c)
         self.assertEqual((c["checked_bytes"], c["payload_bytes"], c["checked_blocks"], c["payload_blocks"],
-                          c["partial_last_block_bytes"], c["verified_bytes"]), (360, 450, 2, 3, 90, 360))
+                          c["partial_last_block_bytes"], c["verified_bytes"]), (360, 450, 2, 3, 90, 359))
         self.assertEqual((res["m110a"]["real"], res["m110a"]["content_verdicts"]),
                          (0, {"content ok on the whole blocks only": 1}))
 
@@ -2378,13 +2379,17 @@ class Decode(Base):
         c = m["content"]
         self.assertEqual((m["real"], res["m110a"]["real"]), (False, 0), c)
         self.assertEqual((c["verdict"], c["checked_bytes"], c["payload_bytes"], c.get("verified_bytes")),
-                         ("content ok on the whole blocks only", 180, 300, 180), c)
+                         ("content ok on the whole blocks only", 180, 300, 179), c)
 
+    # verified_bytes where not every block was judged: a byte counts only if all its coded bits are in
+    # judged blocks. The K=7 code carries a data bit into the coded bits of its own step and the next 6,
+    # so the last byte of a block is also coded into the next block. A 300L block holds 180 B, so k
+    # judged blocks from the first verify 180 k - 1 B (none for k = 0), while checked_bytes is 180 k.
     def test_verified_bytes_by_verdict(self):
         _, m, _ = self.keyup_message_decoded()
         self.assertEqual((m["content"]["verified_bytes"], m["real"]), (540, True))
         _, m, _ = self.keyup_message_decoded(FAKE_RC_TRUNC="360")
-        self.assertEqual((m["content"]["verified_bytes"], m["real"]), (360, False))
+        self.assertEqual((m["content"]["verified_bytes"], m["real"]), (359, False))
         _, m, _ = self.keyup_message_decoded(FAKE_RC_ROWS="0.968,0.982;0.930,0.850")
         self.assertEqual((m["content"]["verdict"], m["content"]["verified_bytes"], m["real"]), ("content wrong", 0, False))
 
@@ -2420,7 +2425,7 @@ class Decode(Base):
         res, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="450", FAKE_RC_TAIL="none")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"], c["checked_bytes"], c["verified_bytes"], c["tail"]),
-                         ("content ok on the whole blocks only", False, 360, 360, "not checked"), c)
+                         ("content ok on the whole blocks only", False, 360, 359, "not checked"), c)
 
     def test_tail_under_one_block_makes_it_real(self):
         # 100 B of 300L with eom=1: no whole block; the old "not checked (no whole block)" head, then the
@@ -2438,11 +2443,11 @@ class Decode(Base):
     NR = "NOT REAL: data symbols far off where the probes are not (bit errors)"
 
     def test_not_verifiable_is_neither_real_nor_wrong(self):
-        # 540 B, three whole blocks: real, NOT VERIFIABLE, real. The first block's 180 B are verified.
+        # 540 B, three whole blocks: real, NOT VERIFIABLE, real. The first block's first 179 B are verified.
         res, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_WINDOW=f"real;{self.NV};real")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"], c["why"], c["verified_bytes"]),
-                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 2", 180), c)
+                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 2", 179), c)
         self.assertEqual(res["m110a"]["content_verdicts"], {"content not verifiable": 1})
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_WINDOW=f"{self.NV};real;{self.NV}")
         c = m["content"]
@@ -2454,7 +2459,7 @@ class Decode(Base):
                                              FAKE_RC_WINDOW=f";;{self.NV}")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"], c["why"], c["verified_bytes"]),
-                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 3", 360), c)
+                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 3", 359), c)
 
     def test_not_real_wins_over_not_verifiable(self):
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_WINDOW=f"{self.NV};{self.NR};real")
@@ -2483,11 +2488,11 @@ class Decode(Base):
     def test_window_real_with_flat_fail_on_a_prefix_or_whole_blocks_only(self):
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_ROWS=self.FLAT_FAIL, FAKE_RC_TRUNC="360")
         self.assertEqual((m["content"]["verdict"], m["real"], m["content"]["verified_bytes"]),
-                         ("content ok on a prefix", False, 360), m["content"])
+                         ("content ok on a prefix", False, 359), m["content"])
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_ROWS=self.FLAT_FAIL,
                                              FAKE_M110A_BYTES="450", FAKE_RC_TAIL="none")
         self.assertEqual((m["content"]["verdict"], m["real"], m["content"]["verified_bytes"]),
-                         ("content ok on the whole blocks only", False, 360), m["content"])
+                         ("content ok on the whole blocks only", False, 359), m["content"])
 
     def test_window_real_overrides_the_flat_fit_in_the_tail(self):
         # The tail block's own rows fail the flat rule (0.08 under); its window verdict is real.
@@ -2514,7 +2519,7 @@ class Decode(Base):
                                              FAKE_RC_WINDOW=f"real;{self.NV};real")
         c = m["content"]
         self.assertEqual((c["verdict"], m["real"], c.get("why"), c["verified_bytes"]),
-                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 2", 180), c)
+                         ("content not verifiable", False, "window check NOT VERIFIABLE in block 2", 179), c)
 
     def test_window_not_real_with_flat_fail_is_wrong(self):
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_ROWS=self.FLAT_FAIL,
@@ -2542,7 +2547,7 @@ class Decode(Base):
         self.assertNotIn("tail_blocks", c)
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="450", FAKE_RC_TAIL="covered",
                                              FAKE_RC_WINDOW=f";{self.NV}")
-        self.assertEqual((m["content"]["verdict"], m["content"]["verified_bytes"]), ("content not verifiable", 180))
+        self.assertEqual((m["content"]["verdict"], m["content"]["verified_bytes"]), ("content not verifiable", 179))
         # Under one whole block nothing can cover the tail: the line does not add up.
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="100", FAKE_RC_TAIL="covered")
         self.assertEqual((m["content"]["verdict"], m["real"], m["content"]["why"]),
@@ -7652,7 +7657,8 @@ class StepsOnScreen(Controller):
     def test_the_steps_that_key_nothing_go_to_gale_key_as_they_are(self):
         self.start(until=lambda: self.radio.freq == NET_HZ)
         n = len(self.radio.frames)
-        for step, phrase in (("dummy_load", "DUMMY LOAD"), ("dummy_load_clear", "CLEAR"), ("ptt_line", "IT KEYED")):
+        for step, phrase in (("dummy_load", "DUMMY LOAD"), ("dummy_load_clear", "CLEAR"), ("ptt_line", "IT KEYED"),
+                             ("ptt_line_clear", "CLEAR")):
             r = self.ask({"cmd": "step_prepare", "step": step})
             self.assertTrue(r["ok"], r)
             self.assertEqual((r["step"], r["token"], r["question"], r["phrase"]), (step, "T-" + step, "Q " + step, phrase))
@@ -7661,9 +7667,10 @@ class StepsOnScreen(Controller):
         self.assertEqual([json.loads(x) for x in self.keyer.requests if b'"step"' in x and b'"cmd": "step"' in x],
                          [{"cmd": "step", "step": "dummy_load", "token": "T-dummy_load", "phrase": "DUMMY LOAD"},
                           {"cmd": "step", "step": "dummy_load_clear", "token": "T-dummy_load_clear", "phrase": "CLEAR"},
-                          {"cmd": "step", "step": "ptt_line", "token": "T-ptt_line", "phrase": "IT KEYED"}])
+                          {"cmd": "step", "step": "ptt_line", "token": "T-ptt_line", "phrase": "IT KEYED"},
+                          {"cmd": "step", "step": "ptt_line_clear", "token": "T-ptt_line_clear", "phrase": "CLEAR"}])
         self.assertEqual([o["kind"] for o in self.keyer.orders("prepare")],
-                         ["step:dummy_load", "step:dummy_load_clear", "step:ptt_line"])
+                         ["step:dummy_load", "step:dummy_load_clear", "step:ptt_line", "step:ptt_line_clear"])
         self.assertIsNone(self.ft897()["claim"])  # no claim, no tune
         self.assertEqual([f for f in self.radio.frames[n:] if f[4] in (0x01, 0x07)], [], "no tune")
         self.assertIn("the token of its prepare", self.ask({"cmd": "step", "step": "dummy_load"})["reason"])
@@ -9611,6 +9618,7 @@ class ArqRadio(unittest.TestCase):
 
         r.ale = Ale()
         r.claims = {}
+        r.emcon_refusal = lambda short=False: None  # EMCON off; EmconEndsArq asks a core's status
         return r
 
     def test_build_wakes_controller(self):
@@ -10053,6 +10061,536 @@ class ArqRadio(unittest.TestCase):
         ev, kw = r.events[-1]
         self.assertEqual((ev, kw.get("ok"), kw.get("to")), ("live-burst", False, "withheld"))
         self.assertIn("5066 sync", kw.get("why") or "")
+
+
+class EmconEndsArq(unittest.TestCase):
+    """EMCON on a station with gale-key (issue #160): it ends this station's 5066 link at once, with nothing on the air,
+    and no further key order is made for it. The real arq_ctl and ale_ctl managers on the controller's own loop methods,
+    a fake core's status, a fake ale-link pipe, and gale-key's socket recorded."""
+
+    runner = ArqRadio.runner
+    OWN, FAR = 1, 2
+    PEER = "TEST2"
+    ASKS = {"emcon"}  # gale-key's station: not the whole status
+
+    def setUp(self):
+        import ale_ctl
+        import arq_ctl
+        self.arq_ctl = arq_ctl
+        self.root = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.core, self.core_asked = {"ok": True, "emcon": False}, []
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        self.addCleanup(srv.close)
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                    with c:
+                        self.core_asked.append(json.loads(c.recv(4096))["cmd"])
+                        if self.core is not None:
+                            c.sendall(json.dumps(self.core).encode() + b"\n")
+                except OSError:
+                    return
+        threading.Thread(target=serve, daemon=True).start()
+        self.orders, self.gk_hold = [], threading.Event()
+        self.gk_hold.set()
+
+        def gale_key(path, order, timeout):
+            self.orders.append(order)
+            self.gk_hold.wait(5)
+            if (self.core or {}).get("emcon") is not False:
+                return True, {"ok": False, "exit": 2, "keyed": False, "reason": "EMCON is on: nothing is keyed"}, None
+            return True, {"ok": True, "exit": 0, "keyed": True, "played_end": time.time(), "seconds": 0.5}, None
+        patch = unittest.mock.patch.object(gale_rx, "ask_socket", gale_key)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        r = self.runner()
+        del r.ask_thread, r.emcon_refusal  # the real ones
+        r.host = {"core-api": f"127.0.0.1:{srv.getsockname()[1]}"}  # gale-key's host file
+        r.conf.update({"s5066-node": "node", "sap-operator": "13", "sap-automatic": "14"})
+        r.gk_socket = lambda: os.path.join(self.root, "gale-key.sock")
+        r.sis_ask_at, r.step, r.scan, r.sends, r.line, r.last, r.grants = None, None, None, {}, [], [], {}
+        for name in ("poll_later", "poll_gate", "tuner_retry", "release_deferred", "release_held_past",
+                     "poll_link_waits"):
+            setattr(r, name, lambda mono: None)
+        r.grant = lambda: None
+        r.release = lambda c, why: r.claims.pop("r1", None)
+        r.cat_radio = lambda: "r1"
+        r.now_text = lambda: "now"
+        r.remove_spool = lambda path: None
+        r.sha256_of = lambda path: "ab" * 32
+        r.at = {"channel": "N1", "service": SVC_A}
+        r.tables = {SVC_A: {}}
+        r.channel_of = lambda svc, label: ({"label": label}, None)
+        r.table_refusal = lambda table, row, ctl: None
+        r.tuner_busy = lambda: False
+        r.alc = types.SimpleNamespace(begin=lambda *a: None, finish=lambda *a: None)
+        r.key_on = lambda c: c.update(keyed=True)
+        r.key_off = lambda c, start=None: c.update(keyed=False)
+        r.claim_by_id = lambda cid: next((c for c in r.claims.values() if c["claim"] == cid), None)
+        self.answers = []
+        r.sis = types.SimpleNamespace(answer=lambda cid, req, reject=None: self.answers.append((cid, reject)))
+
+        self.ale_lines, self.twas_sent, self.twas_ended = [], False, False
+        m = ale_ctl.Manager(r)
+        m.proc = types.SimpleNamespace(service=SVC_A, address="TEST1", send=self.ale_lines.append,
+                                       connected=lambda: True)
+        m.radio = lambda: ("r1", None)
+        m.outbox = m.tx_dir = lambda: self.root
+        r.ale = m
+
+        class Node:
+            sent = []
+
+            def send(node, data):
+                node.sent.append(data)
+
+            def close(node):
+                pass
+
+        a = arq_ctl.Manager(r)
+        a.proc = types.SimpleNamespace(poll=lambda: 0)
+        a.proc_key = (SVC_A, self.OWN, ((self.PEER, self.FAR),))
+        a.node = self.node = Node()
+        self.node.sent = []
+        self.submitted = []
+        a.sis = {sap: {"conn": types.SimpleNamespace(send=self.submitted.append, close=lambda: None), "bound": True}
+                 for sap in (13, 14)}
+        a.air = arq_ctl.RadioAir(a)
+        r.arq = self.a = a
+        self.r = r
+
+    def link(self, role="caller"):
+        """An ALE link up, and on it the node's 5066 link made: the operator's call, or one the far station started."""
+        owner = "core" if role == "caller" else "ale"
+        c = {"claim": "C1", "radio": "r1", "service": SVC_A, "ale_channel": "N1", "granted": True, "owner": owner,
+             "kind": "operator" if role == "caller" else "automatic", "to": self.PEER, "ale": "linked",
+             "keyed": False}
+        self.r.claims = {"r1": c}
+        self.r.ale.links = {self.PEER: {"role": role, "claim": "C1"}}
+        self.a.phys = {self.PEER: {"state": "made", "claim": "C1", "since": "now"}}
+        self.a.made = {self.PEER: True}
+        return c
+
+    def message(self):
+        """A message with the node, as arq.submit takes it from the core."""
+        req = {"priority": 0, "dest_sap": 3, "ttl": 60, "updu": b"TEXT", "sha256": "cd" * 32}
+        with unittest.mock.patch.object(self.arq_ctl.sis, "unidata_request", lambda *a: b"request"):
+            self.assertIsNone(self.a.submit("cid", SVC_A, "operator", req))
+
+    def transmission(self, n):
+        """Transmission n of the node, built: ordered as RadioAir.built does. arq_order's answer."""
+        c = self.r.claims["r1"]
+        entry = {"state": "ordered", "frames": [{"type": "DATA-ONLY"}], "air_s": 0.5, "at": "now", "mono": 0.0,
+                 "result": "taken", "why": ""}
+        self.a.air.busy = {"n": n, "entry": entry, "claim": "C1", "peer": self.PEER, "wav": None}
+        self.a.tx.append(entry)
+        if self.a.pending:
+            self.a.pending[0]["tx"].append(entry)
+        why = self.r.arq_order(n, c, os.path.join(self.root, f"arq-1-{n}.wav"), "ab" * 32, 0.5, "local", None,
+                               self.PEER)
+        if why:
+            self.a.air.done(n, False, why)
+        return why, entry
+
+    def twas(self):
+        self.r.ale.on_tx(9, "terminating", self.PEER, os.path.join(self.root, "ale-9.wav"), 500, time.time())
+
+    def turns(self, seconds=1.5, until=None):
+        """The loop: what the threads finished, and the node's link watch. ale-link answers a RELEASE with its TWAS
+        frame, and a TXFAIL of it with the link's end."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not (until and until()):
+            self.r.poll_controller(time.monotonic())
+            if self.r.claims and self.a.proc is not None:
+                self.a.link_watch()
+            if not self.twas_sent and f"RELEASE {self.PEER}" in self.ale_lines:
+                self.twas_sent = True
+                self.twas()
+            failed = next((ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")), None)
+            if failed and not self.twas_ended:
+                self.twas_ended = True
+                self.r.ale.on_ended("UNLINKED", self.PEER, f"released (the end of the link was not "
+                                              f"transmitted: {failed[9:]})")
+            time.sleep(0.02)
+
+    def emcon_order(self):
+        """F11 as the core does it (host/emcon.inc): EMCON on in its status, then every standing grant revoked."""
+        self.core["emcon"] = True
+        self.r.control_answer({"cmd": "revoke", "mode": "all"})
+
+    def assert_link_ended(self):
+        self.assertIsNone(self.a.proc, "the node is stopped: nothing of the link is kept to send later")
+        self.assertEqual(self.a.pending, [])
+        self.assertIsNone(self.a.air.busy)
+        self.assertIn(self.arq_ctl.put_record("L", struct.pack(">I", self.FAR)), self.node.sent)
+
+    def assert_message_not_sent(self):
+        self.assertEqual(len(self.answers), 1, self.answers)
+        self.assertIsNotNone(self.answers[0][1], "rejected to the core: not shown as sent")
+        self.assertIn("EMCON is on", self.answers[0][1][1])
+        self.assertEqual(self.r.last[0]["result"], "refused")
+        self.assertIn("EMCON is on", self.r.last[0]["why"])
+
+    def test_emcon_ends_the_operator_s_link_at_once_with_a_message_part_sent(self):
+        self.link()
+        self.message()
+        self.assertIsNone(self.transmission(1)[0])
+        self.turns(until=lambda: self.a.air.busy is None)
+        self.assertEqual([o["claim"] for o in self.orders], ["C1"], "part sent: one transmission keyed")
+        self.assertEqual(set(self.core_asked), self.ASKS, "the watch asks the core's short request")
+        self.emcon_order()
+        self.turns(until=lambda: not self.r.claims)
+        self.assert_link_ended()
+        self.assert_message_not_sent()
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "the ALE link is ended too")
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
+        self.assertEqual(len(self.orders), 1, "no key order after EMCON, the TWAS neither")
+        self.assertEqual(self.r.claims, {})
+        self.core["emcon"] = False
+        self.turns(0.6)
+        self.assertEqual(len(self.orders), 1, "nothing goes out by itself after the release")
+        self.assertEqual(len(self.submitted), 1, "the message is not handed to the node again")
+
+    def test_emcon_is_found_without_the_core_s_revoke(self):
+        self.link()
+        self.message()
+        self.core["emcon"] = True
+        self.turns(3, until=lambda: not self.r.claims)
+        self.assert_link_ended()
+        self.assert_message_not_sent()
+        self.assertEqual(self.orders, [])
+
+    def test_a_transmission_under_emcon_is_never_ordered(self):
+        self.link()
+        self.message()
+        self.core["emcon"] = True
+        why, entry = self.transmission(1)
+        self.assertIn("EMCON is on", why or "")
+        self.assertNotEqual(entry["result"], "sent")
+        self.turns(until=lambda: not self.r.claims)
+        self.assert_link_ended()
+        self.assertEqual(self.orders, [])
+
+    def test_emcon_while_an_order_is_under_way(self):
+        self.link()
+        self.message()
+        self.gk_hold.clear()
+        self.assertIsNone(self.transmission(1)[0])
+        self.turns(2, until=lambda: self.orders)
+        entry = self.a.tx[-1]
+        self.emcon_order()
+        self.turns(until=lambda: "RELEASE " + self.PEER in self.ale_lines)
+        self.assertTrue(self.r.arq.held_cancelled("C1"), "the order is withdrawn: req_radio names no claim for it")
+        self.assert_message_not_sent()
+        self.gk_hold.set()
+        self.turns(until=lambda: not self.r.claims)
+        self.assertNotEqual(entry["result"], "sent")
+        self.assert_link_ended()
+        self.assertEqual(len(self.orders), 1, "no further order: no repeat, no TWAS")
+
+    def test_emcon_ends_an_idle_link_and_its_order_waiting_for_the_tuner(self):
+        self.link()
+        self.emcon_order()
+        self.turns(until=lambda: self.a.proc is None)
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "an idle 5066 link is ended too")
+        self.r.done.clear()
+        self.r.ask_thread("arq", 5, {"cmd": "key", "claim": "C1", "service": SVC_A, "channel": "N1"}, 1)
+        self.assertEqual(self.orders, [], "an order not yet with gale-key never reaches it")
+        self.assertIn("EMCON is on", self.r.done[-1][3]["reason"])
+
+    def test_a_link_the_far_station_started_goes_on_receiving_and_keys_nothing(self):
+        self.link("called")
+        self.r.grants = {SVC_A: {"ale"}}
+        self.core["emcon"] = True
+        self.assertIn("EMCON is on", self.transmission(1)[0] or "")
+        self.turns(1.5)
+        self.assertEqual(self.orders, [])
+        self.assertIsNotNone(self.a.proc, "the node runs: what the far station sends is still received")
+        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
+
+    def test_emcon_rejects_this_station_s_message_on_a_link_the_far_station_started(self):
+        self.link("called")
+        self.message()
+        self.emcon_order()
+        self.turns(until=lambda: self.a.proc is None)
+        self.assert_link_ended()
+        self.assert_message_not_sent()
+        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
+        self.assertEqual(self.orders, [])
+
+    def test_without_emcon_the_link_stays(self):
+        self.link()
+        self.message()
+        self.r.control_answer({"cmd": "revoke", "mode": "all"})  # the operator turns the modes off
+        self.turns(1.5)
+        self.assertIsNotNone(self.a.proc)
+        self.assertEqual(len(self.a.pending), 1)
+        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
+
+    def test_a_silent_core_keys_nothing_and_does_not_end_the_link(self):
+        self.link()
+        self.message()
+        self.core = None
+        with unittest.mock.patch.object(gale_rx, "CORE_STATUS_TIMEOUT_S", 0.2):
+            self.assertIn("does not answer", self.transmission(1)[0] or "")
+            self.turns(1.5)
+        self.assertEqual(self.orders, [])
+        self.assertIsNotNone(self.a.proc)
+
+    # -- after the release (issue #168)
+    def test_nothing_goes_out_by_itself_after_the_release(self):
+        self.link()
+        self.message()
+        self.core["emcon"] = True
+        why, _ = self.transmission(1)
+        self.assertIn("EMCON is on", why or "")
+        self.turns(until=lambda: not self.r.claims)
+        self.core["emcon"] = False
+        if self.a.proc is not None:  # a link that stayed: the node's ARQ repeats the message
+            self.transmission(2)
+        self.turns(0.6)
+        self.assertEqual(self.orders, [], "the message went out after the release, with no new order")
+        self.assert_link_ended()
+        self.assert_message_not_sent()
+
+    def test_the_last_frame_of_an_ended_link_is_not_keyed_after_a_quick_release(self):
+        self.link()
+        self.message()
+        self.twas_sent = True  # ale-link's TWAS comes only after EMCON is off again
+        self.emcon_order()
+        self.turns(until=lambda: f"RELEASE {self.PEER}" in self.ale_lines)
+        self.core["emcon"] = False
+        self.twas()
+        self.turns(until=lambda: not self.r.claims)
+        self.assertEqual(self.orders, [])
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
+
+    # -- an ALE link with no ARQ on it, on both radios (issue #168)
+    def ale_link_only(self, role="caller", state="linked"):
+        c = self.link(role)
+        self.a.phys, self.a.made = {}, {}
+        c["ale"] = state
+        return c
+
+    def assert_call_ended(self):
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "the ALE link is ended at EMCON")
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
+        self.assertEqual(self.orders, [], "no key order for its last frame")
+        self.assertEqual(self.r.claims, {})
+
+    def test_emcon_ends_an_ale_link_with_no_arq(self):
+        self.ale_link_only()
+        self.emcon_order()
+        self.turns(until=lambda: not self.r.claims)
+        self.assert_call_ended()
+        self.assertIsNotNone(self.a.proc, "the node holds nothing of this link: it stays")
+
+    def test_emcon_ends_an_ale_link_on_a_station_with_no_5066_node(self):
+        self.ale_link_only()
+        self.r.arq = None
+        self.core["emcon"] = True
+        self.turns(3, until=lambda: not self.r.claims)
+        self.assert_call_ended()
+
+    def test_emcon_ends_a_call_still_linking(self):
+        self.ale_link_only(state="linking")
+        self.r.ale.links = {}
+        self.twas_sent = True  # a call that is released while it links has no TWAS
+        self.emcon_order()
+        self.turns(until=lambda: f"RELEASE {self.PEER}" in self.ale_lines)
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines)
+        self.core["emcon"] = False
+        self.r.ale.on_tx(8, "acknowledging", self.PEER, os.path.join(self.root, "ale-8.wav"), 500, time.time())
+        self.turns(0.6)
+        self.assertEqual(self.orders, [], "the acknowledgment of an ended call is not keyed after the release")
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 8 ")))
+
+    def test_a_link_already_being_released_keys_no_last_frame_after_the_release(self):
+        self.ale_link_only(state="releasing")  # the operator released it; ale-link has not asked for the TWAS yet
+        self.emcon_order()
+        self.turns(0.6)
+        self.core["emcon"] = False
+        self.twas()
+        self.turns(until=lambda: not self.r.claims)
+        self.assertEqual(self.orders, [])
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
+
+    # -- a call that has not reached ale-link (issue #168): for the radio, the tuner, or ale-link itself
+    def waiting_call(self, state, queued=False, holder=None, **extra):
+        """A call of this station's, not yet asked of ale-link: queued behind a claim, or granted in `state`. The real
+        claim line (grant, release) and ale-link's claim step run it."""
+        r = self.r
+        del r.release, r.grant, r.release_deferred, r.release_held_past
+        r.line, r.sched_deferred, r.target = [], False, None
+        r.slot_claim = lambda radio: None
+        r.clock = types.SimpleNamespace(now=lambda: datetime.datetime.now(datetime.timezone.utc))
+        r.claim_tune = lambda c, row: None
+        r.send_channel = lambda svc: "N1"
+        self.tuner = True
+        r.tuner_busy = lambda: self.tuner
+        m = r.ale
+        m.channel_refusal = lambda row, generation: None
+        m.lqa_channel = lambda c, table: None
+        m.scan_call_ms = lambda svc: 0
+        m.aqc_enabled = lambda svc: False
+        c = {"claim": "C2", "radio": "r1", "service": SVC_A, "channel": None, "owner": "core", "kind": "operator",
+             "to": self.PEER, "caller": True, "keyed": False, "moved": False, "why": "", "send": None, "priority": 5,
+             "sub": 0, "seq": 2, "granted": not queued, "since_mono": time.monotonic(), "hold_s": 600.0, **extra}
+        if state is not None:
+            c.update(ale=state, ale_channel="N1")
+        if queued:
+            r.line = [c]
+            r.claims = {"r1": holder}
+        else:
+            r.claims = {"r1": c}
+        return c
+
+    def release_and_go_on(self):
+        """The operator releases EMCON: the tuner has answered, and ale-link's claim step runs."""
+        self.core["emcon"] = False
+        self.tuner = False
+        for _ in range(3):
+            self.r.ale.claims(time.monotonic())
+            self.turns(0.2)
+
+    def assert_call_never_placed(self):
+        self.assertEqual([ln for ln in self.ale_lines if ln.split()[0] in ("LINK", "POLL")], [],
+                         "the call went out after the release, with no new order")
+        self.assertEqual(self.orders, [])
+        self.assertNotIn("C2", [c["claim"] for c in list(self.r.claims.values()) + self.r.line])
+        self.assertEqual((self.r.ale.last[0]["result"], self.r.ale.last[0]["why"]),
+                         ("failed", "EMCON is on: the call is not sent"))
+
+    def end_waiting_call(self):
+        self.emcon_order()
+        self.turns(until=lambda: self.r.ale.last)
+
+    def test_emcon_ends_a_call_waiting_for_the_tuner(self):
+        self.waiting_call("tuner")
+        self.end_waiting_call()
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_a_call_granted_and_not_yet_set_up(self):
+        self.waiting_call(None)
+        self.end_waiting_call()
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_a_call_waiting_for_ale_link(self):
+        self.waiting_call("start")
+        self.end_waiting_call()
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_an_lqa_poll_and_a_group_call_that_wait(self):
+        for extra in ({"lqa_poll": True}, {"call": "group", "to": "TEST2,TEST3"}, {"kind": "automatic"}):
+            with self.subTest(extra=extra):
+                self.doCleanups()
+                self.setUp()
+                self.waiting_call("tuner", **extra)
+                self.end_waiting_call()
+                self.release_and_go_on()
+                self.assert_call_never_placed()
+
+    def holder(self, **kw):
+        """A claim with no `to` that holds the radio while the call waits in line."""
+        return {"claim": "C0", "radio": "r1", "service": SVC_A, "owner": "core", "kind": "operator", "to": None,
+                "caller": True, "keyed": False, "moved": False, "send": None, "priority": 5, "sub": 0, "seq": 1,
+                "granted": True, "hold_s": 600.0, "since_mono": time.monotonic(), **kw}
+
+    def test_emcon_ends_a_queued_call_before_a_deferred_release_gives_it_the_radio(self):
+        holder = self.holder(release_after_key="released")
+        self.waiting_call(None, queued=True, holder=holder)
+        holder["keyed"] = True  # its key is under way while EMCON comes
+        self.end_waiting_call()
+        holder["keyed"] = False
+        self.r.release_deferred(time.monotonic())
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_a_queued_call_before_a_claim_held_past_its_time_gives_it_the_radio(self):
+        holder = self.holder()
+        self.waiting_call(None, queued=True, holder=holder)
+        self.end_waiting_call()
+        holder["since_mono"] -= 1000
+        with unittest.mock.patch.object(gale_rx, "keyer_guard", lambda path: None):
+            self.r.release_held_past(time.monotonic())
+        self.assertNotIn("r1", self.r.claims)
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_a_queued_call_and_the_call_that_holds_the_radio(self):
+        first = self.holder(to="TEST3", ale="linked", ale_channel="N1")
+        self.waiting_call(None, queued=True, holder=first)
+        self.emcon_order()
+        self.turns(until=lambda: "RELEASE TEST3" in self.ale_lines)
+        self.r.ale.on_ended("UNLINKED", "TEST3", "released")
+        self.release_and_go_on()
+        self.assertEqual([ln for ln in self.ale_lines if ln.split()[0] == "LINK"], [])
+        self.assertEqual((self.r.claims, self.r.line), ({}, []))
+
+    def test_a_call_that_waits_without_emcon_is_placed(self):
+        self.waiting_call("tuner")
+        self.release_and_go_on()
+        self.assertEqual([ln for ln in self.ale_lines if ln.startswith("LINK")], [f"LINK {self.PEER}"])
+
+    def test_an_ale_link_the_far_station_started_stays(self):
+        self.ale_link_only("called")
+        self.emcon_order()
+        self.turns(1.5)
+        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
+        self.assertEqual(self.orders, [])
+
+
+class EmconEndsArqRadioHead(EmconEndsArq):
+    """The same on a radio head (issue #168): the unit's own gates and order, draws-send recorded."""
+
+    ASKS = {"emcon", "status"}  # the unit's gates read the whole status; the watch asks the short request
+    def setUp(self):
+        super().setUp()
+        test = self
+
+        class Unit(gale_rx.radio_head.DrawsUnit):
+            def __init__(self):
+                pass
+
+            def send(self, path, sha, dry=False, ale_answer=False, go=None, go_wait=False):
+                test.orders.append({"claim": "C1", "wav": path})
+                test.gk_hold.wait(5)
+                if (go and not os.path.exists(go)) or (test.core or {}).get("emcon") is not False:
+                    return gale_rx.radio_head.Outcome(False, 2, "not keyed")
+                return gale_rx.radio_head.Outcome(True, 0, "", dry=dry)
+
+            def hold_refusal(self):
+                return None
+
+        r = self.r
+        r.unit = lambda: True
+        r.cat = Unit()
+        r.conf["draws-dry-run"] = "yes"
+        r.unit_halt, r.unit_ale_t, r.unit_ale_call, r.unit_tokens, r.grants_changed = None, {}, {}, {}, 0.0
+        r.unit_ale_refusal = lambda: None
+        r.tables = {SVC_A: {"transmit": True, "messages": {"automatic_modes": ["ale"]}}}
+        for target, name, value in ((gale_rx, "sha256_file", lambda path: ("ab" * 32, 1)),
+                                    (gale_rx.radio_head, "wav_seconds", lambda path: 0.5)):
+            patch = unittest.mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_emcon_ends_an_idle_link_and_its_order_waiting_for_the_tuner(self):
+        self.link()
+        self.emcon_order()
+        self.turns(until=lambda: not self.r.claims)
+        self.assertIsNone(self.a.proc)
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "an idle 5066 link is ended too")
+        self.assertEqual(self.orders, [])
 
 
 class LiveRxLog(unittest.TestCase):
@@ -11977,7 +12515,7 @@ def handle(c, line):
         threading.Timer(0.2, frame, ("calling", w[1], after_call(w[1]))).start()
     elif w[0] == "RELEASE":
         frame("terminating", w[1], lambda ok, why: say("UNLINKED %s released" % w[1]) if ok
-              else say("UNLINKED %s released (TWAS not keyed: %s)" % (w[1], why)))
+              else say("UNLINKED %s released (the end of the link was not transmitted: %s)" % (w[1], why)))
     elif w[0] == "TXDONE":
         done(w[1], True)
     elif w[0] == "TXFAIL":

@@ -138,7 +138,7 @@ class Core:
 
     def __init__(self, events):
         self.events, self.emcon, self.training, self.queued, self.answers, self.takes = events, False, False, 0, True, True
-        self.written, self.call = 0, None
+        self.written, self.call, self.line = 0, None, None
 
     def __call__(self, req):
         if not self.answers:
@@ -149,6 +149,8 @@ class Core:
             assert req["on"] == "Y", "the setup must never turn radio silence off"
             self.events.append(("silence", "Y"))
             self.emcon = self.takes
+        elif req == {"cmd": "keying_settings"}:
+            return {"ok": True, "keying": {"ptt_line": self.line}}
         else:
             assert req == {"cmd": "status"}, req
         return {"ok": True, "emcon": self.emcon, "queued": self.queued, "written": self.written, **({"training": True} if self.training else {})}
@@ -377,6 +379,26 @@ class Complete(Base):
         self.assertLess(text.index("Replace it with new values?"), text.index("Type its address in the service"))
         self.assertEqual(after, before.replace("TESTB", "TESTD"))
         self.assertEqual(after.count("Far"), 1)
+
+    def peers_after(self, *replace):
+        """Far and Near with node addresses; then Far replaced. The peer list."""
+        self.play(CALL, *SERVICE, str(len(models()) + 1), "Far", "testb", "0x0000102", "Near", "testc", "0x0000103",
+                  "", "")
+        rel = "peer/amateur/peer_5066_addresses.txt"
+        self.assertEqual(self.files()[rel], "TESTB 0x0000102\nTESTC 0x0000103\n")
+        self.play("9", "1", "Far", "Y", *replace)
+        return self.files().get(rel)
+
+    def test_a_replaced_address_takes_its_node_address_line_with_it(self):
+        self.assertEqual(self.peers_after("testd", ""), "TESTC 0x0000103\n")
+
+    def test_a_replacement_with_the_same_address_keeps_the_node_address_line(self):
+        self.assertEqual(self.peers_after("testb"), "TESTB 0x0000102\nTESTC 0x0000103\n")
+
+    def test_a_node_address_line_that_another_contact_uses_stays(self):
+        self.play(CALL, *SERVICE, str(len(models()) + 1), "Far", "testb", "0x0000102", "Near", "testb", "", "")
+        self.play("9", "1", "Far", "Y", "testd", "")
+        self.assertIn("TESTB 0x0000102", self.files()["peer/amateur/peer_5066_addresses.txt"])
 
     def test_a_name_that_is_there_already_stays_with_no_y(self):
         before, after, text = self.add_again("n")

@@ -168,7 +168,7 @@ work_receiver() {
     # shellcheck disable=SC2086  # SDR_CMAKE is a test's list of options
     must cmake -S "$STATION_SRC" -B "$RECV/build" -DGALE_REPLAY_ONLY=OFF -DGALE_RTLSDR=OFF -DBUILD_TESTING=OFF \
         "-DMARSCOM_MODEM=$SRC/mARScom-modem" "-DMARSCOM_LINK=$SRC/mARScom-link" $SDR_CMAKE
-    ((DRY)) || say "  The receiver build can take some minutes."
+    ((DRY)) || say "  The receiver build can take a long time."
     must cmake --build "$RECV/build" -j "$(nproc)" --target ale-scan ale-engine
     if ((!DRY)) && [[ -z $SDR_CMAKE ]]; then
         grep -q libsdrplay_api <(ldd "$RECV/build/ale-scan") || die "ale-scan was built without the SDRplay driver."

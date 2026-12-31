@@ -1195,21 +1195,22 @@ is.
 {"cmd":"steps"}
 -> gale-key's steps reply [2], with "held": {"step":"bench","claim":"C-1a2b","service":"S",
                                              "channel":"<LABEL>","left_s":95} | null
-{"cmd":"step_prepare","step":"dummy_load"|"dummy_load_clear"|"ptt_line"}
+{"cmd":"step_prepare","step":"dummy_load"|"dummy_load_clear"|"ptt_line"|"ptt_line_clear"}
 {"cmd":"step_prepare","step":"bench"|"first_on_air","service":"S"[,"channel":"<LABEL>"]}
 -> {"ok":true,"step":"bench","token":"...","expires_s":120,"question":"...","phrase":"y",
     "confirm":{"kind":"bench","service":"S","channel":"<LABEL>","ptt":"rts","tone_hz":1000,"tone_s":5}}
 {"cmd":"step","step":"...","token":"...","phrase":"<the typed answer>"}
 -> dummy_load, ptt_line: {"ok":true,"marker":{"name":"DUMMY_LOAD_CONFIRMED","written":"...Z"}}
 -> dummy_load_clear: {"ok":true,"exit":0,"step":"dummy_load_clear"} (no marker: none is written)
+-> ptt_line_clear: {"ok":true,"exit":0,"step":"ptt_line_clear"} (no marker: none is written)
 -> bench, first_on_air, when the key ends: gale-key's key reply {"ok","exit","reason","keyed",
    "keyed_s","unkey",...}; for first_on_air also "marker"
 {"cmd":"step_cancel"} -> {"ok":true,"released":true|false}
 ```
 
-- **The steps that key nothing** (`dummy_load`, `dummy_load_clear`, `ptt_line`) go to gale-key as
-  its `prepare` of kind `step:dummy_load`, `step:dummy_load_clear` or `step:ptt_line`, and its
-  `step`, as they are. gale-key holds the token; the controller holds nothing for them.
+- **The steps that key nothing** (`dummy_load`, `dummy_load_clear`, `ptt_line`, `ptt_line_clear`) go
+  to gale-key as its `prepare` of kind `step:dummy_load`, `step:dummy_load_clear`, `step:ptt_line`
+  or `step:ptt_line_clear`, and its `step`, as they are. gale-key holds the token; the controller holds nothing for them.
 - **The clear step**, `dummy_load_clear`, clears the dummy-load confirmation [2, "The dummy-load
   interlock"]. It keys nothing, names no service, is made under EMCON as `dummy_load` is, and has
   a one-shot token of its own. Its question is "Clear the dummy-load confirmation: nothing keys
@@ -1220,6 +1221,9 @@ is.
   clear". A voided one may be cleared. It is not a row of `steps`: the `dummy_load` row's
   `written` says there is one to clear. The core passes it on as it does `dummy_load` (core
   `docs/api.md`, "Steps", phoenix_nest_mars#7).
+- **The clear step of the PTT line**, `ptt_line_clear`, takes back the PTT line step [2, "The steps
+  on the screen"]. It keys nothing, names no service, is made under EMCON, has a token of its own,
+  and is taken also when no step is recorded. Its typed answer is `CLEAR`.
 - **The steps that key** (`bench`, `first_on_air`) run this sequence. Steps 1 to 3 and 6 are Data
   link; steps 4 and 5 hand down to gale-key (Physical):
   1. **Claim** the radio for the step: owner `step`, kind `operator`, at the service's
@@ -1246,7 +1250,7 @@ is.
      (send sequence, steps 9 and 10). A held step with no act ends with its claim: at `hold_s`, or
      on `step_cancel`.
 - **Refusals**: "steps come from the core's unit only: <why>", "step is dummy_load,
-  dummy_load_clear, bench, ptt_line or first_on_air", "a step is under way", "no step is held", "the step held is <step>,
+  dummy_load_clear, bench, ptt_line, ptt_line_clear, first_on_air or ale_answer", "a step is under way", "no step is held", "the step held is <step>,
   not <step>", "the radio is not free (<why>)", "the tuner has not answered: nothing keys yet", and
   any refusal of the service's table, the channel table or the tune, as for `claim` and `tune`.
 - **What it reports up.** `steps` is gale-key's `steps` reply [2, "The state reported up"] with
@@ -1271,7 +1275,7 @@ is.
     `{"ok":true,"exit":0,"step":"dummy_load_clear"}`. A removal that fails or does not read back
     absent is refused with why. The prepare is refused when the last read found no file: "the
     dummy load is not confirmed: there is nothing to clear".
-  - `bench`, `ptt_line` and `first_on_air` do not apply on a radio head. Each row of `steps` carries
+  - `bench`, `ptt_line`, `ptt_line_clear` and `first_on_air` do not apply on a radio head. Each row of `steps` carries
     `"applies": false` and `ok` false, with its why. `step_prepare` and `step` refuse them with that
     why:
     - bench: "not on the 857Draws unit: every key on it needs the dummy-load interlock, and a send
@@ -1718,6 +1722,23 @@ Connect to the station's address and bind an unused SAP (the controller uses 13 
 Send to the peer's 5066 address on the station's outgoing ALE link. The same link, PTT, band and
 EMCON checks apply. The controller's record port and the core's per-service Unix sockets stay private.
 Leave the appliance-core launcher settings alone.
+
+**EMCON (#160, #168).** EMCON ends this station's 5066 link with nothing on the air, on a station with `gale-key` and
+on a radio head. A radio head's grants and gates are in "The called station's answer on a radio head".
+
+- The controller asks the core for EMCON before it orders each transmission. Under EMCON it orders none. `gale-key`
+  refuses one too.
+- While a 5066 link or request is held, it also asks every second, and at once when the core revokes every grant.
+- Under a link this station started: the node's requests are rejected with EMCON as the reason, the node is stopped
+  and starts again with nothing queued, and the ALE link is released. Its TWAS is not keyed, also when EMCON is off
+  again by then.
+- An ALE link or call this station started is released in the same way when it has no 5066 link on it. A call that
+  waits for the radio, the tuner or `ale-link` ends at once, and `status.ale.last` says that EMCON is on.
+- A message that waits in the controller is not ended. It stays `written` in the core, so the core's release question
+  counts it. It goes out only if the operator confirms the release.
+- A link the far station started stays, so what that station sends is still received. A request of this station's on
+  it is rejected as above, and the node is stopped.
+- A core that does not answer ends no link. Nothing is ordered meanwhile.
 
 **The node.** gale-rx runs one `s5066-node` (docs/s5066-node.md) as its child, in the service ale-link runs in,
 once `gale-rx.conf` names it (`s5066-node`). It is the node's client on SIS, one TCP connection per SAP (13 and 14,

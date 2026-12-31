@@ -50,6 +50,8 @@
 # transmitter on this computer by USB (gale-key installed, not enabled) and the LDG tuner daemon. For a
 # transmitter on a Raspberry Pi it installs this computer's side only and never changes the Pi.
 # MARSCOM_INDEX_REF=REF takes the pins of that index commit or branch (first run: main).
+# The version of this folder must be that of the version list (docs/operator-setup.md, "Update a station"). If the
+# files that the installer uses differ, the run stops with exit 2 before any change.
 # MARSCOM_GIT_BASE=URL takes the sources from URL/REPO.git instead of GitHub.
 # A run that Ctrl-C, TERM or HUP stops ends with 130, 143 or 129, after the lock check.
 # --fresh is in scripts/install_fresh.sh. Design: docs/install-from-scratch.md.
@@ -127,6 +129,7 @@ ARGS=("$@")  # as given, for a message that shows the command
 INDEX_GIVEN=${MARSCOM_INDEX_REF-}  # as given: the run changes the variable
 STOPPED='' RUNNING=0 LAST=''  # the signal that stopped the run; the stages run; the last stage that ended
 FETCHING=0  # the download of an update, before a source folder moves
+VERSION_LATE=0  # git was not there: the version of this folder is compared after stage 3
 VALUES_PY=$STATION_SRC/scripts/station_values.py
 IDLE_SRC=$STATION_SRC/integration/tools/health_sample.py  # the idle CPU sampler
 RADIO_PY=$STATION_SRC/scripts/station_radio.py
@@ -198,12 +201,67 @@ die() {
     exit 1
 }
 would() { printf '  would %s\n' "$*"; }
+
+# While a command runs for a long time, the screen says so: after PROGRESS_FIRST seconds, then each GAP seconds. Only a
+# run on a terminal does this, and only on the screen: the log and the output that a program reads do not change.
+PROGRESS=0 PROGRESS_FIRST=30 TICKER='' GAP=0
+progress_gap() {  # progress_gap SECONDS_SO_FAR; sets GAP. Lines get rarer, so hours do not fill the screen.
+    GAP=$(($1 < 300 ? 60 : $1 < 1800 ? 300 : 600))
+}
+progress_what() {  # progress_what COMMAND...: what it does, in plain words
+    case " $* " in
+        *" apt-get "*) echo "packages" ;;
+        *"/packaging/install.sh "*) echo "message core, build and tests" ;;
+        *" npm "*" ci "*) echo "npm packages" ;;
+        *" cmake --build "*) echo "build of programs" ;;
+        *" fetch "*) echo "download of the sources" ;;
+        *) if [[ -n $CURRENT ]]; then echo "${NAMES[CURRENT],,}"; else echo "preparation"; fi ;;
+    esac
+}
+# The lines of one command, until its input ends. No process of its own waits: read does, so nothing can stay behind,
+# also when the installer is killed. A sudo command can wait for a password, and then it does not work yet.
+progress_lines() {  # progress_lines WHAT FIRST_WORD
+    local start=$SECONDS s t ask=0
+    [[ $2 != sudo ]] || ask=1
+    GAP=$PROGRESS_FIRST
+    while true; do
+        read -r -t "$GAP"
+        (($? > 128)) || return 0
+        s=$((SECONDS - start))
+        if ((s < 60)); then t="$s seconds"
+        elif ((s < 3600)); then t="$((s / 60)) min"
+        else t="$((s / 3600)) h $((s % 3600 / 60)) min"; fi
+        # -N: this question must not make the password of sudo count longer.
+        if ((ask)) && sudo -n -N true 2>/dev/null; then ask=0; fi
+        if ((ask)); then
+            printf '\n  This command has not ended: %s. Time: %s. If the screen asks for your password, type it.\n' "$1" "$t"
+        else
+            printf '  The installer still works: %s. Time: %s.\n' "$1" "$t"
+        fi
+        progress_gap "$s"
+    done
+}
+# The command gets 7>&-: the lines end when the installer closes 7. Its standard input does not change.
+progress_start() {  # progress_start COMMAND...
+    ((PROGRESS)) || return 0
+    exec 7> >(progress_lines "$(progress_what "$@")" "$1" >&3 2>/dev/null)
+    TICKER=$!
+}
+progress_stop() {  # no line comes after this
+    [[ -n $TICKER ]] || return 0
+    exec 7>&-
+    kill -KILL "$TICKER" 2>/dev/null  # not only the closed 7: a function that was cut by a signal can still hold it
+    wait "$TICKER" 2>/dev/null
+    TICKER=''
+}
 # Run a command. Its output goes to the log. A dry run only prints it.
 run() {
     if ((DRY)); then would "run: $*"; return 0; fi
     log "+ $*"
-    "$@" 2>&1 | mask >>"$LOG"
+    progress_start "$@"
+    "$@" 2>&1 7>&- | mask >>"$LOG" 7>&-
     local rc=${PIPESTATUS[0]}
+    progress_stop
     log "= exit $rc"
     return "$rc"
 }
@@ -216,8 +274,10 @@ must() {
 quiet() {
     if ((DRY)); then would "run: $*"; return 0; fi
     log "+ $*"
-    "$@" >/dev/null 2>&1
+    progress_start "$@"
+    "$@" >/dev/null 2>&1 7>&-
     local rc=$?
+    progress_stop
     log "= exit $rc"
     ((rc == 0)) || die "This command failed: $*"
 }
@@ -239,8 +299,10 @@ network_fault() {  # network_fault PATTERN OUTPUT
 download_try() {  # download_try COMMAND...
     local rc
     log "+ $*"
-    DOWNLOAD_OUT=$("$@" 2>&1)
+    progress_start "$@"
+    DOWNLOAD_OUT=$("$@" 2>&1 7>&-)
     rc=$?
+    progress_stop
     [[ -z $DOWNLOAD_OUT ]] || printf '%s\n' "$DOWNLOAD_OUT" | mask >>"${LOG:-/dev/null}"
     log "= exit $rc"
     return "$rc"
@@ -250,11 +312,11 @@ download_try() {  # download_try COMMAND...
 download_failed() {  # download_failed 1|0 (the network or not) WHAT
     local text="The command for $2 failed. This is not a network failure. The log gives the cause."
     (($1 == 0)) || text="The internet connection broke. The download of $2 did not finish. You can start the setup again."
-    tail -n 30 "$LOG" >&2
+    [[ -z $LOG ]] || tail -n 30 "$LOG" >&2
     ((FRESH && !FRESH_BEGUN)) || die "$text"
     [[ -e $FRESH_UNITS ]] || text+=" The old installation was not changed."
     say "REFUSED: $text" >&2
-    say "The log is $LOG" >&2
+    [[ -z $LOG ]] || say "The log is $LOG" >&2
     exit 2
 }
 # The one rule for the tries of a download: six when a try fails soon, and three that lasted 45 s or more are the
@@ -358,6 +420,170 @@ apt_download() {  # apt_download OPTION... PACKAGE...
     ((!APT_READY && !DRY)) || return 0
     local again=0
     retry "the packages" packages_try "$@" || download_failed 1 "the packages"
+}
+
+# ---- The version of this folder ----
+# The files of this folder go with the programs of one version list: the folder and the list must be of one version.
+# A merge commit, documents and tests can differ, so the files that the installer uses are compared, not the commit.
+# A file that the version list takes from another repository (station-files.txt: the test tools) is not compared: an
+# assembled tree holds that repository's file at the path.
+VERSION_SKIP=''  # those paths, one on each line
+other_files() { awk '$1 != "station" && NF == 3 {print $3}' "$@" 2>/dev/null; }
+listed_station() { awk '$1 == "mARScom-station" && $2 ~ /^[0-9a-f]+$/ && length($2) == 40 {print $2}' "$@" 2>/dev/null; }
+own_head() { [[ -e $OWN/.git ]] && git -C "$OWN" rev-parse --verify -q HEAD 2>/dev/null; }
+own_has() { [[ -e $OWN/.git ]] && git -C "$OWN" cat-file -e "$1^{commit}" 2>/dev/null; }
+own_name() {  # "version X", or that it has none
+    local head
+    head=$(own_head) && echo "version ${head:0:12}" || echo "a folder with no version (it is not a git folder)"
+}
+# True when each file that the installer uses of version PIN, as repository REPO holds it, is the same in this folder.
+same_files() {  # same_files REPO PIN
+    local meta path list got want=() paths=()
+    list=$(git -C "$1" ls-tree -r "$2" -- scripts tools plans integration/tools/health_sample.py 2>/dev/null) || return 1
+    while IFS=$'\t' read -r meta path; do
+        [[ $'\n'$VERSION_SKIP$'\n' != *$'\n'"$path"$'\n'* ]] || continue
+        [[ -f $OWN/$path ]] || return 1
+        want+=("${meta##* }") paths+=("$path")
+    done <<<"$list"
+    ((${#paths[@]})) || return 1
+    got=$(cd "$OWN" && git hash-object --no-filters -- "${paths[@]}" 2>/dev/null) || return 1
+    [[ $got == "$(printf '%s\n' "${want[@]}")" ]]
+}
+version_repo() {  # version_repo: an empty repository for what the comparison reads; sets VERSION_REPO
+    VERSION_REPO=$STATE/version-check
+    rm -rf "$VERSION_REPO"
+    ((RUNNING)) || trap 'rm -rf "$STATE/version-check"' EXIT  # also when the download fails
+    git init -q --bare "$VERSION_REPO" || die "Cannot make $VERSION_REPO"
+}
+# The index version on main whose list names station version $1; nothing when there is none or it cannot be read.
+index_of() {
+    local c
+    version_repo
+    git -C "$VERSION_REPO" fetch -q --depth=200 "$GIT_BASE/mARScom.git" main >/dev/null 2>&1 || return 0
+    for c in $(git -C "$VERSION_REPO" log --format=%H FETCH_HEAD -- station-pins.txt 2>/dev/null); do
+        [[ $(git -C "$VERSION_REPO" show "$c:station-pins.txt" 2>/dev/null | listed_station) != "$1" ]] ||
+            { echo "$c"; return 0; }
+    done
+}
+version_lines() {  # version_lines COMMAND...: the lines to type in this folder, then the start of the installer
+    local start
+    if [[ -n ${MARSCOM_GUIDED_RUN-} ]]; then start=${MARSCOM_GUIDED_RUN% }
+    else start=$(printf '%q ' scripts/install.sh "${ARGS[@]}"); start=${start% }; fi
+    printf '  cd %q\n' "$OWN"
+    printf '  %s\n' "$@" "$start"
+}
+# The lines that get the version that the list names.
+version_of_list() {  # version_of_list PIN
+    local lines=()
+    [[ -z $INDEX_GIVEN ]] || lines+=("export MARSCOM_INDEX_REF=$(printf '%q' "$INDEX_GIVEN")")
+    if [[ -e $OWN/.git && -n $(git -C "$OWN" remote 2>/dev/null) ]]; then
+        version_lines "git fetch" "git checkout ${1:0:12}" "${lines[@]}"
+    else
+        printf '  git clone %q mARScom-station-%s\n' "$GIT_BASE/mARScom-station.git" "${1:0:12}"
+        printf '  cd mARScom-station-%s\n' "${1:0:12}"
+        printf '  git checkout %s\n' "${1:0:12}"
+        ((!${#lines[@]})) || printf '  %s\n' "${lines[@]}"
+        printf '  scripts/install.sh%s\n' "${MARSCOM_GUIDED_RUN:+ --guided}"
+    fi
+}
+version_refused() {  # version_refused PIN LAST_SENTENCE
+    local head index=''
+    head=$(own_head) || head=''
+    [[ -n $INDEX_GIVEN || -z $head ]] || index=$(index_of "$head")
+    echo "REFUSED: This folder and the version list are not of the same version. $2"
+    echo "  This folder is $(own_name) of mARScom-station: $OWN"
+    echo "  The version list names version ${1:0:12}."
+    [[ -z $INDEX_GIVEN ]] || echo "  You gave this list with MARSCOM_INDEX_REF=$INDEX_GIVEN."
+    if [[ -n $index ]]; then
+        echo "To install the version of this folder, type:"
+        version_lines "export MARSCOM_INDEX_REF=$index"
+        echo "To install the version that the list names, type:"
+        version_of_list "$1"
+        return 0
+    fi
+    echo "To install the version that the list names, type:"
+    version_of_list "$1"
+    [[ -z $INDEX_GIVEN && -n $head ]] || return 0
+    echo "To install the version of this folder, type this. Put the index version that came with your station"
+    echo "version in place of INDEX_VERSION:"
+    version_lines "export MARSCOM_INDEX_REF=INDEX_VERSION"
+}
+# Compare this folder with the version that the list names. The run goes on, or ends here with exit 2.
+version_check() {  # version_check PIN [LAST_SENTENCE]
+    local pin=$1 repo=$OWN text
+    [[ -n $pin ]] || { say "Version: the version list names no version of mARScom-station. This folder is not compared."; return 0; }
+    [[ $(own_head) != "$pin" ]] || return 0
+    if ! own_has "$pin"; then
+        if ((DRY)); then would "compare the files of this folder with mARScom-station version ${pin:0:12}"; return 0; fi
+        version_repo
+        repo=$VERSION_REPO
+        net_get "the list of files of mARScom-station" git -C "$repo" fetch -q --depth=1 "$GIT_BASE/mARScom-station.git" "$pin"
+    fi
+    if same_files "$repo" "$pin"; then
+        say "Version: this folder is $(own_name). The version list names version ${pin:0:12} of mARScom-station."
+        say "  The files that the installer uses are the same. The run goes on."
+    elif ((DRY)); then  # a dry run changes nothing and ends well: it says what a run does
+        say "A run stops here: this folder is $(own_name), and the version list names version ${pin:0:12}."
+    else
+        text=$(version_refused "$pin" "${2:-Nothing was changed.}")
+        say "$text" >&2
+        [[ -z $LOG ]] || say "The log is $LOG" >&2
+        rm -rf "$STATE/version-check" "$STATE/fresh-index"
+        exit 2
+    fi
+}
+# Before the first change: the version list that this run will use, and this folder. --fresh does this in fresh_pins.
+version_gate() {
+    local list=$SRC/mARScom/station-pins.txt pin sources=1
+    ((EUID != 0)) || return 0  # stage 0 refuses
+    if [[ -n $ONLY ]]; then ((ONLY >= 3)) || return 0; ((ONLY == 3)) || sources=0
+    else ((TO >= 3)) || return 0; fi
+    if [[ $STATION_SRC != "$OWN" ]]; then
+        say "Version: this script is alone, with no mARScom-station folder, so it has no version of its own."
+        say "  The station files come from the version list."
+        return 0
+    fi
+    if ((sources)) && [[ -n ${MARSCOM_INDEX_REF-} || ! -f $list ]]; then
+        if ((DRY)); then would "compare the version of this folder with the version list of the index"; return 0; fi
+        if ! command -v git >/dev/null; then
+            VERSION_LATE=1
+            say "Version: git is not installed. This folder is compared with the version list after stage 3."
+            return 0
+        fi
+        version_repo
+        net_get "the version list" git -C "$VERSION_REPO" fetch -q --depth=1 "$GIT_BASE/mARScom.git" \
+            "${MARSCOM_INDEX_REF:-main}"
+        pin=$(git -C "$VERSION_REPO" show FETCH_HEAD:station-pins.txt 2>/dev/null | listed_station)
+        VERSION_SKIP=$(git -C "$VERSION_REPO" show FETCH_HEAD:station-files.txt 2>/dev/null | other_files)
+        # The stages take the very list that was compared.
+        MARSCOM_INDEX_REF=$(git -C "$VERSION_REPO" rev-parse FETCH_HEAD) || die "The version list cannot be read."
+        export MARSCOM_INDEX_REF
+    else
+        [[ -f $list ]] || return 0  # a later stage with no list: that stage refuses
+        pin=$(listed_station "$list")
+        VERSION_SKIP=$(other_files "$SRC/mARScom/station-files.txt")
+    fi
+    version_check "$pin"
+    ((DRY)) || rm -rf "$STATE/version-check"
+}
+# --verify. Reads only, no network. Returns 1 when this folder is not of the version of the installed list, and leaves
+# the cause in version.cause for the check of Station Setup.
+version_verify() {
+    local pin
+    [[ $STATION_SRC == "$OWN" ]] || return 0
+    pin=$(listed_station "$SRC/mARScom/station-pins.txt")
+    VERSION_SKIP=$(other_files "$SRC/mARScom/station-files.txt")
+    [[ -n $pin && $(own_head) != "$pin" ]] || return 0
+    if ! own_has "$pin"; then
+        echo "Version: this folder is $(own_name). The installed version list names version ${pin:0:12}."
+        echo "  This folder does not hold that version, so the two are not compared."
+        return 0
+    fi
+    ! same_files "$OWN" "$pin" || return 0
+    { echo "The versions do not agree. This folder is $(own_name). The installed version list names version ${pin:0:12}."
+      echo "To update the station, see \"Update a station\" in docs/operator-setup.md."
+    } | tee "$STATE/version.cause"
+    return 1
 }
 
 # ---- Stage 0: preflight ----
@@ -726,7 +952,7 @@ work_4() {
     record "$STATE/owns-core" "The message core and its data on this account were made by scripts/install.sh."
     must rm -rf "$CORE"
     must python3 -IB "$SRC/mARScom-apps/assemble.py" "$SRC/mARScom-network" "$SRC/mARScom-contracts" "$CORE"
-    ((DRY)) || say "  The build and its tests can take some minutes."
+    ((DRY)) || say "  The build and its tests can take a long time. On a slow computer they can take hours."
     # Builds, runs ctest, installs into ~/.local and writes the settings file and the user unit.
     must sh "$CORE/packaging/install.sh"
     record "$STATE/core.pins" "$(core_pins)"
@@ -1558,8 +1784,10 @@ save_record() {
 }
 verify() {
     local bad=0
+    rm -f "$STATE/version.cause"
     [[ -f $STATE/installed.record ]] || { echo "No record of an install. Run scripts/install.sh first." >&2; return 2; }
     not_in_use || bad=1
+    version_verify || bad=1
     if diff <(cat "$STATE/installed.record") <(installed_record) >"$STATE/verify.diff"; then
         echo "Verify: the installed files and units match the record."
         return "$bad"
@@ -1931,6 +2159,7 @@ stage() {
 stopped() {  # stopped NAME STATUS
     trap '' INT TERM HUP PIPE
     exec >&3 2>&4  # the signal can come while the output of a command goes to another place
+    progress_stop
     STOPPED=$1
     if ((RUNNING)); then say "Stopped by $1. Wait: the lock check runs."
     else say "Stopped by $1. The run did not complete. Start the same command again."; fi
@@ -2057,7 +2286,8 @@ finish() {
     exit "$rc"
 }
 
-exec 3>&1 4>&2  # for stopped()
+exec 3>&1 4>&2  # for stopped() and the progress lines
+[[ ! -t 3 ]] || PROGRESS=1
 trap 'stopped Ctrl-C 130' INT
 trap 'stopped TERM 143' TERM
 trap 'stopped HUP 129' HUP
@@ -2081,6 +2311,7 @@ if ((UNDO)); then
     say "Later runs keep the desktop. To turn it off again: scripts/install.sh --quiet"
     exit 0
 fi
+((FRESH)) || version_gate  # before the first change
 trap finish EXIT
 RUNNING=1
 stage 0
@@ -2100,6 +2331,10 @@ for n in {1..9}; do
     if [[ -n $ONLY ]]; then ((n == ONLY)) || continue; else ((n <= TO)) || continue; fi
     ((n != 3)) || update_fetch
     stage "$n"
+    if ((n == 3 && VERSION_LATE)); then
+        VERSION_SKIP=$(other_files "$SRC/mARScom/station-files.txt")
+        version_check "$(listed_station "$SRC/mARScom/station-pins.txt")" "The programs were not built."
+    fi
     # The controller is needed again for the stages after the radio.
     ((!FRESH || n != 8)) || fresh_resume system gale-rx.service
 done

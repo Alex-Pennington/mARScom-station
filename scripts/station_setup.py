@@ -87,7 +87,9 @@ def problems(files, state, api, run=checked, folder=VALUES, boot=False, notes=No
     if not absent and not run(["systemctl", "is-active", "--quiet", gs.CONTROLLER]):
         errors.append("Controller stopped. Check the radio interface. Then restart the computer and check again.")
     if not run(["bash", gs.INSTALL, "--verify"]):
-        errors.append("Installed files or services differ. Run the installer again and check the station call.")
+        # --verify leaves this file when the version of the release folder is the cause.
+        errors.append((sv.read_text(os.path.join(state, "version.cause")) or "").strip() or
+                      "Installed files or services differ. Run the installer again and check the station call.")
     if len(errors) > absent:
         return errors
     twice = gs.double_names(gs.book_rows(files))
@@ -127,7 +129,7 @@ def problems(files, state, api, run=checked, folder=VALUES, boot=False, notes=No
                 break
     if "radios.json" in files and not absent:
         # Use the same installed table, audio card and PTT checks as the editor.
-        editor = gs.Setup(gs.Folder(str(folder)), gs.Screen())
+        editor = gs.Setup(gs.Folder(str(folder)), gs.Screen(), core=api)
         fault = editor.radio_not_installed()
         try:
             check_radio(files, editor.system)
@@ -425,7 +427,12 @@ class Editor(gs.Setup):
         except (bench.s0.Failed, bench.s0.Driver, OSError) as e:
             s.refused(f"the test failed: {e}.", f"{off} Then select this again.")
             return
-        if not s.confirm("Did the TX light come on during the tone, and go off after it?"):
+        try:
+            light = s.confirm("Did the TX light come on during the tone, and go off after it?")
+        except BaseException:  # stop, Ctrl+C or the end of the input is not a yes
+            s.say("", *self.clear_ptt_line(bench, io))
+            raise
+        if not light:
             self.no_tx_light(bench, io)
             return
         try:
@@ -435,9 +442,25 @@ class Editor(gs.Setup):
             return
         s.say("", "THE TRANSMIT TEST IS DONE. The station has recorded it.",
               "Next: on the station screen open SETTINGS, then STEPS. Do FIRST ON AIR.",
-              "It transmits on the antenna. Read its question first.")
+              "It transmits on the antenna. Read its question first.",
+              "This test counts for one hour. Do FIRST ON AIR in this time. After that, STEPS shows the bench key",
+              "as the next step, and you must do this test again.")
+
+    def clear_ptt_line(self, bench, io):
+        """Takes back an earlier PTT line step, for both lines; the lines that tell the person the result."""
+        try:
+            with gs.signals_noted():  # a Ctrl+C must not stop the clear
+                bench.ptt_line_clear(io, lambda _line: None)
+        except Exception as e:  # noqa: BLE001 - each failure must reach the person
+            why = str(e) or type(e).__name__
+            return ["THE STATION COULD NOT CLEAR THE PTT LINE STEP.", "SWITCH THE RADIO OFF. DO NOT TRANSMIT.",
+                    "An earlier PTT line step can still be recorded.",
+                    f"Send this text to the person who supports you: {gs.plain(why)}"]
+        return ["The station now has no PTT line step, for RTS or for DTR. It does not send a message until this "
+                "test is good."]
 
     def no_tx_light(self, bench, io):
+        cleared = self.clear_ptt_line(bench, io)
         try:
             steps = bench.rows(io)
         except bench.s0.Refused:
@@ -448,13 +471,12 @@ class Editor(gs.Setup):
             "If the TX light is ON NOW: switch the radio off.",
             "If it did not come on, or did not go off:",
             f"  1. On the station screen open SETTINGS. Change PTT line to {other}.",
-            "     The station uses it at once. Do not change Radio in this setup for it.",
-            "     A later install here says that the station keeps its PTT line. This is correct.",
+            "     The station uses it at once. The next install here shows the two PTT lines: choose 1 to keep",
+            "     the line of the station.",
             "     If your interface has an RTS/DTR switch, set it to the same line.",
             "  2. Examine the plug of the PTT adapter.",
             "Then select this test again.",
-            *(["An earlier PTT line step stays recorded. Do not transmit until this test is good."]
-              if (steps.get("ptt_line") or {}).get("ok") is True else []))
+            "", *cleared)
 
     def book(self):
         live = self.live_contacts()

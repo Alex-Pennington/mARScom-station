@@ -166,7 +166,7 @@ def cpufreq(r):
 # Exact code passed by fresh_station.py to python3 -I -c. The sampler is
 # installed as a standalone script. The fixture test checks this fingerprint
 # against the real BOOT constant so a bootstrap edit cannot silently drift.
-FRESH_BOOT_SHA256 = "754b7994d58e1ece5ae4da84013ac5db6280b8f46799dfcb597bf1362f581d71"
+FRESH_BOOT_SHA256 = "a781de5d2ced8e9d28326cfcc748ff7e40de220ba6f11a549077a1ee6afc93e1"
 FRESH_BOOT_PROCESS = "python3:fresh-station-bootstrap"
 DEPLOY_BOOT_SHA256 = "cbf8120c0ccde8c81c9155e05afafb06fd36ca0075c8a942dd4e8e1083c797db"
 DEPLOY_BOOT_PROCESS = "python3:station-deploy-bootstrap"

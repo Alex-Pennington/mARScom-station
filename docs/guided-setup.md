@@ -140,14 +140,17 @@ Station Setup (`scripts/station_setup.py`) has this choice, not `guided_setup.py
 one choice of the setup that transmits.
 
 The key is in ARS (the one service table with `keying.step0_bench`), and gale-key keys no service in which the station
-has no address. A PTT line changed in SETTINGS on the station screen keys at once; the setup keeps it at a later
-install, and then reports it (`kept`).
+has no address. A PTT line changed in SETTINGS on the station screen keys at once. The review of the next
+install asks about it; to keep it (choice 1) writes it into `core-settings.conf` and `gale-key.conf`. The core
+setting is the one place of the line: the installed `gale-key.conf` keeps the first line only.
 
 1. It reads the station. If your address in ARS is missing, DUMMY LOAD is not confirmed, radio silence is on, the transmit programs are off or another
    key runs, it names that one thing and changes nothing.
 2. Only Y after "Transmit the tone now?" keys. The key is `tools/bench_steps.py`'s bench step, through the core's
    `step_prepare` and `step_confirm`, with every gate. Ctrl+C sends the unkey and waits.
-3. It asks if the TX light came on for the tone and went off after it. Only Y makes the PTT line step.
+3. It asks if the TX light came on for the tone and went off after it. Only Y makes the PTT line step. Any other answer, `stop`, the end of the input or a second Ctrl+C clears an
+   earlier PTT line step for both lines (`ptt_line_clear`); if the clear fails, the setup tells the person to switch
+   the radio off. The bench key counts for one hour.
 
 ## Stop the transmit programs, also at each start
 

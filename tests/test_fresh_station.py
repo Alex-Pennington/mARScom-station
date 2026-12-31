@@ -3790,13 +3790,17 @@ class BareSaga(unittest.TestCase):
 
 class BareSources(BareSaga):
     def stage3(self, env):
-        """The source stage of scripts/install.sh, cut from the script, on the station home."""
+        """The source stage of scripts/install.sh, cut from the script, on the station home, with the installer's own
+        output and download functions, cut the same way."""
+        def cut(start, end):
+            return self.install_sh.split(f"# ---- {start} ----")[1].split(f"# ---- {end}")[0]
         base = re.search(r"(?m)^GIT_BASE=.*$", self.install_sh).group(0)
-        stage = self.install_sh.split("# ---- Stage 3: sources at the index's pins ----")[1].split("# ---- Stage 4")[0]
         repos = " ".join(self.REPOS + ("mARScom-station",))
-        script = (f"set -u\n{base}\nSRC=$HOME/src REPOS=({repos}) FETCHED='' DRY=0\n"
-                  "must() { \"$@\" || exit 1; }\nlog() { echo \"$*\"; }\ndie() { echo \"$*\"; exit 1; }\n"
-                  f"{stage}\nwork_3 && fetch phoenix_nest_mars {self.draws}\n")
+        script = (f"set -u\n{base}\nSRC=$HOME/src REPOS=({repos}) FETCHED='' DRY=0 FRESH=0 CURRENT=3\n"
+                  "LOG=$HOME/install.log\n"
+                  f"{cut('Output and log', 'Downloads')}{cut('Downloads', 'The version of this folder')}"
+                  f"{cut('Stage 3: sources at the index' + chr(39) + 's pins', 'Stage 4')}"
+                  f"work_3 && fetch phoenix_nest_mars {self.draws}\n")
         return subprocess.run(["bash", "-c", script], env=dict(os.environ, **env), capture_output=True, text=True,
                               timeout=60)
 

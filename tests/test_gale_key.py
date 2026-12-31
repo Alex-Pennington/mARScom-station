@@ -149,7 +149,7 @@ runpy.run_path(TOOL, run_name="__main__")
 '''
 
 FAKE_APLAY = r'''#!/usr/bin/env python3
-import json, os, sys, time
+import json, os, sys, time, wave
 rec = os.environ["FAKE_APLAY_LOG"]
 def log(d):
     try:
@@ -168,7 +168,14 @@ if pcm:
     with open(pcm, "w") as f:
         f.write(f"state: RUNNING\nowner_pid   : {owner}\ntrigger_time: {trig:.9f}\ntstamp      : {trig:.9f}\n")
     log({"trigger": trig, "wall": wall, "trigger_wall": time.time()})
-time.sleep(float(os.environ.get("FAKE_APLAY_SLEEP", "0.3")))
+length = os.environ.get("FAKE_APLAY_SLEEP")
+if length is None:  # as a sound card: the audio takes its own length (gale-key refuses a player that ends early)
+    try:
+        with wave.open(sys.argv[-1], "rb") as w:
+            length = w.getnframes() / w.getframerate()
+    except (OSError, EOFError, wave.Error):
+        length = 0.3
+time.sleep(float(length))
 if pcm:
     with open(pcm, "w") as f:
         f.write("closed\n")
@@ -2898,6 +2905,68 @@ class Steps(InProcess):
             self.assertNotIn(str(hz[0]), text)
 
 
+class PttLineClearStep(InProcess):
+    """ptt_line_clear on gale-key's socket (typed CLEAR): taken with no step recorded and with a bad keying
+    file; it ends the standing grants, also when the approver then fails."""
+
+    def setUp(self):
+        super().setUp()
+        self.enable_air()
+        self.set_call(SVC_CALL, self.auto_identity)
+        self.set_call(SVC_CALL, self.svc_identity)
+        self.asked, self.reply = [], {"ok": True, "cleared": {"name": gale_key.PTT_CONFIRMED_NAME, "was": True}}
+        for p in (unittest.mock.patch.dict(os.environ, {"GALE_KEY_TEST_CONFIRM_MIN_S": "0"}),
+                  unittest.mock.patch.object(gale_key, "approver_ask",
+                                             lambda hc, step: self.asked.append(step) or self.reply)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def clear(self, phrase="CLEAR"):
+        prep = self.h({"cmd": "prepare", "kind": "step:ptt_line_clear"})
+        self.assertTrue(prep["ok"], prep)
+        self.assertEqual((prep["confirm"]["step"], prep["confirm"]["phrase"], prep["confirm"]["question"]),
+                         ("ptt_line_clear", "CLEAR", gale_key.PTT_CLEAR_QUESTION))
+        return self.h({"cmd": "step", "step": "ptt_line_clear", "token": prep["token"], "phrase": phrase})
+
+    def grant(self):
+        prep = self.h({"cmd": "prepare", "kind": "standing:machine", "service": "auto-svc"})
+        self.assertTrue(self.h({"cmd": "grant", "mode": "machine", "service": "auto-svc", "token": prep["token"]})["ok"])
+        self.assertTrue(self.s.grants)
+
+    def test_the_answer_is_clear_and_the_approver_is_asked(self):
+        self.assertEqual(self.clear("IT KEYED")["exit"], gale_key.EXIT_REFUSED)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.clear(), {"ok": True, "exit": 0, "step": "ptt_line_clear"})
+        self.assertEqual(self.asked, ["ptt_line_clear"])
+        self.assertNotIn("key-up", self.events())
+
+    def test_a_token_of_another_step_is_refused(self):
+        prep = self.h({"cmd": "prepare", "kind": "step:dummy_load"})
+        rep = self.h({"cmd": "step", "step": "ptt_line_clear", "token": prep["token"], "phrase": "CLEAR"})
+        self.assertIn("another question", rep["reason"])
+        self.assertEqual(self.asked, [])
+
+    def test_it_is_taken_with_no_step_and_a_bad_keying_file(self):
+        os.unlink(os.path.join(self.state, gale_key.PTT_CONFIRMED_NAME))
+        self.assertTrue(self.clear()["ok"])
+        self.keying(cat_ptt=True)
+        self.assertTrue(self.clear()["ok"])
+        self.assertEqual(self.asked, ["ptt_line_clear"] * 2)
+
+    def test_it_ends_the_standing_grants(self):
+        self.grant()
+        self.assertTrue(self.clear()["ok"])
+        self.assertEqual(self.s.grants, {})
+
+    def test_a_failed_clear_says_so_and_still_ends_the_standing_grants(self):
+        self.grant()
+        self.reply = {"ok": False, "reason": "the approver did not answer"}
+        rep = self.clear()
+        self.assertEqual((rep["ok"], rep["exit"], rep["reason"]),
+                         (False, gale_key.EXIT_FAILED, "the approver did not answer"))
+        self.assertEqual(self.s.grants, {})
+
+
 class ApproverChecks(InProcess):
     """The root approver (docs/gale-tx.md, "The approver"): only gale-key's own unit asks it, and it
     checks the key log and the markers itself before it writes."""
@@ -2969,6 +3038,53 @@ class ApproverChecks(InProcess):
         self.assertIn("not confirmed", str(cm.exception))
         self.assertEqual(self.keylog()[-1]["event"], "interlock-cleared")
         self.assertFalse(self.ask("dummy_load_clear")["cleared"]["was"])
+
+    def confirmed(self, ptt="rts"):
+        self.marker(gale_key.PTT_CONFIRMED_NAME, ptt=ptt)
+        self.s.check_ptt_line(self.s.markers(), ptt)
+
+    def test_the_ptt_line_clear_removes_the_step_for_both_lines_and_nothing_else(self):
+        self.confirmed("rts")
+        self.marker(gale_key.ON_AIR_NAME)
+        self.assertTrue(self.ask("dummy_load")["ok"])
+        rep = self.ask("ptt_line_clear")
+        self.assertEqual((rep["ok"], rep["cleared"]["name"], rep["cleared"]["was"]),
+                         (True, gale_key.PTT_CONFIRMED_NAME, True))
+        self.assertEqual(self.keylog()[-1]["event"], "ptt-cleared")
+        self.assertEqual(sorted(n for n in os.listdir(self.state) if n.isupper()),
+                         [gale_key.INTERLOCK_NAME, gale_key.ON_AIR_NAME])
+        for line in ("rts", "dtr"):
+            with self.subTest(line), self.assertRaises(gale_key.Interlock):
+                self.s.check_ptt_line(self.s.markers(), line)
+
+    def test_the_ptt_line_clear_removes_a_step_of_the_line_that_is_not_in_use(self):
+        """A changed line and back: the step of the other line must not count again."""
+        self.confirmed("dtr")  # the keying file is on rts
+        self.assertTrue(self.ask("ptt_line_clear")["cleared"]["was"])
+        with self.assertRaises(gale_key.Interlock):
+            self.s.check_ptt_line(self.s.markers(), "dtr")
+
+    def test_the_ptt_line_clear_with_no_step_recorded(self):
+        rep = self.ask("ptt_line_clear")
+        self.assertEqual((rep["ok"], rep["cleared"]["was"]), (True, False))
+
+    def test_a_ptt_line_clear_that_fails_says_so(self):
+        self.confirmed()
+        with unittest.mock.patch.object(gale_key.os, "unlink", side_effect=PermissionError(13, "Permission denied")):
+            rep = self.ask("ptt_line_clear")
+        self.assertFalse(rep["ok"], rep)
+        self.assertIn("Permission denied", rep["reason"])
+        self.s.check_ptt_line(self.s.markers(), "rts")
+
+    def test_the_ptt_line_clear_takes_no_other_use(self):
+        self.confirmed()
+        with unittest.mock.patch.dict(os.environ, {"GALE_KEY_TEST_PEER_CGROUP": CONTROLLER_CGROUP}):
+            self.assertIn("approvals come from gale-key.service only", self.ask("ptt_line_clear")["reason"])
+        for step in ("ptt_line_clearx", "PTT_LINE_CLEAR", "clear", "on_air_clear", "PTT_CONFIRMED"):
+            self.assertIn("one request", self.ask(step)["reason"])
+        self.assertIn("one request",
+                      self.a.handle({"cmd": "remove", "step": "ptt_line_clear"}, os.getpid())["reason"])
+        self.s.check_ptt_line(self.s.markers(), "rts")
 
     def test_ptt_line_checks_the_key_log_itself(self):
         self.assertIn("no bench key", self.ask("ptt_line")["reason"])
@@ -3355,6 +3471,38 @@ class Service(Fixture):
         self.assertEqual((by["interlock-written"], by["ptt-confirmed"], by["on-air-enabled"]),
                          ("gale-key-approver",) * 3)
 
+    def test_after_the_ptt_line_clear_no_air_key_also_after_a_restart_and_a_changed_line(self):
+        self.enable_air()
+        self.start()
+        self.start_approver()
+        self.assertEqual(self.key()[0], 0)
+        rep = self.act("ptt_line_clear", "CLEAR")
+        self.assertEqual(rep, {"ok": True, "exit": 0, "step": "ptt_line_clear"})
+
+        def refused():
+            code, rep, err = self.key()
+            self.assertEqual(code, 3, (rep, err))
+            self.assertIn("has not been confirmed", rep["reason"])
+            st = self.ctl({"cmd": "steps"})
+            self.assertEqual((st["ptt_line"]["ok"], st["ptt_line"]["written"]), (False, None), st)
+        refused()
+        self.stop_service()
+        self.start()
+        refused()
+        self.keying(ptt_line="DTR")
+        refused()
+        self.keying(ptt_line="RTS")
+        refused()
+        self.assertEqual(self.events().count("key-up"), 1)
+
+    def test_without_the_approver_a_ptt_line_clear_fails(self):
+        self.enable_air()
+        self.start()
+        rep = self.act("ptt_line_clear", "CLEAR")
+        self.assertEqual(rep["exit"], 1, rep)
+        self.assertIn("approver", rep["reason"])
+        self.assertTrue(os.path.exists(os.path.join(self.state, gale_key.PTT_CONFIRMED_NAME)))
+
     def test_without_the_approver_a_step_writes_nothing(self):
         self.start()
         rep = self.act("dummy_load", "DUMMY LOAD")
@@ -3445,9 +3593,28 @@ class Service(Fixture):
         self.start()
         for seconds in (34, 121):
             write_wav(self.wav, seconds)
-            rep = gale_key.ask(self.sock, self.sis_order(), 60)
+            rep = gale_key.ask(self.sock, self.sis_order(), seconds + 60)
             self.assertEqual(rep["exit"], 0, rep)
             self.assertTrue(rep["keyed"])
+
+    def test_a_player_that_ends_much_too_early_is_a_fault_of_the_sound_card(self):
+        """A sound card that plays too fast ends the player before the audio can have left it. One that ends up to
+        KEY_MARGIN_S early, or at any later time, is "played"."""
+        self.enable_air()
+        self.rx_channel = "TEST1A"
+        write_wav(self.wav, 5.0)
+        self.start(FAKE_APLAY_SLEEP=2.1)
+        rep = gale_key.ask(self.sock, self.sis_order(), 60)
+        self.assertEqual((rep["exit"], rep["ok"], rep["unkey"]), (4, False, "sent"), rep)
+        self.assertIn("the sound card FAKECARD played too fast", rep["reason"])
+        self.assertNotIn("played_end", rep)
+        down = [r for r in self.keylog() if r["event"] == "key-down"][-1]
+        self.assertFalse(gale_key.ended_clean(down), down)
+        self.assert_lines_low()
+        self.stop_service()
+        self.start(FAKE_APLAY_SLEEP=rep["seconds"] - 0.6)
+        rep = gale_key.ask(self.sock, self.sis_order(), 60)
+        self.assertEqual((rep["exit"], rep["ok"]), (0, True), rep)
 
     def test_a_tokenless_controller_order_keys(self):
         """feat/sis-server's keyer_order for an operator send: no token, no prepare."""
@@ -3851,7 +4018,7 @@ class Service(Fixture):
         """Alex, "Keep the guard": gale-rx defers a tune while gale-key says keyed, so status is
         answered during a key, within 200 ms, keyed true; anything else is refused as busy."""
         self.enable_air()
-        self.start(FAKE_APLAY_SLEEP=4)
+        self.start()
         out = {}
         t = threading.Thread(target=lambda: out.update(r=self.key()))
         t.start()

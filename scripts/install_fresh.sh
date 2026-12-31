@@ -94,11 +94,14 @@ fresh_pins() {
     if ((DRY)); then
         [[ $ref =~ ^[0-9a-f]{40}$ ]] || git ls-remote --exit-code "$GIT_BASE/mARScom.git" "$ref" >/dev/null 2>&1 ||
             refuse "The pins cannot be read: the index does not answer."
+        would "compare the version of this folder with the version list of the index"
         return 0
     fi
     at=$STATE/fresh-index
     rm -rf "$at"
-    command -v git >/dev/null || return 0  # a clean computer: stage 2 installs git, stage 3 reads the pins
+    # A clean computer: stage 2 installs git, stage 3 reads the pins, and then this folder is compared.
+    # shellcheck disable=SC2034  # install.sh reads it
+    command -v git >/dev/null || { VERSION_LATE=1; return 0; }
     git init -q "$at" || refuse "The pins cannot be read."
     retry "the version list" pins_try "$at" "$ref" ||
         { rm -rf "$at"; refuse "The internet connection broke. The download of the version list did not finish. You can start the setup again."; }
@@ -108,6 +111,9 @@ fresh_pins() {
             "$at/station-pins.txt" 2>/dev/null || { rm -rf "$at"; refuse "The pins cannot be read: no pin of $r."; }
     done
     [[ -f $at/station-files.txt && -f $at/download-source.sh ]] || { rm -rf "$at"; refuse "The pins cannot be read."; }
+    # shellcheck disable=SC2034  # version_check of install.sh reads it
+    VERSION_SKIP=$(other_files "$at/station-files.txt")
+    version_check "$(listed_station "$at/station-pins.txt")"  # this folder and the list are of one version
     MARSCOM_INDEX_REF=$(git -C "$at" rev-parse HEAD)
     export MARSCOM_INDEX_REF
     rm -rf "$at"
@@ -140,7 +146,7 @@ fresh_removals() {
     [[ ! -e $STATE/owns-receiver ]] || printf '%s\n' "$RECV/build"
     printf '%s\n' "$STATE"/{core.pins,web.pin,modems.pins,modems.radio,live.stamp,appa.stamp,melpe.stamp,receiver.stamp,radio.stamp,restart-needed}
     # A radio on a Pi: this computer's side is installed again from the new sources.
-    [[ ! -e $STATE/radio-head ]] || ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" >/dev/null 2>&1 ||
+    [[ ! -e $STATE/radio-head || -z $VALUES ]] || ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" >/dev/null 2>&1 ||
         printf '%s\n' "$STATE/radio-side.done"
 }
 
@@ -240,7 +246,7 @@ fresh_fetch() {
         pins=$(<"$SRC/mARScom/station-pins.txt")
     fi
     # A transmitter on a Pi: stage 8 also takes the DRAWS helpers.
-    ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=("$DRAWS_REPO")
+    [[ -z $VALUES ]] || ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=("$DRAWS_REPO")
     for r in "${repos[@]}"; do
         if [[ $r == "$DRAWS_REPO" ]]; then ref=$DRAWS_PIN
         else ref=$(awk -v r="$r" '$1 == r {print $2}' <<<"$pins"); fi

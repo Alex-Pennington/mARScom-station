@@ -796,9 +796,8 @@ class AleLost(NoKey):
 
 class ArqLostUnderEmcon(GK.Fixture, NoKey):
     """The boundary controller to gale-key: the controller's own arq_order makes each order, the real gale-key takes it
-    on the fake PTT port. Orders are NOT zero in EMCON: nothing in the controller's frame checks reads EMCON, so it goes
-    on ordering each repeat of the ARQ (STANAG 5066 Annex C) until the node gives the link up. gale-key is the barrier:
-    it refuses each one. The count that must be zero is the key-down on the port."""
+    on the fake PTT port. Two barriers in EMCON, each proved alone: the controller orders no repeat of the ARQ (STANAG
+    5066 Annex C), and gale-key refuses an order that reaches it all the same."""
 
     start, stop_service, ctl = GK.Service.start, GK.Service.stop_service, GK.Service.ctl
     runner, ale_first_rig = GR.ArqRadio.runner, GR.ArqRadio.ale_first_rig
@@ -820,6 +819,8 @@ class ArqLostUnderEmcon(GK.Fixture, NoKey):
         self.rx_channel = "TEST1A"
         x = self.ale_first_rig()
         x.r.unit = lambda: False
+        del x.r.emcon_refusal  # the real one, on the same core as gale-key's
+        x.r.host = {"core-api": f"127.0.0.1:{self.core_port}"}
         x.r.at = {"channel": "TEST1A", "service": "amateur"}
         x.r.tables = {"amateur": {}}
         x.c.update(service="amateur", ale_channel="TEST1A", claim=GK.CLAIM)
@@ -829,7 +830,12 @@ class ArqLostUnderEmcon(GK.Fixture, NoKey):
         x.r.alc = types.SimpleNamespace(begin=lambda *a: None, finish=lambda *a: None)
         x.r.order_timeout = lambda: None
         replies = []
-        x.r.ask_thread = lambda tag, n, order, t: replies.append(self.ctl(order))
+        orders = []
+
+        def ask(tag, n, order, t):
+            orders.append(order)
+            replies.append(self.ctl(order))
+        x.r.ask_thread = ask
 
         def frame(n):
             """The node's transmission n: ordered by the controller, then gale-key's answer is lost."""
@@ -853,12 +859,20 @@ class ArqLostUnderEmcon(GK.Fixture, NoKey):
         self.assertEqual(replies[0]["exit"], 0, replies[0])
         self.assertEqual(len(keys().seen), 1, keys().seen)  # control: the permitted frame keyed once
         self.core["emcon"] = True
-        for n in (2, 3, 4):  # the repeats of the ARQ
-            frame(n)
-            self.assertNotEqual(replies[-1]["exit"], 0, replies[-1])
-            self.assertIn("EMCON is on", replies[-1]["reason"])
+        for n in (2, 3, 4):  # the repeats of the ARQ: the controller orders none
+            x.r.arq.air.busy = {"n": n, "claim": GK.CLAIM}
+            why = x.r.arq_order(n, x.c, orders[0]["wav"], orders[0]["wav_sha256"], 0.5, "local", None, "TEST2")
+            self.assertIn("EMCON is on", why or "")
         time.sleep(1.5)
-        self.assertEqual(len(replies), 4)
+        self.assertEqual(len(orders), 1)
+        # An order that reaches gale-key in EMCON all the same, with audio of its own: it has no result yet.
+        wav = os.path.join(self.outbox, "arq-1-5.wav")
+        GK.write_wav(wav, 0.5)
+        with open(wav, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        reply = self.ctl(dict(orders[0], wav=wav, wav_sha256=digest))
+        self.assertNotEqual(reply["exit"], 0, reply)
+        self.assertIn("EMCON is on", reply["reason"])
         self.assertEqual(len(keys().seen), 1, "a repeat keyed in EMCON")
 
 
@@ -1439,6 +1453,8 @@ class TransmitTest(NoKey):
                                              ("step_prepare", "ptt_line"), ("step_confirm", "IT KEYED")])
         self.assertEqual((len(self.asked), self.io.rows["ptt_line"]["ok"]), (2, True))
         self.assertIn("THE TRANSMIT TEST IS DONE", text)
+        self.assertEqual(GK.gale_key.BENCH_CONFIRM_MAX_AGE_S, 3600)
+        self.assertIn("This test counts for one hour.", " ".join(text.split()))
         for word in ("agent", "PASS", "bench_steps"):
             self.assertNotIn(word, text)
 
@@ -1507,7 +1523,7 @@ class TransmitTest(NoKey):
             self.io = ST.BenchIO()
             del self.st.out[:]
             text = " ".join(self.run_test("Y", answer).split())
-            self.assertEqual(self.steps_sent(), [("step_prepare", "bench"), ("step_confirm", "y")])
+            self.assertEqual(self.steps_sent(), [("step_prepare", "bench"), ("step_confirm", "y")] + self.CLEAR)
             self.assertFalse(self.io.rows["ptt_line"]["ok"])
             self.assertIn("switch the radio off", text)
             self.assertIn("Change PTT line to DTR", text)
@@ -1515,6 +1531,71 @@ class TransmitTest(NoKey):
         with self.assertRaises(gs.Stop):
             self.run_test("Y", "stop")
         self.assertFalse(self.io.rows["ptt_line"]["ok"])
+
+    CLEAR = [("step_prepare", "ptt_line_clear"), ("step_confirm", "CLEAR")]
+    NO = (("n",), ("",), ("yes",), ("stop",), (), (KeyboardInterrupt(), KeyboardInterrupt()),
+          (KeyboardInterrupt(), "n"))
+
+    def earlier_yes(self):
+        self.io = ST.BenchIO()
+        self.run_test("Y", "Y")
+        self.assertTrue(self.io.rows["ptt_line"]["ok"])
+        del self.st.out[:], self.io.calls[:]
+
+    def answer_no(self, answers):
+        with contextlib.suppress(gs.Stop, KeyboardInterrupt):
+            self.run_test("Y", *answers)
+        return " ".join(self.st.text().split())
+
+    def test_each_answer_that_is_not_y_takes_back_an_earlier_ptt_line_step(self):
+        for answers in self.NO:
+            with self.subTest(answers=answers):
+                self.earlier_yes()
+                text = self.answer_no(answers)
+                self.assertEqual(self.steps_sent()[2:], self.CLEAR)
+                self.assertFalse(self.io.rows["ptt_line"]["ok"])
+                self.assertIn("now has no PTT line step", text)
+                self.assertNotIn("COULD NOT CLEAR", text)
+                self.assertNotIn("stays recorded", text)
+
+    def test_the_clear_is_sent_after_a_changed_line_and_with_no_step_recorded(self):
+        for row in ({"ok": False, "why": "other line", "ptt": "rts", "written": "x"},
+                    {"ok": False, "why": "not confirmed", "ptt": None, "written": None}):
+            with self.subTest(row=row):
+                self.io = ST.BenchIO()
+                self.io.rows["ptt_line"] = dict(row)
+                text = self.answer_no(("n",))
+                self.assertEqual(self.steps_sent()[2:], self.CLEAR)
+                self.assertIsNone(self.io.rows["ptt_line"]["written"])
+                self.assertIn("now has no PTT line step", text)
+
+    def test_a_clear_that_fails_says_switch_the_radio_off(self):
+        faults = {"prepare": lambda: self.io.clear_prepare.update(ok=False, error="training"),
+                  "confirm": lambda: self.io.clear_reply.update(ok=False, error="no approver"),
+                  "silent": lambda: setattr(self.io, "clear_error", OSError("gone")),
+                  "stays": lambda: setattr(self.io, "clear_removes", False),
+                  "a defect": lambda: setattr(self.io, "clear_error", KeyError("x"))}
+        for name, fault in faults.items():
+            for answers in (("n",), ("stop",)):
+                with self.subTest(name, answers=answers):
+                    self.earlier_yes()
+                    fault()
+                    text = self.answer_no(answers)
+                    self.assertIn("THE STATION COULD NOT CLEAR THE PTT LINE STEP.", text)
+                    self.assertIn("SWITCH THE RADIO OFF. DO NOT TRANSMIT.", text)
+                    self.assertNotIn("now has no PTT line step", text)
+
+    def test_a_ctrl_c_during_the_clear_does_not_stop_it(self):
+        self.earlier_yes()
+        confirm = ST.FakePlainSession.confirm
+
+        def cut(session, pid, answer):
+            os.kill(os.getpid(), signal.SIGINT)
+            return confirm(session, pid, answer)
+        with mock.patch.object(ST.FakePlainSession, "confirm", cut):
+            self.answer_no(("n",))
+        self.assertFalse(self.io.rows["ptt_line"]["ok"])
+        self.assertIn("now has no PTT line step", " ".join(self.st.text().split()))
 
     def test_ptt_off_not_confirmed_says_switch_the_radio_off(self):
         self.io.bench_reply = {"ok": False, "exit": 5, "unkey": None}

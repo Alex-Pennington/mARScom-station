@@ -907,14 +907,18 @@ def peer_notes():
                     tables[f"services/{fn}"] = f.read()
     for svc in arq_services(tables):
         try:
+            title = json.loads(tables[f"services/{svc}.json"])["display_name"]
+        except (ValueError, KeyError, TypeError):
+            title = svc
+        try:
             with open(os.path.join(GALE_DIR, svc, S5066_PEERS), "rb") as f:
                 data = f.read()
         except FileNotFoundError:
             data = b""
         if not peer_lines(data):
-            print(f"      manual: {svc}: the station has no node address (STANAG 5066) of another station, so it cannot "
-                  "confirm data\n        with another station. The guided setup asks for it. Or give "
-                  f"--peer-station-files DIR or\n        peer/{svc}/{S5066_PEERS}.")
+            print(f"      manual: {title}: the station has no node address (STANAG 5066) of another station, so it cannot"
+                  "\n        confirm data with another station. To add one, open mARScom Station Setup and select\n"
+                  f"        \"{title}: node addresses of the other stations\".")
 
 
 # ---- apply: never over a value that the operator changed later ----------------------------------------------

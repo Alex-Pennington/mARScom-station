@@ -34,6 +34,8 @@ reads USB device names, properties and sound card information. It never opens a 
    option also changes startup services. Confirm with Y. Watch stages 0 through 10.
    If a stage fails, keep the radio off. Correct the reported problem. Choose retry
    to check completed stages again and do the missing work. Never skip a test.
+   While a long command runs, the screen shows from time to time that the installer
+   still works. Do not close the window.
    If you press Ctrl+C while the installer runs, wait. It first checks that transmit
    is locked, reports, and then names the command to start again.
 5. Guided setup opens automatically. Supply the station call, service and service
@@ -48,6 +50,31 @@ reads USB device names, properties and sound card information. It never opens a 
    Station Setup** again to see the checks.
 
 A station with no transmitter is now complete.
+
+## Update a station
+
+Keep the station folder of the first installation. You need two values from the person who gives you the update: the
+station version and the index version. Put them in place of `STATION_VERSION` and `INDEX_VERSION`.
+
+```sh
+cd mARScom-station
+git fetch
+git checkout STATION_VERSION
+export MARSCOM_INDEX_REF=INDEX_VERSION
+scripts/install.sh --guided
+```
+
+- The computer must have a working internet connection. You need your sudo password.
+- An update takes time. On one test machine it took about 20 minutes. This is an example, not a promise.
+- sudo can ask for the password again during the build. Stay near the computer.
+- Your station values, contacts, settings and waiting messages stay.
+- After the installation, restart the computer.
+- The station then starts in EMCON (radio silence). To release it, press F11 on the station screen. The question
+  gives the number of waiting messages. Read it, then press y.
+
+The two versions belong together. If they do not agree, the installer stops before it changes anything. It names both
+versions and gives the lines that correct the fault. If you see this, type those lines. `--check` also names this
+fault.
 
 ## Make a station with a radio ready to transmit
 
@@ -84,12 +111,18 @@ The radio must be on and on the dummy load. You must see its TX light.
 3. The setup asks if the TX light came on for the tone and went off after it. Type Y
    only if you saw this. The station then records the PTT line step.
 
-If you do not answer Y, the step is not made. If the TX light stays on, switch the
+If you do not answer Y, the step is not made. The station also clears an earlier PTT
+line step, for RTS and for DTR. STEPS then shows it as not made, and the station does
+not send a message until this test is good. The same occurs if you type stop or press
+Ctrl+C two times at the question. If the setup says that it could not clear the step,
+switch the radio off and do not transmit. If the TX light stays on, switch the
 radio off. If it did not come on, open **SETTINGS** on the station screen and change
-**PTT line** to the other one (RTS or DTR). The station uses it at once. Do not change
-**Radio** in the setup for this: it cannot change an installed radio. A later install
-says that the station keeps its PTT line, and it ends as not complete for that line
-only. Examine the plug of the PTT adapter. Then do the test again.
+**PTT line** to the other one (RTS or DTR). The station uses it at once. Examine the
+plug of the PTT adapter. Then do the test again. The next install asks about the two
+PTT lines: choose **1** to keep the line of the station.
+
+This test counts for one hour. Do **FIRST ON AIR** in this time. After that, **STEPS**
+shows the bench key as the next step, and you must do the test again.
 
 The test transmits in ARS, the amateur service. The station must have your amateur
 call as your address in ARS. If it does not, the setup says which row of the list
@@ -110,8 +143,8 @@ you to press F11 on the station screen.
 
 ### A value that was changed on the station screen
 
-A contact, your address, your node address or the node addresses of the other stations
-can be changed on the station. When your setup has another value, the setup shows both
+A contact, your address, your node address, the node addresses of the other stations or
+the PTT line can be changed on the station. When your setup has another value, the setup shows both
 and asks:
 
 - **1** keeps the one of the station. Your setup takes it.
@@ -143,6 +176,7 @@ on or off.
 | The radio is not connected | Connect its USB cables and sound card. Switch it on. Wait one minute and check again. If it still fails, restart the computer |
 | The controller stopped | Check the radio interface. Restart the computer and check again |
 | A value differs | Open the editor, finish and review |
+| The versions do not agree | Do the steps of [Update a station](#update-a-station) |
 | The installed files or services differ | Run the guided installer again in the release folder |
 
 This check cannot prove reception or hardware keying safety. Those need separate

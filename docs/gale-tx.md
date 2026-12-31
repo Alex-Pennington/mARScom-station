@@ -265,6 +265,9 @@ messages", "The send sequence" step 6 and "What gale-key keeps".
 The playback deadline follows the measured WAV length including any ID plus
 1 s. The watchdog keeps its extra 2 s. Where a service requires a CW ID, every key includes it because
 the next key has no known upper bound.
+A player that ends by itself more than the same 1 s before the audio's length is a failure (exit 4) that
+names the sound card: a card cannot take the audio faster than its length. A bench key that ends so does
+not count.
 
 **Rechecked while keyed.** Just before PTT on, and every 1 s while keyed, gale-key reads the
 keying file again (the PTT line must be the same), the core's EMCON and the service's ID call.
@@ -479,7 +482,7 @@ place, never following or reusing what lies at that name.
 | marker | written by | means |
 |---|---|---|
 | `DUMMY_LOAD_CONFIRMED` | the approver, on the dummy-load step (typed `DUMMY LOAD`) | the radio feeds a dummy load. It holds until it is cleared (the clear step, typed `CLEAR`) or the antenna setup changes, never by time ("The dummy-load interlock", below). Confirming it again is the same step |
-| `PTT_CONFIRMED` | the approver, on the confirm-PTT step (typed `IT KEYED`) | a bench key on this PTT line (`rts` or `dtr`) ended cleanly within the hour, and an agent, walking the engineering kiosk, saw the station report that key (`attested = agent`) |
+| `PTT_CONFIRMED` | the approver, on the confirm-PTT step (typed `IT KEYED`) | a bench key on this PTT line (`rts` or `dtr`) ended cleanly within the hour, and an agent, walking the engineering kiosk, saw the station report that key (`attested = agent`). The clear step of the PTT line (`ptt_line_clear`, typed `CLEAR`) removes it |
 | `ON_AIR_ENABLED` | the approver, when the first on-air step's key (typed `ON AIR`) ends with PTT off sent | the first on-air key is recorded, and an agent, walking the kiosk, saw the station report it (`attested = agent`) |
 
 Each marker the approver writes carries `attested = agent` and `by = kiosk step` beside the fields
@@ -607,9 +610,9 @@ the controller's unit. The controller's own interface, to the core, is in
   answers `{"ok","exit","reason","token","expires_s","confirm":{"kind","service","channel","control","id","ptt"}}`.
   For `bench` and `first` the confirm also carries the step's `question` and `phrase`, and
   `tone_hz` and `tone_s` when the item is a tone.
-- `{"cmd":"prepare","kind":"step:dummy_load"|"step:dummy_load_clear"|"step:ptt_line"}` and
-  `{"cmd":"step","step":"dummy_load"|"dummy_load_clear"|"ptt_line","token":"...","phrase":"..."}`:
-  the three steps that key nothing ("The steps on the screen", below).
+- `{"cmd":"prepare","kind":"step:dummy_load"|"step:dummy_load_clear"|"step:ptt_line"|"step:ptt_line_clear"}` and
+  `{"cmd":"step","step":"dummy_load"|"dummy_load_clear"|"ptt_line"|"ptt_line_clear","token":"...","phrase":"..."}`:
+  the four steps that key nothing ("The steps on the screen", below).
 - `{"cmd":"steps"}`, open to the station user like `status`: each step's state (below).
 - `{"cmd":"key", ...the same fields..., "wav_sha256":"<64 hex>", "claim":"C-1a2b", "id_due":false, "token":"..."}`,
   or `"standing":"MODE"` in place of the token, or, from the controller as kind `air` under
@@ -696,6 +699,7 @@ approver writes the markers (Network management, the root-held approvals).
 | `dummy_load_clear` | Clear the dummy-load confirmation: nothing keys into the dummy load until it is confirmed again. | `CLEAR` | nothing | a `DUMMY_LOAD_CONFIRMED` file, holding or not | removes `DUMMY_LOAD_CONFIRMED` |
 | `bench` | This keys the radio into the dummy load: a 1000 Hz tone for 5 s on LABEL (S), PTT rts. | `y` | the dummy load | `DUMMY_LOAD_CONFIRMED` | the key log only |
 | `ptt_line` | On the bench key at TIME (rts), the radio went to transmit and back. | `IT KEYED` | nothing | a bench key on the line in use, within the hour, that ended with PTT off sent | `PTT_CONFIRMED` |
+| `ptt_line_clear` | Clear the PTT line step: nothing is sent on a PTT line until the step is made again. | `CLEAR` | nothing | nothing: also taken when no step is recorded | removes `PTT_CONFIRMED` |
 | `first_on_air` | This keys the radio ON AIR on LABEL (S), PTT rts, the first time on this station. | `ON AIR` | on air | `PTT_CONFIRMED`, and no `ON_AIR_ENABLED` yet | `ON_AIR_ENABLED`, when the key ends with PTT off sent |
 
 `dummy_load`, `dummy_load_clear` and `first_on_air` are made on the operator kiosk's STEPS screen;
@@ -722,6 +726,15 @@ questions above are the controller's either way.
   does `dummy_load` (core `docs/api.md`, "Steps", phoenix_nest_mars#7). Its act answers
   `{"ok":true,"exit":0,"step":"dummy_load_clear"}`, with no `marker`. The kiosk's STEPS screen
   has no action for it yet.
+- **The clear step of the PTT line**, `ptt_line_clear`, takes back the PTT line step, for both
+  lines. It only takes a permission away. An on-air key, the first on-air key and a standing grant
+  need `PTT_CONFIRMED`, so each is refused until the PTT line step is made again, also after a
+  restart. gale-key also drops the standing grants it holds, also when the approver then fails.
+  It does not change the key log, so a bench key that ended cleanly within the hour can still
+  answer a new PTT line step, and it keeps `ON_AIR_ENABLED`, the record that the first on-air key
+  was made. Station Setup's transmit test makes it when the answer to its TX light question is not
+  Y; `tools/bench_steps.py ptt-line-clear` makes it from the engineering side. Its act answers
+  `{"ok":true,"exit":0,"step":"ptt_line_clear"}`, with no `marker`.
 
 ### On a radio head (the 857Draws unit)
 
@@ -800,10 +813,10 @@ or the core.
 - **Its peer** must run in gale-key's unit, `keyer-unit` in the host file (default
   `gale-key.service`): the peer's `0::` control group, whole, is the one systemd names for that
   unit, asked on each request. Anything else is refused.
-- **One request**, `{"cmd":"approve","step":"dummy_load"|"dummy_load_clear"|"ptt_line"|"on_air"}`,
+- **One request**, `{"cmd":"approve","step":"dummy_load"|"dummy_load_clear"|"ptt_line"|"ptt_line_clear"|"on_air"}`,
   answered `{"ok":true,"marker":{"name","written"}}` or `{"ok":false,"reason"}`. `dummy_load_clear`
   removes `DUMMY_LOAD_CONFIRMED` and answers `{"ok":true,"cleared":{"name","at","was"}}`, `was`
-  false when there was no file.
+  false when there was no file. `ptt_line_clear` removes `PTT_CONFIRMED` and answers the same way.
 - **It checks the files itself** before it writes, never the request's word: for `ptt_line`, the
   key log's last bench key by the service is on the keying file's PTT method, within the hour, and
   ended with PTT off sent (the check the root step made); for `on_air`, there is no
@@ -812,8 +825,8 @@ or the core.
   `dummy_load` the step's typed answer is the attestation; the approver reads the radio table and
   the channel table of record itself, writes the antenna setup's hash into the marker, and refuses
   when it cannot be read.
-- gale-key asks it for `dummy_load`, `dummy_load_clear` and `ptt_line` when the step's act passes,
-  and for `on_air`
+- gale-key asks it for `dummy_load`, `dummy_load_clear`, `ptt_line` and `ptt_line_clear` when the
+  step's act passes, and for `on_air`
   when a `first` key ends with PTT off sent. An approver that does not answer writes nothing, and
   the step says so.
 
