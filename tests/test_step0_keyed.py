@@ -14,6 +14,7 @@ import tempfile
 import types
 import unittest
 import wave
+from unittest import mock
 
 import numpy as np
 from scipy.signal import butter, sosfilt
@@ -661,6 +662,15 @@ class BenchSteps(unittest.TestCase):
         io.bench_reply = dict(io.bench_reply, ok=False, exit=5)
         rc, out = self.run_bs(io, "bench")
         self.assertEqual(rc, 5)
+
+    def test_ctrl_c_while_bench_still_starts_the_key_sends_the_unkey(self):
+        """bench() has no abort yet there: a signal in Confirmer.start() leaves it with no unkey."""
+        io = BenchIO()
+        with mock.patch.object(bench_steps.walk.Confirmer, "start", side_effect=bench_steps.s0.Interrupted("SIGINT")):
+            rc, out = self.run_bs(io)
+        self.assertEqual((rc, io.unkeys), (1, 1), out.text())
+        self.assertIn("unkey sent", out.text())
+        self.assertNotIn(("step_prepare", "ptt_line"), self.steps_made(io))
 
     def test_ptt_line_refused_with_no_bench_key(self):
         io = BenchIO()

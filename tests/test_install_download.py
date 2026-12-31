@@ -346,6 +346,16 @@ class Update(Base):
         self.assertEqual(self.heads(), self.old, out)
         self.assertEqual(self.web(), "old\n")
 
+    def test_a_run_with_no_station_files_does_not_read_them(self):
+        """A repeated installation has no --station-files: nothing asks for a folder of values that is not there."""
+        self.new_pins()
+        code, out = self.update(extra=r'''
+VALUES=
+station_py() { echo "station_py $2" >>"$T/heads"; echo "  the station values are not a directory"; return 2; }
+''')
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("not a directory", out)
+
     def test_a_source_download_breaks(self):
         self.new_pins()
         code, out = self.update(extra=r'''

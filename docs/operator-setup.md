@@ -86,10 +86,12 @@ The radio must be on and on the dummy load. You must see its TX light.
 
 If you do not answer Y, the step is not made. If the TX light stays on, switch the
 radio off. If it did not come on, open **SETTINGS** on the station screen and change
-**PTT line** to the other one (RTS or DTR). The station uses it at once. Do not change
-**Radio** in the setup for this: it cannot change an installed radio. A later install
-says that the station keeps its PTT line, and it ends as not complete for that line
-only. Examine the plug of the PTT adapter. Then do the test again.
+**PTT line** to the other one (RTS or DTR). The station uses it at once. Examine the
+plug of the PTT adapter. Then do the test again. The next install asks about the two
+PTT lines: choose **1** to keep the line of the station.
+
+This test counts for one hour. Do **FIRST ON AIR** in this time. After that, **STEPS**
+shows the bench key as the next step, and you must do the test again.
 
 The test transmits in ARS, the amateur service. The station must have your amateur
 call as your address in ARS. If it does not, the setup says which row of the list
@@ -110,8 +112,8 @@ you to press F11 on the station screen.
 
 ### A value that was changed on the station screen
 
-A contact, your address, your node address or the node addresses of the other stations
-can be changed on the station. When your setup has another value, the setup shows both
+A contact, your address, your node address, the node addresses of the other stations or
+the PTT line can be changed on the station. When your setup has another value, the setup shows both
 and asks:
 
 - **1** keeps the one of the station. Your setup takes it.

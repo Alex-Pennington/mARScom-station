@@ -265,6 +265,9 @@ messages", "The send sequence" step 6 and "What gale-key keeps".
 The playback deadline follows the measured WAV length including any ID plus
 1 s. The watchdog keeps its extra 2 s. Where a service requires a CW ID, every key includes it because
 the next key has no known upper bound.
+A player that ends by itself more than the same 1 s before the audio's length is a failure (exit 4) that
+names the sound card: a card cannot take the audio faster than its length. A bench key that ends so does
+not count.
 
 **Rechecked while keyed.** Just before PTT on, and every 1 s while keyed, gale-key reads the
 keying file again (the PTT line must be the same), the core's EMCON and the service's ID call.

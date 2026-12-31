@@ -140,7 +140,7 @@ fresh_removals() {
     [[ ! -e $STATE/owns-receiver ]] || printf '%s\n' "$RECV/build"
     printf '%s\n' "$STATE"/{core.pins,web.pin,modems.pins,modems.radio,live.stamp,appa.stamp,melpe.stamp,receiver.stamp,radio.stamp,restart-needed}
     # A radio on a Pi: this computer's side is installed again from the new sources.
-    [[ ! -e $STATE/radio-head ]] || ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" >/dev/null 2>&1 ||
+    [[ ! -e $STATE/radio-head || -z $VALUES ]] || ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" >/dev/null 2>&1 ||
         printf '%s\n' "$STATE/radio-side.done"
 }
 
@@ -240,7 +240,7 @@ fresh_fetch() {
         pins=$(<"$SRC/mARScom/station-pins.txt")
     fi
     # A transmitter on a Pi: stage 8 also takes the DRAWS helpers.
-    ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=("$DRAWS_REPO")
+    [[ -z $VALUES ]] || ! station_py "$RADIO_PY" head "$VALUES" "$STATE" "$TREE" || repos+=("$DRAWS_REPO")
     for r in "${repos[@]}"; do
         if [[ $r == "$DRAWS_REPO" ]]; then ref=$DRAWS_PIN
         else ref=$(awk -v r="$r" '$1 == r {print $2}' <<<"$pins"); fi
