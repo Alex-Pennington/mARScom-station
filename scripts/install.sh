@@ -198,12 +198,67 @@ die() {
     exit 1
 }
 would() { printf '  would %s\n' "$*"; }
+
+# While a command runs for a long time, the screen says so: after PROGRESS_FIRST seconds, then each GAP seconds. Only a
+# run on a terminal does this, and only on the screen: the log and the output that a program reads do not change.
+PROGRESS=0 PROGRESS_FIRST=30 TICKER='' GAP=0
+progress_gap() {  # progress_gap SECONDS_SO_FAR; sets GAP. Lines get rarer, so hours do not fill the screen.
+    GAP=$(($1 < 300 ? 60 : $1 < 1800 ? 300 : 600))
+}
+progress_what() {  # progress_what COMMAND...: what it does, in plain words
+    case " $* " in
+        *" apt-get "*) echo "packages" ;;
+        *"/packaging/install.sh "*) echo "message core, build and tests" ;;
+        *" npm "*" ci "*) echo "npm packages" ;;
+        *" cmake --build "*) echo "build of programs" ;;
+        *" fetch "*) echo "download of the sources" ;;
+        *) if [[ -n $CURRENT ]]; then echo "${NAMES[CURRENT],,}"; else echo "preparation"; fi ;;
+    esac
+}
+# The lines of one command, until its input ends. No process of its own waits: read does, so nothing can stay behind,
+# also when the installer is killed. A sudo command can wait for a password, and then it does not work yet.
+progress_lines() {  # progress_lines WHAT FIRST_WORD
+    local start=$SECONDS s t ask=0
+    [[ $2 != sudo ]] || ask=1
+    GAP=$PROGRESS_FIRST
+    while true; do
+        read -r -t "$GAP"
+        (($? > 128)) || return 0
+        s=$((SECONDS - start))
+        if ((s < 60)); then t="$s seconds"
+        elif ((s < 3600)); then t="$((s / 60)) min"
+        else t="$((s / 3600)) h $((s % 3600 / 60)) min"; fi
+        # -N: this question must not make the password of sudo count longer.
+        if ((ask)) && sudo -n -N true 2>/dev/null; then ask=0; fi
+        if ((ask)); then
+            printf '\n  This command has not ended: %s. Time: %s. If the screen asks for your password, type it.\n' "$1" "$t"
+        else
+            printf '  The installer still works: %s. Time: %s.\n' "$1" "$t"
+        fi
+        progress_gap "$s"
+    done
+}
+# The command gets 7>&-: the lines end when the installer closes 7. Its standard input does not change.
+progress_start() {  # progress_start COMMAND...
+    ((PROGRESS)) || return 0
+    exec 7> >(progress_lines "$(progress_what "$@")" "$1" >&3 2>/dev/null)
+    TICKER=$!
+}
+progress_stop() {  # no line comes after this
+    [[ -n $TICKER ]] || return 0
+    exec 7>&-
+    kill -KILL "$TICKER" 2>/dev/null  # not only the closed 7: a function that was cut by a signal can still hold it
+    wait "$TICKER" 2>/dev/null
+    TICKER=''
+}
 # Run a command. Its output goes to the log. A dry run only prints it.
 run() {
     if ((DRY)); then would "run: $*"; return 0; fi
     log "+ $*"
-    "$@" 2>&1 | mask >>"$LOG"
+    progress_start "$@"
+    "$@" 2>&1 7>&- | mask >>"$LOG" 7>&-
     local rc=${PIPESTATUS[0]}
+    progress_stop
     log "= exit $rc"
     return "$rc"
 }
@@ -216,8 +271,10 @@ must() {
 quiet() {
     if ((DRY)); then would "run: $*"; return 0; fi
     log "+ $*"
-    "$@" >/dev/null 2>&1
+    progress_start "$@"
+    "$@" >/dev/null 2>&1 7>&-
     local rc=$?
+    progress_stop
     log "= exit $rc"
     ((rc == 0)) || die "This command failed: $*"
 }
@@ -239,8 +296,10 @@ network_fault() {  # network_fault PATTERN OUTPUT
 download_try() {  # download_try COMMAND...
     local rc
     log "+ $*"
-    DOWNLOAD_OUT=$("$@" 2>&1)
+    progress_start "$@"
+    DOWNLOAD_OUT=$("$@" 2>&1 7>&-)
     rc=$?
+    progress_stop
     [[ -z $DOWNLOAD_OUT ]] || printf '%s\n' "$DOWNLOAD_OUT" | mask >>"${LOG:-/dev/null}"
     log "= exit $rc"
     return "$rc"
@@ -726,7 +785,7 @@ work_4() {
     record "$STATE/owns-core" "The message core and its data on this account were made by scripts/install.sh."
     must rm -rf "$CORE"
     must python3 -IB "$SRC/mARScom-apps/assemble.py" "$SRC/mARScom-network" "$SRC/mARScom-contracts" "$CORE"
-    ((DRY)) || say "  The build and its tests can take some minutes."
+    ((DRY)) || say "  The build and its tests can take a long time. On a slow computer they can take hours."
     # Builds, runs ctest, installs into ~/.local and writes the settings file and the user unit.
     must sh "$CORE/packaging/install.sh"
     record "$STATE/core.pins" "$(core_pins)"
@@ -1931,6 +1990,7 @@ stage() {
 stopped() {  # stopped NAME STATUS
     trap '' INT TERM HUP PIPE
     exec >&3 2>&4  # the signal can come while the output of a command goes to another place
+    progress_stop
     STOPPED=$1
     if ((RUNNING)); then say "Stopped by $1. Wait: the lock check runs."
     else say "Stopped by $1. The run did not complete. Start the same command again."; fi
@@ -2057,7 +2117,8 @@ finish() {
     exit "$rc"
 }
 
-exec 3>&1 4>&2  # for stopped()
+exec 3>&1 4>&2  # for stopped() and the progress lines
+[[ ! -t 3 ]] || PROGRESS=1
 trap 'stopped Ctrl-C 130' INT
 trap 'stopped TERM 143' TERM
 trap 'stopped HUP 129' HUP
