@@ -1408,6 +1408,7 @@ class TransmitTest(NoKey):
             edit.start()
             self.addCleanup(edit.stop)
         self.io, self.answers, self.asked, self.active = ST.BenchIO(), [], [], "active"
+        self.io.rows["first_on_air"] = {"ok": False, "why": "no first on-air key"}  # a station always has this row
         st.screen = gs.Screen(self.read, st.out.append)
         self.editor = self.make()
 
@@ -1457,6 +1458,13 @@ class TransmitTest(NoKey):
         self.assertIn("This test counts for one hour.", " ".join(text.split()))
         for word in ("agent", "PASS", "bench_steps"):
             self.assertNotIn(word, text)
+
+    def test_with_first_on_air_done_the_text_asks_for_nothing_more(self):
+        self.io.rows["first_on_air"] = {"ok": True, "why": ""}
+        text = self.run_test("Y", "Y")
+        self.assertIn("FIRST ON AIR is done already", text)
+        self.assertNotIn("one hour", " ".join(text.split()))
+        self.assertEqual(len(self.keys().seen), 1)
 
     def test_without_the_y_nothing_is_sent(self):
         for answers in (("",), ("n",), ("yes",), ()):
