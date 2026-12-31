@@ -49,7 +49,7 @@ build_programs() {
     local modem=$SRC/mARScom-modem link=$SRC/mARScom-link f jobs
     jobs=$(nproc)
     ((DRY)) || { at_pin mARScom-modem && at_pin mARScom-link; } || die "The sources are not there. Run stage 3 first."
-    ((DRY)) || say "  Builds the modem programs (110A, 110B App. C, 110D, ALE). This can take some minutes."
+    ((DRY)) || say "  Builds the modem programs (110A, 110B App. C, 110D, ALE). This can take a long time."
     must rm -rf "$MODEM_BUILD"
     # nice 19: a station that receives keeps receiving while this runs.
     must cmake -S "$modem/third_party/m110-modem" -B "$MODEM_BUILD/m110" -DCMAKE_BUILD_TYPE=Release
