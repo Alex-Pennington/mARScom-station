@@ -442,7 +442,8 @@ class Editor(gs.Setup):
             return
         s.say("", "THE TRANSMIT TEST IS DONE. The station has recorded it.",
               "Next: on the station screen open SETTINGS, then STEPS. Do FIRST ON AIR.",
-              "It transmits on the antenna. Read its question first.",
+              "It transmits. Read its question first. Use a dummy load, or the antenna on a free channel",
+              "that you are permitted to use.",
               "This test counts for one hour. Do FIRST ON AIR in this time. After that, STEPS shows the bench key",
               "as the next step, and you must do this test again.")
 

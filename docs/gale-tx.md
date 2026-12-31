@@ -689,7 +689,8 @@ approver writes the markers (Network management, the root-held approvals).
   work needs the FT-897D back on the dummy load). The answer `DUMMY LOAD` is the agent's word that
   the radio feeds the dummy load, and an agent cannot see where the antenna output goes. So it
   gives that answer on Alex's word, in its session, that the radio is on the dummy load, and the
-  answer `ON AIR` on his word that it is on its antenna.
+  answer `ON AIR` on his word that it is on a dummy load or on its antenna. On an antenna, the
+  operator is responsible for a free channel that he is permitted to use.
 
 ### One act per step
 
