@@ -688,6 +688,7 @@ class PttLine(Station):
         self.asked = []
         self.install()  # the first installation
         self.radio_installed()
+        Path(sv.ETC, "gale-key.conf").write_text(self.installed_conf)
 
     def api(self, req):
         if req["cmd"] == "keying_settings":
@@ -776,12 +777,12 @@ class PttLine(Station):
         self.assertIn("your radio values are not installed", text)
 
     def check_at_startup(self):
-        Path(sv.ETC, "gale-key.conf").write_text(self.installed_conf)
         self.system.by_id_ports.return_value = [RADIO["radios"][0][k] for k in ("cat_port", "ptt_port")]
         self.system.audio_cards.return_value = ["CODEC"]
         with patch.object(gs.Setup, "unit", lambda editor, name: {"LoadState": "loaded"}), \
                 patch.object(op, "check_radio"):
-            return op.problems(sv.built(self.top)[0], self.state, self.api, run=lambda a: True, system=self.system)
+            return op.problems(sv.built(self.top)[0], self.state, self.api, run=lambda a: True, folder=self.top,
+                               system=self.system)
 
     def test_the_startup_check_names_the_line_and_not_the_radio(self):
         self.line = "DTR"
