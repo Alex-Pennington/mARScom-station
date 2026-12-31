@@ -87,7 +87,9 @@ def problems(files, state, api, run=checked, folder=VALUES, boot=False, notes=No
     if not absent and not run(["systemctl", "is-active", "--quiet", gs.CONTROLLER]):
         errors.append("Controller stopped. Check the radio interface. Then restart the computer and check again.")
     if not run(["bash", gs.INSTALL, "--verify"]):
-        errors.append("Installed files or services differ. Run the installer again and check the station call.")
+        # --verify leaves this file when the version of the release folder is the cause.
+        errors.append((sv.read_text(os.path.join(state, "version.cause")) or "").strip() or
+                      "Installed files or services differ. Run the installer again and check the station call.")
     if len(errors) > absent:
         return errors
     twice = gs.double_names(gs.book_rows(files))

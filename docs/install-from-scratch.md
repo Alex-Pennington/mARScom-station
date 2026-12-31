@@ -517,6 +517,8 @@ replaces the unit and the setting. Do not use its `--build`: stage 9 builds the 
 
 - The first run takes the pins of the index's `main`. A later run keeps them.
   `MARSCOM_INDEX_REF=main scripts/install.sh` takes newer pins.
+- The `mARScom-station` checkout must be of the version that the pins name. If the files that the installer
+  uses differ, the run stops with exit 2 before any change ([Update a station](operator-setup.md#update-a-station)).
 - Sources, the built web files and the empty captures directory are in
   `~/.local/share/marscom-install/`. The settings file is changed only while it is still the
   installer's example.

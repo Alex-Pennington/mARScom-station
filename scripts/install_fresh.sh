@@ -94,11 +94,14 @@ fresh_pins() {
     if ((DRY)); then
         [[ $ref =~ ^[0-9a-f]{40}$ ]] || git ls-remote --exit-code "$GIT_BASE/mARScom.git" "$ref" >/dev/null 2>&1 ||
             refuse "The pins cannot be read: the index does not answer."
+        would "compare the version of this folder with the version list of the index"
         return 0
     fi
     at=$STATE/fresh-index
     rm -rf "$at"
-    command -v git >/dev/null || return 0  # a clean computer: stage 2 installs git, stage 3 reads the pins
+    # A clean computer: stage 2 installs git, stage 3 reads the pins, and then this folder is compared.
+    # shellcheck disable=SC2034  # install.sh reads it
+    command -v git >/dev/null || { VERSION_LATE=1; return 0; }
     git init -q "$at" || refuse "The pins cannot be read."
     retry "the version list" pins_try "$at" "$ref" ||
         { rm -rf "$at"; refuse "The internet connection broke. The download of the version list did not finish. You can start the setup again."; }
@@ -108,6 +111,9 @@ fresh_pins() {
             "$at/station-pins.txt" 2>/dev/null || { rm -rf "$at"; refuse "The pins cannot be read: no pin of $r."; }
     done
     [[ -f $at/station-files.txt && -f $at/download-source.sh ]] || { rm -rf "$at"; refuse "The pins cannot be read."; }
+    # shellcheck disable=SC2034  # version_check of install.sh reads it
+    VERSION_SKIP=$(other_files "$at/station-files.txt")
+    version_check "$(listed_station "$at/station-pins.txt")"  # this folder and the list are of one version
     MARSCOM_INDEX_REF=$(git -C "$at" rev-parse HEAD)
     export MARSCOM_INDEX_REF
     rm -rf "$at"

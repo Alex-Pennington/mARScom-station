@@ -160,6 +160,7 @@ class Carry(unittest.TestCase):
 
 # The main flow of install.sh with stand-ins for the work of the stages. stage() and finish() are those of the script.
 STAGES = r'''
+version_gate() { :; }  # the version of the folder has its tests in test_install_download.py; it reads the index
 sudo() { echo "sudo $*" >>"$T/calls"; }
 installed_record() { echo invented; }
 BIN=$T/bin VALUES_PY=$T/no-values.py
