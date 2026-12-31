@@ -2055,6 +2055,7 @@ DEFAULT_CORE_API = "127.0.0.1:4100"  # the core's local API, for EMCON, as gale-
 ARQ_EMCON_EVERY_S = 1.0  # EMCON asked this often while EMCON has a link or a 5066 request to end (arq_emcon_watch)
 EMCON_ON_WHY = "EMCON is on: nothing is sent"
 EMCON_LINK_WHY = "EMCON is on: the link is ended"
+EMCON_CALL_WHY = "EMCON is on: the call is not sent"  # a call that ale-link does not have yet
 # What the operator reads for a message the node held when EMCON ended its link.
 EMCON_MESSAGE_WHY = ("EMCON is on, and this station ended the link. It has no confirmation that the far station "
                      "got the message")
@@ -7752,13 +7753,14 @@ class Runner:
                     or any(ph["state"] != "idle" and not ph.get("ended") for ph in arq.phys.values()))
 
     def emcon_own_links(self):
-        """On gale-key's station, the claims of the ALE links and calls this station started, with or without ARQ. A
-        radio head's gates refuse the frames of a link with no ARQ, so none of those is listed there."""
+        """The claims of the ALE links and calls this station started that EMCON has not ended yet, on both radios:
+        a link with or without ARQ, and a call that waits for the radio, the tuner or ale-link. Calls still in the
+        line come first, so that no release on the way gives one the radio."""
         if getattr(self, "ale", None) is None:
             return []
-        own = [c for c in list(getattr(self, "claims", {}).values()) if c.get("to") and c.get("owner") != "ale"
-               and c.get("ale") in ("linking", "linked", "moving")]
-        return own if own and not self.unit() else []
+        waiting = [e for e in getattr(self, "line", ()) if "claim" in e]
+        return [c for c in waiting + list(getattr(self, "claims", {}).values())
+                if c.get("to") and c.get("owner") != "ale" and c["claim"] not in self.emcon_ended]
 
     def arq_emcon_watch(self, mono):
         """Each pass of the loop: end what EMCON ends once the core says it is on. Asked while there is something to
@@ -7781,10 +7783,15 @@ class Runner:
         threading.Thread(target=ask, daemon=True).start()
 
     def emcon_end_link(self, c):
-        """End the ALE link of claim c at EMCON. ale-link's last frame for it is refused before it is ordered
-        (emcon_ended_why), also when EMCON is off again by then."""
+        """End the ALE link or call of claim c at EMCON. Nothing of it is keyed from here on, also when EMCON is off
+        again (emcon_ended_why). A call that ale-link does not have yet ends here; one that is being released already
+        ends as it does."""
         self.emcon_ended = self.emcon_ended | {c["claim"]}
         c.pop("arq_break", None)  # the end key's BREAK would key: no longer waited for
+        if c.get("ale") in ("releasing", "ending"):
+            return
+        if c.get("ale") not in ("linking", "linked", "moving"):
+            self.ale.note(c, "failed", EMCON_CALL_WHY)
         self.ale.release(c, EMCON_LINK_WHY)
 
     def arq_emcon_end(self):

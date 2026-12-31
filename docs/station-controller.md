@@ -1728,8 +1728,10 @@ on a radio head. A radio head's grants and gates are in "The called station's an
 - Under a link this station started: the node's requests are rejected with EMCON as the reason, the node is stopped
   and starts again with nothing queued, and the ALE link is released. Its TWAS is not keyed, also when EMCON is off
   again by then.
-- On a station with `gale-key`, an ALE link or call this station started is released in the same way when it has no
-  5066 link on it. On a radio head, such a link stays. The gates refuse its frames while EMCON is on.
+- An ALE link or call this station started is released in the same way when it has no 5066 link on it. A call that
+  waits for the radio, the tuner or `ale-link` ends at once, and `status.ale.last` says that EMCON is on.
+- A message that waits in the controller is not ended. It stays `written` in the core, so the core's release question
+  counts it. It goes out only if the operator confirms the release.
 - A link the far station started stays, so what that station sends is still received. A request of this station's on
   it is rejected as above, and the node is stopped.
 - A core that does not answer ends no link. Nothing is ordered meanwhile.

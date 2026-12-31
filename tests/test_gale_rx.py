@@ -10363,7 +10363,7 @@ class EmconEndsArq(unittest.TestCase):
         self.assertEqual(self.orders, [])
         self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
 
-    # -- an ALE link with no ARQ on it, on gale-key's station (issue #168)
+    # -- an ALE link with no ARQ on it, on both radios (issue #168)
     def ale_link_only(self, role="caller", state="linked"):
         c = self.link(role)
         self.a.phys, self.a.made = {}, {}
@@ -10393,10 +10393,145 @@ class EmconEndsArq(unittest.TestCase):
     def test_emcon_ends_a_call_still_linking(self):
         self.ale_link_only(state="linking")
         self.r.ale.links = {}
+        self.twas_sent = True  # a call that is released while it links has no TWAS
         self.emcon_order()
         self.turns(until=lambda: f"RELEASE {self.PEER}" in self.ale_lines)
         self.assertIn(f"RELEASE {self.PEER}", self.ale_lines)
+        self.core["emcon"] = False
+        self.r.ale.on_tx(8, "acknowledging", self.PEER, os.path.join(self.root, "ale-8.wav"), 500, time.time())
+        self.turns(0.6)
+        self.assertEqual(self.orders, [], "the acknowledgment of an ended call is not keyed after the release")
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 8 ")))
+
+    def test_a_link_already_being_released_keys_no_last_frame_after_the_release(self):
+        self.ale_link_only(state="releasing")  # the operator released it; ale-link has not asked for the TWAS yet
+        self.emcon_order()
+        self.turns(0.6)
+        self.core["emcon"] = False
+        self.twas()
+        self.turns(until=lambda: not self.r.claims)
         self.assertEqual(self.orders, [])
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
+
+    # -- a call that has not reached ale-link (issue #168): for the radio, the tuner, or ale-link itself
+    def waiting_call(self, state, queued=False, holder=None, **extra):
+        """A call of this station's, not yet asked of ale-link: queued behind a claim, or granted in `state`. The real
+        claim line (grant, release) and ale-link's claim step run it."""
+        r = self.r
+        del r.release, r.grant, r.release_deferred, r.release_held_past
+        r.line, r.sched_deferred, r.target = [], False, None
+        r.slot_claim = lambda radio: None
+        r.clock = types.SimpleNamespace(now=lambda: datetime.datetime.now(datetime.timezone.utc))
+        r.claim_tune = lambda c, row: None
+        r.send_channel = lambda svc: "N1"
+        self.tuner = True
+        r.tuner_busy = lambda: self.tuner
+        m = r.ale
+        m.channel_refusal = lambda row, generation: None
+        m.lqa_channel = lambda c, table: None
+        m.scan_call_ms = lambda svc: 0
+        m.aqc_enabled = lambda svc: False
+        c = {"claim": "C2", "radio": "r1", "service": SVC_A, "channel": None, "owner": "core", "kind": "operator",
+             "to": self.PEER, "caller": True, "keyed": False, "moved": False, "why": "", "send": None, "priority": 5,
+             "sub": 0, "seq": 2, "granted": not queued, "since_mono": time.monotonic(), "hold_s": 600.0, **extra}
+        if state is not None:
+            c.update(ale=state, ale_channel="N1")
+        if queued:
+            r.line = [c]
+            r.claims = {"r1": holder}
+        else:
+            r.claims = {"r1": c}
+        return c
+
+    def release_and_go_on(self):
+        """The operator releases EMCON: the tuner has answered, and ale-link's claim step runs."""
+        self.core["emcon"] = False
+        self.tuner = False
+        for _ in range(3):
+            self.r.ale.claims(time.monotonic())
+            self.turns(0.2)
+
+    def assert_call_never_placed(self):
+        self.assertEqual([ln for ln in self.ale_lines if ln.split()[0] in ("LINK", "POLL")], [],
+                         "the call went out after the release, with no new order")
+        self.assertEqual(self.orders, [])
+        self.assertNotIn("C2", [c["claim"] for c in list(self.r.claims.values()) + self.r.line])
+        self.assertEqual((self.r.ale.last[0]["result"], self.r.ale.last[0]["why"]),
+                         ("failed", "EMCON is on: the call is not sent"))
+
+    def end_waiting_call(self):
+        self.emcon_order()
+        self.turns(until=lambda: self.r.ale.last)
+
+    def test_emcon_ends_a_call_waiting_for_the_tuner(self):
+        self.waiting_call("tuner")
+        self.end_waiting_call()
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_a_call_granted_and_not_yet_set_up(self):
+        self.waiting_call(None)
+        self.end_waiting_call()
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_a_call_waiting_for_ale_link(self):
+        self.waiting_call("start")
+        self.end_waiting_call()
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_an_lqa_poll_and_a_group_call_that_wait(self):
+        for extra in ({"lqa_poll": True}, {"call": "group", "to": "TEST2,TEST3"}, {"kind": "automatic"}):
+            with self.subTest(extra=extra):
+                self.doCleanups()
+                self.setUp()
+                self.waiting_call("tuner", **extra)
+                self.end_waiting_call()
+                self.release_and_go_on()
+                self.assert_call_never_placed()
+
+    def holder(self, **kw):
+        """A claim with no `to` that holds the radio while the call waits in line."""
+        return {"claim": "C0", "radio": "r1", "service": SVC_A, "owner": "core", "kind": "operator", "to": None,
+                "caller": True, "keyed": False, "moved": False, "send": None, "priority": 5, "sub": 0, "seq": 1,
+                "granted": True, "hold_s": 600.0, "since_mono": time.monotonic(), **kw}
+
+    def test_emcon_ends_a_queued_call_before_a_deferred_release_gives_it_the_radio(self):
+        holder = self.holder(release_after_key="released")
+        self.waiting_call(None, queued=True, holder=holder)
+        holder["keyed"] = True  # its key is under way while EMCON comes
+        self.end_waiting_call()
+        holder["keyed"] = False
+        self.r.release_deferred(time.monotonic())
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_a_queued_call_before_a_claim_held_past_its_time_gives_it_the_radio(self):
+        holder = self.holder()
+        self.waiting_call(None, queued=True, holder=holder)
+        self.end_waiting_call()
+        holder["since_mono"] -= 1000
+        with unittest.mock.patch.object(gale_rx, "keyer_guard", lambda path: None):
+            self.r.release_held_past(time.monotonic())
+        self.assertNotIn("r1", self.r.claims)
+        self.release_and_go_on()
+        self.assert_call_never_placed()
+
+    def test_emcon_ends_a_queued_call_and_the_call_that_holds_the_radio(self):
+        first = self.holder(to="TEST3", ale="linked", ale_channel="N1")
+        self.waiting_call(None, queued=True, holder=first)
+        self.emcon_order()
+        self.turns(until=lambda: "RELEASE TEST3" in self.ale_lines)
+        self.r.ale.on_ended("UNLINKED", "TEST3", "released")
+        self.release_and_go_on()
+        self.assertEqual([ln for ln in self.ale_lines if ln.split()[0] == "LINK"], [])
+        self.assertEqual((self.r.claims, self.r.line), ({}, []))
+
+    def test_a_call_that_waits_without_emcon_is_placed(self):
+        self.waiting_call("tuner")
+        self.release_and_go_on()
+        self.assertEqual([ln for ln in self.ale_lines if ln.startswith("LINK")], [f"LINK {self.PEER}"])
 
     def test_an_ale_link_the_far_station_started_stays(self):
         self.ale_link_only("called")
@@ -10410,12 +10545,6 @@ class EmconEndsArqRadioHead(EmconEndsArq):
     """The same on a radio head (issue #168): the unit's own gates and order, draws-send recorded."""
 
     ASKS = {"emcon", "status"}  # the unit's gates read the whole status; the watch asks the short request
-    # An ALE link with no ARQ on it is ended at EMCON on gale-key's station only.
-    test_emcon_ends_an_ale_link_with_no_arq = None
-    test_emcon_ends_an_ale_link_on_a_station_with_no_5066_node = None
-    test_emcon_ends_a_call_still_linking = None
-    test_an_ale_link_the_far_station_started_stays = None
-
     def setUp(self):
         super().setUp()
         test = self
@@ -12378,7 +12507,7 @@ def handle(c, line):
         threading.Timer(0.2, frame, ("calling", w[1], after_call(w[1]))).start()
     elif w[0] == "RELEASE":
         frame("terminating", w[1], lambda ok, why: say("UNLINKED %s released" % w[1]) if ok
-              else say("UNLINKED %s released (TWAS not keyed: %s)" % (w[1], why)))
+              else say("UNLINKED %s released (the end of the link was not transmitted: %s)" % (w[1], why)))
     elif w[0] == "TXDONE":
         done(w[1], True)
     elif w[0] == "TXFAIL":
