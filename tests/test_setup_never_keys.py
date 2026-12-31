@@ -796,9 +796,8 @@ class AleLost(NoKey):
 
 class ArqLostUnderEmcon(GK.Fixture, NoKey):
     """The boundary controller to gale-key: the controller's own arq_order makes each order, the real gale-key takes it
-    on the fake PTT port. Orders are NOT zero in EMCON: nothing in the controller's frame checks reads EMCON, so it goes
-    on ordering each repeat of the ARQ (STANAG 5066 Annex C) until the node gives the link up. gale-key is the barrier:
-    it refuses each one. The count that must be zero is the key-down on the port."""
+    on the fake PTT port. Two barriers in EMCON, each proved alone: the controller orders no repeat of the ARQ (STANAG
+    5066 Annex C), and gale-key refuses an order that reaches it all the same."""
 
     start, stop_service, ctl = GK.Service.start, GK.Service.stop_service, GK.Service.ctl
     runner, ale_first_rig = GR.ArqRadio.runner, GR.ArqRadio.ale_first_rig
@@ -820,6 +819,8 @@ class ArqLostUnderEmcon(GK.Fixture, NoKey):
         self.rx_channel = "TEST1A"
         x = self.ale_first_rig()
         x.r.unit = lambda: False
+        del x.r.emcon_refusal  # the real one, on the same core as gale-key's
+        x.r.host = {"core-api": f"127.0.0.1:{self.core_port}"}
         x.r.at = {"channel": "TEST1A", "service": "amateur"}
         x.r.tables = {"amateur": {}}
         x.c.update(service="amateur", ale_channel="TEST1A", claim=GK.CLAIM)
@@ -829,7 +830,12 @@ class ArqLostUnderEmcon(GK.Fixture, NoKey):
         x.r.alc = types.SimpleNamespace(begin=lambda *a: None, finish=lambda *a: None)
         x.r.order_timeout = lambda: None
         replies = []
-        x.r.ask_thread = lambda tag, n, order, t: replies.append(self.ctl(order))
+        orders = []
+
+        def ask(tag, n, order, t):
+            orders.append(order)
+            replies.append(self.ctl(order))
+        x.r.ask_thread = ask
 
         def frame(n):
             """The node's transmission n: ordered by the controller, then gale-key's answer is lost."""
@@ -853,12 +859,20 @@ class ArqLostUnderEmcon(GK.Fixture, NoKey):
         self.assertEqual(replies[0]["exit"], 0, replies[0])
         self.assertEqual(len(keys().seen), 1, keys().seen)  # control: the permitted frame keyed once
         self.core["emcon"] = True
-        for n in (2, 3, 4):  # the repeats of the ARQ
-            frame(n)
-            self.assertNotEqual(replies[-1]["exit"], 0, replies[-1])
-            self.assertIn("EMCON is on", replies[-1]["reason"])
+        for n in (2, 3, 4):  # the repeats of the ARQ: the controller orders none
+            x.r.arq.air.busy = {"n": n, "claim": GK.CLAIM}
+            why = x.r.arq_order(n, x.c, orders[0]["wav"], orders[0]["wav_sha256"], 0.5, "local", None, "TEST2")
+            self.assertIn("EMCON is on", why or "")
         time.sleep(1.5)
-        self.assertEqual(len(replies), 4)
+        self.assertEqual(len(orders), 1)
+        # An order that reaches gale-key in EMCON all the same, with audio of its own: it has no result yet.
+        wav = os.path.join(self.outbox, "arq-1-5.wav")
+        GK.write_wav(wav, 0.5)
+        with open(wav, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        reply = self.ctl(dict(orders[0], wav=wav, wav_sha256=digest))
+        self.assertNotEqual(reply["exit"], 0, reply)
+        self.assertIn("EMCON is on", reply["reason"])
         self.assertEqual(len(keys().seen), 1, "a repeat keyed in EMCON")
 
 
