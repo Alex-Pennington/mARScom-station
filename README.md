@@ -20,7 +20,7 @@ For source installation and maintenance see [install from scratch](docs/install-
 
 ## Replay build
 
-Place [mARScom-modem](https://github.com/Alex-Pennington/mARScom-modem) and [mARScom-link](https://github.com/Alex-Pennington/mARScom-link) beside this checkout. Use the [tested revisions](https://github.com/Alex-Pennington/mARScom/blob/main/PHASE4.md), Linux, CMake 3.20+, GCC with C++20 support and Python 3.12 with NumPy, SciPy and pyserial 3.5. Run as an ordinary user. Root can read the deliberately inaccessible file used by the retune recovery test.
+Place [mARScom-modem](https://github.com/Alex-Pennington/mARScom-modem) and [mARScom-link](https://github.com/Alex-Pennington/mARScom-link) beside this checkout. Use the [tested revisions](https://github.com/Alex-Pennington/mARScom/blob/main/history/phases/PHASE4.md), Linux, CMake 3.20+, GCC with C++20 support and Python 3.12 with NumPy, SciPy and pyserial 3.5. Run as an ordinary user. Root can read the deliberately inaccessible file used by the retune recovery test.
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGALE_REPLAY_ONLY=ON \
@@ -37,7 +37,7 @@ GALE_REPLAY_ONLY defaults to ON. It omits direct SDRplay and RTL-SDR device supp
 
 * [Station controller](docs/station-controller.md), [scheduler](docs/rx-scheduler.md), [radio setup](docs/radio-install.md), [tuner](docs/ldg-tuner.md) and [keying](docs/gale-tx.md) describe the original runtime. References to the full tree use the assembled integration workspace.
 * [Synthetic replay](verification/replay.json) records three independent inputs and paired timings. [Test results](verification/suites.csv) count the recorded integration runs. ClaimRecovery, StepsOnScreen and WwvHold label three shards of the 150 controller cases. A CAT timing case initially saw one short visit and passed three separate reruns. The integration script runs the suites sequentially.
-* [Release verification](https://github.com/Alex-Pennington/mARScom/blob/main/verify-phase4.sh) stages the complete compatibility pair, tests the contracts and can build and run the longer suites. Use this path for tests that need cross-project fixtures.
+* [Release verification](https://github.com/Alex-Pennington/mARScom/blob/main/history/phases/verify-phase4.sh) stages the complete compatibility pair, tests the contracts and can build and run the longer suites. Use this path for tests that need cross-project fixtures.
 * Extracted from [Greybeard 9e790b61](https://github.com/Alex-Pennington/greybeard-ale-public/tree/9e790b613d5d88330b50681082e6b70f83ca57d8). The implementation files retain their original paths and bytes. The two status privacy tests validate the known ARQ timeout separately from frequency checks. The build adds isolated routing scratch space and schedule boundary tests. See [GPLv3](LICENSE).
 
 See the [hardware-line unkey and watchdog correction](docs/m8-dummy-load.md) before bench work.
