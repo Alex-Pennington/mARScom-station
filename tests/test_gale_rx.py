@@ -9611,6 +9611,7 @@ class ArqRadio(unittest.TestCase):
 
         r.ale = Ale()
         r.claims = {}
+        r.emcon_refusal = lambda short=False: None  # EMCON off; EmconEndsArq asks a core's status
         return r
 
     def test_build_wakes_controller(self):
@@ -10053,6 +10054,282 @@ class ArqRadio(unittest.TestCase):
         ev, kw = r.events[-1]
         self.assertEqual((ev, kw.get("ok"), kw.get("to")), ("live-burst", False, "withheld"))
         self.assertIn("5066 sync", kw.get("why") or "")
+
+
+class EmconEndsArq(unittest.TestCase):
+    """EMCON on a station with gale-key (issue #160): it ends this station's 5066 link at once, with nothing on the air,
+    and no further key order is made for it. The real arq_ctl and ale_ctl managers on the controller's own loop methods,
+    a fake core's status, a fake ale-link pipe, and gale-key's socket recorded."""
+
+    runner = ArqRadio.runner
+    OWN, FAR = 1, 2
+    PEER = "TEST2"
+
+    def setUp(self):
+        import ale_ctl
+        import arq_ctl
+        self.arq_ctl = arq_ctl
+        self.root = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(shutil.rmtree, self.root)
+        self.core, self.core_asked = {"ok": True, "emcon": False}, []
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(16)
+        self.addCleanup(srv.close)
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                    with c:
+                        self.core_asked.append(json.loads(c.recv(4096))["cmd"])
+                        if self.core is not None:
+                            c.sendall(json.dumps(self.core).encode() + b"\n")
+                except OSError:
+                    return
+        threading.Thread(target=serve, daemon=True).start()
+        self.orders, self.gk_hold = [], threading.Event()
+        self.gk_hold.set()
+
+        def gale_key(path, order, timeout):
+            self.orders.append(order)
+            self.gk_hold.wait(5)
+            if (self.core or {}).get("emcon") is not False:
+                return True, {"ok": False, "exit": 2, "keyed": False, "reason": "EMCON is on: nothing is keyed"}, None
+            return True, {"ok": True, "exit": 0, "keyed": True, "played_end": time.time(), "seconds": 0.5}, None
+        patch = unittest.mock.patch.object(gale_rx, "ask_socket", gale_key)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        r = self.runner()
+        del r.ask_thread, r.emcon_refusal  # the real ones
+        r.host = {"core-api": f"127.0.0.1:{srv.getsockname()[1]}"}  # gale-key's host file
+        r.conf.update({"s5066-node": "node", "sap-operator": "13", "sap-automatic": "14"})
+        r.gk_socket = lambda: os.path.join(self.root, "gale-key.sock")
+        r.sis_ask_at, r.step, r.scan, r.sends, r.line, r.last, r.grants = None, None, None, {}, [], [], {}
+        for name in ("poll_later", "poll_gate", "tuner_retry", "release_deferred", "release_held_past",
+                     "poll_link_waits"):
+            setattr(r, name, lambda mono: None)
+        r.grant = lambda: None
+        r.release = lambda c, why: r.claims.pop("r1", None)
+        r.cat_radio = lambda: "r1"
+        r.now_text = lambda: "now"
+        r.remove_spool = lambda path: None
+        r.sha256_of = lambda path: "ab" * 32
+        r.at = {"channel": "N1", "service": SVC_A}
+        r.tables = {SVC_A: {}}
+        r.channel_of = lambda svc, label: ({"label": label}, None)
+        r.table_refusal = lambda table, row, ctl: None
+        r.tuner_busy = lambda: False
+        r.alc = types.SimpleNamespace(begin=lambda *a: None, finish=lambda *a: None)
+        r.key_on = lambda c: c.update(keyed=True)
+        r.key_off = lambda c, start=None: c.update(keyed=False)
+        r.claim_by_id = lambda cid: next((c for c in r.claims.values() if c["claim"] == cid), None)
+        self.answers = []
+        r.sis = types.SimpleNamespace(answer=lambda cid, req, reject=None: self.answers.append((cid, reject)))
+
+        self.ale_lines, self.twas_sent, self.twas_ended = [], False, False
+        m = ale_ctl.Manager(r)
+        m.proc = types.SimpleNamespace(service=SVC_A, address="TEST1", send=self.ale_lines.append,
+                                       connected=lambda: True)
+        m.radio = lambda: ("r1", None)
+        m.outbox = m.tx_dir = lambda: self.root
+        r.ale = m
+
+        class Node:
+            sent = []
+
+            def send(node, data):
+                node.sent.append(data)
+
+            def close(node):
+                pass
+
+        a = arq_ctl.Manager(r)
+        a.proc = types.SimpleNamespace(poll=lambda: 0)
+        a.proc_key = (SVC_A, self.OWN, ((self.PEER, self.FAR),))
+        a.node = self.node = Node()
+        self.node.sent = []
+        self.submitted = []
+        a.sis = {sap: {"conn": types.SimpleNamespace(send=self.submitted.append, close=lambda: None), "bound": True}
+                 for sap in (13, 14)}
+        a.air = arq_ctl.RadioAir(a)
+        r.arq = self.a = a
+        self.r = r
+
+    def link(self, role="caller"):
+        """An ALE link up, and on it the node's 5066 link made: the operator's call, or one the far station started."""
+        owner = "core" if role == "caller" else "ale"
+        c = {"claim": "C1", "radio": "r1", "service": SVC_A, "ale_channel": "N1", "granted": True, "owner": owner,
+             "kind": "operator" if role == "caller" else "automatic", "to": self.PEER, "ale": "linked",
+             "keyed": False}
+        self.r.claims = {"r1": c}
+        self.r.ale.links = {self.PEER: {"role": role, "claim": "C1"}}
+        self.a.phys = {self.PEER: {"state": "made", "claim": "C1", "since": "now"}}
+        self.a.made = {self.PEER: True}
+        return c
+
+    def message(self):
+        """A message with the node, as arq.submit takes it from the core."""
+        req = {"priority": 0, "dest_sap": 3, "ttl": 60, "updu": b"TEXT", "sha256": "cd" * 32}
+        with unittest.mock.patch.object(self.arq_ctl.sis, "unidata_request", lambda *a: b"request"):
+            self.assertIsNone(self.a.submit("cid", SVC_A, "operator", req))
+
+    def transmission(self, n):
+        """Transmission n of the node, built: ordered as RadioAir.built does. arq_order's answer."""
+        c = self.r.claims["r1"]
+        entry = {"state": "ordered", "frames": [{"type": "DATA-ONLY"}], "air_s": 0.5, "at": "now", "mono": 0.0,
+                 "result": "taken", "why": ""}
+        self.a.air.busy = {"n": n, "entry": entry, "claim": "C1", "peer": self.PEER, "wav": None}
+        self.a.tx.append(entry)
+        if self.a.pending:
+            self.a.pending[0]["tx"].append(entry)
+        why = self.r.arq_order(n, c, os.path.join(self.root, f"arq-1-{n}.wav"), "ab" * 32, 0.5, "local", None,
+                               self.PEER)
+        if why:
+            self.a.air.done(n, False, why)
+        return why, entry
+
+    def turns(self, seconds=1.5, until=None):
+        """The loop: what the threads finished, and the node's link watch. ale-link answers a RELEASE with its TWAS
+        frame, and a TXFAIL of it with the link's end."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not (until and until()):
+            self.r.poll_controller(time.monotonic())
+            if self.r.claims and self.a.proc is not None:
+                self.a.link_watch()
+            if not self.twas_sent and f"RELEASE {self.PEER}" in self.ale_lines:
+                self.twas_sent = True
+                self.r.ale.on_tx(9, "terminating", self.PEER, os.path.join(self.root, "ale-9.wav"), 500, time.time())
+            failed = next((ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")), None)
+            if failed and not self.twas_ended:
+                self.twas_ended = True
+                self.r.ale.on_ended("UNLINKED", self.PEER, f"released (TWAS not keyed: {failed[9:]})")
+            time.sleep(0.02)
+
+    def emcon_order(self):
+        """F11 as the core does it (host/emcon.inc): EMCON on in its status, then every standing grant revoked."""
+        self.core["emcon"] = True
+        self.r.control_answer({"cmd": "revoke", "mode": "all"})
+
+    def assert_link_ended(self):
+        self.assertIsNone(self.a.proc, "the node is stopped: nothing of the link is kept to send later")
+        self.assertEqual(self.a.pending, [])
+        self.assertIsNone(self.a.air.busy)
+        self.assertIn(self.arq_ctl.put_record("L", struct.pack(">I", self.FAR)), self.node.sent)
+
+    def assert_message_not_sent(self):
+        self.assertEqual(len(self.answers), 1, self.answers)
+        self.assertIsNotNone(self.answers[0][1], "rejected to the core: not shown as sent")
+        self.assertIn("EMCON is on", self.answers[0][1][1])
+        self.assertEqual(self.r.last[0]["result"], "refused")
+        self.assertIn("EMCON is on", self.r.last[0]["why"])
+
+    def test_emcon_ends_the_operator_s_link_at_once_with_a_message_part_sent(self):
+        self.link()
+        self.message()
+        self.assertIsNone(self.transmission(1)[0])
+        self.turns(until=lambda: self.a.air.busy is None)
+        self.assertEqual([o["claim"] for o in self.orders], ["C1"], "part sent: one transmission keyed")
+        self.assertEqual(set(self.core_asked), {"emcon"}, "the core's short request, not its whole status")
+        self.emcon_order()
+        self.turns(until=lambda: not self.r.claims)
+        self.assert_link_ended()
+        self.assert_message_not_sent()
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "the ALE link is ended too")
+        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
+        self.assertEqual(len(self.orders), 1, "no key order after EMCON, the TWAS neither")
+        self.assertEqual(self.r.claims, {})
+        self.core["emcon"] = False
+        self.turns(0.6)
+        self.assertEqual(len(self.orders), 1, "nothing goes out by itself after the release")
+        self.assertEqual(len(self.submitted), 1, "the message is not handed to the node again")
+
+    def test_emcon_is_found_without_the_core_s_revoke(self):
+        self.link()
+        self.message()
+        self.core["emcon"] = True
+        self.turns(3, until=lambda: not self.r.claims)
+        self.assert_link_ended()
+        self.assert_message_not_sent()
+        self.assertEqual(self.orders, [])
+
+    def test_a_transmission_under_emcon_is_never_ordered(self):
+        self.link()
+        self.message()
+        self.core["emcon"] = True
+        why, entry = self.transmission(1)
+        self.assertIn("EMCON is on", why or "")
+        self.assertNotEqual(entry["result"], "sent")
+        self.turns(until=lambda: not self.r.claims)
+        self.assert_link_ended()
+        self.assertEqual(self.orders, [])
+
+    def test_emcon_while_an_order_is_under_way(self):
+        self.link()
+        self.message()
+        self.gk_hold.clear()
+        self.assertIsNone(self.transmission(1)[0])
+        self.turns(2, until=lambda: self.orders)
+        entry = self.a.tx[-1]
+        self.emcon_order()
+        self.turns(until=lambda: "RELEASE " + self.PEER in self.ale_lines)
+        self.assertTrue(self.r.arq.held_cancelled("C1"), "the order is withdrawn: req_radio names no claim for it")
+        self.assert_message_not_sent()
+        self.gk_hold.set()
+        self.turns(until=lambda: not self.r.claims)
+        self.assertNotEqual(entry["result"], "sent")
+        self.assert_link_ended()
+        self.assertEqual(len(self.orders), 1, "no further order: no repeat, no TWAS")
+
+    def test_emcon_ends_an_idle_link_and_its_order_waiting_for_the_tuner(self):
+        self.link()
+        self.emcon_order()
+        self.turns(until=lambda: self.a.proc is None)
+        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "an idle 5066 link is ended too")
+        self.r.done.clear()
+        self.r.ask_thread("arq", 5, {"cmd": "key", "claim": "C1", "service": SVC_A, "channel": "N1"}, 1)
+        self.assertEqual(self.orders, [], "an order not yet with gale-key never reaches it")
+        self.assertIn("EMCON is on", self.r.done[-1][3]["reason"])
+
+    def test_a_link_the_far_station_started_goes_on_receiving_and_keys_nothing(self):
+        self.link("called")
+        self.r.grants = {SVC_A: {"ale"}}
+        self.core["emcon"] = True
+        self.assertIn("EMCON is on", self.transmission(1)[0] or "")
+        self.turns(1.5)
+        self.assertEqual(self.orders, [])
+        self.assertIsNotNone(self.a.proc, "the node runs: what the far station sends is still received")
+        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
+
+    def test_emcon_rejects_this_station_s_message_on_a_link_the_far_station_started(self):
+        self.link("called")
+        self.message()
+        self.emcon_order()
+        self.turns(until=lambda: self.a.proc is None)
+        self.assert_link_ended()
+        self.assert_message_not_sent()
+        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
+        self.assertEqual(self.orders, [])
+
+    def test_without_emcon_the_link_stays(self):
+        self.link()
+        self.message()
+        self.r.control_answer({"cmd": "revoke", "mode": "all"})  # the operator turns the modes off
+        self.turns(1.5)
+        self.assertIsNotNone(self.a.proc)
+        self.assertEqual(len(self.a.pending), 1)
+        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
+
+    def test_a_silent_core_keys_nothing_and_does_not_end_the_link(self):
+        self.link()
+        self.message()
+        self.core = None
+        with unittest.mock.patch.object(gale_rx, "CORE_STATUS_TIMEOUT_S", 0.2):
+            self.assertIn("does not answer", self.transmission(1)[0] or "")
+            self.turns(1.5)
+        self.assertEqual(self.orders, [])
+        self.assertIsNotNone(self.a.proc)
 
 
 class LiveRxLog(unittest.TestCase):

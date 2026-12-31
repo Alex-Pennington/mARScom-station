@@ -1719,6 +1719,18 @@ Send to the peer's 5066 address on the station's outgoing ALE link. The same lin
 EMCON checks apply. The controller's record port and the core's per-service Unix sockets stay private.
 Leave the appliance-core launcher settings alone.
 
+**EMCON (#160).** On a station with `gale-key`, EMCON ends this station's 5066 link with nothing on the air. A radio
+head's grants and gates are in "The called station's answer on a radio head".
+
+- The controller asks the core for EMCON before it orders each transmission. Under EMCON it orders none. `gale-key`
+  refuses one too.
+- While a 5066 link or request is held, it also asks every second, and at once when the core revokes every grant.
+- Under a link this station started: the node's requests are rejected with EMCON as the reason, the node is stopped
+  and starts again with nothing queued, and the ALE link is released. Its TWAS is not given to `gale-key`.
+- A link the far station started stays, so what that station sends is still received. A request of this station's on
+  it is rejected as above, and the node is stopped.
+- A core that does not answer ends no link. Nothing is ordered meanwhile.
+
 **The node.** gale-rx runs one `s5066-node` (docs/s5066-node.md) as its child, in the service ale-link runs in,
 once `gale-rx.conf` names it (`s5066-node`). It is the node's client on SIS, one TCP connection per SAP (13 and 14,
 the core's), on 127.0.0.1 (`s5066-port`). It is also the node's channel: the node connects to gale-rx's record socket
