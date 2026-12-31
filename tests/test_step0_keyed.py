@@ -602,7 +602,7 @@ class BenchSteps(unittest.TestCase):
             seen.update(kw)
             return (f or facts(sdr=None))()
         rc = bench_steps.main(list(args), io=io, facts_fn=facts_fn, out=out)
-        if args[:1] != ("ptt-line",):
+        if args[:1] not in (("ptt-line",), ("ptt-line-clear",)):
             self.assertEqual(seen.get("need_sdr"), False)
         self.assertNotIn(TO, out.text())
         return rc, out

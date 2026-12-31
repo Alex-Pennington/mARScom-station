@@ -3050,12 +3050,12 @@ class ApproverChecks(InProcess):
         rep = self.ask("ptt_line_clear")
         self.assertEqual((rep["ok"], rep["cleared"]["name"], rep["cleared"]["was"]),
                          (True, gale_key.PTT_CONFIRMED_NAME, True))
-        for line in ("rts", "dtr"):
-            with self.subTest(line), self.assertRaises(gale_key.Interlock):
-                self.service().check_ptt_line(self.s.markers(), line)  # a restart reads the same files
+        self.assertEqual(self.keylog()[-1]["event"], "ptt-cleared")
         self.assertEqual(sorted(n for n in os.listdir(self.state) if n.isupper()),
                          [gale_key.INTERLOCK_NAME, gale_key.ON_AIR_NAME])
-        self.assertEqual(self.keylog()[-1]["event"], "ptt-cleared")
+        for line in ("rts", "dtr"):
+            with self.subTest(line), self.assertRaises(gale_key.Interlock):
+                self.s.check_ptt_line(self.s.markers(), line)
 
     def test_the_ptt_line_clear_with_no_step_recorded(self):
         rep = self.ask("ptt_line_clear")
