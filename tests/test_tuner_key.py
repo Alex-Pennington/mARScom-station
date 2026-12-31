@@ -5,6 +5,7 @@ simulated AT-200PC and a fake gale-key. No radio, no port, nothing keys."""
 import datetime
 import json
 import os
+import socket
 import sys
 import threading
 import time
@@ -383,6 +384,28 @@ class OtherKeyPaths(unittest.TestCase):
         r.ale = Ale()
         gale_rx.Runner.tuner_told = None
 
+    def core(self):
+        """The core's local API with EMCON off, at gale-key's host file's core-api: what the controller asks before it
+        orders a frame. Returns the list of the requests."""
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(4)
+        self.addCleanup(srv.close)
+        asked = []
+
+        def serve():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                    with c:
+                        asked.append(json.loads(c.recv(4096))["cmd"])
+                        c.sendall(b'{"ok": true, "emcon": false}\n')
+                except OSError:
+                    return
+        threading.Thread(target=serve, daemon=True).start()
+        self.r.host = {"core-api": f"127.0.0.1:{srv.getsockname()[1]}"}
+        return asked
+
     def answered(self, n):
         end = time.monotonic() + 20
         while time.monotonic() < end:
@@ -394,6 +417,7 @@ class OtherKeyPaths(unittest.TestCase):
     def test_an_arq_exchange_and_an_ale_frame(self):
         wav = os.path.join(self.d, "a.wav")
         rx.write(wav, "RIFF", 0o600)
+        asked = self.core()
         # ARQ data, the peer's answer (heard on ant_rx), ARQ again
         for n in (1, 2):
             self.assertIsNone(self.r.arq_order(n, self.claim, wav, "ab" * 32, 1.0, "local", None, "TEST2"))
@@ -403,6 +427,7 @@ class OtherKeyPaths(unittest.TestCase):
         self.r.ask_thread("ale", 7, order, 10)
         self.assertEqual(self.stand.seen(), ONCE * 3)
         self.assertEqual([d[0] for d in self.r.done], ["arq", "arq", "ale"])
+        self.assertEqual(asked, ["emcon", "emcon"], "each ARQ frame asks the core for EMCON before its order")
 
     def test_a_radio_head_send_on_a_fallback_row_naming_another_port_keys_nothing(self):
         path = os.path.join(self.d, "P.channels")
