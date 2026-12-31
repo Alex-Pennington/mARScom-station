@@ -307,6 +307,11 @@ decoder then runs these passes:
     not from the bytes. So after every success, gale-rx runs the modem's own re-encode check
     (`test/rx/reencode_check.py`), installed from the same modem commit as m110a_rx, together with
     `modem_tx_wav`.
+    - **`tools/content_check.py` reads the script's lines, so the two come from one modem commit.**
+      A stage of `scripts/install.sh` that installs the script also replaces each installed
+      `content_check.py`. A new reader beside an old script fails the message as `check failed`
+      where it needs a line the script does not print. An old reader beside a new script does not
+      read the new verdicts.
     - **The check runs on the copy gale-rx decoded the message from**, `[a0, end)` (`cut_s` in
       the content results), at the same offset: the capped copy, or the full one after a recut.
       It decodes, re-encodes the bytes with the modem's TX, and compares data symbols with probe
@@ -334,14 +339,18 @@ decoder then runs these passes:
     - The results keep `probe_agreement` and `data_agreement` per block, and the smallest
       `data_minus_probe`.
     - **The check compares whole interleaver blocks only** (a block lasts as long as the preamble,
-      so 180 B in 300L). The bytes of a last block that is not whole are never compared with the
-      signal. So every verdict the check reaches keeps the coverage beside it:
-      - `checked_bytes` (whole blocks times block bytes) of `payload_bytes`;
+      so 180 B in 300L, 22.5 B in 300S and 11.25 B in 150S). Unless the check prints its tail
+      blocks, the bytes of a last block that is not whole are never compared with the signal. So
+      every verdict the check reaches keeps the coverage beside it:
+      - `checked_bytes` (the bytes that end inside the whole blocks, or every byte with tail blocks)
+        of `payload_bytes`;
       - `checked_blocks` of `payload_blocks`, where a last block that is not whole counts as a
         block, so 450 B of 300L reads 2 of 3, never 2 of 2;
-      - `partial_last_block_bytes`, when there is such a block: 90 for 450 B of 300L.
+      - `partial_last_block_bytes`, the bytes that end in that block, when there is one: 90 for
+        450 B of 300L, 5 for 50 B of 300S.
     - The verdict is **`content ok`** when the check decoded the same bytes as gale-rx, in the same
-      mode, every byte lies in a whole block, and every block passes. A block passes on its window
+      mode, every byte lies in a whole block or a tail block, every block passes, and so does the
+      last bits check where the check prints one (below). A block passes on its window
       verdict `real` when the check prints window verdicts (below). From a check that prints none,
       a block passes when its data agreement is within 0.03 of the probe agreement, or above it
       (`CONTENT_FIT`). That flat rule is the modem side's old yardstick: under about 0.5 % bit
@@ -383,7 +392,8 @@ decoder then runs these passes:
       - `verified_bytes` is how many bytes, from the first, the check vouches for: all of them on
         `content ok`; 0 on `content wrong`. On `content ok on the whole blocks only`,
         `content ok on a prefix` and `content not verifiable`, a byte counts only if all its coded
-        bits are in blocks that were judged. The K=7 code carries a data bit into the coded bits of
+        bits are in blocks that were judged and, after an open last bits check, only if it ends before
+        the open bits. The K=7 code carries a data bit into the coded bits of
         its own step and the next 6, so the last byte of a block is also coded into the next one:
         when that next block was not judged, the count stops before that byte. It is never more
         than `checked_bytes`. A reader shows that prefix as verified and the rest as unverified,
@@ -438,11 +448,19 @@ decoder then runs these passes:
         block, the old `not checked (no whole block)` head is followed by its own
         `  tail check (...)` line.
       - `  tail not checked (...)`, when the signal ends before the last block does.
+      - `  last bits check (block N): ...; verdict ...`, when the bytes fill whole blocks and no
+        tail block follows. The last data bits have only part of their coded bits in those blocks,
+        so the check compares the claimed ending with every other one. The verdict word goes into
+        `last_bits_verdict`. `NOT REAL` makes the message `content wrong`, with `why`
+        `last bits check NOT REAL`. `NOT VERIFIABLE: the last N data bits: ...` makes it
+        `content not verifiable`, with `why` `last bits check NOT VERIFIABLE in the last N data
+        bits`, and `verified_bytes` stops before those bits. A message that needs the line and
+        lacks it fails as `check failed`.
       gale-rx keeps `window_verdicts`, `tail` (`checked` or `not checked`) and `tail_blocks` in the
       content results, and acts on them:
       - The window verdicts decide, and the flat 0.03 rule does not apply. With every whole block
         and every tail block `real`, a block or tail block whose data agreement is more than 0.03
-        under its probes' still passes, and so do block lines that cover the tail;
+        under its probes' still passes;
         `data_minus_probe` still reports it. The flat rule judges only output from a check with no
         window lines. So a change in how the check computes the agreement numbers (the modem's
         probe phasing, say) does not move a verdict while it prints window verdicts.
@@ -467,17 +485,13 @@ decoder then runs these passes:
       - With every whole block and every tail block fitting and `real`, `checked_bytes` and
         `verified_bytes` are the whole payload, so the message is real. That holds under one whole
         block too.
-      - `tail not checked`, or no tail (`eom=0`), keeps `content ok on the whole blocks only`.
+      - `tail not checked`, or no tail (`eom=0`), keeps `content ok on the whole blocks only` when
+        the last block is not whole. When the bytes fill whole blocks, the last bits check decides.
       - Lines that do not add up fail the message as `check failed`. That covers a block without its
         window verdict, tail blocks out of sequence, or a `tail check` line with no tail block.
-      - A check without the new lines gives the verdicts above it, unchanged.
+      - A check without the window lines gives the verdicts above it, unchanged. A check without the
+        last bits line fails a message that needs it.
       - With `eom=1` and neither tail lines nor `tail not checked`, the tail counts as unchecked.
-      - The check counts a 300S block as 22 B where it holds 22.5 B (150S: 11 for 11.25), so its
-        block lines can already reach the EOM's block. From ef683a8 it then prints one
-        `  tail check (eom=1, N blocks): the block lines cover the data end ...` line and no tail
-        blocks. gale-rx reads that as the tail covered (`tail`: `covered by the blocks`), so the
-        whole payload is checked. Under no whole block, or beside tail blocks, the line does not
-        add up.
       - **Measured** 2026-11-24 with the modem check at `fix/reencode-check-fade` f8b023f, through
         this gale-rx's decode, on the 536 messages above and 30 more of random length with EOM
         (all ten standard modes; 6 to 20 dB, a third faded; on 1af44e2 and 59818c2):
@@ -491,9 +505,6 @@ decoder then runs these passes:
           - two 2400S 540 B messages (3 whole blocks) at 8 and 14 dB AWGN. Their tail block, the
             EOM, flush and padding only, read data 0.037 and 0.038 below the probes: probes 0.838
             and 0.965, where whole 2400S blocks read about 0.93.
-          - a 300S 1277 B message with EOM. The check printed no tail lines and no
-            `tail not checked`: it counts a 300S block as 22 B where a block holds 22.5 B, so it
-            sees no tail.
     - The results count `real` and `content_verdicts`. The check prints and keeps only lengths and
       sha256 prefixes. Its files go in the work directory and are removed by exact path.
 - **ALE (ale-rx)**: hard decisions, then `--soft`. The words go to a private `.ale-hard.jsonl` or

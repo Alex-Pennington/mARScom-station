@@ -72,6 +72,11 @@ build_programs() {
     for f in "${CHECK_SCRIPTS[@]}"; do must install -m 644 "$modem/third_party/m110-modem/test/rx/$f" "$RXLIB/bin/$f"; done
     for f in "${ENGINE_FILES[@]}"; do must install -m 755 "$RXLIB/bin/$f" "$RECV/bin/$f"; done
     for f in "${CHECK_SCRIPTS[@]}"; do must install -m 644 "$RXLIB/bin/$f" "$RECV/bin/$f"; done
+    # content_check.py reads what these scripts print. Each copy that stage 8 or 9 made takes the same
+    # commit here too, so that "--stage 9" alone does not leave an old reader beside a new script.
+    for f in "$TREE/tools" "$RXLIB" "$RECV/tools"; do
+        [[ ! -f $f/content_check.py ]] || must install -m 644 "$modem/tools/content_check.py" "$f/content_check.py"
+    done
     # gale-rx names the programs' versions from this file.
     record "$RXLIB/BUILD.json" "{\"repo_commit\": \"$(pin mARScom-modem)\", \"repo_source\": \"pin\", \"modem_commit\": \"$(pin mARScom-modem)\", \"modem_source\": \"pin\", \"link_commit\": \"$(pin mARScom-link)\"}"
     must rm -rf "$MODEM_BUILD"
@@ -346,7 +351,8 @@ live_units_ok() {
 # or decodes; it has no CAT, no PTT and no path to gale-key's orders.
 receive_only_unit() {  # NAME.service
     local u=${1%.service}
-    grep -qxF "$u" <(live_units) && diff -q <(live_unit "$u") "$SYSTEM_UNITS/$u.service" >/dev/null 2>&1 &&
+    # Not a pipe into grep -q: it ends at its first match, and printf then fails.
+    grep -qxF "$u" <<<"$(live_units)" && diff -q <(live_unit "$u") "$SYSTEM_UNITS/$u.service" >/dev/null 2>&1 &&
         [[ -z $(systemctl show "$u" -p DropInPaths --value) ]]
 }
 

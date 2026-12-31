@@ -258,8 +258,9 @@ sys.exit(1 if mode == "fail" else 0)
 '''
 
 FAKE_RC = r'''#!/usr/bin/env python3
-# The output format of the modem's test/rx/reencode_check.py (5cc3711), with chosen agreements, for
-# the message FAKE_M110A decodes (FAKE_110A_MSG "MODE,N", else 5 B HELLO in 600S, no whole block).
+# The output format of the modem's test/rx/reencode_check.py (72a898d), with chosen agreements, for
+# the message FAKE_M110A decodes (FAKE_110A_MSG "MODE,N", else 5 B HELLO in 600S, no whole block). Where the
+# bytes fill its whole blocks it prints the "last bits check" line (FAKE_RC_LAST: the verdict, else real).
 import hashlib, json, os, sys, wave
 cut = sys.argv[1]
 w = wave.open(cut)
@@ -281,6 +282,9 @@ for i, (pa, da) in enumerate(rows):
     v = "fit the signal" if da >= pa - 0.03 else "DO NOT FIT the signal (bit errors)"
     print(f"  block {i + 1}: probe agreement {pa:.3f}, data agreement {da:.3f}, random-bytes control 0.600 "
           f"(chance 0.500): the bytes {v}")
+if len(data) == len(rows) * {"300L": 180, "300S": 22.5, "600S": 45}[m110a_mode]:
+    print(f"  last bits check (block {len(rows)}): odds of another ending of the bytes 1e-8.7 (real at 1e-06 or "
+          f"under); verdict {os.environ.get('FAKE_RC_LAST', 'real')}")
 '''
 
 FAKE_M110A_LEAD = r'''#!/usr/bin/env python3
@@ -319,7 +323,9 @@ for k, (a, b) in enumerate(segs):
 
 FAKE_RC_RX = r'''#!/usr/bin/env python3
 # The modem's test/rx/reencode_check.py in outline: decode the cut with the --rx it is given, then
-# print each message's head and one block row per whole block. FAKE_RC_TRUNC keeps that many of
+# print each message's head, one block row per whole block and, where the bytes fill them and no tail block
+# follows, the "last bits check" line (FAKE_RC_LAST: its verdict, else real; "omit" leaves the line out, as a
+# check before 72a898d does). FAKE_RC_TRUNC keeps that many of
 # the decoded bytes, FAKE_RC_FLIP flips the byte at that index, FAKE_RC_EXTEND adds bytes, and
 # FAKE_RC_ROWS ("probe,data;...") gives the block rows, for message FAKE_RC_ROWS_MSG (default all).
 # FAKE_RC_CRASH=K raises TypeError at message K (1-based) before printing it, as the real check
@@ -340,6 +346,15 @@ out = subprocess.run([a["--rx"], "--format", "cf32", "--rate", "96000", "--offse
                      capture_output=True, text=True).stdout
 os.remove(iq)
 BB = {"300L": 180, "600S": 45}
+
+
+def last_bits(nb, pl, kv):
+    word = os.environ.get("FAKE_RC_LAST", "real")
+    if nb and len(pl) == nb * BB[kv["mode"]] and not os.environ.get("FAKE_RC_TAIL", "").isdigit() and word != "omit":
+        print(f"  last bits check (block {nb}): odds of another ending of the bytes 1e-8.7 (real at 1e-06 or "
+              f"under); verdict {word}")
+
+
 for k, (head, hx) in enumerate(re.findall(r"^msg=\d+ (.*)\n  hex=(\S*)", out, re.M), 1):
     if os.environ.get("FAKE_RC_CRASH") == str(k):
         raise TypeError("cannot unpack non-iterable NoneType object")
@@ -362,6 +377,7 @@ for k, (head, hx) in enumerate(re.findall(r"^msg=\d+ (.*)\n  hex=(\S*)", out, re
               f"(chance 0.500): the bytes fit the signal")
         window(i + 1, k)
     tail(nb, k)
+    last_bits(nb, pl, kv)
 '''
 
 # The window check of the modem's fix/reencode-check-fade, in the format it prints: after each block
@@ -369,8 +385,7 @@ for k, (head, hx) in enumerate(re.findall(r"^msg=\d+ (.*)\n  hex=(\S*)", out, re
 # block, whole blocks then tail blocks, "real" where not given, for message FAKE_RC_ROWS_MSG (default
 # all); FAKE_RC_WINDOW_SKIP: a block number
 # whose verdict line is left out); with eom=1 (FAKE_RC_TAIL=N) N tail blocks after the whole blocks,
-# under one whole block after a "tail check" line; FAKE_RC_TAIL=none prints "tail not checked", and
-# FAKE_RC_TAIL=covered the "tail check" line that says the block lines cover the tail;
+# under one whole block after a "tail check" line; FAKE_RC_TAIL=none prints "tail not checked";
 # FAKE_RC_TAIL_ROW ("probe,data") the agreements every tail block prints.
 FAKE_RC_WINDOWED = FAKE_RC_RX.replace('''BB = {"300L": 180, "600S": 45}''', '''BB = {"300L": 180, "600S": 45}
 VERDICTS = [v for v in os.environ.get("FAKE_RC_WINDOW", "").split(";")]
@@ -393,10 +408,6 @@ def tail(nb, k):
         return
     if t == "none":
         print("  tail not checked (the signal ends before the last block does)")
-        return
-    if t == "covered":
-        print(f"  tail check (eom=1, {nb} blocks): the block lines cover the data end (block {nb}), EOM, flush and "
-              f"zero padding (block {nb})")
         return
     if nb == 0:
         print(f"  tail check (eom=1, {t} block{'s' if t != '1' else ''}): data start 5.0000 s (probe coherence 0.91), "
@@ -2502,12 +2513,6 @@ class Decode(Base):
         self.assertEqual((c["verdict"], m["real"], c["verified_bytes"], c["data_minus_probe"]),
                          ("content ok", True, 450, -0.08), c)
         # Block lines that cover the tail, failing the flat rule, every window real.
-        _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="450", FAKE_RC_TAIL="covered",
-                                             FAKE_RC_ROWS=self.FLAT_FAIL)
-        c = m["content"]
-        self.assertEqual((c["verdict"], m["real"], c["verified_bytes"], c["tail"]),
-                         ("content ok", True, 450, "covered by the blocks"), c)
-        # Under one whole block: the tail block alone, failing the flat rule, real.
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="100", FAKE_RC_TAIL="1",
                                              FAKE_RC_TAIL_ROW="0.970,0.890")
         self.assertEqual((m["content"]["verdict"], m["real"]), ("content ok", True), m["content"])
@@ -2537,21 +2542,36 @@ class Decode(Base):
             self.assertEqual((c["verdict"], m["real"], c["why"]),
                              ("not checked", False, "check failed: its output for this message does not add up"), env)
 
-    def test_tail_covered_by_the_block_lines_is_every_byte(self):
-        # The modem check (ef683a8) counts a 300S block as 22 B where it holds 22.5, so its block lines
-        # can reach the EOM's block; then one "tail check" line says they cover the data end, EOM and flush.
-        _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="450", FAKE_RC_TAIL="covered")
-        c = m["content"]
-        self.assertEqual((c["verdict"], m["real"], c["checked_bytes"], c["verified_bytes"], c["tail"]),
-                         ("content ok", True, 450, 450, "covered by the blocks"), c)
-        self.assertNotIn("tail_blocks", c)
-        _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="450", FAKE_RC_TAIL="covered",
-                                             FAKE_RC_WINDOW=f";{self.NV}")
-        self.assertEqual((m["content"]["verdict"], m["content"]["verified_bytes"]), ("content not verifiable", 179))
-        # Under one whole block nothing can cover the tail: the line does not add up.
-        _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_M110A_BYTES="100", FAKE_RC_TAIL="covered")
-        self.assertEqual((m["content"]["verdict"], m["real"], m["content"]["why"]),
-                         ("not checked", False, "check failed: its output for this message does not add up"))
+    def test_the_last_bits_verdict_reaches_the_mark(self):
+        """540 B are three whole 300L blocks, all "real": the last data bits decide, in the checker's words."""
+        for word, verdict, why, verified, result, state in (
+                ("NOT REAL: another ending fits the signal better (bit errors in the last data bits)",
+                 "content wrong", "last bits check NOT REAL", 0, "content wrong", "wrong"),
+                ("NOT VERIFIABLE: the last 12 data bits: another ending fits the signal nearly as well",
+                 "content not verifiable", "last bits check NOT VERIFIABLE in the last 12 data bits", 538,
+                 "UNVERIFIED", "part")):
+            with self.subTest(word[:14]):
+                _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_LAST=word)
+                c = m["content"]
+                self.assertEqual((c["verdict"], c.get("why"), c["verified_bytes"], c["last_bits_verdict"], m["real"]),
+                                 (verdict, why, verified, word, False), c)
+                got = gale_rx._cc.burst_result(1, c)[0]
+                self.assertEqual((got, gale_rx.heard_check(got, c)["state"]), (result, state), c)
+        # A check that says nothing about the last bits (an older script beside this gale-rx) verifies nothing.
+        _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_LAST="omit")
+        self.assertEqual((m["content"]["verdict"], m["real"]), ("not checked", False), m["content"])
+        self.assertIn(gale_rx.CHECK_FAILED, m["content"]["why"])
+
+    def test_blocks_that_hold_part_of_a_byte_are_counted_in_bits(self):
+        """A 300S block holds 22.5 bytes: 45 B are two whole blocks, and 50 B are two and 5 B more."""
+        for n, want in ((45, ("content ok", 45, 2, 2, None, 45)),
+                        (50, ("content ok on the whole blocks only", 45, 2, 3, 5, 44))):
+            with self.subTest(n):
+                res, _, _ = self.burst_recording_decoded(FAKE_110A_MSG=f"300S,{n}")
+                c = res["m110a"]["messages"][0]["content"]
+                self.assertEqual((c["verdict"], c.get("checked_bytes"), c.get("checked_blocks"),
+                                  c.get("payload_blocks"), c.get("partial_last_block_bytes"), c.get("verified_bytes")),
+                                 want, c)
 
     def test_window_check_lines_that_do_not_add_up_fail_that_message(self):
         _, m, _ = self.keyup_message_decoded(windowed=True, FAKE_RC_WINDOW_SKIP="2")
@@ -8032,6 +8052,19 @@ class StepsOnARadioHead(unittest.TestCase):
         self.assertEqual(out[:2], ("ask", {"cmd": "steps"}))
 
 
+def fail_on_thread_errors(case):
+    """An error that ends a thread is only printed, and the test still passes. Here it fails CASE."""
+    errors, before, hook = [], set(threading.enumerate()), threading.excepthook
+    threading.excepthook = errors.append
+
+    def check():
+        for thread in set(threading.enumerate()) - before:
+            thread.join(1)
+        threading.excepthook = hook
+        case.assertEqual([repr(e.exc_value) for e in errors], [], "an error in a thread")
+    case.addCleanup(check)
+
+
 class UnitAleGrant(unittest.TestCase):
     """A radio head's grant of ale (Alex, 2026-12-01): the controller makes ALE ANSWER and holds the grant,
     gated by the operator's DUMMY LOAD attestation read back from the Pi, the held-open ssh connection, the
@@ -8046,6 +8079,7 @@ class UnitAleGrant(unittest.TestCase):
                        "@?@,@A@", "@@?,@AB")
 
     def setUp(self):
+        fail_on_thread_errors(self)
         self.d = tempfile.mkdtemp(prefix="gale-rx-ale-unit-", dir=os.environ.get("TMPDIR"))
         self.addCleanup(shutil.rmtree, self.d, True)
         r = StepsOnARadioHead.runner(self, "radios-har.json")
@@ -8061,7 +8095,7 @@ class UnitAleGrant(unittest.TestCase):
         r.tables = {SVC_A: {"service": SVC_A, "transmit": True, "messages": {"automatic_modes": ["ale"]},
                             "keying": {}, "priority": {"automatic": 5}}}
         self.emcon, self.attest, self.events = None, None, []
-        r.emcon_refusal = lambda: self.emcon
+        r.emcon_refusal = lambda short=False: self.emcon
         self.reads = []
         r.gate_sync = lambda op, text=None: (self.reads.append(op), (None, None))[1]
         r.gate_why = lambda g=None, err=None, now=None: self.attest

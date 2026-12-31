@@ -1391,7 +1391,13 @@ class Setup:
         if empty:
             s.say("", "These values are empty:", *(f"  {label}" for label in empty))
         argv = ["bash", INSTALL, "--station-files", self.folder.top]
-        s.say("", "Your values pass the checks. They are saved, and not installed yet.")
+        if not self.installed_already():
+            s.say("", "Your values pass the checks. They are saved, and not installed yet.")
+        else:
+            s.say("", "Your values pass the checks. They are the same as at the last installation.",
+                  "You do not need to install them again, unless a check or a message tells you to.")
+            if not s.confirm("Install them again?"):
+                return 0
         if self.no_radio_to_open():
             later = s.choose("INSTALL NOW?", ["Install", "Do not install now"]) == 1
         elif self.install_reads_the_radio():
@@ -1440,6 +1446,10 @@ class Setup:
                       '  3. Select "Make the station ready to transmit".',
                       "  4. Do what that choice then tells you: the STEPS screen and F11.")
         return 0
+
+    def installed_already(self):
+        """True when the station has these values from an installation: only Station Setup keeps that record."""
+        return False
 
     def no_radio_to_open(self):
         """True only when the files say "No transmitter" and this computer has no installed radio or keying program."""
