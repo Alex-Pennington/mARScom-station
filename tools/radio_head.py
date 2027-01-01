@@ -690,7 +690,7 @@ class Frame:
         self.until = None  # the watch of a live frame ends then (time.monotonic())
         self.cause = None
         self.proven = False
-        self.at = None  # the Pi's time before the cut's first PTT off
+        self.at = None  # the Pi's time before the first cut order's PTT off, when that order was answered
 
     def cut(self, cause):
         """Stop this frame: no start, and a cut of what is on the Pi. cause: the words the operator reads.
@@ -727,7 +727,9 @@ class Frame:
                 # Every other order goes over a connection of its own: the held one may be the lost one.
                 rep = self.unit.cut_order(self.token, plain=bool(n % 2))
                 n += 1
-                self.at = self.at or rep.at
+                if n == 1:
+                    # Only the first order's time: one whose answer was lost may have given PTT off earlier.
+                    self.at = rep.at
                 self.proven = rep.proven
                 if self.log:
                     self.log("unit-cut", ok=rep.proven, why_code="cut" if rep.proven else "not-known", attempt=n,
@@ -753,7 +755,7 @@ class Frame:
                           copy_end=out.copy_end)
             got.emcon = state
             return got
-        if out.code in SEND_NOT_KEYED_WHY:
+        if out.keyed is False:  # the Pi said so, or draws-send never ran
             self.stop.set()
             return said(False, "not keyed", ": the frame was stopped before PTT on, and nothing was keyed")
         self.tried.wait(CUT_ORDER_TIMEOUT_S + 2)
