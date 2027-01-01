@@ -570,10 +570,17 @@ is absent, and restarts `gale-rx` once:
   The units wait for the network and `draws-rtprecv`.
 - An `audio-source` or `ale-audio-source` that you set is kept. Then the sender and the live decoders
   are not installed. Units of the same programs that were installed another way are not changed.
+- For a transmitter on this computer by USB or on a Raspberry Pi also the settings of the STANAG 5066
+  node (`s5066-node`, `s5066-air = radio`, `appa-tx-spool`) and the unit `gale-appa-tx`, the Appendix A
+  transmitter. It makes audio only and keys nothing. Stage 9 installs the unit and does not enable or start
+  it. For a transmitter by USB, `Make the station ready to transmit` in the guided setup starts it, now and at
+  each start of the computer (`docs/guided-setup.md`). For a transmitter on a Raspberry Pi the guided setup
+  refuses that choice, so neither the installer nor the guided setup starts the unit. If a transmitter unit
+  was installed another way, it is not changed and these settings are not added.
+- With the SDR receiver also `defer-lag-s = 30` and `scanner-lag-file`: a decode waits while the scanner is
+  more than 30 s behind its radio.
 
-Still manual: the 5066 node's settings (`s5066-node`, `s5066-air`) and the Appendix A transmitter
-(`gale-appa-tx`), 3G ALE (`ale-rlsu-*`), the link-quality database, the decode deferral settings
-(`defer-lag-s`, `scanner-lag-file`).
+Still manual: 3G ALE (`ale-rlsu-*`).
 
 Stage 9, records folder:
 
