@@ -505,17 +505,17 @@ def check_interlock(path, dummy_load_flag, now=None, radio_table=None, channels_
         raise Interlock(f"interlock file names radio {kv.get('radio')!r}, not {RADIO!r}")
     if kv.get("host") != host_name():
         raise Interlock("interlock file names another host, not this one: confirm "
-                        "the dummy load again here (the dummy-load step, on the kiosk)")
+                        "the dummy load again here (the dummy-load step, on the STEPS screen)")
     try:
         datetime.datetime.strptime(kv.get("written", ""), "%Y-%m-%dT%H:%M:%SZ")
     except ValueError:
         raise Interlock("interlock file has no 'written = YYYY-MM-DDTHH:MM:SSZ' line: write it with "
-                        "the dummy-load step, on the kiosk")
+                        "the dummy-load step, on the STEPS screen")
     try:
         datetime.date.fromisoformat(kv.get("date", ""))
     except ValueError:
         raise Interlock("interlock file has no 'date = YYYY-MM-DD' line: write it with the dummy-load step, on the "
-                        "kiosk")
+                        "STEPS screen")
     recorded = kv.get("antenna", "")
     if not radio_mode.HASH_RE.fullmatch(recorded):
         raise Interlock(radio_mode.ANTENNA_NONE)
@@ -2367,7 +2367,7 @@ class Service:
         """Raises Interlock unless the dummy-load interlock holds (this host, its name, the antenna
         setup it was confirmed on; no age limit)."""
         if m[INTERLOCK_NAME] is None:
-            raise Interlock("the dummy load is not confirmed (the dummy-load step, on the kiosk)")
+            raise Interlock("the dummy load is not confirmed (the dummy-load step, on the STEPS screen)")
         check_interlock(os.path.join(self.hc.state_dir, INTERLOCK_NAME), True,
                         datetime.datetime.fromtimestamp(now, datetime.timezone.utc),
                         self.hc.radio_table, self.hc.channels_dir)
@@ -2383,7 +2383,7 @@ class Service:
         """Raises Interlock unless ON_AIR_ENABLED holds."""
         if not self.marker_ok(m[ON_AIR_NAME], ON_AIR_NAME):
             raise Interlock("on-air keying is not enabled: the first on-air key is not recorded on this station "
-                            "(the first on-air step, on the kiosk)")
+                            "(the first on-air step, on the STEPS screen)")
 
     def interlocks(self, method, method_why=None):
         """For status: {"dummy_load", "ptt_line", "on_air"}, each {"ok", "why"} (why "" when ok), from

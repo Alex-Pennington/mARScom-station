@@ -1823,12 +1823,14 @@ class StatusInterlock(InProcess):
         il = self.il()
         self.assertFalse(il["dummy_load"]["ok"])
         self.assertIn("dummy load is not confirmed", il["dummy_load"]["why"])
+        self.assertIn("(the dummy-load step, on the STEPS screen)", il["dummy_load"]["why"])
         self.same_as_plan(il["dummy_load"]["why"], kind="bench", tone=1000)
         self.assertIn("has not been confirmed", il["ptt_line"]["why"])
         self.same_as_plan(il["ptt_line"]["why"])
         self.marker(gale_key.PTT_CONFIRMED_NAME, ptt="rts")
         il = self.il()
         self.assertIn("on-air keying is not enabled", il["on_air"]["why"])
+        self.assertIn("(the first on-air step, on the STEPS screen)", il["on_air"]["why"])
         self.same_as_plan(il["on_air"]["why"])
 
     def test_all_good(self):
