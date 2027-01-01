@@ -1551,7 +1551,7 @@ def wwv_pc_hook():
     2026-12-01; ROADMAP.md, "After the roadmap: WWV clock"). To wire it: read the tick timing from
     existing WWV recordings (the tick against the UTC second, as the 857Draws unit's run measured it)
     and report it here. Never turn WWV on in the scanner from here."""
-    return {"status": "SKIP", "why": "WWV is off while the rest of the system is proofed"}
+    return {"status": "SKIP", "why": "WWV is off while the rest of the system is proofed (Alex, 2026-12-01)"}
 
 
 TEMP_FAIL_C = 85.0      # the hottest CPU sensor at or over this, measured with nothing running of ours, fails
