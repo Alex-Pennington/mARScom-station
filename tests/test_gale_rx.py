@@ -8095,7 +8095,7 @@ class UnitAleGrant(unittest.TestCase):
         r.tables = {SVC_A: {"service": SVC_A, "transmit": True, "messages": {"automatic_modes": ["ale"]},
                             "keying": {}, "priority": {"automatic": 5}}}
         self.emcon, self.attest, self.events = None, None, []
-        r.emcon_refusal = lambda short=False: self.emcon
+        r.emcon_refusal = lambda short=False, limit=None: self.emcon
         self.reads = []
         r.gate_sync = lambda op, text=None: (self.reads.append(op), (None, None))[1]
         r.gate_why = lambda g=None, err=None, now=None: self.attest
@@ -8137,7 +8137,7 @@ class UnitAleGrant(unittest.TestCase):
         self.assertIn("allows no ale sends", self.call("unit_ale_gate", SVC_A))
         t["messages"]["automatic_modes"] = ["ale"]
         self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.call("unit_ale_gate", SVC_A))
+        self.assertIn("This radio sends nothing", self.call("unit_ale_gate", SVC_A))
         self.r.unit_halt = None
         self.emcon = "EMCON is on: nothing is sent"
         self.assertEqual(self.call("unit_ale_gate", SVC_A), "EMCON is on: nothing is sent")
@@ -8359,7 +8359,7 @@ class UnitAleGrant(unittest.TestCase):
         self.assertIn("not the one built", self.refused(o))
         self.assertIn("driver is not open", self.refused(self.order(f)))
         self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.refused(self.order(f)))
+        self.assertIn("This radio sends nothing", self.refused(self.order(f)))
         self.r.unit_halt = None
         self.r.conf["draws-ssh-hold"] = "no"
         self.assertIn("draws-ssh-hold", self.refused(self.order(f)))
@@ -8408,7 +8408,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 during.append(runner.tx_state()["keyed"])
                 sent.append(wav)
                 flags.append(ale_answer)
@@ -8471,7 +8471,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 return gale_rx.radio_head.Outcome(True, 0, "", tx={
                     "ptt_on": "2026-12-01T01:00:00.100Z", "play_start": "2026-12-01T01:00:00.212Z",
                     "ptt_off": "2026-12-01T01:00:01.900Z", "audio_s": 1.568, "player": "held"})
@@ -8510,7 +8510,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 seen["kw"] = {"go": go, "go_wait": go_wait, "ale_answer": ale_answer}
                 end = time.time() + 2
                 said = None
@@ -8726,7 +8726,7 @@ class UnitAleGrant(unittest.TestCase):
                       "no ale grant and no attestation asked: past every gate, to the driver")
         self.assertEqual(self.reads, [], "the call read nothing back")
         self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.call_refused(self.call_claim(), self.call_order(f)))
+        self.assertIn("This radio sends nothing", self.call_refused(self.call_claim(), self.call_order(f)))
         self.r.unit_halt = None
         self.r.conf["draws-ssh-hold"] = "no"
         self.assertIn("draws-ssh-hold", self.call_refused(self.call_claim(), self.call_order(f)))
@@ -8760,7 +8760,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 during.append(runner.tx_state()["keyed"])
                 sent.append(wav)
                 flags.append(ale_answer)
@@ -8933,15 +8933,15 @@ class UnitAleGrant(unittest.TestCase):
         self.r.claims, self.r.line = {"draws857": c}, []
         self.r.target = "03DALE under the claim"  # release() sets it to None: the loop then tunes the park
         self.r.sched_deferred = None
-        go, sent = threading.Event(), []
+        release, sent = threading.Event(), []
 
         class Drv(gale_rx.radio_head.DrawsUnit):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 sent.append(wav)
-                go.wait(10)
+                release.wait(10)
                 return gale_rx.radio_head.Outcome(True, 0, "")
 
             def hold_refusal(self):
@@ -8951,7 +8951,7 @@ class UnitAleGrant(unittest.TestCase):
                 return True
         self.r.cat = Drv()
         self.r.grant = lambda: None
-        return m, c, lines, go, sent
+        return m, c, lines, release, sent
 
     def test_idle_ends_and_failed_calls_reset_the_modem_even_without_a_local_hold(self):
         for event, path in (("UNLINKED {} no activity for Twa", "twa"),
@@ -9652,7 +9652,7 @@ class ArqRadio(unittest.TestCase):
 
         r.ale = Ale()
         r.claims = {}
-        r.emcon_refusal = lambda short=False: None  # EMCON off; EmconEndsArq asks a core's status
+        r.emcon_refusal = lambda short=False, limit=None: None  # EMCON off; EmconEndsArq asks a core's status
         return r
 
     def test_build_wakes_controller(self):
@@ -9802,7 +9802,7 @@ class ArqRadio(unittest.TestCase):
         sends = []
         gate = threading.Event()
 
-        def send(wav, timeout_s, dry=False, ale_answer=False, go=None):
+        def send(wav, timeout_s, dry=False, ale_answer=False, go=None, frame=None):
             sends.append((wav, go, os.path.exists(go or "")))
             gate.wait(5)
             return types.SimpleNamespace(keyed=False, code=4, why="no go", dry=False, tx=None, started=0.0, ended=0.0)
@@ -9879,7 +9879,7 @@ class ArqRadio(unittest.TestCase):
         asked, answered, end = threading.Event(), threading.Event(), threading.Event()
         said = {}
 
-        def send(wav, timeout_s, dry=False, ale_answer=False, go=None):
+        def send(wav, timeout_s, dry=False, ale_answer=False, go=None, frame=None):
             asked.wait(5)  # draws-txwav's go? just before PTT on: draws-send answers from the go file
             said["go"] = bool(go) and os.path.exists(go)
             answered.set()
@@ -10595,7 +10595,7 @@ class EmconEndsArqRadioHead(EmconEndsArq):
             def __init__(self):
                 pass
 
-            def send(self, path, sha, dry=False, ale_answer=False, go=None, go_wait=False):
+            def send(self, path, sha, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 test.orders.append({"claim": "C1", "wav": path})
                 test.gk_hold.wait(5)
                 if (go and not os.path.exists(go)) or (test.core or {}).get("emcon") is not False:

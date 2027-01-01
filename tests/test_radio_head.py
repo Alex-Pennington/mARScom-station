@@ -673,8 +673,9 @@ class Table(unittest.TestCase):
 
 
 class FakeCore:
-    """The core's local API for one test: {"cmd":"status"} -> {"ok":true,"emcon":EMCON}; silent:
-    accepts and closes with no answer. The controller asks it for EMCON just before each send."""
+    """The core's local API for one test: {"cmd":"status"} or {"cmd":"emcon"} -> {"ok":true,"emcon":EMCON};
+    silent: accepts and closes with no answer. The controller asks it for EMCON just before each send, and
+    the short request each second while a frame is on its way."""
 
     def __init__(self):
         import socketserver
@@ -686,7 +687,7 @@ class FakeCore:
             def handle(self):
                 line = self.rfile.readline()
                 core.asked += 1
-                if core.silent or json.loads(line).get("cmd") != "status":
+                if core.silent or json.loads(line).get("cmd") not in ("status", "emcon"):
                     return
                 self.wfile.write((json.dumps({"ok": True, "emcon": core.emcon}) + "\n").encode())
 
