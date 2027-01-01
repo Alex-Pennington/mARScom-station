@@ -2056,6 +2056,9 @@ UNIT_GO_LEAD_SET_MS = 100
 UNIT_GO_POLL_S = 0.005
 DEFAULT_CORE_API = "127.0.0.1:4100"  # the core's local API, for EMCON, as gale-key's core-api
 ARQ_EMCON_EVERY_S = 1.0  # EMCON asked this often while EMCON has a link or a 5066 request to end (arq_emcon_watch)
+UNIT_CUT_EVERY_S = 1.0  # a radio head's frame is out: EMCON asked this often, as gale-key's RECHECK_S while keyed
+UNIT_CUT_ON = "EMCON is on"  # the words a cut's Outcome begins with
+UNIT_CUT_UNKNOWN = "EMCON could not be checked (the core does not answer)"
 EMCON_ON_WHY = "EMCON is on: nothing is sent"
 EMCON_LINK_WHY = "EMCON is on: the link is ended"
 EMCON_CALL_WHY = "EMCON is on: the call is not sent"  # a call that ale-link does not have yet
@@ -2267,6 +2270,14 @@ def played_start(rep):
     return None
 
 
+def unit_why_code(out):
+    """One send's why_code on a radio head: keyed, not-keyed or unknown; after EMCON's cut order,
+    not-keyed, cut, run-to-end or not-known."""
+    if out.emcon:
+        return {"run to its end": "run-to-end"}.get(out.emcon, out.emcon.replace(" ", "-"))
+    return "keyed" if out.keyed else "unknown" if out.keyed is None else "not-keyed"
+
+
 def unit_times(order, gate_end, out):
     """One send's phase times on a radio head, for status.last (docs/station-controller.md, "What the
     controller does in gale-key's place"): this host's order (unit_order begins), gate_end (the DUMMY
@@ -2410,8 +2421,8 @@ def read_result(wav):
 BURST_TIMEOUT_S = 120
 # A send's burst files, and ale-link's frames (ale-<pid>-<n>.wav, tools/ale_ctl.py), with their results.
 # The 5066 node's transmissions (arq-<pid>-<n>.wav, tools/arq_ctl.py RadioAir) too.
-SPOOL_RE = re.compile(r"^\.?(sis-[0-9a-f]{16}-K-[0-9a-f]{4}|ale-[0-9]+-[0-9]+|arq-[0-9]+-[0-9]+)"
-                      r"(\.wav|\.key\.json|\.bin|\.wav\.part)$")
+SPOOL_RE = re.compile(r"^\.?(sis-[0-9a-f]{16}-K-[0-9a-f]{4}|ale-[0-9]+-[0-9]+|arq-[0-9]+-[0-9]+|tx-[0-9a-f]{32})"
+                      r"(\.wav|\.wav\.go|\.key\.json|\.bin|\.wav\.part)$")
 
 
 class BurstError(Exception):
@@ -5510,6 +5521,8 @@ class Runner:
                 raise Refused("request carries `service` and `world` with different values")
         if fwd.get("cmd") == "revoke" and fwd.get("mode") == "all":
             self.arq_emcon_next = 0.0  # the core's EMCON order revokes every grant: EMCON is asked at once
+            for frame in list(self.unit_frames or ()):
+                frame.wake.set()  # and for each frame of a radio head on its way
         if self.unit():
             return self.unit_keyer(fwd)
         return ("ask", fwd, None if fwd.get("cmd") == "key" else ORDER_TIMEOUT_S, self.note_grants if fwd.get("cmd") in ("grant", "revoke") else None)
@@ -5968,8 +5981,8 @@ class Runner:
         dry = self.conf.get("draws-dry-run") == "yes"
         sched = order.get("rlsu_reply") if not call else None
         go = None
-        if why is None and sched is not None and not dry:
-            go, why = self.unit_rlsu_go(path)
+        if why is None and not dry:
+            go, why = self.unit_rlsu_go(path) if sched is not None else self.unit_go(path, c["claim"])
         if why:
             self.log("ale-frame-refused", ok=False, why=why[:200], state=state or "responding")
             self.ale.order_done(n, True, {"ok": False, "exit": EXIT_REFUSED, "keyed": False, "reason": why}, None)
@@ -5980,6 +5993,7 @@ class Runner:
             self.ale.radio_tx(c["radio"], True)
         self.log("send-ordered", kind=c["kind"], radio=c["radio"], to=UNIT_PTT, dry=dry,
                  ale=state if call else mode)
+        frame = self.unit_frame(drv, go) if go else None
 
         def run():
             # an ALE frame, the answer or a call's: the Pi's PTT on skips its second DUMMY LOAD attestation check
@@ -5989,13 +6003,15 @@ class Runner:
             try:
                 if why:
                     out = radio_head.Outcome(False, EXIT_REFUSED, why)
-                elif go:
+                elif dry:
+                    out = drv.send(path, None, dry=dry, ale_answer=True)
+                elif sched is not None:
                     # A prepared RLSU reply: draws-send holds draws-txwav's go? until the release says go or stop.
                     threading.Thread(target=self.unit_rlsu_release, args=(sched, c["claim"], go),
                                      daemon=True).start()
-                    out = drv.send(path, None, dry=dry, ale_answer=True, go=go, go_wait=True)
+                    out = drv.send(path, None, dry=dry, ale_answer=True, go=go, go_wait=True, frame=frame)
                 else:
-                    out = drv.send(path, None, dry=dry, ale_answer=True)
+                    out = drv.send(path, None, dry=dry, ale_answer=True, go=go, frame=frame)
                 if go:
                     try:
                         os.unlink(go)
@@ -6008,6 +6024,7 @@ class Runner:
                 with self.lock:
                     self.done.append(("ale-unit", n, True, out, None))
             finally:
+                self.unit_frame_end(frame)
                 if tuner is not None:
                     tuner.after()
         threading.Thread(target=run, daemon=True).start()
@@ -6040,6 +6057,58 @@ class Runner:
         except OSError as e:
             return None, f"the go file for draws-send could not be written ({type(e).__name__}): not sent"
         return go, None
+
+    # -- EMCON and a radio head's frame on its way (docs/station-controller.md, "EMCON on a radio head")
+    unit_frames = None  # the frames ordered and not ended (radio_head.Frame)
+
+    def unit_go(self, wav, claim):
+        """A frame's go file beside its WAV (draws-send answers the Pi's go? with go only while it is
+        there): (path, None), or (None, why)."""
+        go = wav + ".go"
+        try:
+            with open(go, "w", encoding="utf-8") as f:
+                f.write(f"{claim}\n")
+        except OSError as e:
+            return None, f"the go file for draws-send could not be written ({type(e).__name__}): not sent"
+        return go, None
+
+    def unit_frame(self, drv, go):
+        """A frame of the unit, from its order to its end: EMCON asked at once and then each second, from a
+        thread of its own (neither the loop nor the send's thread is waited for)."""
+        frame = radio_head.Frame(drv, go, log=self.log)
+        if self.unit_frames is None:
+            self.unit_frames = set()
+        self.unit_frames.add(frame)
+        threading.Thread(target=self.unit_cut_watch, args=(frame,), daemon=True).start()
+        return frame
+
+    def unit_cut_watch(self, frame):
+        """As gale-key's recheck while keyed: EMCON on, or a core that does not answer, cuts."""
+        while not frame.over.is_set() and (frame.until is None or time.monotonic() < frame.until):
+            why = self.emcon_refusal(short=True)
+            if why and not frame.over.is_set():
+                frame.cut(UNIT_CUT_ON if why == EMCON_ON_WHY else UNIT_CUT_UNKNOWN)
+                break
+            frame.wake.wait(UNIT_CUT_EVERY_S)
+            frame.wake.clear()
+        if frame.until is not None:
+            self.unit_frames.discard(frame)
+
+    def unit_frame_end(self, frame):
+        """draws-send has ended. A frame whose connection was lost may still be on the air: EMCON is
+        watched, and may cut it, until the Pi's own limit has ended it."""
+        if frame is None:
+            return
+        if frame.live:
+            frame.until = time.monotonic() + radio_head.CUT_LIMIT_S
+            return
+        frame.over.set()
+        frame.wake.set()
+        self.unit_frames.discard(frame)
+
+    def unit_cut_all(self, cause):
+        for frame in list(self.unit_frames or ()):
+            frame.cut(cause)
 
     def unit_go_lead_s(self):
         """A prepared reply's go to its audio's start on the radio head: the Pi's PTT lead and UNIT_GO_PTT_S."""
@@ -6151,6 +6220,7 @@ class Runner:
             dry = self.conf.get("draws-dry-run") == "yes"
             drv = self.cat
             t_order = time.time()
+            frame = None if dry else self.unit_frame(drv, go)
 
             def again():
                 if not os.path.exists(go):
@@ -6168,7 +6238,8 @@ class Runner:
                         out = radio_head.Outcome(False, EXIT_REFUSED, why)
                     else:
                         meter = None if dry else self.alc.unit_start(n, "110a", drv, order["channel"])
-                        out = drv.send(wav, None, dry=dry, ale_answer=True, go=go)
+                        out = drv.send(wav, None, dry=dry, ale_answer=True, go=go,
+                                       **({"frame": frame} if frame else {}))
                         if meter:
                             meter.set_result(out)
                         out.held = drv.hold_refusal() is None
@@ -6177,6 +6248,7 @@ class Runner:
                     with self.lock:
                         self.done.append(("arq-unit", n, True, (out, t_order, order["service"]), None))
                 finally:
+                    self.unit_frame_end(frame)
                     if tuner is not None:
                         tuner.after()
             threading.Thread(target=run, daemon=True).start()
@@ -6250,7 +6322,7 @@ class Runner:
         if tag == "arq-unit":
             out, t_order, svc = rep
             times = unit_times(t_order, None, out)
-            self.log("unit-send", why_code="keyed" if out.keyed else "unknown" if out.keyed is None else "not-keyed",
+            self.log("unit-send", why_code=unit_why_code(out),
                      exit=out.code, dry=out.dry, service=svc, arq=True, unit_times=times)
             if out.keyed is None:
                 self.unit_halt = out.why
@@ -6278,7 +6350,9 @@ class Runner:
                  **({"ptt_on": lead["ptt_on"], "audio_start": lead["audio_start"], "lead_ms": lead["lead_ms"]}
                     if lead else {}))
         if air is not None and air.kind == "radio":
-            air.done(n, keyed, "" if keyed else f"not keyed: {said}", key_at=key_at, lead=lead)
+            # a cut frame was keyed in part: "not keyed" would not be true of it
+            cut = tag == "arq-unit" and out.emcon in ("cut", "not known")
+            air.done(n, keyed, "" if keyed else said if cut else f"not keyed: {said}", key_at=key_at, lead=lead)
         if self.ale is not None and getattr(self.ale, "after_arq", None):
             self.ale.arq_over(n, keyed)  # an ALE frame waiting on this one: ordered now, or refused if it keyed
 
@@ -6301,7 +6375,7 @@ class Runner:
             self.ale.radio_tx(radio, bool(self.unit_ale_t) or radio in self.key_state()["now"])
         if isinstance(times.get("lead_set_ms"), int):
             self.unit_lead_set_ms = times["lead_set_ms"]  # the Pi's PTT lead, for a prepared reply's go (unit_go_lead_s)
-        self.log("unit-send", why_code="keyed" if out.keyed else "unknown" if out.keyed is None else "not-keyed",
+        self.log("unit-send", why_code=unit_why_code(out),
                  exit=out.code, dry=out.dry, service=svc, ale="call" if call else ANSWER_MODE, unit_times=times)
         if out.keyed is None:
             self.unit_halt = out.why
@@ -7801,6 +7875,7 @@ class Runner:
         """EMCON is on: end this station's links with nothing on the air, and with a 5066 link the node and what it
         holds, so that nothing of it goes out by itself later. A link the far station started stays: it goes on
         receiving, and nothing is keyed on it. A request of this station's on such a link is rejected."""
+        self.unit_cut_all(UNIT_CUT_ON)
         links = self.emcon_own_links()
         arq = getattr(self, "arq", None)
         if self.arq_link_held():
@@ -7924,6 +7999,14 @@ class Runner:
             self.finish(s, "refused", why)
             self.after_send(c)
             return
+        drv = self.cat
+        go = frame = None
+        if not dry:
+            go, why = self.unit_go(s["wav"], s["claim"])
+            if why:
+                self.finish(s, "refused", why)
+                self.after_send(c)
+                return
         s["state"] = "ordered"
         self.start_payload_copy(s)
         s["entry"] = self.note_last({"send": s["send"], "sha256": s["req"]["sha256"], "service": s["c"]["service"],
@@ -7933,20 +8016,21 @@ class Runner:
             self.metadata.start(("data", s["send"]), s["payload_mode"], s["c"]["service"], s["wav"],
                                 channel=s["c"]["channel"])
         self.log("send-ordered", kind=s["c"]["kind"], radio=c["radio"], to=UNIT_PTT, dry=dry)
-        drv = self.cat
+        if go:
+            frame = self.unit_frame(drv, go)
         threading.Thread(target=self.unit_thread, args=(s["send"], drv, s["wav"], dry, s["payload_mode"],
                                                         s["c"]["channel"], s["c"]["service"], s["claim"],
-                                                        lambda: self.unit_send_again(s)),
+                                                        lambda: self.unit_send_again(s), frame),
                          daemon=True).start()
 
-    def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None, again=None):
+    def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None, again=None, frame=None):
         tuner, why = unit_tuner(self, service, channel, claim, dry, again)
         try:
             if why:
                 out = radio_head.Outcome(False, EXIT_REFUSED, why)
             else:
                 meter = None if dry else self.alc.unit_start(sid, payload_waveform(mode), drv, channel)
-                out = drv.send(wav, None, dry=dry)
+                out = drv.send(wav, None, dry=dry, **({"go": frame.go, "frame": frame} if frame else {}))
                 if meter:
                     meter.set_result(out)
                 out.held = drv.hold_refusal() is None
@@ -7955,6 +8039,12 @@ class Runner:
             with self.lock:
                 self.done.append(("unit", sid, True, out, None))
         finally:
+            self.unit_frame_end(frame)
+            if frame is not None:
+                try:
+                    os.unlink(frame.go)
+                except OSError:
+                    pass
             if tuner is not None:
                 tuner.after()
 
@@ -7967,8 +8057,7 @@ class Runner:
         if s is None:
             return
         c = self.claim_by_id(s["claim"])
-        fields = {"why_code": "keyed" if out.keyed else "unknown" if out.keyed is None else "not-keyed",
-                  "exit": out.code, "dry": out.dry}
+        fields = {"why_code": unit_why_code(out), "exit": out.code, "dry": out.dry}
         if out.dry:
             fields["dry_sha_ok"] = out.dry_sha == s.get("wav_sha256")
         times = unit_times(s.get("t_order"), s.get("t_gate"), out)

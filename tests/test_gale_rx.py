@@ -8408,7 +8408,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 during.append(runner.tx_state()["keyed"])
                 sent.append(wav)
                 flags.append(ale_answer)
@@ -8471,7 +8471,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 return gale_rx.radio_head.Outcome(True, 0, "", tx={
                     "ptt_on": "2026-12-01T01:00:00.100Z", "play_start": "2026-12-01T01:00:00.212Z",
                     "ptt_off": "2026-12-01T01:00:01.900Z", "audio_s": 1.568, "player": "held"})
@@ -8510,7 +8510,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 seen["kw"] = {"go": go, "go_wait": go_wait, "ale_answer": ale_answer}
                 end = time.time() + 2
                 said = None
@@ -8760,7 +8760,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 during.append(runner.tx_state()["keyed"])
                 sent.append(wav)
                 flags.append(ale_answer)
@@ -8939,7 +8939,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 sent.append(wav)
                 go.wait(10)
                 return gale_rx.radio_head.Outcome(True, 0, "")
@@ -9802,7 +9802,7 @@ class ArqRadio(unittest.TestCase):
         sends = []
         gate = threading.Event()
 
-        def send(wav, timeout_s, dry=False, ale_answer=False, go=None):
+        def send(wav, timeout_s, dry=False, ale_answer=False, go=None, frame=None):
             sends.append((wav, go, os.path.exists(go or "")))
             gate.wait(5)
             return types.SimpleNamespace(keyed=False, code=4, why="no go", dry=False, tx=None, started=0.0, ended=0.0)
@@ -9879,7 +9879,7 @@ class ArqRadio(unittest.TestCase):
         asked, answered, end = threading.Event(), threading.Event(), threading.Event()
         said = {}
 
-        def send(wav, timeout_s, dry=False, ale_answer=False, go=None):
+        def send(wav, timeout_s, dry=False, ale_answer=False, go=None, frame=None):
             asked.wait(5)  # draws-txwav's go? just before PTT on: draws-send answers from the go file
             said["go"] = bool(go) and os.path.exists(go)
             answered.set()
@@ -10595,7 +10595,7 @@ class EmconEndsArqRadioHead(EmconEndsArq):
             def __init__(self):
                 pass
 
-            def send(self, path, sha, dry=False, ale_answer=False, go=None, go_wait=False):
+            def send(self, path, sha, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 test.orders.append({"claim": "C1", "wav": path})
                 test.gk_hold.wait(5)
                 if (go and not os.path.exists(go)) or (test.core or {}).get("emcon") is not False:
