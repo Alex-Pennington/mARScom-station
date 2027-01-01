@@ -405,6 +405,16 @@ class Complete(Base):
         self.assertEqual(after, before)
         self.assertIn("Nothing was changed.", text)
 
+    def test_an_address_that_messages_do_not_take_is_not_saved(self):
+        before, after, text = self.add_again("Y", "ab")
+        self.assertIn("Nothing was saved. Messages go only to an address of 3 to 12", text)
+        self.assertEqual(after, before)
+        path = os.path.join(self.root, "book.csv")
+        put(path, "name,kind,call,service\nFar,station,AB,amateur\n")
+        _code, text = self.play("9", "3", path, "")
+        self.assertIn("messages cannot go to: AB.", text)
+        self.assertEqual(self.files()["book.csv"], before)
+
     def test_an_address_book_file_with_a_double_name_is_not_saved(self):
         path = os.path.join(self.root, "book.csv")
         put(path, "name,kind,call,service\nFar,station,TESTB,amateur\nfar,station,TESTC,amateur\n")
