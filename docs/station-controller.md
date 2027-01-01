@@ -1724,7 +1724,8 @@ EMCON checks apply. The controller's record port and the core's per-service Unix
 Leave the appliance-core launcher settings alone.
 
 **EMCON (#160, #168).** EMCON ends this station's 5066 link with nothing on the air, on a station with `gale-key` and
-on a radio head. A radio head's grants and gates are in "The called station's answer on a radio head".
+on a radio head. A radio head's grants and gates are in "The called station's answer on a radio head". A frame that
+is on its way on a radio head is stopped and cut ("EMCON on a radio head").
 
 - The controller asks the core for EMCON before it orders each transmission. Under EMCON it orders none. `gale-key`
   refuses one too.
@@ -2411,6 +2412,7 @@ head the controller does them, with gale-key's own rules:
 - **EMCON is checked again at the moment of the send**, just before draws-send: the core's
   `status` on its local API (gale-key's host file's `core-api`, default 127.0.0.1:4100), within
   0.5 s. EMCON on, or a core that does not answer, rejects the send as not keyed.
+- **EMCON while a frame is on its way** stops it and cuts it ("EMCON on a radio head", below).
 - **Each send's times** go on its `status.last` entry, as `unit_times`, for T3's order-to-air
   measurement (docs/test-procedure.md, section 4). Har's clock gives `order` (`unit_order` begins),
   `gate_end` (the DUMMY LOAD attestation read back), `send_start` and `send_end` (draws-send started and
@@ -2436,6 +2438,55 @@ sounding from Har on 2026-11-29 was a burst file made with `tests/make_ale_wav.c
 sent with the unit's own draws-send, not through the controller.
 
 The unit is tested on the dummy load only (Alex, 2026-11-28).
+
+### EMCON on a radio head (mARScom-station#178)
+
+This applies to each frame that the controller gives to `draws-send`: a message, an ALE call, an acknowledgment, an
+answer, a TWAS and a 5066 frame. gale-key does this itself on its own stations. A dry run keys nothing and has none
+of it. The release key cuts nothing. The engineering tools that key the unit are not part of it.
+
+**When.** While a frame is on its way, the controller asks the core for EMCON (`{"cmd":"emcon"}`) at once and then
+each second, from a thread of that frame. The core's `revoke` of all grants makes it ask at once. As gale-key does, it
+cuts when EMCON is on, and also when the core does not answer within 0.5 s.
+
+**No start.** Each frame has a go file beside its WAV (`WAV.go`, `DRAWS_SEND_GO`). EMCON removes it. The Pi asks
+`go?` as its last act before PTT on, so it does not key. This includes a frame whose copy to the Pi is not done. A
+prepared RLSU reply keeps its timed go.
+
+**The cut.** One order to the Pi, over the same ssh as the tune. The controller sends the script, so nothing is
+installed on the Pi.
+
+1. PTT off (`draws-ptt off`). It waits for nothing.
+2. Stop the frame's own send program and its player. The controller gives `draws-send` the WAV under a name with a
+   token that is used once (`tx-TOKEN.wav`, a link beside the WAV). The send program is the process of the ssh user
+   that has this name and `PI_TXWAV` in its arguments. Its player is its child, in the same ssh session. TERM, then
+   KILL after 1 s. Nothing is stopped by program name alone. The watchdog of `draws-txwav`, a `draws-ptt off` and
+   the held player's service (`draws-txplay`) are never signalled.
+3. PTT off again after each step, also when the step fails or hangs.
+4. Wait at most 1 s for the transmit lock to be free. Then PTT off again, and read the pin.
+
+**Proof.** A frame is `cut` only when its processes are gone, the transmit lock is free and the pin reads low. If one
+of these is missing, the controller orders the cut again, each second, for at most 130 s. The Pi's own limit
+(`TX_MAX_SECONDS`, 120 s) has ended the frame before that. Each second order uses a connection of its own, in case
+the held connection is the one that is lost. If the connection of `draws-send` is lost (exit 11), the controller
+continues to ask for EMCON for those 130 s and can still cut the frame.
+
+**What the operator reads.** The `why` of the send (`status.last`, the ALE outcomes, the node's frame) and the log
+(`unit-send` with `why_code`, and `unit-cut` for each cut order):
+
+| `why_code` | Meaning | Effect |
+|---|---|---|
+| `not-keyed` | The Pi got no go before PTT on, or nothing was ordered | As not keyed |
+| `cut` | The proof above. Part of the frame can have gone out | The send is rejected. Nothing stops later sends |
+| `run-to-end` | The Pi's transmit line shows PTT off before the time of the first cut order | As sent |
+| `not-known` | All other cases | As "may have gone out": no send to the unit until gale-rx is restarted |
+
+After a cut order, exit 0 of `draws-send` alone does not mean "sent". PTT off by itself does not stop the send
+program, which then ends with exit 0.
+
+**Limits.** The pin is the Pi's PTT output. It does not show what the radio does. A send program that needed KILL
+leaves its watchdog, which gives PTT off at `TX_MAX_SECONDS` and can then cut a later send short. The real unit has
+not been tested.
 
 ## What gale-key keeps (Physical)
 
