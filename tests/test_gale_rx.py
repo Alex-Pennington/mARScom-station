@@ -14406,7 +14406,7 @@ class CoreWords(unittest.TestCase):
         self.d = tempfile.mkdtemp(prefix="core-words-", dir=os.environ.get("TMPDIR"))
         self.addCleanup(shutil.rmtree, self.d, True)
 
-    def key(self, player="exec sleep 5", seconds=0.2, rechecks=(), unkey_request=False, off_fails=False):
+    def key(self, player="exec sleep 5", seconds=0.2, rechecks=(), unkey_request=False, off_fails=False, **extra):
         """gale_key.key_and_play with a stand-in PTT line, player and watchdog: (exit, reason). rechecks: what each
         recheck gives (the first one runs before PTT on; an exception is raised), then None."""
         gk = self.gk
@@ -14440,13 +14440,24 @@ class CoreWords(unittest.TestCase):
         self.addCleanup(os.close, rfd)
         wd = types.SimpleNamespace(pid=1, returncode=None, poll=lambda: None, wait=lambda timeout=None: 0)
         o = argparse.Namespace(device="plughw:CARD=FAKE,DEV=0", port=None, playback_s=seconds + 5, recheck=recheck,
-                               unkey_poll=lambda: unkey_request, played_start=None, start_up=None, ptt_on=None)
+                               unkey_poll=lambda: unkey_request, played_start=None, start_up=None, ptt_on=None, **extra)
         log = gk.KeyLog(os.path.join(self.d, "key.log"))
         with unittest.mock.patch.multiple(gk, player_path=lambda: exe, start_watchdog=lambda o, port: (wd, wfd),
                                           threads=lambda: 1, device_start_up=lambda *a: 0.0, RECHECK_S=0.05,
                                           UNKEY_BUDGET_S=0.1):
             code, reason, _, _ = gk.key_and_play(o, Ptt(), os.path.join(self.d, "burst.wav"), seconds, log, {})
         return code, reason
+
+    def test_the_keyed_mark_is_set_at_ptt_on_only(self):
+        """Service._key's error handlers read it (on_keyed): nothing before PTT on reads as keyed."""
+        marks = []
+        kw = {"on_keyed": lambda: marks.append(1)}
+        self.assertEqual(self.key(rechecks=("EMCON is on",), **kw)[0], self.gk.EXIT_FAILED)
+        with unittest.mock.patch.object(self.gk.services, "ale_slot_fits", lambda *a: False):
+            self.assertEqual(self.key(slot_answer={"call": "x"}, **kw)[0], self.gk.EXIT_REFUSED)
+        self.assertEqual(marks, [])
+        self.assertEqual(self.key(**kw)[0], self.gk.EXIT_OK)
+        self.assertEqual(marks, [1])
 
     def reply(self, code, reason):
         """The service's reply for what key_and_play returned (Service._key: EXIT_FAILED is not keyed)."""

@@ -2408,10 +2408,12 @@ class ErrorAfterTheKey(InProcess):
         return hashed({"cmd": "key", "kind": "air", "control": "local", "final": True, "wav": self.burst,
                        "service": "amateur", "channel": "TEST1A", "claim": CLAIM})
 
-    def keyed_as(self, code, reason):
-        """key_and_play stood in for: it ran and gave (code, reason)."""
-        def key_and_play(*a):
+    def keyed_as(self, code, reason, ptt_on=True):
+        """key_and_play stood in for: it ran, reached PTT on or not, and gave (code, reason)."""
+        def key_and_play(o, *a):
             self.ran.append(code)
+            if ptt_on:
+                o.on_keyed()
             return code, reason, 0.5, []
         p = unittest.mock.patch.object(gale_key, "key_and_play", key_and_play)
         p.start()
@@ -2432,14 +2434,38 @@ class ErrorAfterTheKey(InProcess):
         self.assertEqual(res["result"], "refused")
         return res["why"]
 
-    def test_it_says_keyed_and_cut(self):
+    def test_after_a_clean_key_it_says_keyed_and_no_cut(self):
         self.keyed_as(gale_key.EXIT_OK, "played")
         self.fail_after_the_key()
         rep = self.h(self.order())
         self.assertEqual(self.ran, [gale_key.EXIT_OK], rep)
-        self.assertEqual((rep["keyed"], rep["exit"]), (True, gale_key.EXIT_CUT), rep)
-        self.assertEqual(self.why(), "keyed, then cut short: KeyError after the key: the frame may have gone out")
+        self.assertEqual((rep["keyed"], rep["exit"]), (True, gale_key.EXIT_FAILED), rep)
+        self.assertEqual(self.why(), "keyed, then: KeyError after the key")
         self.assertIs(self.s.keyed, False)
+
+    def test_a_cut_keeps_its_own_words(self):
+        self.keyed_as(gale_key.EXIT_CUT, "cut: EMCON is on")
+        self.fail_after_the_key()
+        rep = self.h(self.order())
+        self.assertEqual((rep["keyed"], rep["exit"]), (True, gale_key.EXIT_CUT), rep)
+        self.assertEqual(self.why(), "keyed, then cut short: cut: EMCON is on")
+
+    def test_an_error_before_ptt_on_is_not_keyed(self):
+        def watchdog(*a):
+            raise OSError("no pipe")
+        p = unittest.mock.patch.object(gale_key, "start_watchdog", watchdog)
+        p.start()
+        self.addCleanup(p.stop)
+        rep = self.h(self.order())
+        self.assertEqual((rep["keyed"], rep["exit"], rep["reason"]), (False, gale_key.EXIT_FAILED, "OSError"), rep)
+        self.assertEqual(self.why(), "OSError")
+
+    def test_a_missed_slot_is_not_keyed(self):
+        reason = "missed ALE response slot; not keyed"
+        self.keyed_as(gale_key.EXIT_REFUSED, reason, ptt_on=False)
+        rep = self.h(self.order())
+        self.assertEqual((rep["keyed"], rep["exit"]), (False, gale_key.EXIT_REFUSED), rep)
+        self.assertEqual(self.why(), reason)
 
     def test_the_ptt_warning_stays(self):
         warning = "PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit (the watchdog is trying); x"
@@ -2459,7 +2485,7 @@ class ErrorAfterTheKey(InProcess):
         self.s.one(theirs)
         rep = json.loads(mine.recv(65536))
         self.assertEqual(self.ran, [gale_key.EXIT_OK], rep)
-        self.assertEqual((rep["keyed"], rep["exit"]), (True, gale_key.EXIT_CUT), rep)
+        self.assertEqual((rep["keyed"], rep["exit"]), (True, gale_key.EXIT_FAILED), rep)
 
     def test_an_error_before_the_key_is_still_not_keyed(self):
         self.keyed_as(gale_key.EXIT_OK, "played")

@@ -1498,6 +1498,8 @@ def key_and_play(o, ptt, wav48, seconds, log, fields):
             if st is not None:
                 st.mark("proc_checks")  # the watchdog's poll and the thread count, just above
             keyed = True  # set before the act: a partial PTT ON is unkeyed too
+            if getattr(o, "on_keyed", None):
+                o.on_keyed()
             ptt.ptt_on()
             # The PTT lead starts when the line has read back high.
             edge = time.monotonic()
@@ -3197,15 +3199,13 @@ class Service:
                                rlsu_gate=(lambda: self.rlsu_gate(schedule, p["claim"], o)) if schedule else None)
         self.cpu_activity_keys += 1
         self.keyed = True
-        self.key_ran = (EXIT_CUT, None)  # from here an error no gate caught cannot say "not keyed" (error_reply)
+        # From PTT on, an error no gate caught cannot say "not keyed" (error_reply).
+        o.on_keyed = lambda: setattr(self, "key_ran", (EXIT_FAILED, None))
         try:
             code, reason, keyed_s, late = key_and_play(o, ptt, wav48, seconds, self.log, fields)
-            if code == EXIT_FAILED:
-                self.key_ran = None
-            elif code == EXIT_UNKEY:
-                self.key_ran = (code, reason)  # its warning stays
+            if self.key_ran and code != EXIT_OK:
+                self.key_ran = (code, reason)  # a cut, or PTT off not sent: its own words stay
         except Failed as e:
-            self.key_ran = None
             self.log.write("failed", reason=str(e), **steps.fields(), **fields)
             return dict(out, ok=False, exit=EXIT_FAILED, reason=str(e))
         finally:
@@ -3213,7 +3213,7 @@ class Service:
         self.answer_unkeys()
         if {signal.SIGTERM, signal.SIGINT, signal.SIGHUP} & set(late):
             self.stop = True
-        if code == EXIT_FAILED:
+        if code in (EXIT_FAILED, EXIT_REFUSED):  # refused before PTT on: a missed slot
             return dict(out, ok=False, exit=code, reason=reason)
         self.last_key_ns = time.time_ns()
         id_sent = id_sent and code == EXIT_OK
@@ -3410,7 +3410,7 @@ class Service:
             return None
         code, reason = self.key_ran
         return {"ok": False, "exit": code, "keyed": True,
-                "reason": reason or f"{type(e).__name__} after the key: the frame may have gone out"}
+                "reason": reason or f"{type(e).__name__} after the key"}
 
     def handle(self, req, peer_uid, peer_pid=None):
         self.key_ran = None
