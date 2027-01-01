@@ -3795,14 +3795,25 @@ class Runner:
             self.desync("readback mismatch")
             return {"set": True, "readback_ok": False, "at": utc_text(self.clock.now()), **diag}
         self.tune_failures = 0
-        if getattr(self, "tuned", None) != (hz, mode) and self.ale is not None:
-            for proc in list(self.ale.modems.values()) or [self.ale.proc]:  # every ALE modem: 2G and RLSU
-                if proc is not None and proc.connected():
-                    proc.send("DIAL-CHANGED")
+        # A radio head's claim tune counts as a change: its helpers cannot read a dial turned by hand.
+        if getattr(self, "tuned", None) != (hz, mode) or (unit and claim is not None):
+            self.dial_changes = getattr(self, "dial_changes", 0) + 1
+            self.tell_dial()
         self.tuned = (hz, mode)
         self.at = None
         self.note_at(target, rb_mode)
         return {"set": True, "readback_ok": True, "at": utc_text(self.clock.now()), **diag}
+
+    def tell_dial(self):
+        """DIAL-CHANGED to each ALE modem, 2G and RLSU, that does not know of the last change: at the tune,
+        and from the loop when a modem's control connection comes up after it."""
+        n = getattr(self, "dial_changes", 0)
+        if not n or self.ale is None:
+            return
+        for proc in list(self.ale.modems.values()) or [self.ale.proc]:
+            if proc is not None and proc.connected() and getattr(proc, "dial_told", 0) != n:
+                proc.send("DIAL-CHANGED")
+                proc.dial_told = n
 
     def note_at(self, target, mode):
         """Where the radio now is, by channel label and service, and the mode CAT read back, for
@@ -5488,6 +5499,7 @@ class Runner:
             self.cat_drop()
             return f"read back failed: {e}"
         if hz != row["dial_hz"] or name != DEFAULT_MODE:
+            self.tuned = None  # turned by hand: the next tune sets it again, as a change
             return "read back differs"
         return None
 
@@ -8784,6 +8796,7 @@ class Runner:
                 self.alc.poll(mono)
             if self.ale is not None:
                 self.ale.poll(mono)
+                self.tell_dial()
             if getattr(self, "arq", None) is not None:
                 self.arq.poll(mono)
             self.check_disk(mono)
