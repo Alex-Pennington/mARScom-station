@@ -922,7 +922,7 @@ BIG_BRAIN_ADDRS=(198.51.100.238); SAGA_LAN_ADDR=198.51.100.241; LAN_BAD={lan_bad
         self.assertIn("ACT ufw allow in on eno1 proto tcp from 198.51.100.238 to any port 2049 comment store NFSv4 to the big brain", acts)
         # ssh from saga on the LAN: added, because Gangleri's old rules lack it. wg0 is there already.
         ssh = [l for l in acts if l.startswith("ACT ufw allow") and "port 22 " in l + " "]
-        self.assertEqual(ssh, ["ACT ufw allow in on eno1 proto tcp from 198.51.100.241 to any port 22 comment ssh from saga on the LAN (Alex 2026-12-03: use the LAN)"])
+        self.assertEqual(ssh, ["ACT ufw allow in on eno1 proto tcp from 198.51.100.241 to any port 22 comment ssh from saga on the LAN"])
         # The old rules: exactly these two deletes, nothing else deleted.
         deletes = [l for l in acts if l.startswith("ACT ufw delete")]
         self.assertEqual(deletes, ["ACT ufw delete allow in on eno1 proto tcp from 10.77.0.0/24 to 10.77.0.1 port 2049",
@@ -938,7 +938,7 @@ BIG_BRAIN_ADDRS=(198.51.100.238); SAGA_LAN_ADDR=198.51.100.241; LAN_BAD={lan_bad
         out = self.run_stage3(todo_before="ufw ssh missing wg0\nufw ssh missing saga\n", rules="")
         ssh = [l for l in out.splitlines() if l.startswith("ACT ufw allow") and " port 22 " in l]
         self.assertEqual(ssh, ["ACT ufw allow in on wg0 to any port 22 proto tcp comment ssh from the mesh only",
-                               "ACT ufw allow in on eno1 proto tcp from 198.51.100.241 to any port 22 comment ssh from saga on the LAN (Alex 2026-12-03: use the LAN)"])
+                               "ACT ufw allow in on eno1 proto tcp from 198.51.100.241 to any port 22 comment ssh from saga on the LAN"])
 
     def test_stage3_never_widens_ssh(self):
         with open(SCRIPT) as f:

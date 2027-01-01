@@ -337,6 +337,12 @@ class Review:
                 continue
             self.differences.append("address book")
             what = f"{name}  {contact_text(self.files, row)}"
+            bad = sv.no_message_call(row, (entry or {}).get("call"))
+            if bad and (not entry or self.ours(row, entry) or ("contact", name) in self.use_setup):
+                # Said here, before the old contact is removed: the core would not take the new row.
+                self.conflicts.append(f"The contact {name} cannot go in the station's address book: messages cannot "
+                                      f"go to {bad}. Use {sv.MESSAGE_CALL}, or give its ALE address.")
+                continue
             if not entry:
                 self.lines.append(f"Add contact {what}")
             elif self.ours(row, entry):

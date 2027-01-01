@@ -36,7 +36,7 @@ What this tool does, and nothing else:
     confirm "Y". Rule 3. On a real port the daemon's gate is always shut, and a configuration
     with tx-unlocked = yes is refused: on hardware the gate opens only in
     tools/ldg_tune_walk.py's open_tx_gate, after the bench step's prepare passes with DUMMY LOAD
-    confirmed (Alex, 2026-12-03). Only serve --simulate reads tx-unlocked.
+    confirmed. Only serve --simulate reads tx-unlocked.
   * Recall: 67 with the frequency's period, then 65, 66 and 8 or 9. Rule 4.
   * A failed tune sends 57 (bypass), under the rule 2 check, and reports why. Rule 5.
   * Meters are polled (60, 61, 62); live updates stay off. Rule 6.

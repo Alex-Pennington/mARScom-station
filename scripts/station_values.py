@@ -210,6 +210,19 @@ def own_call_ok(call):
     return bool(re.fullmatch(r"(?=.*[A-Z])[A-Z0-9][A-Z0-9-]{1,10}[A-Z0-9]", call)) and call != "ALL"
 
 
+MESSAGE_CALL = "3 to 12 of A-Z, 0-9 and '-', with one letter or more, no '-' first or last, not ALL"
+
+
+def no_message_call(row, had=""):
+    """The call of a new book row that the core refuses, else "": messages do not take it, the row gives no
+    ALE address, and the entry does not have it now (`had`). The rule is Ops::book_put."""
+    members = (row.get("members") or "").strip()
+    if (row.get("kind") or "").strip().lower() == "collective" or members or (row.get("ale") or "").strip():
+        return ""
+    call = " ".join(str(row.get("call") or row.get("name") or "").split()).upper()
+    return "" if own_call_ok(call) or call == str(had or "").upper() else call
+
+
 def computer_has_call(call):
     """Whether the station on this computer has this call now: the core answers it, or its files hold it."""
     try:

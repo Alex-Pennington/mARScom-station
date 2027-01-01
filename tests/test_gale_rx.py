@@ -7776,7 +7776,7 @@ class StepsOnScreen(Controller):
 
     def test_a_refused_prepare_releases_the_claim(self):
         self.start(until=lambda: self.radio.freq == NET_HZ)
-        self.keyer.refuse_prepare = "the dummy load is not confirmed (the dummy-load step, on the kiosk)"
+        self.keyer.refuse_prepare = "the dummy load is not confirmed (the dummy-load step, on the STEPS screen)"
         r = self.ask({"cmd": "step_prepare", "step": "bench", "service": SVC_A, "channel": "P1"})
         self.assertEqual((r["ok"], r["reason"], r["step"]), (False, self.keyer.refuse_prepare, "bench"))
         self.wait(lambda: self.ft897()["claim"] is None and self.held() is None, "released")
