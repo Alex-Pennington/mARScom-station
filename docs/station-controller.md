@@ -2526,6 +2526,8 @@ main loop, core or log does not stop the lines.
 **Start again after a halt.** The screen tells the operator to check that the radio does not transmit and then to turn
 the station computer off and on: the service starts with the computer. No button and no command is on the screen. At
 a terminal, `sudo systemctl restart gale-rx.service` does the same for gale-rx alone.
+Each new start of gale-rx clears the stop, without the operator's check. This is also so after a crash (systemd
+starts it again after 30 s, `Restart=on-failure`) and after a deploy.
 
 **The next frame.** PTT off works on the pin, not on a frame. A frame has no result, and no next frame is ordered to
 the unit, before its cut orders have stopped.
