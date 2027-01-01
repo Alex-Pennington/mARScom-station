@@ -120,7 +120,7 @@
                   "part": {"name": "samples at full scale in a short rtl_sdr capture at a fixed HF frequency", "choice": null, "script": "tools/station_char.py record LABEL rx --ssh", "requires": [{"field": "access.ssh_host"}]}}]}
    ]},
   {"id": "ale_scan", "group": "radio_read", "title": "ALE scan",
-   "roadmap": "ALE scan (Alex, 2026-12-05): the station's receiver scans the ALE channels for a fixed time; the counts of what it heard (frames, stations), never a call or a frequency.",
+   "roadmap": "ALE scan: the station's receiver scans the ALE channels for a fixed time; the counts of what it heard (frames, stations), never a call or a frequency.",
    "parts": [
     {"name": "ale-scan on the station's RTL-SDR for ten minutes: frames and stations heard, as counts",
      "choice": null, "script": "tools/station_char.py record LABEL scan --ssh",

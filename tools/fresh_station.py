@@ -1023,7 +1023,7 @@ def validate(station, m, sets, blob):
         if t.get("worked") is True and t.get("transmit") is True and ALE_MODE in ((t.get("radio") or {}).get("waveforms") or []) \
                 and ALE_MODE not in ((t.get("messages") or {}).get("automatic_modes") or []):
             causes.append(f"{rel}: automatic_modes has no {ALE_MODE}: --fresh grants ALE ANSWER through the steps, "
-                          "as DUMMY LOAD (Alex, 2026-11-30)")
+                          "as DUMMY LOAD")
     # the 5066 node address: a value that does not parse refuses; an empty file is allowed here and fails T2
     for svc in arq_services(real):
         data = real.get(os.path.join("identity", svc, S5066_OWN))
@@ -2287,8 +2287,7 @@ class Station:
                 done.append(u["unit"])
                 self.scanner_restarted(u)
                 if once:
-                    self.say(f"scanner {u['unit']}: this start skips its opening WWV block ({WWV_DEFER_MINS} min; "
-                             f"Alex, 2026-12-01: \"Skip WWV on --fresh restart\")")
+                    self.say(f"scanner {u['unit']}: this start skips its opening WWV block ({WWV_DEFER_MINS} min)")
                 what = "build or launcher" if any(not self.scanner_dropin(u, f) for f in build) else "drop-in"
                 scanners[u["unit"]] = f"restarted: its {what} changed ({', '.join(build)})"
                 continue

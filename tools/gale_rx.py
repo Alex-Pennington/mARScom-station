@@ -2010,7 +2010,7 @@ UNIT_STEP_WHY = {
              "is its bench key",
     "ptt_line": "not on the 857Draws unit: its PTT is the Pi's DRAWS hardware line, keyed by draws-send, and no "
                 "gale-key keys it",
-    "first_on_air": "not on the 857Draws unit: it is tested on the dummy load only (Alex, 2026-11-28), so every "
+    "first_on_air": "not on the 857Draws unit: it is tested on the dummy load only, so every "
                     "key on it needs the dummy-load interlock",
 }
 UNIT_STEP_WHY[PTT_CLEAR_STEP] = UNIT_STEP_WHY["ptt_line"]

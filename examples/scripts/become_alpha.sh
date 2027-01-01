@@ -659,7 +659,7 @@ copy_up etc/ufw/ufw.conf 644 0 0
 # ssh from saga on the LAN (Alex 2026-12-03: "USE THE LAN"): Alpha's rules predate it.
 UFW_RULES=$T/etc/ufw/user.rules; [ "$DRY" = 1 ] && UFW_RULES=$(src etc/ufw/user.rules)
 if ! ufw_has_ssh_from "$SAGA_LAN_ADDR" "$LAN_IF" < "$UFW_RULES"; then
-  host ufw allow in on "$LAN_IF" proto tcp from "$SAGA_LAN_ADDR" to any port 22 comment 'ssh from saga on the LAN (Alex 2026-12-03: use the LAN)'
+  host ufw allow in on "$LAN_IF" proto tcp from "$SAGA_LAN_ADDR" to any port 22 comment 'ssh from saga on the LAN'
   [ "$REAL" = 1 ] && STEP_CHANGES=$((STEP_CHANGES + 1))
 fi
 if [ "$STEP_CHANGES" != 0 ] || ! query ufw status | grep -q '^Status: active'; then
@@ -927,7 +927,7 @@ cat <<EOF
 [become-alpha]     (multi-user.target), operatora's user units (linger) and the persistent journal
 [become-alpha]     take effect at the next boot. wg0 comes up with NetworkManager once a
 [become-alpha]     network is there ($LAN_CONN on eno1, or ZULU with a Wi-Fi adapter).
-[become-alpha]   - After the reboot there is no desktop at boot. Alex's own user is unchanged:
+[become-alpha]   - After the reboot there is no desktop at boot. The other users are unchanged:
 [become-alpha]     log in on tty2 (Ctrl+Alt+F2), or 'sudo systemctl start lightdm' for the desktop.
 [become-alpha]   - The store link is DEFERRED: it wants eno1 at 10.77.0.1, and eno1 is the LAN
 [become-alpha]     for now. alpha-wired and the store-link staging were not installed.

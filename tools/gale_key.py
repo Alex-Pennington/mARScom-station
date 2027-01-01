@@ -12,8 +12,8 @@
   gale-key --approver [--conf ...]   the root approver (gale-key-approver.service): writes the markers
 
 The confirm-dummy-load and first on-air steps are on the operator kiosk's screen, and the bench and
-confirm-PTT steps are made in the engineering kiosk (test-menu choice e12) (Alex, 2026-11-29 and
-2026-12-04: attested by an agent, by walk; docs/gale-tx.md, "The steps on the screen"). The root
+confirm-PTT steps are made in the engineering kiosk (test-menu choice e12) (attested by an agent,
+by walk; docs/gale-tx.md, "The steps on the screen"). The root
 CLI steps --bench, --confirm-dummy-load, --confirm-ptt-line and --first-on-air are retired: each is
 refused, naming where its step is made.
 
