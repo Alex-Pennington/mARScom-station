@@ -513,6 +513,8 @@ WATCH_SILENCE_S = 5.0  # no line for this long: the watch cuts the frame (a netw
 WATCH_LIMIT_S = 135.0  # the watch ends by itself: TX_MAX_SECONDS (120) and a margin
 WATCH_END_S = WATCH_SILENCE_S + 2.0  # the answer to "end" is waited for this long: a gap the watch itself bears
 WATCH_NOT_THERE = "the watch of the connection did not start on the Pi: nothing was keyed"
+WATCH_ENDED = "the watch of the connection on the Pi ended before PTT on: nothing was keyed"
+PI_ASKS = set()  # the units (their settings file) whose Pi has asked go? since gale-rx started
 WATCH_CUT = "The Pi had no word; its watch stopped the frame: how much went out is not known."
 WATCH_NO_WORD = "Connection to the Pi lost: the watch stops the frame about 5 s after; amount unknown."
 WATCH_LAST_S = 1.0  # a "cut" the watch has said already is waited for this long when draws-send ends not known
@@ -868,14 +870,22 @@ class GoAnswer:
             end = time.monotonic() + GO_WATCH_S
             while not watch.ready.wait(0.005) and not watch.answered.is_set() and time.monotonic() < end:
                 pass
-            if not watch.ready.is_set():
+            if not watch.ready.is_set() or self._watch_ended():
                 return False
         if frame.may_go is not None:
             cause = frame.may_go(frame.quick)
             if cause:
                 frame.refuse(cause)
                 return False
-        return self._standing()
+        return self._standing() and not self._watch_ended()  # asked again just before the write
+
+    def _watch_ended(self):
+        """A watch that was ready and is gone since gives no "go". Not asked for a quick frame: its watch starts
+        after "go"."""
+        if self.frame.quick or not self.watch.answered.is_set():
+            return False
+        self.watch.ended_early = True
+        return True
 
     def stop(self):
         """draws-send has ended."""
@@ -900,6 +910,7 @@ class Watch:
         self.unit, self.token, self.later = unit, token, later
         self.ready, self.answered, self.stop = threading.Event(), threading.Event(), threading.Event()
         self.cut, self.quiet = False, False
+        self.ended_early = False  # ready, and gone before the go (GoAnswer)
         self.lock = threading.Lock()
         self.p, self.farewell = None, None  # farewell: the last line owed to a watch that starts after the end
         self.started = None
@@ -1215,7 +1226,9 @@ class Frame:
             # or the copy failed (10), or the go? was answered stop (4), or no "go" was written to it.
             if ordered and out.keyed is False and not (
                     out.dry or out.unkeyed or out.code is None or out.code == 10 or (out.code == 4 and self.had_go)
-                    or (out.code == 2 and not out.verified) or (self.asks and not self.go_written)):
+                    # an unconfirmed copy proves nothing once "go" may have been written (a plain go file: maybe)
+                    or (out.code == 2 and not out.verified and not (self.go_written or (self.had_go and not self.asks)))
+                    or (self.asks and not self.go_written)):
                 out = Outcome(None, out.code, MAY_HAVE_GONE.format(code=out.code), started=out.started,
                               ended=out.ended, tx=out.tx, copy_end=out.copy_end)
             self.live = self.lost = out.keyed is None  # every end that is not known
@@ -1255,7 +1268,8 @@ class Frame:
         if self.proven:
             # No "go" was written, so the Pi never raised PTT: no transmit line and no "may have gone out" say
             # otherwise. It needs a Pi that asks go?, as the other such proofs.
-            if self.asks and not self.go_written and out.tx is None and not out.pi_may:
+            seen = self.asked or (self.unit is not None and self.unit.upstream_env in PI_ASKS)
+            if self.asks and not self.go_written and out.tx is None and not out.pi_may and seen:
                 self.live = self.lost = False
                 return said(False, "not keyed", ": the frame was stopped before PTT on, and nothing was keyed")
             return said(False, "cut",
@@ -1838,6 +1852,12 @@ class DrawsUnit:
         out = self._send(wav, timeout_s, dry, ale_answer, go, go_wait or gated, frame)
         if answer is not None:
             answer.stop()
+        if frame.asked:
+            PI_ASKS.add(self.upstream_env)
+        elif gated and out.code == 0:  # it ran with no go?: F11 before PTT on is not checked on this Pi
+            PI_ASKS.discard(self.upstream_env)
+            if frame.log:
+                frame.log("unit-go", ok=False, why_code="pi-does-not-ask-go")
         # Not keyed, with no halt: no "go" can have reached the Pi. After the copy, draws-send's only write to its
         # ssh is the answer to go?. So its own end by SIGPIPE says that this write failed. That needs two things:
         # this program keeps draws-send's stdout and stderr open to its end (run_unless; its own kill gives -9),
@@ -1865,9 +1885,10 @@ class DrawsUnit:
         # 2 and 3 are codes from before PTT on. But TERM (a cut, the watch's, a shutdown of the Pi) in a $( ) after
         # PTT off ends draws-txwav with 2. So once "go" may have reached the Pi, 2 proves nothing; 3 is also
         # draws-ptt refusing PTT on, and proves nothing only after a cut (F11's cut: Frame.settle).
-        # A 2 with no confirmed copy is draws-send's own, from before any key.
+        # A 2 with no confirmed copy is draws-send's own, from before any key, when no "go" can have been written.
         past_go = (out.keyed is False and not out.dry and not out.unkeyed and out.code in (2, 3)
-                   and (out.code != 2 or out.verified) and (not frame.asks or frame.go_written))
+                   and (out.code != 2 or out.verified or frame.go_written or (frame.had_go and not frame.asks))
+                   and (not frame.asks or frame.go_written))
         if frame.log:
             frame.log("unit-watch", ok=ready, why_code="cut" if watch.cut else "ran" if watch.quiet
                       else "no-answer" if ready else "not-there")
@@ -1878,6 +1899,8 @@ class DrawsUnit:
             why, keyed, state = WATCH_CUT, None, "not known"
         elif out.keyed is None and ready and not watch.quiet and out.code in LOST_EXITS:
             why, keyed, state = WATCH_NO_WORD, None, None  # no cut order and no cut said
+        elif out.keyed is False and gated and watch.ended_early and out.code == 4:
+            why, keyed = WATCH_ENDED, False
         elif out.keyed is False and gated and not frame.quick and not ready and out.code == 4:
             why, keyed = WATCH_NOT_THERE, False
         if why is None and past_go and out.code == 2:
@@ -1920,12 +1943,13 @@ class DrawsUnit:
                                dry=True, **when)
             return Outcome(False, 0, "dry run (draws-dry-run = yes): draws-send printed its orders and keyed nothing",
                            dry=True, dry_sha=_dry_sha(p.stdout), **when)
-        mark = re.search(r"^draws-copy-end (\d{10}\.\d{6})$", p.stderr or "", re.MULTILINE)
+        # Anywhere in its line: ssh's stderr is the same pipe, and a banner with no newline at its end joins it.
+        mark = re.search(r"draws-copy-end (\d{10}\.\d{6})$", p.stderr or "", re.MULTILINE)
         if mark and started <= float(mark[1]) <= when["ended"]:
             when["copy_end"] = float(mark[1])
         lines = (p.stderr or "").splitlines()
         # the line's presence, whatever this host's clock or number format made of its time
-        when["verified"] = any(x.startswith("draws-copy-end ") for x in lines)
+        when["verified"] = any("draws-copy-end " in x for x in lines)
         # The programs' own words, for a refusal's cause. A "may have gone out" of draws-txwav is a sign of PTT on.
         own = [x for x in lines if x.startswith(("draws-send: ", "draws-txwav: "))]
         when["said"] = next((x[:100] for x in reversed(own) if "may have gone out" not in x.lower()), "")

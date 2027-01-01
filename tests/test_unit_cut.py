@@ -98,7 +98,7 @@ echo "$WATCHDOG" >"$d/watchdog.pid"
 echo "$$" >"$d/txwav.pid"
 [[ -z "${FAKE_EARLY_EXIT:-}" ]] || exit "$FAKE_EARLY_EXIT"
 sleep "${FAKE_BEFORE_GO_S:-0}"
-if [[ "${DRAWS_TXWAV_GO:-0}" == 1 ]]; then
+if [[ "${DRAWS_TXWAV_GO:-0}" == 1 && -z "${FAKE_NO_ASK:-}" ]]; then
     echo "draws-txwav: go?"
     ans=""
     read -r -t 2 ans || true
@@ -145,7 +145,9 @@ base = os.path.splitext(os.path.basename(wav))[0][:60]
 name = "send-%s-%d-%s.wav" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), os.getpid(), base)
 time.sleep(float(os.environ.get("FAKE_COPY_S", "0")))
 shutil.copyfile(wav, os.path.join(spool, name))
-sys.stderr.write("draws-copy-end %.6f\n" % time.time())
+if not os.environ.get("FAKE_NO_MARK"):
+    # FAKE_BANNER: a login banner of the Pi with no newline at its end, on the same pipe
+    sys.stderr.write(("banner " if os.environ.get("FAKE_BANNER") else "") + "draws-copy-end %.6f\n" % time.time())
 sys.stderr.flush()
 remote = "cd %s || exit 10\ntrap 'rm -f -- %s' EXIT\n%s%s %s" % (
     shlex.quote(spool), name, "DRAWS_TXWAV_GO=1 " if go_file else "",
@@ -216,6 +218,7 @@ if kind == "# gale-rx watch":
         sys.exit(255)
     if mode:  # a watch that is ready, and then says this or nothing at all
         print("WATCH ready", flush=True)
+        time.sleep(float(os.environ.get("FAKE_WATCH_STAY_S", "0.5")))  # still there at go?
         if mode != "silent":
             print(mode, flush=True)
         sys.exit(0)
@@ -239,7 +242,8 @@ KNOBS = ("FAKE_CUT_PI", "FAKE_OTHER_SSH", "FAKE_LOCK", "FAKE_PLAYER", "FAKE_AUDI
          "FAKE_TXWAV_DEAF", "FAKE_GO_TO_PTT_S", "FAKE_END_DELAY_S", "FAKE_COPY_S", "FAKE_LOSE", "FAKE_MASTER_DEAD",
          "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH", "FAKE_DOG_S", "FAKE_DOG_LEFT", "FAKE_EXIT", "FAKE_EARLY_EXIT",
          "FAKE_NO_TX", "FAKE_REFUSED", "FAKE_WATCH_DELAY_S",
-         "FAKE_NO_COPY", "FAKE_SIGPIPE", "FAKE_BEFORE_GO_S")
+         "FAKE_NO_COPY", "FAKE_SIGPIPE", "FAKE_BEFORE_GO_S", "FAKE_NO_ASK", "FAKE_NO_MARK", "FAKE_BANNER",
+         "FAKE_WATCH_STAY_S")
 
 
 def alive(pid):
@@ -473,7 +477,18 @@ class Driver(unittest.TestCase):
         self.assertEqual((out.emcon, out.keyed, out.code), ("not keyed", False, 4), out.why)
         self.assertFalse(self.pi.keyed_ever())
 
-    def cut_before_go(self):
+    def good_frame(self):
+        """One frame that the Pi asks go? for and sends; what it left on the fake Pi is taken away."""
+        os.environ["FAKE_AUDIO_S"] = "0.2"
+        out = self.send(self.frame())()
+        self.assertEqual(out.keyed, True, out.why)
+        for name in ("ptt.log", "txwav.pid"):
+            os.unlink(os.path.join(self.pi.bin, name))
+        os.environ.pop("FAKE_AUDIO_S")
+
+    def cut_before_go(self, seen=True):
+        if seen:
+            self.good_frame()
         os.environ["FAKE_BEFORE_GO_S"] = "3"
         f = self.frame()
         result = self.send(f)
@@ -490,6 +505,36 @@ class Driver(unittest.TestCase):
         self.assertEqual((out.emcon, out.keyed), ("not keyed", False), out.why)
         self.assertNotIn("on the air", out.why)
         self.assertNotIn(radio_head.HALTED_NOW, out.why)
+
+    def test_a_cut_before_go_on_a_pi_never_seen_to_ask_stays_a_cut(self):
+        out = self.cut_before_go(seen=False)
+        self.assertEqual((out.emcon, out.keyed), ("cut", False), out.why)
+
+    def test_a_pi_that_stops_asking_loses_the_mark_and_halts_nothing(self):
+        self.good_frame()
+        self.assertIn(self.unit.upstream_env, radio_head.PI_ASKS)
+        os.environ.update(FAKE_NO_ASK="1", FAKE_AUDIO_S="0.2")
+        out = self.send(self.frame())()
+        self.assertEqual((out.code, out.keyed), (0, True), out.why)
+        self.assertNotIn(self.unit.upstream_env, radio_head.PI_ASKS)
+        self.assertEqual([kw["why_code"] for ev, kw in self.logged if ev == "unit-go"], ["pi-does-not-ask-go"])
+
+    def test_exit_2_after_go_with_the_copy_s_line_joined_or_lost_is_not_known(self):
+        for name, knob in (("a banner before it", "FAKE_BANNER"), ("no such line", "FAKE_NO_MARK")):
+            with self.subTest(name), unittest.mock.patch.dict(os.environ, {knob: "1"}):
+                out = self.after_go_exit_2()
+                self.assertEqual((out.code, out.keyed), (2, None), out.why)
+                self.assertEqual(out.verified, knob == "FAKE_BANNER")
+
+    def after_go_exit_2(self):
+        os.environ.update(FAKE_EXIT="2", FAKE_AUDIO_S="0.2", FAKE_NO_TX="1")
+        return self.send(self.frame())()
+
+    def test_a_watch_that_ended_before_the_go_gives_no_go(self):
+        os.environ.update(FAKE_WATCH="silent", FAKE_WATCH_STAY_S="0", FAKE_BEFORE_GO_S="1")
+        out = self.send(self.frame())()
+        self.assertEqual((out.code, out.keyed, out.why), (4, False, radio_head.WATCH_ENDED))
+        self.assertFalse(self.pi.keyed_ever())
 
     def test_a_cut_before_go_with_no_proof_stays_not_known(self):
         self.pi.flag("no-pin")
@@ -1337,6 +1382,8 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin" 2>/dev/null || echo lo) // GPIO12
               file=sys.stderr)
 
     def test_f11_before_the_go_question_keys_nothing(self):
+        self.assert_whole(self.send()[1], 1.0)  # a good frame first: this Pi has asked go?
+        self.said_go.clear()
         f, result = self.send(CONVERT_S="3")
         until(lambda: os.listdir(os.path.join(self.pi.pi, "spool")), what="the copy on the Pi")
         time.sleep(0.5)
@@ -1792,7 +1839,8 @@ class NoGoReachedThePi(unittest.TestCase):
         for name, go in (("a go FIFO", None), ("a prepared reply", "wait\n")):
             with self.subTest(name):
                 out = self.run_once(self.frame(go))
-                self.assertEqual((out.code, out.keyed), (2, False), out.why)
+                # a plain go file counts as maybe written, so its exit 2 with no confirmed copy is not known
+                self.assertEqual((out.code, out.keyed), (2, False if go is None else None), out.why)
 
     def test_a_watch_past_its_limit_does_not_make_a_good_frame_unknown(self):
         self.patch("WATCH_LIMIT_S", 2.0)
@@ -1985,7 +2033,9 @@ class TheSentences(unittest.TestCase):
             return f.settle(radio_head.Outcome(keyed, code, why, tx=tx))
         for cause in (gale_rx.UNIT_CUT_ON, gale_rx.UNIT_CUT_UNKNOWN):
             self.check("stop at go?", settled(cause, False, 4), False)
-            self.check("proven, no go", settled(cause, None, 143, proven=True), False)
+            self.check("proven, no go", settled(cause, None, 143, proven=True, asked=True), False)
+            self.check("proven, no go, never asked", settled(cause, None, 143, proven=True), True)
+            self.check("exit 2 with no confirmed copy after go", settled(cause, False, 2, go_written=True), True)
             self.check("proven, go written", settled(cause, None, 143, proven=True, go_written=True), True)
             self.check("no proof", settled(cause, None, 143), True)
             self.check("no proof, no go", settled(cause, None, 143, go_written=False), True)

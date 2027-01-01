@@ -2560,7 +2560,7 @@ the unit, before its cut orders have stopped.
 An exit code of `draws-send` alone is not proof of "not keyed" either: a program that is ended by TERM after PTT off
 can end with 2. Once "go" can have reached the Pi, exit 2 is "may have gone out". After a cut, by EMCON or by the
 watch, exit 2 and 3 prove nothing. A result with a transmit line is never "not keyed". Exit 2 with no confirmed
-copy is draws-send's own, from before any key.
+copy is draws-send's own, from before any key, when no "go" can have been written.
 
 **Not keyed, and no halt**, when no "go" can have reached the Pi: the frame's go file is a FIFO, there is no
 transmit line, and either the controller wrote no "go" (the Pi asked, or the program ended by itself), or
@@ -2570,6 +2570,9 @@ transmit line, and either the controller wrote no "go" (the Pi asked, or the pro
 **Limit:** so a real exit 2 of such a reply after a confirmed copy stops the sends.
 The same holds after a cut that has the proof ("Proof", above): with no "go" written, no transmit line and no
 "may have gone out" from `draws-txwav`, the frame is `not-keyed`, not `cut`, and nothing stops later sends.
+That holds only when the Pi has asked `go?` for this frame, or for an earlier one since gale-rx started. A frame
+that ends with exit 0 and was never asked takes that mark away and logs `pi-does-not-ask-go`.
+**Limit:** a connection lost during the copy reads "may have gone out" and stops the sends.
 **The Pi must ask `go?`** for this to hold: its `station.env` has no `DRAWS_TXWAV_GO=0` line, and its `draws-txwav`
 is the current one. A Pi that keys without asking can fail after PTT on with no transmit line, and the screen would
 say that nothing was keyed.
