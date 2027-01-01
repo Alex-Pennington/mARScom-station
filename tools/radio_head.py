@@ -1104,6 +1104,12 @@ class Frame:
         self.go_written = False
         self.asked = False  # and draws-send has asked for the answer
 
+    def unasked_code(self, out):
+        """Exit 2 or 3 after a confirmed copy, this frame not asked, and no go? from this Pi since gale-rx started:
+        a Pi that does not ask can have keyed, as bash's false 2 after PTT off says."""
+        return (out.code in (2, 3) and out.verified and not self.asked
+                and (self.unit is None or self.unit.upstream_env not in PI_ASKS))
+
     def refuse(self, cause):
         """EMCON found at go?: no go, so nothing is keyed and there is nothing to cut."""
         with self.lock:
@@ -1229,7 +1235,7 @@ class Frame:
                     out.dry or out.unkeyed or out.code is None or out.code == 10 or (out.code == 4 and self.had_go)
                     # an unconfirmed copy proves nothing once "go" may have been written (a plain go file: maybe)
                     or (out.code == 2 and not out.verified and not (self.go_written or (self.had_go and not self.asks)))
-                    or (self.asks and not self.go_written)):
+                    or (self.asks and not self.go_written and not self.unasked_code(out))):
                 out = Outcome(None, out.code, MAY_HAVE_GONE.format(code=out.code), started=out.started,
                               ended=out.ended, tx=out.tx, copy_end=out.copy_end)
             self.live = self.lost = out.keyed is None  # every end that is not known
@@ -1856,7 +1862,7 @@ class DrawsUnit:
         if frame.asked:
             PI_ASKS.add(self.upstream_env)
             PI_SILENT.discard(self.upstream_env)
-        elif gated and out.code == 0:  # it ran with no go?: F11 before PTT on is not checked on this Pi
+        elif gated and (out.code == 0 or out.tx is not None or out.pi_may):  # it keyed with no go?
             PI_ASKS.discard(self.upstream_env)
             PI_SILENT.add(self.upstream_env)
             if frame.log:
@@ -1892,7 +1898,7 @@ class DrawsUnit:
         # A 2 with no confirmed copy is draws-send's own, from before any key, when no "go" can have been written.
         past_go = (out.keyed is False and not out.dry and not out.unkeyed and out.code in (2, 3)
                    and (out.code != 2 or out.verified or frame.go_written or (frame.had_go and not frame.asks))
-                   and (not frame.asks or frame.go_written))
+                   and (not frame.asks or frame.go_written or frame.unasked_code(out)))
         if frame.log:
             frame.log("unit-watch", ok=ready, why_code="cut" if watch.cut else "ran" if watch.quiet
                       else "no-answer" if ready else "not-there")
@@ -1907,8 +1913,8 @@ class DrawsUnit:
             why, keyed = WATCH_ENDED, False
         elif out.keyed is False and gated and not frame.quick and not ready and out.code == 4:
             why, keyed = WATCH_NOT_THERE, False
-        if why is None and past_go and out.code == 2:
-            return Outcome(None, 2, MAY_HAVE_GONE.format(code=2), started=out.started, ended=out.ended,
+        if why is None and past_go and (out.code == 2 or frame.unasked_code(out)):
+            return Outcome(None, out.code, MAY_HAVE_GONE.format(code=out.code), started=out.started, ended=out.ended,
                            copy_end=out.copy_end, verified=True, pi_may=out.pi_may)
         if why is None:
             return out

@@ -875,7 +875,17 @@ class Driver(unittest.TestCase):
                 self.assertEqual((out.code, out.keyed, out.emcon), (int(code), None, "not known"), out.why)
                 self.assertTrue(out.why.startswith(radio_head.WATCH_CUT), out.why)
 
+    def test_exit_2_or_3_of_a_frame_not_asked_on_a_pi_never_seen_to_ask_is_not_known(self):
+        os.environ.update(FAKE_NO_ASK="1", FAKE_AUDIO_S="0.2", FAKE_NO_TX="1")
+        for code in ("2", "3"):
+            with self.subTest(code=code):
+                os.environ["FAKE_EXIT"] = code
+                out = self.send(self.frame())()
+                self.assertEqual((out.code, out.keyed), (int(code), None), out.why)
+                self.assertIn(radio_head.HALTED_NOW, out.why)
+
     def test_exit_2_before_go_was_written_keys_nothing_watch_s_cut_or_not(self):
+        self.good_frame()  # this Pi asks go?
         os.environ["FAKE_EARLY_EXIT"] = "2"
         for watch in (None, "WATCH cut"):
             with self.subTest(watch=watch):
@@ -2030,7 +2040,7 @@ class TheSentences(unittest.TestCase):
     def test_the_ends_after_a_cut(self):
         tx = {"ptt_off": "2027-01-01T00:00:00.000Z"}
 
-        def settled(cause, keyed, code, proven=False, tx=None, **flags):
+        def settled(cause, keyed, code, proven=False, tx=None, verified=False, **flags):
             f = radio_head.Frame(None)
             f.cause, f.proven, f.asks, f.had_go = cause, proven, True, True
             for k, v in flags.items():
@@ -2038,12 +2048,17 @@ class TheSentences(unittest.TestCase):
             for event in (f.ordered, f.tried, f.settled):
                 event.set()
             why = radio_head.MAY_HAVE_GONE.format(code=code) if keyed is None else "not keyed by the program"
-            return f.settle(radio_head.Outcome(keyed, code, why, tx=tx))
+            return f.settle(radio_head.Outcome(keyed, code, why, tx=tx, verified=verified))
         for cause in (gale_rx.UNIT_CUT_ON, gale_rx.UNIT_CUT_UNKNOWN):
             self.check("stop at go?", settled(cause, False, 4), False)
             self.check("proven, no go", settled(cause, None, 143, proven=True, asked=True), False)
             self.check("proven, no go, never asked", settled(cause, None, 143, proven=True), True)
             self.check("exit 2 with no confirmed copy after go", settled(cause, False, 2, go_written=True), True)
+            # exit 2 or 3 with a confirmed copy, not asked, no go? from this Pi: the cut's own proof, or not known
+            for code in (2, 3):
+                run = settled(cause, False, code, proven=True, verified=True)
+                self.assertEqual((run.emcon, run.keyed), ("cut", False), run.why)
+                self.check(f"exit {code}, never asked, no proof", settled(cause, False, code, verified=True), True)
             self.check("proven, go written", settled(cause, None, 143, proven=True, go_written=True), True)
             self.check("no proof", settled(cause, None, 143), True)
             self.check("no proof, no go", settled(cause, None, 143, go_written=False), True)

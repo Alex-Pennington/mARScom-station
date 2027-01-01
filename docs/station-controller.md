@@ -2567,16 +2567,19 @@ transmit line, and either the controller wrote no "go" (the Pi asked, or the pro
 `draws-send` ended by SIGPIPE at its write of the answer, as after a network gap at `go?`. The controller writes
 "go" only within 1.2 s of `draws-send`'s read; later it writes "stop". The core has 0.5 s for the whole question
 (50 ms for a short frame). A prepared RLSU reply's plain go file counts as written.
-**Limit:** so a real exit 2 of such a reply after a confirmed copy stops the sends.
+**Limit:** so exit 2 of such a reply stops the sends: a real one after a confirmed copy, and also one from settings
+that `draws-send` finds missing before any copy.
 The same holds after a cut that has the proof ("Proof", above): with no "go" written, no transmit line and no
 "may have gone out" from `draws-txwav`, the frame is `not-keyed`, not `cut`, and nothing stops later sends.
 That holds only when the Pi has asked `go?` for this frame, or for an earlier one since gale-rx started. A frame
 that ends with exit 0 and was never asked takes that mark away and logs `pi-does-not-ask-go`.
 **Limit:** a connection lost during the copy reads "may have gone out" and stops the sends.
 **The Pi must ask `go?`** for this to hold: its `station.env` has no `DRAWS_TXWAV_GO=0` line, and its `draws-txwav`
-is the current one. A Pi that keys without asking can fail after PTT on with no transmit line. Once a frame has run
-to exit 0 with no question, such an end reads "may have gone out" and stops the sends. **Limit:** on such a Pi the
-first frame after a start of gale-rx can still be wrong: the screen would say that nothing was keyed.
+is the current one. A Pi that keys without asking can fail after PTT on with no transmit line. Exit 2 or 3 after a
+confirmed copy, of a frame that was not asked, reads "may have gone out" until the Pi has asked once since gale-rx
+started. Once a frame has run to exit 0 with no question (or left a transmit line, or `draws-txwav` said "may have
+gone out"), every such end reads "may have gone out" and stops the sends. **Limit:** until then, on such a Pi, EACH
+frame that fails with another code (the player fails) can read "nothing was keyed", not only the first one.
 
 **A frame longer than 119.75 s** (the Pi's `TX_MAX_SECONDS` less the PTT lead and tail) is refused before its
 order. On a radio head the 5066 node's longest transmission (`s5066-max-tx-ms`) is 100000 ms at most.
