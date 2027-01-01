@@ -6000,13 +6000,16 @@ class Runner:
                  ale=state if call else mode)
         frame = None if dry else self.unit_frame(drv, go, quick)
 
+        def again():
+            why = gates() or self.unit_ale_again(n, c, order, state)  # the gates run: they revoke at EMCON
+            return unit_cut_why(frame) or why
+
         def run():
             # an ALE frame, the answer or a call's: the Pi's PTT on skips its second DUMMY LOAD attestation check
             # (Alex, 2026-12-01). A call's acknowledgment has the answer's window (Twr), so it takes the same path.
             tuner = None
             try:
-                tuner, why = unit_tuner(self, svc, order.get("channel"), c.get("claim"), dry,
-                                        lambda: gates() or self.unit_ale_again(n, c, order, state))
+                tuner, why = unit_tuner(self, svc, order.get("channel"), c.get("claim"), dry, again)
                 if why:
                     out = radio_head.Outcome(False, EXIT_REFUSED, why)
                 elif dry:
@@ -6240,8 +6243,14 @@ class Runner:
             frame = None if dry else self.unit_frame(drv, go)
 
             def again():
-                if not os.path.exists(go):
-                    return "the transmission was withdrawn before the key: not keyed"
+                gone = not os.path.exists(go)
+                cut = unit_cut_why(frame)  # read after: a cut is marked before it removes the file
+                if cut:
+                    return cut
+                if gone:
+                    # EMCON can end the link, which removes the file, before this frame's cut is ordered
+                    emcon = self.emcon_ended_why("arq", order) or self.emcon_refusal()
+                    return emcon if emcon == EMCON_ON_WHY else "the transmission was withdrawn before the key: not keyed"
                 why = self.key_claim_refusal(c["claim"])
                 if why is None and self.ale is None:
                     why = "no ale-link runs: the 5066 node rides an ALE link"
@@ -8042,7 +8051,8 @@ class Runner:
             frame = self.unit_frame(drv, go)
         threading.Thread(target=self.unit_thread, args=(s["send"], drv, s["wav"], dry, s["payload_mode"],
                                                         s["c"]["channel"], s["c"]["service"], s["claim"],
-                                                        lambda: self.unit_send_again(s), frame),
+                                                        lambda: unit_cut_why(frame) or self.unit_send_again(s),
+                                                        frame),
                          daemon=True).start()
 
     def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None, again=None, frame=None):
@@ -10609,6 +10619,12 @@ class TunerKey:
         finally:
             self.locked = False
             self.r.tuner_lock.release()
+
+
+def unit_cut_why(frame):
+    """The refusal of a radio head's frame that has a cut ordered, for the gates that run again after the tuner's
+    waits: the cut removed the go file, and another gate may have another reason by now, or none. Else None."""
+    return f"{frame.cause}: not keyed" if frame is not None and frame.ordered.is_set() else None
 
 
 def unit_tuner(runner, service, channel, claim, dry, again=None):
