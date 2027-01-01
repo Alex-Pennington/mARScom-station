@@ -2466,8 +2466,11 @@ the core for EMCON, and writes `go` or `stop`. No frame that asks `go?` starts a
 
 **An answer, an acknowledgment and a channel reply** have a short reply window (mARScom-station#25). They ask `go?`
 as each other frame does, and the core has 50 ms to say that EMCON is off: else `stop`. Their watch of the connection
-is started only once `go` is written, and is not waited for: it begins some 100 ms after `go`. A connection that is
-lost for good inside that time leaves the frame to its own end and the Pi's limit, as with no watch.
+is started only once `go` is written, and is not waited for. It begins about 0.1 s after `go` over a held connection,
+and up to some seconds after it without one or over a slow network. In that time, or when the watch never starts,
+nothing but F11 and the Pi's limit ends the frame.
+**Is the connection held?** `status.unit_ssh` reads `"held": false`, with `why`, when no master ran at the check
+after the last send. (`"ssh": "held"` in a send's `unit_times` says only that the setting is in use.)
 `ANSWER_ASKS_GO` in `tools/gale_rx.py` is the one switch: off, they ask no `go?`, and one that is on its way to the Pi
 at F11 can start and is then cut after a short time on the air.
 
@@ -2513,7 +2516,7 @@ main loop, core or log does not stop the lines.
   TCP waits longer before each repeat, so the silence is longer than the gap. With the connection lost for good, PTT
   is off 4.6 to 4.8 s after the loss.
 - It touches nothing while no process has the frame's token, so it never reaches the next frame. It ends after the
-  line "end", after its cut, or after 135 s.
+  line "end", after its cut, or when no line came for 135 s.
 - A frame that asks `go?` gets its go only when the watch says that it runs (waited for at most 1 s at `go?`). A
   watch that does not start means: not keyed.
 - An answer, an acknowledgment and a prepared RLSU reply do not wait for it. The log (`unit-watch`,
@@ -2547,7 +2550,20 @@ the unit, before its cut orders have stopped.
 
 An exit code of `draws-send` alone is not proof of "not keyed" either: a program that is ended by TERM after PTT off
 can end with 2. Once "go" can have reached the Pi, exit 2 is "may have gone out". After a cut, by EMCON or by the
-watch, exit 2 and 3 prove nothing. A result with a transmit line is never "not keyed".
+watch, exit 2 and 3 prove nothing. A result with a transmit line is never "not keyed". Exit 2 with no confirmed
+copy is draws-send's own, from before any key.
+
+**Not keyed, and no halt**, when no "go" can have reached the Pi: the frame's go file is a FIFO, there is no
+transmit line, and either the controller wrote no "go" (the Pi asked, or the program ended by itself), or
+`draws-send` ended by SIGPIPE at its write of the answer, as after a network gap at `go?`. The controller writes
+"go" only within 1.2 s of `draws-send`'s read; later it writes "stop". The core has 0.5 s for the whole question
+(50 ms for a short frame). A prepared RLSU reply's plain go file counts as written.
+**The Pi must ask `go?`** for this to hold: its `station.env` has no `DRAWS_TXWAV_GO=0` line, and its `draws-txwav`
+is the current one. A Pi that keys without asking can fail after PTT on with no transmit line, and the screen would
+say that nothing was keyed.
+
+**A frame longer than 119.75 s** (the Pi's `TX_MAX_SECONDS` less the PTT lead and tail) is refused before its
+order. On a radio head the 5066 node's longest transmission (`s5066-max-tx-ms`) is 100000 ms at most.
 
 After a cut order, exit 0 of `draws-send` alone does not mean "sent". PTT off by itself does not stop the send
 program, which then ends with exit 0.
