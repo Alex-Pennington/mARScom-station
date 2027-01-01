@@ -549,6 +549,7 @@ BACKENDS = ("native",)
 FAKES = False  # --test-fakes, tests only: set by main()
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
+EXIT_CUT = 4  # gale-key's: keyed, then cut short
 
 
 class ParseError(ValueError):
@@ -6393,6 +6394,8 @@ class Runner:
                 self.unit_halt = out.why
                 self.log("UNIT-SEND-UNKNOWN-SENDS-STOPPED-UNTIL-RESTART", exit=out.code)
             keyed, said = out.keyed is True, out.why
+            # a cut frame was keyed in part, and one with no proof may have gone out: "not keyed" would not be true
+            went = out.keyed is None or getattr(out, "emcon", None) in ("cut", "not known")
             start = ale_ctl.utc_s(times.get("play_start"))
             lead = ale_ctl.key_lead(None, times, "arq") if keyed else None
             key_at = ale_ctl.utc_s(times.get("ptt_on")) or start  # the Pi's PTT on: the key's start
@@ -6400,7 +6403,15 @@ class Runner:
         else:
             self.alc.finish(n, rep)
             keyed = sent and rep is not None and rep.get("exit") == 0 and rep.get("keyed") is True
-            said = (rep or {}).get("reason") or f"gale-key did not answer ({why})"
+            # went: it keyed and failed, or took the order and gave no answer. arq_ctl reads the words (UNCONFIRMED).
+            went = sent and (rep is None or rep.get("keyed") is True)
+            if rep is None:
+                said = (f"gale-key did not answer ({why}): the frame may have gone out" if sent
+                        else f"gale-key did not take the order ({why})")
+            else:
+                said = str(rep.get("reason") or "not keyed")
+                if not keyed and rep.get("keyed") is True:  # the prefixes of order_done
+                    said = ("keyed, then cut short: " if rep.get("exit") == EXIT_CUT else "keyed, then: ") + said
             start = ale_ctl.Manager.audio_start(rep, None)
             lead = ale_ctl.key_lead(rep, None, "arq") if keyed else None
             key_at = start
@@ -6415,9 +6426,7 @@ class Runner:
                  **({"ptt_on": lead["ptt_on"], "audio_start": lead["audio_start"], "lead_ms": lead["lead_ms"]}
                     if lead else {}))
         if air is not None and air.kind == "radio":
-            # a cut frame was keyed in part: "not keyed" would not be true of it
-            cut = tag == "arq-unit" and getattr(out, "emcon", None) in ("cut", "not known")
-            air.done(n, keyed, "" if keyed else said if cut else f"not keyed: {said}", key_at=key_at, lead=lead)
+            air.done(n, keyed, "" if keyed else said if went else f"not keyed: {said}", key_at=key_at, lead=lead)
         if self.ale is not None and getattr(self.ale, "after_arq", None):
             self.ale.arq_over(n, keyed)  # an ALE frame waiting on this one: ordered now, or refused if it keyed
 
@@ -7782,7 +7791,8 @@ class Runner:
                     if getattr(self, "metadata", None):
                         self.metadata.finish(("data", s["send"]), {"keyed": (res or {}).get("result") == "keyed"})
                     self.finish(s, "keyed" if res and res["result"] == "keyed" else "refused",
-                                str((res or {}).get("why") or "gale-key did not answer and wrote no result"))
+                                str(res.get("why") or "") if res else
+                                "gale-key did not answer and wrote no result: the frame may have gone out")
         self.poll_link_waits(mono)
         self.grant()
         for s in list(self.sends.values()):
@@ -7888,7 +7898,10 @@ class Runner:
             s["why"] = f"gale-key did not answer ({why})"
         else:
             keyed = rep.get("exit") == EXIT_OK and rep.get("keyed") is True
-            self.finish(s, "keyed" if keyed else "refused", "" if keyed else str(rep.get("reason") or "not keyed"),
+            why = "" if keyed else str(rep.get("reason") or "not keyed")
+            if not keyed and rep.get("keyed") is True:  # as gale-key's write_result: the core reads the start
+                why = ("keyed, then cut short: " if rep.get("exit") == EXIT_CUT else "keyed, then: ") + why
+            self.finish(s, "keyed" if keyed else "refused", why,
                         sis.UD_REJ_TTL_EXPIRED if rep.get("ttl") else None)
         if c is not None:
             self.key_off(c, played_start(rep))

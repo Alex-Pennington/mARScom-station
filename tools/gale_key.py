@@ -1510,6 +1510,8 @@ def key_and_play(o, ptt, wav48, seconds, log, fields):
             if st is not None:
                 st.mark("proc_checks")  # the watchdog's poll and the thread count, just above
             keyed = True  # set before the act: a partial PTT ON is unkeyed too
+            if getattr(o, "on_keyed", None):
+                o.on_keyed()
             ptt.ptt_on()
             # The PTT lead starts when the line has read back high.
             edge = time.monotonic()
@@ -1589,7 +1591,11 @@ def key_and_play(o, ptt, wav48, seconds, log, fields):
                                 f"{time.monotonic() - played_mono:.1f} s of {seconds:.1f} s of audio. Examine the sound "
                                 "card."), EXIT_CUT
     except BaseException as e:  # noqa: BLE001 - anything while keyed ends in the unkey below
-        reason, code = f"cut: {type(e).__name__}: {e}"[:200], EXIT_CUT if keyed else EXIT_FAILED
+        # "cut:" only when keyed: the core reads it as "stopped on the air".
+        if keyed:
+            reason, code = f"cut: {type(e).__name__}: {e}"[:200], EXIT_CUT
+        else:
+            reason, code = f"{type(e).__name__}: {e}"[:189] + "; not keyed", EXIT_FAILED
     # Cleanup. Signals are blocked, so nothing is raised into it; each step is guarded anyway.
     if player is not None:
         try:
@@ -1616,8 +1622,10 @@ def key_and_play(o, ptt, wav48, seconds, log, fields):
     except OSError:
         pass
     if keyed and not ok:
-        reason, code = (reason + "; PTT OFF COULD NOT BE SENT: switch the radio off "
-                        "(the watchdog is trying)"), EXIT_UNKEY
+        # First in the reason: a reader that cuts it, or reads only its start, still has the warning. No "cut:" in
+        # front: the key may not have stopped.
+        reason, code = ("PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit "
+                        f"(the watchdog is trying); {reason}"), EXIT_UNKEY
     try:
         # The line is low or the watchdog has taken over. Keep key-up before key-down.
         if queued and not log.finish_key_up():
@@ -3208,8 +3216,12 @@ class Service:
                                rlsu_gate=(lambda: self.rlsu_gate(schedule, p["claim"], o)) if schedule else None)
         self.cpu_activity_keys += 1
         self.keyed = True
+        # From PTT on, an error no gate caught cannot say "not keyed" (error_reply).
+        o.on_keyed = lambda: setattr(self, "key_ran", (EXIT_FAILED, None))
         try:
             code, reason, keyed_s, late = key_and_play(o, ptt, wav48, seconds, self.log, fields)
+            if self.key_ran and code != EXIT_OK:
+                self.key_ran = (code, reason)  # a cut, or PTT off not sent: its own words stay
         except Failed as e:
             self.log.write("failed", reason=str(e), **steps.fields(), **fields)
             return dict(out, ok=False, exit=EXIT_FAILED, reason=str(e))
@@ -3218,7 +3230,7 @@ class Service:
         self.answer_unkeys()
         if {signal.SIGTERM, signal.SIGINT, signal.SIGHUP} & set(late):
             self.stop = True
-        if code == EXIT_FAILED:
+        if code in (EXIT_FAILED, EXIT_REFUSED):  # refused before PTT on: a missed slot
             return dict(out, ok=False, exit=code, reason=reason)
         self.last_key_ns = time.time_ns()
         id_sent = id_sent and code == EXIT_OK
@@ -3405,7 +3417,20 @@ class Service:
                 "counts": {"send": self.cpu_activity_keys},
                 "active": ["send"] if self.keyed else []}
 
+    # This request's key, once it has started: (exit, reason or None); None: nothing was keyed.
+    key_ran = None
+
+    def error_reply(self, e):
+        """The reply for an error that no gate caught; None when the request keyed nothing. Once the key has
+        started it says keyed, so that no reader says "not keyed" for a frame that may have gone out."""
+        if self.key_ran is None:
+            return None
+        code, reason = self.key_ran
+        return {"ok": False, "exit": code, "keyed": True,
+                "reason": reason or f"{type(e).__name__} after the key"}
+
     def handle(self, req, peer_uid, peer_pid=None):
+        self.key_ran = None
         if req.get("cmd") == "cpu_activity":
             return self.cpu_activity()
         cmd = req.get("cmd")
@@ -3446,9 +3471,10 @@ class Service:
                 return {"ok": False, "exit": EXIT_REFUSED, "reason": str(e), "keyed": False}
             try:
                 rep = self.prepare(req, peer_uid) if cmd == "prepare" else self.key(req, peer_uid, peer_pid)
-            except Exception as e:  # noqa: BLE001 - the core still gets a result, never "keyed"
+            except Exception as e:  # noqa: BLE001 - the core still gets a result, never the result "keyed"
                 self.log.write("request-error", error=f"{type(e).__name__}: {e}"[:200])
-                rep = {"ok": False, "exit": EXIT_FAILED, "reason": f"{type(e).__name__}", "keyed": False}
+                rep = self.error_reply(e) or {"ok": False, "exit": EXIT_FAILED, "reason": f"{type(e).__name__}",
+                                              "keyed": False}
             if name and cmd == "key":  # a refused prepare writes none: it does not fail the message
                 self.write_result(name, rep)
             return rep
@@ -3574,7 +3600,7 @@ class Service:
                     rep = self.handle(req, uid, pid)
                 except Exception as e:  # noqa: BLE001 - one bad request never ends the service
                     self.log.write("request-error", error=f"{type(e).__name__}: {e}"[:200])
-                    rep = {"ok": False, "exit": EXIT_FAILED, "reason": f"{type(e).__name__}"}
+                    rep = self.error_reply(e) or {"ok": False, "exit": EXIT_FAILED, "reason": f"{type(e).__name__}"}
         try:
             conn.settimeout(BUSY_IO_S if busy else 5.0)
             conn.sendall(json.dumps(rep).encode() + b"\n")
