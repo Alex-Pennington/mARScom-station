@@ -9534,6 +9534,7 @@ class AlcFeedback(unittest.TestCase):
         sampled, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
         self.r.alc, self.r.lock, self.r.done = self.loop, threading.Lock(), []
+        self.r.unit_frame_end = lambda frame: None  # no radio head frame here
 
         def slow_sample():
             sampled.set()

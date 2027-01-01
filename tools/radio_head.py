@@ -815,6 +815,12 @@ class GoAnswer:
                     except OSError:
                         pass
                     os.close(fd)
+                    # A short frame's watch starts only now, beside the Pi's PTT on: never before "go" is out.
+                    if word == b"go\n" and getattr(self.watch, "later", False):
+                        try:
+                            threading.Thread(target=self.watch.start, daemon=True).start()
+                        except RuntimeError:  # the frame goes with no watch
+                            pass
                 break
         finally:
             if not self.spoke and not self.done.is_set():
@@ -871,22 +877,36 @@ def watch_pi_script():
 class Watch:
     """This host's end of one frame's watch: a thread of its own sends the lines, so a slow loop, core or log
     does not stop them. ready: the watch runs on the Pi. cut: it says that it cut the frame. quiet: it says
-    that it ended with no cut."""
+    that it ended with no cut.
 
-    def __init__(self, unit, token):
+    later: nothing runs until start(). An answer, an acknowledgment and a channel reply: their reply window has
+    no room for a second order to the Pi before PTT on (mARScom-station#25)."""
+
+    def __init__(self, unit, token, later=False):
+        self.unit, self.token, self.later = unit, token, later
         self.ready, self.answered, self.stop = threading.Event(), threading.Event(), threading.Event()
         self.cut, self.quiet = False, False
         self.lock = threading.Lock()
+        self.p, self.farewell = None, None  # farewell: the last line owed to a watch that starts after the end
+        if not later:
+            self.start()
+
+    def start(self):
+        """The order to the Pi. After the frame's end: nothing is started."""
+        if self.stop.is_set():
+            return
+        unit, token = self.unit, self.token
         try:
             self.p = subprocess.Popen(["bash", "-c", CUT_SSH_SCRIPT, "draws-unit-watch", unit.upstream_env,
                                        watch_pi_script(), token, "watch"], stdin=subprocess.PIPE,
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=unit.child_env())
         except OSError:
-            self.p = None
             self.answered.set()
             return
         threading.Thread(target=self._read, daemon=True).start()
         threading.Thread(target=self._beat, daemon=True).start()
+        if self.stop.is_set():  # the frame ended while this started
+            self._close(self.farewell)
 
     def _read(self):
         try:
@@ -919,7 +939,12 @@ class Watch:
     def drop(self):
         """No more lines, and no "end": the watch cuts what is left of the frame after its silence."""
         self.stop.set()
+        self._close(None)
+
+    def _close(self, line):
         if self.p is not None:
+            if line:
+                self._line(line)
             with self.lock:
                 try:
                     self.p.stdin.close()
@@ -927,12 +952,17 @@ class Watch:
                     pass
 
     def end(self):
-        """The frame is over: "end", and the watch's answer is waited for."""
+        """The frame is over: "end". The answer is waited for only from a watch that was ready. True when it
+        was: one that says so only now is not judged."""
+        ready = self.ready.is_set()
+        self.farewell = b"end\n"
         self.stop.set()
         if self.p is not None:
             self._line(b"end\n")
-            self.answered.wait(WATCH_END_S)
-        self.drop()
+            if ready:
+                self.answered.wait(WATCH_END_S)
+        self._close(None)
+        return ready
 
 
 def kill_tree(pid):
@@ -1761,7 +1791,7 @@ class DrawsUnit:
         if dry:
             return self._send(wav, timeout_s, dry, ale_answer, go, go_wait, frame)
         gated = is_fifo(go)
-        watch = Watch(self, frame.token)
+        watch = Watch(self, frame.token, later=gated and frame.quick)
         answer = None
         frame.had_go, frame.asks = bool(go), gated
         if gated:
@@ -1779,9 +1809,9 @@ class DrawsUnit:
             watch.drop()  # the connection may be lost: the watch cuts after its silence
             if watch.ready.is_set():
                 watch.answered.wait(WATCH_LAST_S)
+            ready = watch.ready.is_set()
         else:
-            watch.end()
-        ready = watch.ready.is_set()
+            ready = watch.end()
         # 2 and 3 are codes from before PTT on. But TERM (a cut, the watch's, a shutdown of the Pi) in a $( ) after
         # PTT off ends draws-txwav with 2. So once "go" may have reached the Pi, 2 proves nothing; 3 is also
         # draws-ptt refusing PTT on, and proves nothing only after a cut (F11's cut: Frame.settle).

@@ -2454,8 +2454,7 @@ the time until the next question (1 s at most). It is then cut.
 holds when F11 is pressed on and off again at once: the 5066 node does not send the cut frame again. A core that does
 not answer ends no link, as with gale-key. The node can repeat the data when the core says again that EMCON is off.
 
-**No start.** Each frame but an ALE answer and an ALE acknowledgment has a go file beside its WAV (`WAV.go`,
-`DRAWS_SEND_GO`). The Pi asks `go?` as its last act before PTT on. The go file is a FIFO, and `draws-send` reads it in
+**No start.** Each frame has a go file beside its WAV (`WAV.go`, `DRAWS_SEND_GO`). The Pi asks `go?` as its last act before PTT on. The go file is a FIFO, and `draws-send` reads it in
 its timed go (`DRAWS_SEND_GO_WAIT=1`) only when the Pi asks. So the controller sees the question at that moment, asks
 the core for EMCON, and writes `go` or `stop`. No frame that asks `go?` starts after F11.
 
@@ -2465,11 +2464,12 @@ the core for EMCON, and writes `go` or `stop`. No frame that asks `go?` starts a
 - A prepared RLSU reply keeps its timed go, a plain file. EMCON is asked just before its `go` is written.
 - F11 between `go` and PTT on ends in a cut.
 
-**An answer and an acknowledgment** get no `go?`: their reply window has no room for the question
-(mARScom-station#25). One that is on its way to the Pi at F11 can start. The controller orders the cut again and again
-until it finds the send program, and the frame is then cut after a short time on the air (about the time of one cut
-order). When the connection is lost before a cut order arrives, the watch of the connection (below) stops the frame
-after 5 s, and the screen says "not known".
+**An answer, an acknowledgment and a channel reply** have a short reply window (mARScom-station#25). They ask `go?`
+as each other frame does, and the core has 50 ms to say that EMCON is off: else `stop`. Their watch of the connection
+is started only once `go` is written, and is not waited for: it begins some 100 ms after `go`. A connection that is
+lost for good inside that time leaves the frame to its own end and the Pi's limit, as with no watch.
+`ANSWER_ASKS_GO` in `tools/gale_rx.py` is the one switch: off, they ask no `go?`, and one that is on its way to the Pi
+at F11 can start and is then cut after a short time on the air.
 
 **The cut.** One order to the Pi, over the same ssh as the tune. The controller sends the script, so nothing is
 installed on the Pi.
@@ -2516,7 +2516,8 @@ main loop, core or log does not stop the lines.
 - An answer, an acknowledgment and a prepared RLSU reply do not wait for it. The log (`unit-watch`,
   `why_code=not-there`) says when it did not run.
 - A frame that the watch cut reads "not known". So does a frame for which a watch that ran does not say what it did.
-  After the line "end" the controller waits 7 s for that answer, so a gap at a frame's end does no harm.
+  After the line "end" the controller waits 7 s for that answer from a watch that was ready, so a gap at a frame's
+  end does no harm. A frame does not wait for a watch that is not ready at its end.
 - After a lost connection the controller sends no "end", and the watch cuts what is left of the frame.
 - **A network gap of 3 s or more can cut a good frame without F11.** The screen says "not known", and no send goes
   to the unit until gale-rx starts again. When the watch ran and did not answer, the text says that the connection to

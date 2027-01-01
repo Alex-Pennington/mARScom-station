@@ -202,6 +202,7 @@ if kind == "# gale-rx watch":
         if mode != "silent":
             print(mode, flush=True)
         sys.exit(0)
+    time.sleep(float(os.environ.get("FAKE_WATCH_DELAY_S", "0")))
     script = a[-1].replace("/etc/draws-station/station.env", os.path.join(pi, "station.env"))
     os.execvp("bash", ["bash", "-c", script])
 log = os.path.join(pi, "cut.log")
@@ -220,7 +221,7 @@ os.execvp("bash", ["bash", "-c", script])
 KNOBS = ("FAKE_CUT_PI", "FAKE_OTHER_SSH", "FAKE_LOCK", "FAKE_PLAYER", "FAKE_AUDIO_S", "FAKE_PLAYER_DEAF",
          "FAKE_TXWAV_DEAF", "FAKE_GO_TO_PTT_S", "FAKE_END_DELAY_S", "FAKE_COPY_S", "FAKE_LOSE", "FAKE_MASTER_DEAD",
          "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH", "FAKE_DOG_S", "FAKE_DOG_LEFT", "FAKE_EXIT", "FAKE_EARLY_EXIT",
-         "FAKE_NO_TX", "FAKE_REFUSED")
+         "FAKE_NO_TX", "FAKE_REFUSED", "FAKE_WATCH_DELAY_S")
 
 
 def alive(pid):
@@ -851,8 +852,15 @@ class ControllerCall(unittest.TestCase):
         with open(os.path.join(self.pi.pi, "send.log")) as f:
             return json.loads(f.readline())
 
+    def no_go_for_answers(self):
+        """ANSWER_ASKS_GO off: the way back, and what holds for a frame whose go file cannot be removed."""
+        p = unittest.mock.patch.object(gale_rx, "ANSWER_ASKS_GO", False)
+        p.start()
+        self.addCleanup(p.stop)
+
     def slow_copy_is_cut(self, order):
         """A frame with no go? that still starts after EMCON: cut on the Pi, and never "cut" before that."""
+        self.no_go_for_answers()
         os.environ.update(FAKE_COPY_S="2", FAKE_AUDIO_S="8")
         order()
         until(lambda: os.path.exists(os.path.join(self.pi.pi, "send.log")), what="draws-send started")
@@ -865,9 +873,6 @@ class ControllerCall(unittest.TestCase):
         until(lambda: self.pi.pin() == "lo" and not self.pi.send_left(), 4, "the cut of the started frame")
         off = next(float(x[1]) for x in self.pi.ptt() if x[0] == "off" and float(x[1]) > on)
         print(f"\n  a frame with no go?: on the air {off - on:.3f} s here", file=sys.stderr)
-        print("DBG", on, self.pi.ptt()[-8:], [c["at"] for c in self.pi.cuts()][-6:],
-              [(k["attempt"], k["found"], k["lock"], k["pin"], k["exit"], k["ok"]) for e, k in self.events
-               if e == "unit-cut"], file=sys.stderr)
         self.ended("cut")
 
     def test_emcon_on_and_off_at_once_still_ends_the_links(self):
@@ -912,6 +917,50 @@ class ControllerCall(unittest.TestCase):
             self.order()
             until(lambda: not self.r.unit_frames, 5, "the frame is ended")
 
+    def answers_are_not_keyed(self, order):
+        os.environ.update(FAKE_COPY_S="1", FAKE_AUDIO_S="2")
+        order()
+        until(lambda: os.path.exists(os.path.join(self.pi.pi, "send.log")), what="draws-send started")
+        self.assertIsNotNone(self.sent()["go"], "it asks go?")
+        self.emcon = gale_rx.EMCON_ON_WHY
+        self.ended("not keyed")
+        self.assertFalse(self.pi.keyed_ever())
+
+    def test_f11_during_the_copy_of_an_answer_keys_nothing(self):
+        self.answers_are_not_keyed(self.answer)
+
+    def test_f11_during_the_copy_of_an_acknowledgment_keys_nothing(self):
+        self.answers_are_not_keyed(lambda: self.order("acknowledging"))
+
+    def test_answers_ask_the_core_at_go_with_the_short_limit(self):
+        for state, quick in (("responding", True), ("acknowledging", True), ("calling", False)):
+            with self.subTest(state=state):
+                asked = []
+                self.r.emcon_refusal = lambda short=False, **at_go: asked.append(at_go) if at_go else None
+                os.environ["FAKE_AUDIO_S"] = "0.2"
+                self.answer() if state == "responding" else self.order(state)
+                until(lambda: self.r.done, 20, "the frame's end")
+                self.r.done.pop(0)
+                self.assertEqual(asked, [{"limit": gale_rx.UNIT_GO_QUICK_S if quick else None}])
+
+    def test_the_channel_reply_asks_the_core_at_go_with_the_short_limit(self):
+        self.grant()
+        f = self.frame()
+        self.r.ale.frames = {7: {"state": "channel-reply"}}
+        claim, mode = dict(self.claim(), claim="C1", owner="ale"), gale_rx.services.ALE_FOLLOW_ON_MODE
+        order = dict(self.answer_order(f), standing=mode,
+                     ale_follow_on={"to": "TOWN1", "peer": "TPEER1"})
+        self.r.ale.proc.address = "TOWN1"  # the reply grant: addresses of an AQC link, 6 characters at most
+        self.r.grants[claim["service"]] = {mode, gale_rx.ANSWER_MODE}
+        self.r.tables[claim["service"]]["messages"]["automatic_modes"] += [mode]
+        asked = []
+        self.r.emcon_refusal = lambda short=False, **at_go: asked.append(at_go) if at_go else None
+        os.environ["FAKE_AUDIO_S"] = "0.2"
+        self.call("unit_ale_order", 7, claim, order)
+        self.assertEqual([k.get("why") for e, k in self.events if e == "ale-frame-refused"], [])
+        until(lambda: self.r.done, 20, "the frame's end")
+        self.assertEqual(asked, [{"limit": gale_rx.UNIT_GO_QUICK_S}])
+
     def test_emcon_during_the_copy_of_an_answer(self):
         self.slow_copy_is_cut(self.answer)
 
@@ -920,6 +969,7 @@ class ControllerCall(unittest.TestCase):
 
     def test_a_lost_connection_before_the_cut_of_an_answer_is_not_known(self):
         """No go?, the connection lost, and no order finds the program: never "cut"."""
+        self.no_go_for_answers()
         p = unittest.mock.patch.object(radio_head, "CUT_LIMIT_S", 2.0)
         p.start()
         self.addCleanup(p.stop)
@@ -1244,6 +1294,7 @@ class TheWatch(unittest.TestCase):
     """The watch of the connection: the real script, its real lines and times, against the fake Pi."""
 
     setUp, patch, frame, send, on_air = Driver.setUp, Driver.patch, Driver.frame, Driver.send, Driver.on_air
+    assert_cut = Driver.assert_cut
 
     def mute(self):
         """No line of this host reaches a watch while the returned event is set (a network gap)."""
@@ -1368,6 +1419,69 @@ class TheWatch(unittest.TestCase):
                 out = self.send(f)()
                 self.assertEqual((out.code, out.keyed, out.emcon), (0, None, "not known"), out.why)
                 self.assertIn(words, out.why)
+
+    def short(self, may_go=lambda quick: None):
+        """An answer's frame: go? asked, and no watch before "go" is written."""
+        f = self.frame()
+        f.may_go, f.quick = may_go, True
+        return f
+
+    def watches(self):
+        try:
+            with open(os.path.join(self.pi.pi, "watch.log")) as w:
+                return len(w.readlines())
+        except OSError:
+            return 0
+
+    def holding(self, word):
+        """This user's processes whose command line has word."""
+        found = []
+        for p in os.listdir("/proc"):
+            if p.isdigit() and alive(p):
+                try:
+                    with open(f"/proc/{p}/cmdline", "rb") as c:
+                        if word.encode() in c.read():
+                            found.append(int(p))
+                except OSError:
+                    pass
+        return found
+
+    def test_a_short_frame_s_watch_starts_after_go(self):
+        os.environ["FAKE_AUDIO_S"] = "1.5"
+        seen = []
+        out = self.send(self.short(lambda quick: seen.append(self.watches())))()
+        self.assertEqual((out.keyed, seen), (True, [0]), out.why)
+        self.assertEqual(self.watches(), 1)
+        self.assertEqual([k["why_code"] for e, k in self.logged if e == "unit-watch"], ["ran"])
+
+    def test_no_go_no_watch(self):
+        out = self.send(self.short(lambda quick: "EMCON is on"))()
+        self.assertEqual((out.keyed, self.watches()), (False, 0), out.why)
+
+    def test_f11_just_after_go_cuts_whatever_the_watch_does(self):
+        for ms in (0, 20, 50, 100, 150):
+            with self.subTest(ms=ms):
+                os.environ["FAKE_AUDIO_S"] = "8"
+                f = self.short()
+                result = self.send(f)
+                until(lambda: f.go_written, what="go written")
+                time.sleep(ms / 1000)
+                f.cut("EMCON is on")
+                out = result()
+                until(lambda: self.pi.pin() == "lo" and not self.pi.send_left(), 4, "the cut")
+                self.assert_cut(out, f)
+
+    def test_a_short_frame_that_ends_before_its_watch_is_ready_does_not_wait_and_leaves_none(self):
+        os.environ.update(FAKE_AUDIO_S="0.1", FAKE_WATCH_DELAY_S="4")
+        f = self.short()
+        t0 = time.monotonic()
+        out = self.send(f)()
+        self.assertEqual(out.keyed, True, out.why)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertEqual(self.watches(), 1)
+        edges = len(self.pi.ptt())
+        until(lambda: not self.holding(f.token), 12, "no watch left")
+        self.assertEqual(len(self.pi.ptt()), edges, "it touched PTT no more")
 
     def test_the_watch_of_one_frame_does_not_touch_the_next_and_ends_by_itself(self):
         self.patch("WATCH_SILENCE_S", 1.0)

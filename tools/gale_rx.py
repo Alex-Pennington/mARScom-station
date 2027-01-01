@@ -2058,7 +2058,7 @@ DEFAULT_CORE_API = "127.0.0.1:4100"  # the core's local API, for EMCON, as gale-
 ARQ_EMCON_EVERY_S = 1.0  # EMCON asked this often while EMCON has a link or a 5066 request to end (arq_emcon_watch)
 UNIT_CUT_EVERY_S = 1.0  # a radio head's frame is out: EMCON asked this often, as gale-key's RECHECK_S while keyed
 UNIT_GO_QUICK_S = 0.05  # at an answer's or an acknowledgment's go?, the core has this long to say "EMCON off"
-ANSWER_ASKS_GO = False  # whether an ALE answer and an acknowledgment ask go? (mARScom-station#25)
+ANSWER_ASKS_GO = True  # whether an ALE answer, an acknowledgment and a channel reply ask go? (mARScom-station#25)
 UNIT_CUT_ON = "EMCON is on"  # the words a cut's Outcome begins with
 UNIT_CUT_UNKNOWN = "EMCON could not be checked (the core does not answer)"
 EMCON_ON_WHY = "EMCON is on: nothing is sent"
@@ -5983,9 +5983,9 @@ class Runner:
         dry = self.conf.get("draws-dry-run") == "yes"
         sched = order.get("rlsu_reply") if not call else None
         go = None
-        # An answer and an acknowledgment get no go?: their reply window has no room for the question
-        # (mARScom-station#25). Every other frame of ALE asks it.
-        quick = sched is None and state in (None, "responding", "acknowledging")
+        # An answer, an acknowledgment and a channel reply have a short reply window: at their go? the core has
+        # UNIT_GO_QUICK_S, and no watch is waited for (mARScom-station#25). ANSWER_ASKS_GO off: they ask no go?.
+        quick = sched is None and state in (None, "responding", "acknowledging", "channel-reply")
         if why is None and not dry and (ANSWER_ASKS_GO or not quick):
             go, why = self.unit_rlsu_go(path) if sched is not None else self.unit_go(path)
         if why:
