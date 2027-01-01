@@ -15,6 +15,7 @@ a Python audit hook that refuses and records any open of /dev/tty*, /dev/snd/* o
 The frequencies are made-up test values (the manual's own 14.23456 MHz example among them),
 not anyone's channel. Fixtures live in a fresh directory under $TMPDIR.
 """
+import argparse
 import ast
 import base64
 import datetime
@@ -14382,6 +14383,184 @@ class NoRadio(Base):
             p = self.run_tool(cmd)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("no radio is connected", json.loads(p.stdout)["radio"])
+
+
+def core_words(why):
+    """The words the core puts in front of a reason for a frame that did not go out whole: a copy of
+    unsent_words(why, undelivered=false) in mARScom-network host/controller.inc (06652fc). Change it with that one."""
+    if why.startswith(("cut on the air: ", "cut: ", "keyed, then cut short: ")):
+        return "stopped on the air"
+    if "may have gone out" in why or "may have partly transmitted" in why:
+        return "may have gone out"
+    if why.startswith("keyed, then: "):
+        return "keyed with a fault"
+    return "not keyed"
+
+
+class CoreWords(unittest.TestCase):
+    """Each reason of gale-key and gale-rx for a send that did not succeed reads true after the core's words."""
+
+    def setUp(self):
+        import gale_key
+        self.gk = gale_key
+        self.d = tempfile.mkdtemp(prefix="core-words-", dir=os.environ.get("TMPDIR"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def key(self, player="exec sleep 5", seconds=0.2, rechecks=(), unkey_request=False, off_fails=False):
+        """gale_key.key_and_play with a stand-in PTT line, player and watchdog: (exit, reason). rechecks: what each
+        recheck gives (the first one runs before PTT on; an exception is raised), then None."""
+        gk = self.gk
+        exe = os.path.join(self.d, "player")
+        write(exe, f"#!/bin/sh\n{player}\n", 0o755)
+        answers = list(rechecks)
+
+        def recheck(st=None):
+            a = answers.pop(0) if answers else None
+            if isinstance(a, Exception):
+                raise a
+            return a
+
+        class Ptt:
+            method = "rts"
+
+            def ready(self):
+                return None
+
+            def ptt_on(self):
+                pass
+
+            def check(self):
+                return None
+
+            def ptt_off(self, budget=0):
+                if off_fails:
+                    raise OSError("the line stays high")
+
+        rfd, wfd = os.pipe()  # key_and_play closes the watchdog's end
+        self.addCleanup(os.close, rfd)
+        wd = types.SimpleNamespace(pid=1, returncode=None, poll=lambda: None, wait=lambda timeout=None: 0)
+        o = argparse.Namespace(device="plughw:CARD=FAKE,DEV=0", port=None, playback_s=seconds + 5, recheck=recheck,
+                               unkey_poll=lambda: unkey_request, played_start=None, start_up=None, ptt_on=None)
+        log = gk.KeyLog(os.path.join(self.d, "key.log"))
+        with unittest.mock.patch.multiple(gk, player_path=lambda: exe, start_watchdog=lambda o, port: (wd, wfd),
+                                          threads=lambda: 1, device_start_up=lambda *a: 0.0, RECHECK_S=0.05,
+                                          UNKEY_BUDGET_S=0.1):
+            code, reason, _, _ = gk.key_and_play(o, Ptt(), os.path.join(self.d, "burst.wav"), seconds, log, {})
+        return code, reason
+
+    def reply(self, code, reason):
+        """The service's reply for what key_and_play returned (Service._key: EXIT_FAILED is not keyed)."""
+        return {"exit": code, "keyed": code != self.gk.EXIT_FAILED, "reason": reason}
+
+    def burst_why(self, rep):
+        """BURST.key.json's why, as gale-key writes it for the core."""
+        svc = object.__new__(self.gk.Service)
+        svc.hc = types.SimpleNamespace(outbox=self.d)
+        svc.log = types.SimpleNamespace(write=lambda *a, **kw: None)
+        svc.write_result("B-1.wav", rep)
+        with open(os.path.join(self.d, "B-1.key.json")) as f:
+            return json.load(f)["why"]
+
+    def runner(self):
+        r = object.__new__(gale_rx.Runner)
+        r.finished = []
+        r.alc = types.SimpleNamespace(finish=lambda *a: None)
+        r.claim_by_id = lambda c: None
+
+        def finish(s, result, why, reason=None):
+            r.sends.pop(s["send"])
+            r.finished.append((result, why))
+        r.finish = finish
+        return r
+
+    def answer_why(self, sent, rep, err=None):
+        """The controller's why for gale-key's answer to its key order."""
+        r = self.runner()
+        r.sends = {1: {"send": 1, "claim": "C-1"}}
+        r.order_done(1, sent, rep, err)
+        return r.finished[0][1]
+
+    def unanswered(self, result):
+        """The controller's (result, why) for an order gale-key never answered; result: its result file, or None."""
+        r = self.runner()
+        wav = os.path.join(self.d, "U-1.wav")
+        if result is not None:
+            write(gale_rx.result_path(wav), json.dumps(result), 0o644)
+        r.sends = {1: {"send": 1, "claim": "C-1", "state": "unknown", "until": 0.0, "wav": wav}}
+        r.lock, r.done, r.sis_ask_at, r.step = threading.Lock(), [], None, None
+        for name in ("poll_later", "poll_gate", "tuner_retry", "arq_emcon_watch", "release_deferred",
+                     "release_held_past", "poll_link_waits"):
+            setattr(r, name, lambda *a: None)
+        r.grant = lambda: None
+        r.poll_controller(1.0)
+        return r.finished[0]
+
+    def both(self, code, reason):
+        """The reason by both ways to the core: gale-key's result file, and the controller's answer."""
+        rep = self.reply(code, reason)
+        return self.burst_why(rep), self.answer_why(True, rep)
+
+    def assertPttWarning(self, code, reason):
+        self.assertEqual(code, self.gk.EXIT_UNKEY)
+        self.assertTrue(reason.startswith("PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit"),
+                        reason)
+        for why in self.both(code, reason):
+            self.assertTrue(why.startswith("keyed, then: PTT OFF COULD NOT BE SENT: "), why)
+            self.assertEqual(core_words(why), "keyed with a fault", why)
+
+    def test_played_and_ptt_off_not_sent_warns_first(self):
+        code, reason = self.key(off_fails=True)
+        self.assertPttWarning(code, reason)
+        self.assertTrue(reason.endswith("); played"), reason)
+
+    def test_cut_and_ptt_off_not_sent_does_not_say_stopped(self):
+        code, reason = self.key(seconds=5, rechecks=(None, "EMCON is on"), off_fails=True)
+        self.assertPttWarning(code, reason)
+        self.assertTrue(reason.endswith("); cut: EMCON is on"), reason)
+
+    def test_a_player_that_exits_keyed_reads_stopped_on_the_air(self):
+        code, reason = self.key(player="echo no card >&2; exit 1")
+        self.assertEqual(reason, "player exited 1: no card")
+        for why in self.both(code, reason):
+            self.assertEqual(why, "keyed, then cut short: player exited 1: no card")
+            self.assertEqual(core_words(why), "stopped on the air")
+
+    def test_an_error_before_ptt_is_no_cut(self):
+        code, reason = self.key(rechecks=(OSError("no table"),))
+        self.assertEqual((code, reason), (self.gk.EXIT_FAILED, "OSError: no table; not keyed"))
+        for why in self.both(code, reason):
+            self.assertEqual(core_words(why), "not keyed", why)
+
+    def test_no_answer_and_no_result_may_have_gone_out(self):
+        result, why = self.unanswered(None)
+        self.assertEqual((result, why),
+                         ("refused", "gale-key did not answer and wrote no result: the frame may have gone out"))
+        self.assertEqual(core_words(why), "may have gone out")
+
+    def test_every_reason_of_both_tools(self):
+        stopped, fault, not_keyed = "stopped on the air", "keyed with a fault", "not keyed"
+        for kw, words in ((dict(rechecks=("EMCON is on",)), not_keyed),
+                          (dict(rechecks=(ValueError("x" * 400),)), not_keyed),
+                          (dict(seconds=5, rechecks=(None, "EMCON is on")), stopped),
+                          (dict(seconds=5, rechecks=(None, OSError("gone"))), stopped),
+                          (dict(seconds=5, unkey_request=True), stopped),
+                          (dict(player="exit 1"), stopped),
+                          (dict(player="exit 0", seconds=5), stopped),  # the sound card played too fast
+                          (dict(off_fails=True), fault),
+                          (dict(player="exit 1", off_fails=True), fault)):
+            with self.subTest(**kw):
+                code, reason = self.key(**kw)
+                for why in self.both(code, reason):
+                    self.assertEqual(core_words(why), words, why)
+        restart = self.burst_why({"exit": 1, "keyed": False,
+                                  "reason": "gale-key restarted mid-key; may have partly transmitted"})
+        self.assertEqual(core_words(restart), "may have gone out")
+        for sent, rep, err in ((False, None, "no socket"), (True, {"ok": False, "reason": "busy: keyed"}, None)):
+            why = self.answer_why(sent, rep, err)
+            self.assertEqual(core_words(why), not_keyed, why)
+        self.assertEqual(self.unanswered({"result": "refused", "why": "keyed, then cut short: cut: EMCON is on"}),
+                         ("refused", "keyed, then cut short: cut: EMCON is on"))
+        self.assertEqual(self.unanswered({"result": "keyed", "why": ""}), ("keyed", ""))
 
 
 # Keep the cases and shared fixtures here. Each manifest entry runs its
