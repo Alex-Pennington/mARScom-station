@@ -1459,6 +1459,25 @@ gale-key's gates, never under `ale`. BOOK shows the call's state from `status` (
 failed and why), the links, and the calls this station answered or refused; `r` ends the link
 (`release`, the TWAS). Station tools and the harness may still ask for a link the same way.
 
+**A call that goes on to the next channel (a round, mARScom-link#29; MIL-STD-188-141B A.5.5.2.3, A.5.5.3.1).** An
+operator's 2G call to an individual address may carry a list of channels. `status.ale.next_channel` is true when
+this controller can do it.
+
+- Before the y: `{"cmd":"ale_lqa_channel","service":S,"to":ADDRESS,"list":true,"amd_chars":N}` adds to its answer
+  `channels` (each `channel`, `why`, `age_s`, `rx`, `tx`), `calls_per_channel` and `max_s`. Labels only. It is read
+  only. Without `list` the request and its answer are as before.
+- The claim: `channels` (2 or more labels), `round_max_s`, `channel` (the first label) and `confirmed` true. The list
+  is used as it is, in its order, or the claim is refused. The controller adds no channel, leaves none out and does
+  not sort again, also when the link quality changed after the list was made. A list is refused with `follow_on`,
+  `lqa_poll`, `lqa_select`, a collective address or an automatic claim. One claim holds the whole round.
+- The stop: `release` of the claim, EMCON, or the end of the claim ends the round. Then no frame of it keys, also one
+  that waits. The order is checked when it leaves. After that `gale-key` asks `radio` again just before PTT on, and
+  the answer names no claim, so it refuses. On a radio head the frame has a go file, which the end of the round
+  removes, so the Pi gets no go just before PTT on. The TWAS that ends a link still keys.
+- A frame that is on the air at a stop runs to its end. At EMCON `gale-key` cuts it in about one second (its check
+  each second while keyed). On a radio head this controller has no cut for a frame that `draws-send` has keyed.
+- A claim without `channels` has none of these checks and works as before.
+
 ### Keying inside 141B timing (Physical, measured)
 
 A response starts at the word phase, 2 Trw (784 ms) after the call ends (`docs/ale-link.md`, "Word

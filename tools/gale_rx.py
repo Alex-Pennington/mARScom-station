@@ -4354,6 +4354,8 @@ class Runner:
                     expired = "the time to live ran out before the key: not keyed"
             if refusal is None and expired is None:
                 refusal = tuner.stopped() or self.emcon_ended_why(tag, req)  # EMCON during the tuner's wait
+            if refusal is None and expired is None:
+                refusal = self.round_order_stopped(tag, ident, req)  # the stop key while the order waited
             if refusal or expired:
                 sent, rep, why = True, key_refused(refusal or expired), None
                 if expired:
@@ -4957,6 +4959,9 @@ class Runner:
             # ALE frame on the link: no claim is named for it, so gale-key's check before PTT on refuses it. While it
             # is held the claim is keyed, so no other frame is ordered under it: an ALE frame waits for its answer.
             claim = None
+        if claim is not None and self.round_frame_stopped(claim):
+            # The same for a frame of a round that was stopped while gale-key held the order.
+            claim = None
         if getattr(self, "metadata", None):
             self.metadata.radio_report(claim)
         return {"ok": True, "dial_hz": int(hz), "mode": name, "radio": radio, "channel": at.get("channel"),
@@ -5259,6 +5264,8 @@ class Runner:
         """Resolve an eligible label before the operator's ALE confirmation. Read only."""
         table = self.service_table(req)
         svc, peer = table["service"], req.get("to")
+        if req.get("list") is True:
+            return self.ale_round_list(svc, peer, req.get("amd_chars", 0))
         if self.ale is None or not self.ale.lqa_max_age():
             raise Refused("LQA channel selection is not enabled")
         if ale_ctl.call_kind(peer) != "individual":
@@ -5278,6 +5285,77 @@ class Runner:
         if why:
             raise Refused(why)
         return {"ok": True, "channel": label, "ranked": ranked is not None}
+
+    def ale_round_list(self, svc, peer, amd_chars):
+        """ale_lqa_channel with list true: the channels a round of calls may use, in the order it would use them
+        (ale_ctl round_list; mARScom-link#29). Read only: it tunes nothing and holds nothing."""
+        if self.ale is None or not hasattr(self.ale, "round_list"):
+            raise Refused("this controller has no call that goes on to the next channel")
+        if ale_ctl.call_kind(peer) != "individual":
+            raise Refused("the next channel is for a call to an individual address")
+        if not _whole(amd_chars) or not 0 <= amd_chars <= 90:
+            raise Refused("amd_chars is a whole number, 0 to 90")
+        why = self.ale.claim_refusal(svc, "operator", peer)
+        if why:
+            raise Refused(why)
+        got, why = self.ale.round_list(svc, peer, amd_chars)
+        if why:
+            raise Refused(why)
+        rows = got["channels"]
+        return {"ok": True, "channel": rows[0]["channel"] if rows else None,
+                "ranked": bool(rows) and rows[0].get("why") == "measured", **got}
+
+    def round_claim_refusal(self, svc, req, kind, generation, call):
+        """None when a claim may carry its list of channels (a round), else why. The list is taken as it is or refused:
+        nothing is added, left out or put in another order. A claim without channels never comes here."""
+        if self.ale is None or not hasattr(self.ale, "round_refusal"):
+            return "this controller has no call that goes on to the next channel"
+        if "channels" not in req:
+            return "round_max_s is only for a call with channels"
+        if (not req.get("to") or kind != "operator" or generation != "2g" or call or req.get("follow_on") is not None
+                or req.get("lqa_poll") or req.get("lqa_select")):
+            return ("channels needs an operator 2G call to an individual address, without follow_on, lqa_poll or "
+                    "lqa_select")
+        if req.get("confirmed") is not True:
+            return "an operator confirmation is required for a call with channels"
+        labels = req["channels"]
+        if not isinstance(labels, list) or not labels or req.get("channel") != labels[0]:
+            return "channel must be the first of channels"
+        return self.ale.round_refusal(svc, req["to"], labels, req.get("round_max_s"), len(req.get("amd", "")))
+
+    def round_stopped(self, cid):
+        """Why no more of the call of claim cid may key when its round has ended, else None (also for a claim with no
+        round, which keeps the checks it had). Read only, for the threads that order a key."""
+        f = getattr(self.ale, "round_stopped", None) if cid else None
+        return f(cid) if f is not None else None
+
+    def round_order_stopped(self, tag, n, order):
+        """round_stopped for an ALE frame's order that waits. The TWAS of a link is not the round's: it may key."""
+        if tag != "ale" or (self.ale is not None
+                            and (self.ale.frames.get(n) or {}).get("state") == "terminating"):
+            return None
+        return self.round_stopped(order.get("claim"))
+
+    def round_frame_stopped(self, cid):
+        """True while gale-key holds a frame under claim cid that may not key: its round has ended."""
+        frames = getattr(self.ale, "frames", None) or {}
+        return any(f.get("claim") == cid and f.get("state") != "terminating" for f in list(frames.values())) \
+            and self.round_stopped(cid) is not None
+
+    def round_go_sweep(self):
+        """On a radio head: the go file of a round's frame is removed once the round has ended, so draws-send answers
+        the Pi's go? with stop and that frame does not key."""
+        for n, (cid, _) in list(getattr(self, "round_go", {}).items()):
+            if self.round_stopped(cid) or self.claim_by_id(cid) is None:
+                self.round_go_drop(n)
+
+    def round_go_drop(self, n):
+        got = getattr(self, "round_go", {}).pop(n, None)
+        if got:
+            try:
+                os.unlink(got[1])
+            except OSError:
+                pass
 
     def req_claim(self, req):
         """Link control (D.4.2.8.1): a claim on the radio at the service's priority."""
@@ -5346,6 +5424,10 @@ class Runner:
         if lqa_poll and (kind != "operator" or not req.get("to") or
                          generation != "2g" or self.ale is None or not self.ale.lqa_poll_enabled()):
             raise Refused("an LQA poll requires an operator's ALE claim with polling enabled")
+        if "channels" in req or "round_max_s" in req:
+            why = self.round_claim_refusal(svc, req, kind, generation, call)
+            if why:
+                raise Refused(why)
         owner = req.get("owner") if _text(req.get("owner")) else "core"
         c = self.add_claim(radio, owner[:32], svc, kind, table["priority"][PRIORITY_COLUMN[kind]], float(hold), True,
                            channel=row["label"] if row else None, to=req.get("to"))
@@ -5359,6 +5441,8 @@ class Runner:
             c["follow_on_role"] = follow_on_role
         if lqa_poll:
             c["lqa_poll"] = True
+        if "channels" in req:
+            self.ale.round_begin(c, list(req["channels"]), req["round_max_s"])
         self.log("claim", kind=kind, ok=c["granted"])
         out = {"ok": True, "claim": c["claim"], "granted": c["granted"], "radio": radio,
                "linked": self.ale.claim_linked(c) if self.ale is not None else []}
@@ -5376,9 +5460,11 @@ class Runner:
         if c.get("send"):
             c["release_pending"] = True
             return {"ok": True, "released": False, "why": "its send is under way: released when the send ends"}
-        if c.get("to") and self.ale is not None and not self.ale.release(c, "released", break_first=True):
-            return {"ok": True, "released": False, "why": "the link is being released (TWAS): the claim ends with it"}
         if c.get("to") and self.ale is not None:
+            ended = self.ale.release(c, "released", break_first=True)
+            self.round_go_sweep()
+            if not ended:
+                return {"ok": True, "released": False, "why": "the link is being released (TWAS): the claim ends with it"}
             return {"ok": True, "released": True}
         self.release(c, "released")
         return {"ok": True, "released": True}
@@ -5914,6 +6000,8 @@ class Runner:
 
         def gates():
             why = self.emcon_ended_why("ale", order)
+            if why is None and c.get("round") is not None:
+                why = self.round_order_stopped("ale", n, order)
             if why:
                 return why
             if call:
@@ -5974,6 +6062,22 @@ class Runner:
             self.log("ale-frame-refused", ok=False, why=why[:200], state=state or "responding")
             self.ale.order_done(n, True, {"ok": False, "exit": EXIT_REFUSED, "keyed": False, "reason": why}, None)
             return
+        round_go = None
+        if call and state != "terminating" and c.get("round") is not None and not dry:
+            # A round's frame has a go file, as a 5066 frame has: the end of the round removes it (round_go_sweep),
+            # and the Pi then gets no go just before PTT on.
+            round_go = path + ".go"
+            try:
+                with open(round_go, "w", encoding="utf-8") as f:
+                    f.write(f"{c['claim']}\n")
+            except OSError as e:
+                why = f"the go file for draws-send could not be written ({type(e).__name__}): not sent"
+                self.log("ale-frame-refused", ok=False, why=why, state=state)
+                self.ale.order_done(n, True, {"ok": False, "exit": EXIT_REFUSED, "keyed": False, "reason": why}, None)
+                return
+            if getattr(self, "round_go", None) is None:
+                self.round_go = {}
+            self.round_go[n] = (c["claim"], round_go)
         self.unit_ale_t[n] = (t_order, t_gate)
         self.unit_ale_call[n] = (call, svc)
         if isinstance(self.ale, ale_ctl.Manager):
@@ -5994,6 +6098,8 @@ class Runner:
                     threading.Thread(target=self.unit_rlsu_release, args=(sched, c["claim"], go),
                                      daemon=True).start()
                     out = drv.send(path, None, dry=dry, ale_answer=True, go=go, go_wait=True)
+                elif round_go:
+                    out = drv.send(path, None, dry=dry, ale_answer=True, go=round_go)
                 else:
                     out = drv.send(path, None, dry=dry, ale_answer=True)
                 if go:
@@ -6294,6 +6400,8 @@ class Runner:
         """A radio head's answer frame, sent or not: keyed (exit 0), not keyed (2, 3, 10, a dry run), or may
         have gone out, which stops every send to the unit until a restart, as a send's (unit_done). Its phase
         times, as a send's (unit_times), go on the answer claim's status.ale.last outcomes, for T3's order to air."""
+        if getattr(self, "round_go", None):
+            self.round_go_drop(n)
         times = unit_times(*self.unit_ale_t.pop(n, (None, None)), out)
         call, svc = self.unit_ale_call.pop(n, (False, None))
         if isinstance(self.ale, ale_ctl.Manager):
@@ -7603,6 +7711,7 @@ class Runner:
             else:
                 self.order_done(ident, sent, rep, why)
         self.arq_emcon_watch(mono)
+        self.round_go_sweep()
         self.release_deferred(mono)
         self.release_held_past(mono)
         if self.step is not None and self.claim_by_id(self.step["claim"]) is None:
@@ -7796,6 +7905,7 @@ class Runner:
         if c.get("ale") not in ("linking", "linked", "moving"):
             self.ale.note(c, "failed", EMCON_CALL_WHY)
         self.ale.release(c, EMCON_LINK_WHY)
+        self.round_go_sweep()
 
     def arq_emcon_end(self):
         """EMCON is on: end this station's links with nothing on the air, and with a 5066 link the node and what it
