@@ -1253,7 +1253,13 @@ class Frame:
         if ptt_off and self.settled.is_set() and not self.unheard and self.ats and ptt_off < min(self.ats):
             return said(True, "run to its end", ", after the Pi's PTT off: the frame ran to its end")
         if self.proven:
-            return said(False, "cut", ". Part or all of the frame may have gone out. PTT is off (the Pi's pin reads low).")
+            # No "go" was written, so the Pi never raised PTT: no transmit line and no "may have gone out" say
+            # otherwise. It needs a Pi that asks go?, as the other such proofs.
+            if self.asks and not self.go_written and out.tx is None and not out.pi_may:
+                self.live = self.lost = False
+                return said(False, "not keyed", ": the frame was stopped before PTT on, and nothing was keyed")
+            return said(False, "cut",
+                        ". Part or all of the frame may have gone out. PTT is off (the Pi's pin reads low).")
         return said(None, "not known", unknown)
 
 
@@ -1876,13 +1882,13 @@ class DrawsUnit:
             why, keyed = WATCH_NOT_THERE, False
         if why is None and past_go and out.code == 2:
             return Outcome(None, 2, MAY_HAVE_GONE.format(code=2), started=out.started, ended=out.ended,
-                           copy_end=out.copy_end, verified=True)
+                           copy_end=out.copy_end, verified=True, pi_may=out.pi_may)
         if why is None:
             return out
         if keyed is None:
             why = f"{why} {HALTED_NOW}"
         got = Outcome(keyed, out.code, why, started=out.started, ended=out.ended, tx=out.tx, copy_end=out.copy_end,
-                      verified=out.verified)
+                      verified=out.verified, pi_may=out.pi_may)
         got.emcon = state
         return got
 

@@ -2487,7 +2487,8 @@ installed on the Pi.
    the proof it stays, as a guard. The script says which watchdogs it noted before its first signal, and the
    controller gives them to its next script, which can no longer find them by the send program.
    **Known limit:** when no order gives the proof, the watchdog stays. It can then take PTT from a frame that starts
-   within 2 minutes after a new start of gale-rx.
+   within 2 minutes after a new start of gale-rx. The watch's own cut gives no watchdogs to the controller.
+   A send program that is gone when the cut starts leaves its watchdog with no sure sign, and no order ends it.
 3. PTT off again after each step, also when the step fails or hangs.
 4. Wait at most 1 s for the transmit lock to be free. Then PTT off again, and read the pin.
 
@@ -2558,17 +2559,23 @@ transmit line, and either the controller wrote no "go" (the Pi asked, or the pro
 `draws-send` ended by SIGPIPE at its write of the answer, as after a network gap at `go?`. The controller writes
 "go" only within 1.2 s of `draws-send`'s read; later it writes "stop". The core has 0.5 s for the whole question
 (50 ms for a short frame). A prepared RLSU reply's plain go file counts as written.
+**Limit:** so a real exit 2 of such a reply after a confirmed copy stops the sends.
+The same holds after a cut that has the proof ("Proof", above): with no "go" written, no transmit line and no
+"may have gone out" from `draws-txwav`, the frame is `not-keyed`, not `cut`, and nothing stops later sends.
 **The Pi must ask `go?`** for this to hold: its `station.env` has no `DRAWS_TXWAV_GO=0` line, and its `draws-txwav`
 is the current one. A Pi that keys without asking can fail after PTT on with no transmit line, and the screen would
 say that nothing was keyed.
 
 **A frame longer than 119.75 s** (the Pi's `TX_MAX_SECONDS` less the PTT lead and tail) is refused before its
 order. On a radio head the 5066 node's longest transmission (`s5066-max-tx-ms`) is 100000 ms at most.
+**Limit:** the 100000 ms is not measured: no WAV of the largest frame was made.
 
 After a cut order, exit 0 of `draws-send` alone does not mean "sent". PTT off by itself does not stop the send
 program, which then ends with exit 0.
 
 **Limits.** The pin is the Pi's PTT output. It does not show what the radio does. The real unit has not been tested.
+- After a proven cut no "end" goes to the watch: it stays on the Pi until its limit.
+- When a long frame's watch was never ready, the result can wait 7 s for the answer to "end".
 
 ## What gale-key keeps (Physical)
 

@@ -95,6 +95,7 @@ WATCHDOG=$!
 echo "$WATCHDOG" >"$d/watchdog.pid"
 echo "$$" >"$d/txwav.pid"
 [[ -z "${FAKE_EARLY_EXIT:-}" ]] || exit "$FAKE_EARLY_EXIT"
+sleep "${FAKE_BEFORE_GO_S:-0}"
 if [[ "${DRAWS_TXWAV_GO:-0}" == 1 ]]; then
     echo "draws-txwav: go?"
     ans=""
@@ -236,7 +237,7 @@ KNOBS = ("FAKE_CUT_PI", "FAKE_OTHER_SSH", "FAKE_LOCK", "FAKE_PLAYER", "FAKE_AUDI
          "FAKE_TXWAV_DEAF", "FAKE_GO_TO_PTT_S", "FAKE_END_DELAY_S", "FAKE_COPY_S", "FAKE_LOSE", "FAKE_MASTER_DEAD",
          "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH", "FAKE_DOG_S", "FAKE_DOG_LEFT", "FAKE_EXIT", "FAKE_EARLY_EXIT",
          "FAKE_NO_TX", "FAKE_REFUSED", "FAKE_WATCH_DELAY_S",
-         "FAKE_NO_COPY", "FAKE_SIGPIPE")
+         "FAKE_NO_COPY", "FAKE_SIGPIPE", "FAKE_BEFORE_GO_S")
 
 
 def alive(pid):
@@ -469,6 +470,29 @@ class Driver(unittest.TestCase):
         out = result()
         self.assertEqual((out.emcon, out.keyed, out.code), ("not keyed", False, 4), out.why)
         self.assertFalse(self.pi.keyed_ever())
+
+    def cut_before_go(self):
+        os.environ["FAKE_BEFORE_GO_S"] = "3"
+        f = self.frame()
+        result = self.send(f)
+        until(lambda: self.pi.read("txwav.pid"), what="the send program")
+        time.sleep(0.3)
+        f.cut("EMCON is on")
+        out = result()
+        self.assertFalse(f.go_written)
+        self.assertFalse(self.pi.keyed_ever())
+        return out
+
+    def test_a_proven_cut_before_go_was_written_is_not_keyed(self):
+        out = self.cut_before_go()
+        self.assertEqual((out.emcon, out.keyed), ("not keyed", False), out.why)
+        self.assertNotIn("on the air", out.why)
+        self.assertNotIn(radio_head.HALTED_NOW, out.why)
+
+    def test_a_cut_before_go_with_no_proof_stays_not_known(self):
+        self.pi.flag("no-pin")
+        out = self.cut_before_go()
+        self.assertEqual((out.emcon, out.keyed), ("not known", None), out.why)
 
     def test_f11_between_go_and_ptt_on_ends_in_a_cut(self):
         os.environ["FAKE_GO_TO_PTT_S"] = "3"
@@ -1289,8 +1313,9 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin" 2>/dev/null || echo lo) // GPIO12
         time.sleep(0.5)
         f.cut("EMCON is on")
         out = result()
-        # the cut ends the send program by TERM: the result can say "cut" although nothing was keyed
-        self.assert_never_keyed(out, ("not keyed", "cut"))
+        # the cut ends the send program by TERM, and no "go" was written: a proven cut, and "not keyed"
+        self.assert_never_keyed(out)
+        self.assertEqual(out.keyed, False, out.why)
         print(f"\n  F11 before go?: {out.emcon!r}, draws-send exit {out.code}", file=sys.stderr)
         self.assertEqual(self.said_go, [])
 
@@ -1307,7 +1332,8 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin" 2>/dev/null || echo lo) // GPIO12
         self.assertEqual(self.pi.pin(), "lo", out.why)
         on, off = self.changes("dh"), self.changes("dl")
         self.assertTrue(not on or max(off) > max(on), "the last change of the pin is PTT off")
-        self.assertIn(out.emcon, ("cut", "not known"), out.why)
+        self.assertEqual(len(self.said_go), 1, "\"go\" was written")
+        self.assertIn(out.emcon, ("cut", "not known"), out.why)  # never "not keyed" after "go"
 
     def test_the_frame_after_a_cut_keeps_its_ptt(self):
         f, result = self.send(AUDIO_S="8")
