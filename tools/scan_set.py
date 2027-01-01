@@ -179,6 +179,15 @@ def load_channels(owner_uid=0):
     return channels.load_all(d, owner_uid=owner_uid) if os.path.isdir(d) else {}
 
 
+def receiver_plan(table, station_dir):
+    """Use the same default for launcher starts and controller rescans. Keep custom plans."""
+    plan = table["receive"]["scan_plan"]
+    if (plan == "plans/amateur/hfn" and table["service"] == "amateur"
+            and os.path.isfile(os.path.join(station_dir, "scripts", "rtlsdr.enabled"))):
+        return "plans/amateur/hfn-rtlsdr"
+    return plan
+
+
 def build(tables, station_dir, on=None, now=None, channel_tables=None):
     """The scan set now, written: {"plan", "mode", "stop", "scanned", "summary"}. Raises ScanError.
     channel_tables: the channel table of record ({service: rows}); None: none is checked."""
@@ -192,7 +201,7 @@ def build(tables, station_dir, on=None, now=None, channel_tables=None):
         raise ScanError("two services have a net schedule: " + ", ".join(sched))
     mode, stop, plans = "scan", 0, []
     for s in on:
-        path = under_station(station_dir, tables[s]["receive"]["scan_plan"], f"service {s}'s scan_plan")
+        path = under_station(station_dir, receiver_plan(tables[s], station_dir), f"service {s}'s scan_plan")
         if s in sched:
             path, slot_mode, stop = slot_now(path, station_dir, now)
             if slot_mode == "net":
@@ -269,7 +278,7 @@ def dial_services(tables, station_dir):
             out.setdefault(hz, set()).add(s)
     for s in worked(tables):
         try:
-            path = under_station(station_dir, tables[s]["receive"]["scan_plan"], f"service {s}'s scan_plan")
+            path = under_station(station_dir, receiver_plan(tables[s], station_dir), f"service {s}'s scan_plan")
         except ScanError:
             continue
         if path.endswith(".txt"):
@@ -328,7 +337,7 @@ def main(argv=None, owner_uid=0):
                 t = tables[s]
                 idf = t["keying"]["identity_file"]
                 ident = os.path.normpath(os.path.join(local, idf)) if idf and t["keying"]["listen_only_without_call"] else "-"
-                plan = t["receive"]["scan_plan"]
+                plan = receiver_plan(t, a.station_dir)
                 plan = "-" if plan.endswith(".txt") else under_station(a.station_dir, plan, f"service {s}'s scan_plan")
                 print("\t".join([s] + [f[k] for k in ("word_log", "captures", "spool", "store", "fallback")]
                                  + ["1" if overflow_ok(tables, s) else "0", ident, plan]))

@@ -129,7 +129,10 @@ BASE=$(python3 -I tools/scan_set.py base --station-dir "$STATION" 2>/dev/null)
 [ -n "$BASE" ] || refuse "no base service"
 # The SDR's input, from the radio table's receive-only ale-scan row (tools/sdr_input.py): none named, and ale-scan
 # takes the model's default (RSP2 H, RSPdx A). ale-scan refuses a letter the attached model does not have.
-SDR_INPUT=$(python3 -I tools/sdr_input.py 2>&1) || refuse "the radio table's SDR input: ${SDR_INPUT#sdr_input: }"
+SDR_INPUT=
+if [ "${GALE_RTLSDR:-0}" != 1 ]; then
+  SDR_INPUT=$(python3 -I tools/sdr_input.py 2>&1) || refuse "the radio table's SDR input: ${SDR_INPUT#sdr_input: }"
+fi
 ANTENNA=()
 [ -n "$SDR_INPUT" ] && ANTENNA=(--antenna "$SDR_INPUT")
 /bin/rm -f "$LOCAL/.scan-set.err"
@@ -338,7 +341,7 @@ watch_store() {  # MAIN_PID
     sleep 5 </dev/null >/dev/null 2>&1 & s=$!; wait "$s"
     kill -0 "$main" 2>/dev/null || exit 0
     stop_sdrplay
-    note "stopped; sdrplay.service $(systemctl is-active sdrplay.service); KILL to the launcher"
+    [ "${GALE_RTLSDR:-0}" = 1 ] || note "stopped; sdrplay.service $(systemctl is-active sdrplay.service); KILL to the launcher"
     kill -KILL "$main"
     exit 0
   done
@@ -349,6 +352,7 @@ cleanup() {
   [ -n "$WATCH" ] && kill "$WATCH" 2>/dev/null
   [ -n "$TUNNEL" ] && kill "$TUNNEL" 2>/dev/null
   stop_sdrplay
+  [ "${GALE_RTLSDR:-0}" != 1 ] || return 0
   say "stopped; sdrplay.service $(systemctl is-active sdrplay.service)"
 }
 trap cleanup EXIT

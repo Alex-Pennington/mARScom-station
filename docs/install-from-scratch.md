@@ -154,7 +154,7 @@ Radio column: **none** = works without radio hardware. **R** = radio. **SDR** = 
 | 16 | SDRplay API 3.15 from SDRplay. The operator reads and accepts the licence. The API must not be redistributed (`B:docs/terminal-plan.md:385`). | M | `U:harness/CMakeLists.txt:52-53`. `radio_install.py` only detects it (`S:tools/radio_install.py:202`). | `libsdrplay_api.so` is found | SDR |
 | 17 | `sdrplay.service` and the SDRplay udev rule | M | The vendor installer supplies them. The scanner starts the service when it needs it (`S:examples/scripts/ale_scan_alpha.sh`). | `systemctl cat sdrplay` | SDR |
 | 18 | Two kernel settings for the SDR (a free-memory floor and a USB buffer size) | X | Copied from a private machine (`S:examples/scripts/station_build_voror.sh:132-138`). The values are not in a public repository. | `sysctl` | SDR |
-| 19 | `librtlsdr-dev`, for an RTL-SDR in place of SDRplay | M | `U:harness/CMakeLists.txt:74`. | CMake finds librtlsdr | SDR |
+| 19 | `librtlsdr-dev`, for an RTL-SDR in place of SDRplay | A | `scripts/install.sh --rtlsdr`. | CMake finds librtlsdr | SDR |
 | 20 | MELPe source, side-loaded by eligible members | M | Private. Every build works without it: the maps build it only when it is present (`S:examples/deploy/stations/alpha.map:32`). Never commit it. | Voice status | R |
 
 SoapySDR is not needed by the current code. The old station scripts install SoapySDRPlay3, but no
@@ -167,7 +167,7 @@ current source file uses it.
 | 21 | Build the message core | A | `A:appliance/packaging/install.sh` (`cmake`, `ctest`, `cmake --install`). Core sources: `A:assemble.py` or the assembled tree. The script is `packaging/install.sh` in that output. | `ctest` passes, `appliance-core --check` | none |
 | 22 | Build the web screen: `npm ci && npm run build` | A | `S:scripts/install.sh` does it. `W:package.json`. The kiosk installer also does it, but only after the core runs. | `dist/index.html` exists | none |
 | 23 | Build the decoders and the 110A writer | A | `S:scripts/install.sh` stage 9 (`S:scripts/install_modems.sh`). | Binaries in the `bin/` directory | none |
-| 24 | Build the other station programs | A | `S:scripts/install.sh` stage 9: scanner and engine (with the SDRplay receiver), ALE link and 5066 node (`S:scripts/install_modems.sh`). The RSP2 recorder and the 3G ALE programs are manual. | Targets exist | none |
+| 24 | Build the other station programs | A | `S:scripts/install.sh` stage 9: scanner and engine (with SDRplay or RTL-SDR), ALE link and 5066 node (`S:scripts/install_modems.sh`). The RSP2 recorder and the 3G ALE programs are manual. | Targets exist | none |
 
 ### 2.6 Core and screen
 
@@ -326,7 +326,7 @@ mARScom-station. It owns the controller, the radio installer and deployment.
 | 6 Service | Settings, linger, start | Unit active, API `status` ok, HTTP 200 | `appliance-core --check` |
 | 7 Station screen (option) | Kiosk on tty1 | Unit active, chromium connected to the core for 2 s without a break | `W:kiosk/` and the unit of `install_gale_kiosk.sh --image-root` |
 | 8 Radio (option) | Assemble the full tree, tables, units, decoders | `radio_install.py --dry-run` shows no change | `radio_install.py --build`, after step 39 is fixed |
-| 9 Receiver (option) | Operator installs SDRplay, then scanner units | `scan_status` reads scanning | `install_scan_unit.sh`, after step 43 is fixed |
+| 9 Receiver (option) | Choose SDRplay or `--rtlsdr` for the scanner units | `scan_status` reads scanning | `install_scan_unit.sh`, after step 43 is fixed |
 | 10 Lock | Read only | No keying unit active. No `DUMMY_LOAD_CONFIRMED`, `PTT_CONFIRMED` or `ON_AIR_ENABLED` marker | New |
 
 Stage 10 runs at the end of every run, also when an option is skipped. Stage 0 reads what could
@@ -416,7 +416,7 @@ units with the record of the install, and changes nothing.
 
 Run it on the station computer as the station user. Then start `python3 scripts/guided_setup.py`: it asks
 for the values of the station and installs them ([guided setup](guided-setup.md)). `--stage N` runs one stage and `--to N` runs up to
-a stage. Stages 0 and 10 always run. Stage 8 has its first part only. Stage 9 installs the SDRplay
+a stage. Stages 0 and 10 always run. Stage 8 has its first part only. Stage 9 installs the SDRplay or RTL-SDR
 receiver when it is asked to (below).
 
 | Stage | Steps of section 2 |
@@ -523,6 +523,36 @@ replaces the unit and the setting. Do not use its `--build`: stage 9 builds the 
   `~/.local/share/marscom-install/`. The settings file is changed only while it is still the
   installer's example.
 
+### Stage 9 with an RTL-SDR
+
+Run both commands as the station user from a matching release checkout. For a station
+already through stage 8 of this release, add `--stage 9` to both commands.
+
+```sh
+scripts/install.sh --rtlsdr --dry-run
+scripts/install.sh --rtlsdr
+```
+
+This selects a receive-only scanner for the Nooelec NESDR SMArt v5 and compatible RTL2832U
+receivers. Choose one receiver. The installer refuses SDRplay options with `--rtlsdr` and
+will not replace an installed SDRplay receiver. Updates remember the choice.
+
+The distribution supplies librtlsdr. A USB rule grants the station user access to devices
+with IDs `0bda:2832` and `0bda:2838`. The module blacklist applies system-wide to
+`dvb_usb_rtl28xxu` and `rtl2832_sdr`. This affects TV use. If the TV driver already holds
+the dongle, unplug it and restart the computer before reconnecting it.
+
+Without a dongle the install finishes and the scanner waits. Use
+`journalctl --user -u ale-scan -f` to check the wait, then plug in the receiver.
+Check `~/greybeard-ale/local/ale-scan.log` for direct sampling and scan activity.
+The default amateur plan becomes `hfn-rtlsdr`. A custom plan must fit the receiver.
+The scanner selects the HF path automatically. No SDRplay API or acceptance flag is needed.
+
+Preview removal with `scripts/install.sh --remove-rtlsdr --dry-run`, then run
+`scripts/install.sh --remove-rtlsdr` on its own. It stops the receiver units and removes
+unchanged installer files. It keeps shared packages, recordings, settings and pre-existing
+rules. Reconnect the dongle to apply the remaining USB rules.
+
 Stage 9, SDRplay receiver (receive only; `scripts/install_receiver.sh`):
 
 - Get `SDRplay_RSP_API-Linux-3.15.2.run` from the vendor, read its licence, then run
@@ -535,7 +565,7 @@ Stage 9, SDRplay receiver (receive only; `scripts/install_receiver.sh`):
   the station values to `~/greybeard-ale/local/sdr-table.json`, and a value that you change there is kept.
 - Recordings and words go to the records folder, or to `~/greybeard-ale/local` while it is not mounted.
   No step removes them.
-- Not installed: the overflow engine, WWV time (`phoenix-wwv`), the link-quality database, the 10-minute catch-up timer, RTL-SDR, and the two kernel settings of step 18
+- Not installed: the overflow engine, WWV time (`phoenix-wwv`), and the two kernel settings of step 18
   (they are a copy of one computer's `/etc`).
 
 Stage 9, modem programs (`scripts/install_modems.sh`), on every station:
@@ -719,7 +749,7 @@ the installation: a refusal of step 1 or a failed download of step 2.
 It does these things in this order (`scripts/install_fresh.sh`, `scripts/fresh_records.py`):
 
 1. Refuses: no or invalid station values, pins that cannot be read, a test or a transmission in progress, less than
-   5 GB free, no SDRplay driver (give `--sdrplay-run` and `--accept-sdrplay-licence`), fetched sources with local
+   5 GB free, no SDRplay driver (unless using `--rtlsdr`, give `--sdrplay-run` and `--accept-sdrplay-licence`), fetched sources with local
    changes, a controller or receiver that the script did not install.
 2. Downloads everything that the stages take from the network, into `~/.local/share/marscom-install/download`:
    - The missing apt packages of stages 2, 7 and 9 (`apt-get update`, then `--download-only`). The stages install

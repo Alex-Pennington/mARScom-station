@@ -128,7 +128,7 @@ fresh_plan() {
     echo "  moves the core's database into core-backups/<UTC>-fresh, with a verified copy; a new one is set up"
     while read -r p; do [[ ! -e $p ]] || echo "  removes ${p/#$HOME/\~}"; done < <(fresh_removals)
     echo "  builds from source: core, cli, web screen, controller tree, modem, link, ale-engine, ale-scan"
-    echo "  keeps the SDRplay driver and the packages"
+    if ((RTL)); then echo "  rebuilds the RTL-SDR scanner with librtlsdr"; else echo "  keeps the SDRplay driver and the packages"; fi
     for u in "${FRESH_KEYERS[@]}"; do
         ! systemctl is-active -q "$u" || echo "  restarts $u (it runs now)"
     done
@@ -168,8 +168,8 @@ fresh_preflight() {
     (($(df -Pk "$HOME" | awk 'NR==2 {print $4}') >= FRESH_NEED_KB + 2 * db_kb)) ||
         refuse "There is no room for a copy of the core's database."
     [[ -e $STATE/owns-radio || ! -e $RX_UNIT ]] || refuse "A controller that this script did not install is here."
-    driver_there || [[ -n $SDR_RUN ]] || refuse_no_driver
-    [[ -e $STATE/owns-receiver ]] || [[ ! -e $RECV/scripts && ! -e $RECV/build && ! -e $RECV/tools ]] ||
+    ((RTL)) || driver_there || [[ -n $SDR_RUN ]] || refuse_no_driver
+    receiver_available ||
         refuse "A receiver that this script did not install is in ~/greybeard-ale."
     for r in "$SRC"/*/; do
         # --no-optional-locks: a plain status writes the index, and a refused run changes nothing.
@@ -193,6 +193,7 @@ fresh_db() { fresh_py database "$HOME"; }
 # The apt packages that stages 2, 7 and 9 would install: downloaded here, installed by the stages.
 fresh_packages() {
     local p want=(libusb-1.0-0 chrony) need=() screen=()
+    ((!RTL)) || want+=(librtlsdr-dev librtlsdr0 rtl-sdr)
     case $(store_kind) in external | blocked:*) ;; *) want+=("${STORE_PACKAGES[@]}") ;; esac
     mapfile -t need < <(missing_packages
         for p in "${want[@]}"; do installed "$p" || echo "$p"; done)
