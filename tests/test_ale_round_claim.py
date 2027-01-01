@@ -488,6 +488,7 @@ for _base, _class in ((g.UnitAleGrant, RadioHead), (g.AleLinkBase, AleRound)):
     for _name in dir(_base):  # the base's own tests run in test_gale_rx.py
         if _name.startswith("test_") and _name not in vars(_class):
             setattr(_class, _name, None)
+del _base, _class  # else unittest finds the base class by this name
 
 
 if __name__ == "__main__":
