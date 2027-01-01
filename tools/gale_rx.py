@@ -2058,6 +2058,9 @@ DEFAULT_CORE_API = "127.0.0.1:4100"  # the core's local API, for EMCON, as gale-
 ARQ_EMCON_EVERY_S = 1.0  # EMCON asked this often while EMCON has a link or a 5066 request to end (arq_emcon_watch)
 UNIT_CUT_EVERY_S = 1.0  # a radio head's frame is out: EMCON asked this often, as gale-key's RECHECK_S while keyed
 UNIT_GO_QUICK_S = 0.05  # at an answer's or an acknowledgment's go?, the core has this long to say "EMCON off"
+UNIT_GO_ASK_S = 0.5  # at each other go?; both are a limit on the whole question, not on each step of the socket
+# The longest frame the Pi plays: its TX_MAX_SECONDS (120) less PTT lead (0.15) and tail (0.1), as delivered.
+UNIT_TX_MAX_S = 119.75
 ANSWER_ASKS_GO = True  # whether an ALE answer, an acknowledgment and a channel reply ask go? (mARScom-station#25)
 UNIT_CUT_ON = "EMCON is on"  # the words a cut's Outcome begins with
 UNIT_CUT_UNKNOWN = "EMCON could not be checked (the core does not answer)"
@@ -6082,7 +6085,12 @@ class Runner:
     def unit_may_go(self, quick):
         """At a frame's go?, from its thread: None while the core says now that EMCON is off, else the cause.
         quick (an answer, an acknowledgment): the core has UNIT_GO_QUICK_S to say it."""
-        why = self.emcon_refusal(short=True, limit=UNIT_GO_QUICK_S if quick else None)
+        limit = UNIT_GO_QUICK_S if quick else UNIT_GO_ASK_S
+        got = []  # a core that sends its answer byte by byte would hold a socket's own timeout for ever
+        asking = threading.Thread(target=lambda: got.append(self.emcon_refusal(short=True, limit=limit)), daemon=True)
+        asking.start()
+        asking.join(limit)
+        why = got[0] if got else "the core does not answer"
         if why == EMCON_ON_WHY:
             self.arq_emcon_on = True  # the link ends on the loop's next pass
             return UNIT_CUT_ON
@@ -7948,8 +7956,8 @@ class Runner:
             with socket.create_connection(api, timeout=wait) as c:
                 c.settimeout(wait)
                 c.sendall(b'{"cmd":"emcon"}\n' if short else b'{"cmd":"status"}\n')
-                buf = b""
-                while b"\n" not in buf and len(buf) < 1 << 20:
+                buf, end = b"", time.monotonic() + wait  # wait bounds the whole answer, not each step of it
+                while b"\n" not in buf and len(buf) < 1 << 20 and time.monotonic() < end:
                     d = c.recv(65536)
                     if not d:
                         break
@@ -7972,6 +7980,9 @@ class Runner:
             return "the cut of the frame before has not ended: not sent"
         if seconds is None:
             return "the burst's length could not be read: not sent"
+        if seconds > UNIT_TX_MAX_S:
+            return (f"not keyed: this frame is {int(seconds) + (seconds > int(seconds))} s long; this radio sends at "
+                    f"most {int(UNIT_TX_MAX_S)} s. Make the message shorter or use a faster mode.")
         return None
 
     def unit_send_gates(self, s):
@@ -8051,8 +8062,9 @@ class Runner:
             frame = self.unit_frame(drv, go)
         threading.Thread(target=self.unit_thread, args=(s["send"], drv, s["wav"], dry, s["payload_mode"],
                                                         s["c"]["channel"], s["c"]["service"], s["claim"],
-                                                        lambda: unit_cut_why(frame) or self.unit_send_again(s),
-                                                        frame),
+                                                        # the gates first: they note an ended time to live
+                                                        lambda: (lambda why: unit_cut_why(frame) or why)(
+                                                            self.unit_send_again(s)), frame),
                          daemon=True).start()
 
     def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None, again=None, frame=None):

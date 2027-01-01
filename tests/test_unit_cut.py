@@ -16,6 +16,7 @@ With DRAWS_PI_BIN naming the directory of the Pi's own programs, RealPrograms al
 draws-txwav and draws-ptt against a fake pinctrl and a fake aplay (optional: skipped without it).
 """
 import json
+import re
 import os
 import shlex
 import shutil
@@ -46,6 +47,9 @@ d="$(cd "$(dirname "$0")" && pwd)"
 case "${1:-}" in
     on) echo hi >"$d/pin"; echo "on $EPOCHREALTIME" >>"$d/ptt.log" ;;
     off)
+        if [[ -e "$d/off-slow-once" ]]; then
+            rm "$d/off-slow-once"; sleep 1.5; echo lo >"$d/pin"; echo "slow-off-done $EPOCHREALTIME" >>"$d/ptt.log"; exit 0
+        fi
         if [[ -e "$d/off-hangs-once" ]]; then rm "$d/off-hangs-once"; sleep 30; fi
         [[ -e "$d/stuck-high" ]] || echo lo >"$d/pin"
         echo "off $EPOCHREALTIME" >>"$d/ptt.log" ;;
@@ -121,7 +125,7 @@ exec sleep "$1"
 # order one), go? answered by the go file. FAKE_LOSE=1: the connection is lost once PTT is on: exit 11,
 # and the Pi carries on.
 FAKE_SEND = r'''#!/usr/bin/env python3
-import json, os, shlex, shutil, subprocess, sys, time
+import json, os, shlex, shutil, signal, subprocess, sys, time
 args = sys.argv[1:]
 wav = args[-1]
 pi = os.environ["FAKE_CUT_PI"]
@@ -130,10 +134,15 @@ os.makedirs(spool, exist_ok=True)
 go_file, go_wait = os.environ.get("DRAWS_SEND_GO"), os.environ.get("DRAWS_SEND_GO_WAIT")
 with open(os.path.join(pi, "send.log"), "a") as f:
     f.write(json.dumps({"argv": args, "go": go_file, "go_wait": go_wait}) + "\n")
+if os.environ.get("FAKE_NO_COPY"):  # draws-send's own end, before any copy
+    sys.stderr.write("draws-send: PI_TX_SPOOL is not set\n")
+    sys.exit(2)
 base = os.path.splitext(os.path.basename(wav))[0][:60]
 name = "send-%s-%d-%s.wav" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), os.getpid(), base)
 time.sleep(float(os.environ.get("FAKE_COPY_S", "0")))
 shutil.copyfile(wav, os.path.join(spool, name))
+sys.stderr.write("draws-copy-end %.6f\n" % time.time())
+sys.stderr.flush()
 remote = "cd %s || exit 10\ntrap 'rm -f -- %s' EXIT\n%s%s %s" % (
     shlex.quote(spool), name, "DRAWS_TXWAV_GO=1 " if go_file else "",
     shlex.quote(os.path.join(pi, "bin", "draws-txwav")), name)
@@ -168,7 +177,11 @@ if os.environ.get("FAKE_LOSE") and not go_file:
     lose()
 for line in p.stdout:
     if line.strip() == "draws-txwav: go?":
-        p.stdin.write(answer() + "\n")
+        word = answer()
+        if os.environ.get("FAKE_SIGPIPE"):  # the write of the answer to a connection that is gone
+            signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+            os.kill(os.getpid(), signal.SIGPIPE)
+        p.stdin.write(word + "\n")
         p.stdin.flush()
         if os.environ.get("FAKE_LOSE"):
             lose()
@@ -221,7 +234,8 @@ os.execvp("bash", ["bash", "-c", script])
 KNOBS = ("FAKE_CUT_PI", "FAKE_OTHER_SSH", "FAKE_LOCK", "FAKE_PLAYER", "FAKE_AUDIO_S", "FAKE_PLAYER_DEAF",
          "FAKE_TXWAV_DEAF", "FAKE_GO_TO_PTT_S", "FAKE_END_DELAY_S", "FAKE_COPY_S", "FAKE_LOSE", "FAKE_MASTER_DEAD",
          "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH", "FAKE_DOG_S", "FAKE_DOG_LEFT", "FAKE_EXIT", "FAKE_EARLY_EXIT",
-         "FAKE_NO_TX", "FAKE_REFUSED", "FAKE_WATCH_DELAY_S")
+         "FAKE_NO_TX", "FAKE_REFUSED", "FAKE_WATCH_DELAY_S",
+         "FAKE_NO_COPY", "FAKE_SIGPIPE")
 
 
 def alive(pid):
@@ -329,13 +343,13 @@ class FakePi:
         """The processes of the send that are still there: the send program and its player."""
         return [name for name in ("txwav.pid", "aplay.pid") if self.read(name) and alive(int(self.read(name)))]
 
-    def wav(self, name="burst.wav"):
+    def wav(self, name="burst.wav", seconds=0.1):
         path = os.path.join(self.d, name)
         with wave.open(path, "wb") as w:
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(8000)
-            w.writeframes(b"\0\0" * 800)
+            w.writeframes(b"\0\0" * int(8000 * seconds))
         return path
 
 
@@ -363,6 +377,8 @@ class Driver(unittest.TestCase):
         if go_text is None:
             radio_head.make_go(self.go)
         else:
+            if os.path.exists(self.go):
+                os.unlink(self.go)  # a FIFO left by the frame before would block the write
             H.write(self.go, go_text, 0o644)
         return radio_head.Frame(self.unit, self.go, log=lambda ev, **kw: self.logged.append((ev, kw)))
 
@@ -941,7 +957,7 @@ class ControllerCall(unittest.TestCase):
                 self.answer() if state == "responding" else self.order(state)
                 until(lambda: self.r.done, 20, "the frame's end")
                 self.r.done.pop(0)
-                self.assertEqual(asked, [{"limit": gale_rx.UNIT_GO_QUICK_S if quick else None}])
+                self.assertEqual(asked, [{"limit": gale_rx.UNIT_GO_QUICK_S if quick else gale_rx.UNIT_GO_ASK_S}])
 
     def test_the_channel_reply_asks_the_core_at_go_with_the_short_limit(self):
         self.grant()
@@ -1205,6 +1221,7 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin") // GPIO12 = output"; fi
             print(f"\n  the real programs: PTT off {time.monotonic() - t0:.3f} s after the order", file=sys.stderr)
             t.join(25)
         self.assertEqual((got[0].emcon, got[0].code), ("cut", 143), got[0].why)
+
 
 class TheWords(unittest.TestCase):
     """What the operator reads at a halt stays whole where it is cut at 200 characters (status, ALE outcomes)."""
@@ -1499,6 +1516,128 @@ class TheWatch(unittest.TestCase):
         self.assertGreater(off - on, 2.8)
         self.assertFalse(first.cut)
         until(lambda: first.p.poll() is not None, 8, "no watch is left")
+
+
+class NoGoReachedThePi(unittest.TestCase):
+    """Not keyed, with no halt, when no "go" can have reached the Pi; else as before."""
+
+    setUp, patch, frame, send, on_air = Driver.setUp, Driver.patch, Driver.frame, Driver.send, Driver.on_air
+    short = TheWatch.short
+
+    def run_once(self, frame=None, cut=False):
+        f = frame or self.frame()
+        result = self.send(f)
+        if cut:
+            f.cut("EMCON is on")
+        return result()
+
+    def test_an_error_before_go_keys_nothing_and_the_next_frame_goes(self):
+        os.environ["FAKE_EARLY_EXIT"] = "1"
+        out = self.run_once()
+        self.assertEqual((out.code, out.keyed), (1, False), out.why)
+        self.assertNotIn(radio_head.HALTED_NOW, out.why)
+        os.environ.pop("FAKE_EARLY_EXIT")
+        os.environ["FAKE_AUDIO_S"] = "0.2"
+        self.assertTrue(self.run_once().keyed)
+
+    def test_exit_1_after_go_halts_as_before(self):
+        os.environ.update(FAKE_EXIT="1", FAKE_NO_TX="1", FAKE_AUDIO_S="0.2")
+        out = self.run_once()
+        self.assertEqual((out.code, out.keyed), (1, None), out.why)
+
+    def test_the_connection_lost_at_the_answer_keys_nothing(self):
+        for name, make in (("a long frame", self.frame), ("a short one", self.short)):
+            with self.subTest(name):
+                os.environ["FAKE_SIGPIPE"] = "1"
+                out = self.run_once(make())
+                self.assertEqual((out.code, out.keyed, out.why),
+                                 (-signal.SIGPIPE, False, radio_head.LOST_AT_GO))
+                self.assertFalse(self.pi.keyed_ever())
+
+    def test_a_go_that_would_come_too_late_is_a_stop(self):
+        self.patch("GO_IN_TIME_S", -1.0)
+        out = self.run_once()
+        self.assertEqual((out.code, out.keyed), (4, False), out.why)
+        self.assertFalse(self.pi.keyed_ever())
+
+    def test_draws_send_s_own_exit_2_before_the_copy_keys_nothing(self):
+        os.environ["FAKE_NO_COPY"] = "1"
+        for name, go in (("a go FIFO", None), ("a prepared reply", "wait\n")):
+            with self.subTest(name):
+                out = self.run_once(self.frame(go))
+                self.assertEqual((out.code, out.keyed), (2, False), out.why)
+
+    def test_a_watch_past_its_limit_does_not_make_a_good_frame_unknown(self):
+        self.patch("WATCH_LIMIT_S", 2.0)
+        os.environ["FAKE_AUDIO_S"] = "4"
+        out = self.run_once()
+        self.assertEqual((out.code, out.keyed, out.emcon), (0, True, None), out.why)
+
+    def test_a_watch_started_long_ago_and_never_ready_is_waited_for_and_judged_as_nothing(self):
+        self.patch("WATCH_SILENCE_S", 0.3)
+        self.patch("WATCH_END_S", 1.0)
+        os.environ.update(FAKE_WATCH_DELAY_S="30", FAKE_AUDIO_S="1")
+        f = self.short()
+        out = self.run_once(f)
+        self.assertEqual((out.keyed, out.emcon), (True, None), out.why)
+
+    def test_the_cut_leaves_the_send_program_s_own_ptt_off_to_end(self):
+        os.environ["FAKE_AUDIO_S"] = "0.5"
+        H.write(os.path.join(self.pi.bin, "off-slow-once"), "", 0o644)
+        f = self.frame()
+        result = self.send(f)
+        until(lambda: not os.path.exists(os.path.join(self.pi.bin, "off-slow-once")), what="the program's PTT off")
+        f.cut("EMCON is on")
+        result()
+        until(lambda: any(x[0] == "slow-off-done" for x in self.pi.ptt()), 4, "that PTT off ran to its end")
+
+    def test_no_result_while_a_cut_order_still_runs(self):
+        slow = os.path.join(self.d, "slow-python")
+        H.write(slow, '#!/bin/bash\n/usr/bin/python3 "$@"; rc=$?\nsleep 3\nexit $rc\n', 0o755)
+        os.environ.update(FAKE_CUT_PYTHON=slow, FAKE_AUDIO_S="8")
+        f = self.frame()
+        result = self.send(f)
+        self.on_air()
+        t0 = time.monotonic()
+        f.cut("EMCON is on")
+        result()
+        self.assertTrue(f.settled.is_set(), "the orders have ended")
+        self.assertGreater(time.monotonic() - t0, 3.0)
+
+
+class TheLength(unittest.TestCase):
+    """The refusals that need no Pi: a frame too long, a core that never ends its line, the cut before."""
+
+    def runner(self):
+        r = gale_rx.Runner.__new__(gale_rx.Runner)
+        r.unit_frames = set()
+        return r
+
+    def test_a_frame_longer_than_the_pi_plays_is_refused_with_a_text_the_core_passes(self):
+        r = self.runner()
+        self.assertIsNone(r.unit_key_refusal({}, 119.75))
+        why = r.unit_key_refusal({}, 119.8)
+        self.assertEqual(why, "not keyed: this frame is 120 s long; this radio sends at most 119 s. Make the message "
+                              "shorter or use a faster mode.")
+        self.assertIsNone(re.search(r"\d{6}|MHZ|KHZ|HZ\b|\bMC\b|\bKC\b|FREQ", why.upper()))
+
+    def test_no_frame_while_the_cut_of_the_one_before_has_not_ended(self):
+        r = self.runner()
+        f = radio_head.Frame(None)
+        f.ordered.set()
+        r.unit_frames = {f}
+        self.assertIn("the cut of the frame before has not ended", r.unit_key_refusal({}, 1.0))
+        f.settled.set()
+        self.assertIsNone(r.unit_key_refusal({}, 1.0))
+
+    def test_the_question_at_go_has_a_limit_as_a_whole(self):
+        r = self.runner()
+        r.emcon_refusal = lambda short=False, limit=None: time.sleep(5)
+        for quick, most in ((True, 0.3), (False, 0.9)):
+            with self.subTest(quick=quick):
+                t0 = time.monotonic()
+                self.assertEqual(r.unit_may_go(quick), gale_rx.UNIT_CUT_UNKNOWN)
+                self.assertLess(time.monotonic() - t0, most)
 
 
 if __name__ == "__main__":
