@@ -759,5 +759,88 @@ class ResultTexts(unittest.TestCase):
         self.assertLess(end.index("guided_setup.py"), end.index("$URL"))
 
 
+class Columns(unittest.TestCase):
+    """say() of install.sh: no line on the screen is longer than 80 columns, except a command that the person copies."""
+
+    def say(self, *texts, how="say"):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            text = f.read()
+        functions = text[text.index("\nlog() {"):text.index("\ndie() {")]
+        p = subprocess.run(["bash", "-c", f'LOG=\n{functions}\nfor t; do {how} "$t"; done', "say", *texts],
+                           capture_output=True, text=True, check=True)
+        self.assertEqual(p.stderr, "")
+        return p.stdout
+
+    def test_every_text_of_the_installer_fits(self):
+        texts = []
+        for name in ("install.sh", "install_fresh.sh", "install_modems.sh", "install_receiver.sh"):
+            with open(os.path.join(REPO, "scripts", name), encoding="utf-8") as f:
+                for kind, t in re.findall(r'\b(say|die) "((?:[^"\\\n]|\\.)*)"', f.read()):
+                    texts.append(t if kind == "say" else f"STOP: {t}")
+        self.assertGreater(len(texts), 80)
+        out = self.say(*texts)
+        long = [x for x in out.splitlines() if len(x) > 80 and not x.lstrip().startswith("python3 ")]
+        self.assertEqual(long, [])
+        self.assertEqual(out.split(), " ".join(texts).split())  # no word is lost or cut
+
+    def test_a_command_stays_on_one_line(self):
+        long = "/home/person/" + "a" * 90
+        for command in (f"python3 {long}/guided_setup.py --dir {long}", f"  cd {long}",
+                        f"  export MARSCOM_INDEX_REF={'0' * 90}", f"  {long}/scripts/install.sh --guided --screen monitor",
+                        f"  git clone https://example.org/{'b' * 60}.git mARScom-station-000000000000"):
+            self.assertEqual(self.say(command), command + "\n")
+        text = "REFUSED: " + "word " * 30 + f"\n  cd {long}\n"
+        self.assertIn(f"\n  cd {long}\n", self.say(text))
+        self.assertEqual(self.say("  ./x " + "--more " * 20, how="say_command"), "  ./x " + "--more " * 20 + "\n")
+
+    def test_a_command_in_a_stop_message_stays_whole(self):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            text = f.read()
+        functions = text[text.index("\nmask() {"):text.index("\nwould() {")]
+        functions += "".join(text[text.index(f"\n{n}() {{"):].split("\n}\n")[0] + "\n}\n" for n in ("must", "quiet"))
+        command = "false " + "--option /a/long/path " * 6 + "end"
+        for how in ("must", "quiet"):
+            stand_ins = 'LOG=$1; shift; DRY=0; run() { "$@"; }; progress_start() { :; }; progress_stop() { :; }\n'
+            os.makedirs(SCRATCH, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
+                p = subprocess.run(["bash", "-c", stand_ins + functions + f'{how} "$@"', "x", f"{d}/log",
+                                    *command.split()], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn(f"STOP: This command failed:\n  {command}\n", p.stderr)
+
+    def test_the_settings_lines_of_a_stop_pass_the_check_as_printed(self):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            text = f.read()
+        functions = text[text.index("\nmask() {"):text.index("\nwould() {")]
+        functions += "\n" + re.search(r"^settings\(\) \{.*$", text, re.M).group(0) + "\n"
+        functions += "".join(re.search(rf"^{n}\(\) \{{\n.*?^\}}\n", text, re.M | re.S).group(0)
+                             for n in ("settings_ok", "write_settings"))
+        os.makedirs(SCRATCH, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=SCRATCH) as d:
+            for name, body in (("conf", "link = changed by hand\n"), ("example", "link = example\n")):
+                with open(os.path.join(d, name), "w", encoding="utf-8") as f:
+                    f.write(body)
+            names = f"LOG={d}/log DRY=0 CONF={d}/conf EXAMPLE={d}/example CAPTURES={d} WEB=/invented/{'w' * 90}\n"
+            def run(command):
+                return subprocess.run(["bash", "-c", names + functions + command], capture_output=True, text=True)
+            stop = run("write_settings")
+            self.assertEqual(stop.returncode, 1, stop.stderr)
+            lines = stop.stderr.split("run again:\n")[1].split("The log is")[0]
+            with open(os.path.join(d, "conf"), "a", encoding="utf-8") as f:
+                f.write(lines)
+            self.assertEqual(run("settings_ok").returncode, 0, lines)
+
+    def test_layout_is_kept(self):
+        self.assertEqual(self.say(""), "\n")
+        self.assertEqual(self.say("   3  Sources                already there"), "   3  Sources                already there\n")
+        self.assertEqual(self.say("      manual: " + "abcdefghi " * 10),
+                         "      manual: " + "abcdefghi " * 5 + "abcdefghi\n      " + "abcdefghi " * 3 + "abcdefghi \n")
+        self.assertEqual(self.say("The log is /" + "p" * 90), "The log is\n/" + "p" * 90 + "\n")
+
+    def test_the_command_to_start_again_is_not_wrapped(self):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            self.assertIn('say_command "  ${cmd% }"', f.read())
+
+
 if __name__ == "__main__":
     unittest.main()

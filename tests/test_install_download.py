@@ -34,6 +34,7 @@ KEPT = "The old installation was not changed."
 
 # After the functions of install.sh.
 STAND_INS = r'''
+wrap() { printf '%s\n' "$1"; }  # each text whole; test_install_gaps.py (Columns) judges the wrapping
 DRY=0
 mkdir -p "$STATE"
 LOG=$STATE/run-test.log

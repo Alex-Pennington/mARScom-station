@@ -195,9 +195,32 @@ mask() {
         -e 's/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/x.x.x.x/g' -e 's/LOOPBACK/127.0.0.1/g'
 }
 log() { [[ -z $LOG ]] || printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | mask >>"$LOG"; }
-say() { printf '%s\n' "$*"; log "$*"; }
-die() {
-    say "STOP: $*" >&2
+# A line on the screen is at most 80 columns; the log keeps it whole. A command that the person copies stays whole:
+# a line that starts as one, and each line of say_command. A word longer than a line (a path) is not cut.
+wrap() {
+    local line lead rest part
+    while IFS= read -r line; do
+        if ((${#line} <= 80)) ||
+            [[ $line =~ ^\ *((cd|export|git|python3|sudo|bash)\ |([^\ ]*/)?install\.sh(\ |$)|[A-Z_][A-Z0-9_]*=) ]]; then
+            printf '%s\n' "$line"
+            continue
+        fi
+        lead=${line%%[! ]*} rest=${line#"${line%%[! ]*}"}
+        while ((${#lead} + ${#rest} > 80)); do
+            part=${rest:0:81-${#lead}}
+            if [[ $part == *' '* ]]; then part=${part% *}; else part=${rest%% *}; fi
+            printf '%s%s\n' "$lead" "$part"
+            rest=${rest:${#part}}
+            rest=${rest#"${rest%%[! ]*}"}
+        done
+        [[ -z $rest ]] || printf '%s%s\n' "$lead" "$rest"
+    done <<<"$1"
+}
+say() { wrap "$*"; log "$*"; }
+say_command() { printf '%s\n' "$*"; log "$*"; }
+die() {  # die WHY [LINES]; LINES are a command or settings to copy, and each stays whole
+    say "STOP: $1" >&2
+    [[ -z ${2-} ]] || say_command "$2" >&2
     [[ -z $LOG ]] || say "The log is $LOG" >&2
     exit 1
 }
@@ -269,7 +292,7 @@ run() {
 must() {
     run "$@" && return 0
     tail -n 30 "$LOG" >&2
-    die "This command failed: $*"
+    die "This command failed:" "  $*"
 }
 # As must, for a command whose output can hold the station call: log the result only.
 quiet() {
@@ -280,7 +303,7 @@ quiet() {
     local rc=$?
     progress_stop
     log "= exit $rc"
-    ((rc == 0)) || die "This command failed: $*"
+    ((rc == 0)) || die "This command failed:" "  $*"
 }
 record() {  # record FILE TEXT
     if ((DRY)); then would "write $1"; return 0; fi
@@ -1001,7 +1024,7 @@ write_settings() {
     [[ -f $CONF && -f $EXAMPLE ]] || die "The message core is not installed. Run stage 4 first."
     # Change the file only while it is still the installer's example.
     diff -q <(grep -v '^tx-cmd' "$CONF") <(grep -v '^tx-cmd' "$EXAMPLE") >/dev/null ||
-        die "$CONF was changed by hand. Set these lines in it, then run again: $(settings | paste -sd ';')"
+        die "$CONF was changed by hand. Set these lines in it, then run again:" "$(settings)"
     log "write $CONF: $(settings | paste -sd ';')"
     sed -E -e "s|^link *=.*|link = controller|" -e "s|^captures *=.*|captures = $CAPTURES|" \
         -e "s|^#? *web-port *=.*|web-port = 4101|" -e "s|^#? *web-root *=.*|web-root = $WEB|" \
@@ -2186,7 +2209,7 @@ end_report() {  # end_report STAGE OLD: the stage that was cut, or empty; 1 when
     else cmd=$(printf '%q ' "$0" "${ARGS[@]}"); fi
     [[ -z $INDEX_GIVEN ]] || cmd="MARSCOM_INDEX_REF=$(printf '%q' "$INDEX_GIVEN") $cmd"
     say "Start the same command again to continue:"
-    say "  ${cmd% }"
+    say_command "  ${cmd% }"
 }
 
 finish() {
