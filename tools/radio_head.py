@@ -616,9 +616,15 @@ def say(line):
         os.write(1, (line + "\n").encode())
     except OSError:
         pass
-dogs = {}  # the send program's watchdog, when KILL leaves it: pid -> start time
+dogs = {}  # the send program's watchdog (sleep, then PTT off): pid -> start time
 first = alive()
 if first:
+    # A child of the send program with a session of its own. A program that is stopped can leave it, whatever
+    # the signal, and it would take PTT from a later frame. Noted before the first signal, ended after the proof.
+    table = find()[0]
+    for p, (parent, sid, start) in table.items():
+        if sid == p and parent in table and ends.get(parent) == table[parent][2]:
+            dogs[p] = start
     # The send program first: bash holds its TERM trap while a child runs, then the children end.
     send([p for p in first if p in ends], signal.SIGTERM)
     send([p for p in alive() if p not in ends], signal.SIGTERM)
@@ -626,12 +632,6 @@ if first:
     off()
     left = alive()
     if left:
-        # A send program that is killed leaves its watchdog (a child of it with a session of its own: sleep,
-        # then PTT off), which would take PTT from a later frame. It is noted now, and ended after the proof.
-        table = find()[0]
-        for p, (parent, sid, start) in table.items():
-            if sid == p and parent in table and ends.get(parent) == table[parent][2]:
-                dogs[p] = start
         send(sorted(left, key=lambda p: p not in ends), signal.SIGKILL)
         wait(KILL_S)
         off()
@@ -784,11 +784,16 @@ class GoAnswer:
     open when the file is removed still gets its "stop": draws-send has no limit of its own there."""
 
     def __init__(self, go, frame, watch):
-        self.frame, self.watch = frame, watch
+        self.frame, self.watch, self.go = frame, watch, go
         self.done = threading.Event()
+        self.spoke = False
         self.fifo = os.open(go, os.O_PATH)
         self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
+        try:
+            self.thread.start()
+        except RuntimeError:
+            os.close(self.fifo)
+            raise
 
     def _run(self):
         try:
@@ -805,12 +810,31 @@ class GoAnswer:
                 finally:
                     try:
                         os.write(fd, word)
+                        self.spoke = True
                     except OSError:
                         pass
                     os.close(fd)
                 break
         finally:
+            if not self.spoke and not self.done.is_set():
+                self._release()  # this thread failed: no read of draws-send may wait for ever
             os.close(self.fifo)
+
+    def _release(self):
+        """The file is removed, and a reader that waits in open already gets "stop", held until draws-send ends."""
+        try:
+            os.unlink(self.go)
+        except OSError:
+            pass
+        try:
+            fd = os.open(f"/proc/self/fd/{self.fifo}", os.O_RDWR | os.O_NONBLOCK)  # never waits
+        except OSError:
+            return
+        try:
+            os.write(fd, b"stop\n")
+            self.done.wait()
+        finally:
+            os.close(fd)
 
     def _standing(self):
         return os.fstat(self.fifo).st_nlink > 0 and not self.frame.ordered.is_set()
@@ -1730,8 +1754,11 @@ class DrawsUnit:
         if gated:
             try:
                 answer = GoAnswer(go, frame, watch)
-            except OSError:  # removed since: draws-send reads no file and answers stop
-                pass
+            except (OSError, RuntimeError):  # nothing would write: draws-send has no limit in its open of a FIFO
+                try:
+                    os.unlink(go)  # it reads no file, and answers stop
+                except OSError:
+                    pass
         out = self._send(wav, timeout_s, dry, ale_answer, go, go_wait or gated, frame)
         if answer is not None:
             answer.stop()

@@ -79,12 +79,12 @@ fi
 WATCHDOG=""
 unkey() {
     "$PTT" off >&2 || true
-    [[ -z "$WATCHDOG" ]] || kill "$WATCHDOG" 2>/dev/null || true
+    [[ -z "$WATCHDOG" || -n "${FAKE_DOG_LEFT:-}" ]] || kill "$WATCHDOG" 2>/dev/null || true
     [[ -z "$CHILD" ]] || kill "$CHILD" 2>/dev/null || true
 }
 trap unkey EXIT
 if [[ -n "${FAKE_TXWAV_DEAF:-}" ]]; then trap '' TERM HUP; else trap 'exit 143' TERM HUP; fi
-setsid bash -c 'sleep "$1"; "$2" off' _ 60 "$PTT" </dev/null >/dev/null 2>&1 9>&- &
+setsid bash -c 'sleep "$1"; "$2" off' _ "${FAKE_DOG_S:-60}" "$PTT" </dev/null >/dev/null 2>&1 9>&- &
 WATCHDOG=$!
 echo "$WATCHDOG" >"$d/watchdog.pid"
 echo "$$" >"$d/txwav.pid"
@@ -216,7 +216,7 @@ os.execvp("bash", ["bash", "-c", script])
 
 KNOBS = ("FAKE_CUT_PI", "FAKE_OTHER_SSH", "FAKE_LOCK", "FAKE_PLAYER", "FAKE_AUDIO_S", "FAKE_PLAYER_DEAF",
          "FAKE_TXWAV_DEAF", "FAKE_GO_TO_PTT_S", "FAKE_END_DELAY_S", "FAKE_COPY_S", "FAKE_LOSE", "FAKE_MASTER_DEAD",
-         "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH")
+         "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH", "FAKE_DOG_S", "FAKE_DOG_LEFT")
 
 
 def alive(pid):
@@ -509,6 +509,34 @@ class Driver(unittest.TestCase):
         self.assertTrue(alive(watchdog), "with no proof it is still a guard")
         os.kill(watchdog, signal.SIGKILL)
 
+    def test_term_alone_that_leaves_the_watchdog_ends_it_and_the_next_frame_keeps_ptt(self):
+        """TERM only, the script's output closed, and the send program's trap does not end its watchdog. Frame B
+        is on the air when that watchdog would fire."""
+        os.environ.update(FAKE_AUDIO_S="8", FAKE_DOG_LEFT="1", FAKE_DOG_S="4")
+        a = self.frame()
+        result = self.send(a)
+        self.on_air()
+        watchdog = int(self.pi.read("watchdog.pid"))
+        other = self.pi.start(["bash", "-c", 'sleep "$1"; "$2" off', "_", "60", os.path.join(self.pi.bin, "draws-ptt")])
+        script = radio_head.CUT_PI_SCRIPT.replace("/etc/draws-station/station.env",
+                                                  os.path.join(self.pi.pi, "station.env"))
+        read, write = os.pipe()
+        os.close(read)
+        try:
+            subprocess.run(["bash", "-c", f"set -- {a.token} {shlex.quote(self.pi.bin + '/draws-txwav')}\n{script}"],
+                           stdin=subprocess.DEVNULL, stdout=write, stderr=write, timeout=20)
+        finally:
+            os.close(write)
+        result()
+        self.assertFalse(alive(watchdog), "ended after the proof")
+        self.assertIsNone(other.poll(), "another frame's watchdog is never touched")
+        os.environ.update(FAKE_AUDIO_S="6", FAKE_DOG_LEFT="", FAKE_DOG_S="60")
+        before = time.time()
+        out = self.send(self.frame())()
+        self.assertEqual(out.keyed, True, out.why)
+        on, off = [float(x[1]) for x in self.pi.ptt() if float(x[1]) > before][:2]
+        self.assertGreater(off - on, 5.8, "frame B kept PTT")
+
     def test_a_ptt_off_that_hangs_is_given_again(self):
         f = self.frame()
         result = self.send(f)
@@ -674,6 +702,15 @@ class Driver(unittest.TestCase):
         self.on_air()
         f.cut("EMCON is on")
         self.assert_cut(result(8), f)
+
+    def test_with_no_thread_to_answer_go_the_send_ends_not_keyed(self):
+        f = self.frame()
+        t0 = time.monotonic()
+        with unittest.mock.patch.object(radio_head, "GoAnswer", side_effect=RuntimeError("no thread")):
+            out = self.send(f)(8)
+        self.assertEqual(out.keyed, False, out.why)
+        self.assertLess(time.monotonic() - t0, 6.0)
+        self.assertFalse(self.pi.keyed_ever())
 
     def test_a_prepared_reply_keeps_its_timed_go(self):
         os.environ["FAKE_AUDIO_S"] = "0.2"
@@ -1099,6 +1136,25 @@ class TheGo(unittest.TestCase):
         self.frame.cut("EMCON is on")
         radio_head.make_go(self.go)
         self.assertEqual(self.answered(lambda quick: None), "stop")
+
+    def test_an_answer_that_raises_still_says_stop(self):
+        with unittest.mock.patch.object(threading, "excepthook", lambda a: None), \
+                unittest.mock.patch.object(radio_head.GoAnswer, "_standing", side_effect=ZeroDivisionError):
+            self.assertEqual(self.answered(lambda quick: None), "stop")
+
+    def test_a_reader_that_already_waits_is_released(self):
+        with unittest.mock.patch.object(radio_head, "GO_POLL_S", 5.0):
+            answer = radio_head.GoAnswer(self.go, self.frame, None)
+            time.sleep(0.05)
+            p = self.reader()
+            time.sleep(0.15)
+            self.assertIsNone(p.poll(), "the read waits")
+            release = threading.Thread(target=answer._release, daemon=True)
+            release.start()
+            self.assertEqual(p.communicate(timeout=4)[0].strip(), "stop")
+            self.assertFalse(os.path.exists(self.go))
+            answer.stop()
+            release.join(2)
 
     def test_a_reader_that_waits_when_the_file_is_removed_gets_stop(self):
         with unittest.mock.patch.object(radio_head, "GO_POLL_S", 0.5):
