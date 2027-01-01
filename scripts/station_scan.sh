@@ -16,7 +16,7 @@ if [[ ${1-} == --rtl-present ]]; then rtl_present; exit $?; fi
 if [[ ${GALE_RTLSDR:-0} == 1 ]]; then
     radio=RTL-SDR
     there() { rtl_present; }
-    set -- --source rtlsdr --no-wwv "$@"
+    set -- --source rtlsdr "$@"
 else
     radio=SDRplay
     there() { grep -qsx 1df7 "$usb"/*/idVendor; }

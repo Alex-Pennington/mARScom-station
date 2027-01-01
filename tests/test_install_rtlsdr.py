@@ -154,7 +154,7 @@ class Receiver(unittest.TestCase):
         subprocess.run([script, "--rtl-present"], env=env, check=True)
         launcher = self.recv / "scripts/ale_scan_alpha.sh"
         launcher.write_text('#!/bin/sh\necho "$@"\n')
-        self.assertEqual(subprocess.check_output([script], env=env, text=True).strip(), "--source rtlsdr --no-wwv")
+        self.assertEqual(subprocess.check_output([script], env=env, text=True).strip(), "--source rtlsdr")
         (self.usb / "device/idVendor").write_text("1df7")
         self.assertEqual(subprocess.check_output([script, "--test"], env=self.env, text=True).strip(), "--test")
 
@@ -181,11 +181,23 @@ class Receiver(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         args = (self.home / "started").read_text().split()
         self.assertEqual(args[args.index("--source") + 1], "rtlsdr")
-        self.assertIn("--no-wwv", args)
+        self.assertNotIn("--no-wwv", args)
+        self.assertNotIn("--wwv-live", args)
         self.assertNotIn("--antenna", args)
         self.assertNotIn("--rtl-direct", args)
         self.assertNotIn("sdrplay", (self.home / "commands").read_text())
         self.assertIn("rate 2000000", (self.recv / args[args.index("--plan") + 1]).read_text())
+
+        # A fake executable lets the launcher discover WWV without using a receiver.
+        env["WWV_LIVE"] = "/bin/true"
+        for off in (False, True):
+            if off:
+                (self.recv / "local/scan/wwv-off").touch()
+            subprocess.run([self.recv / "scripts/station_scan.sh"], env=env, check=True,
+                           text=True, capture_output=True, timeout=20)
+            args = (self.home / "started").read_text().split()
+            self.assertEqual(args[args.index("--wwv-live") + 1], env["WWV_LIVE"])
+            self.assertEqual(args.count("--no-wwv"), int(off))
 
     def test_scan_set(self):
         self.install("--rtlsdr")

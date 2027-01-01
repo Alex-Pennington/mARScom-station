@@ -19,7 +19,8 @@ Source of the old side: `deploy/stations/gangleri.map.example` and `har.map.exam
 With [`--rtlsdr`](install-from-scratch.md#stage-9-with-an-rtl-sdr), stage 9 installs
 `librtlsdr-dev`, `librtlsdr0` and `rtl-sdr` and builds the scanner without SDRplay.
 The existing scanner, engine, LQA and catch-up units run as the station user.
-The scanner waits for a matching USB device and starts with `--source rtlsdr --no-wwv`.
+The scanner waits for a matching USB device and starts with `--source rtlsdr`.
+The standard launcher controls WWV clock synchronization for both receiver types.
 The receiver's `scripts/rtlsdr.enabled` file selects `plans/amateur/hfn-rtlsdr` when the
 launcher or controller builds the default amateur scan set. Custom service tables stay intact.
 

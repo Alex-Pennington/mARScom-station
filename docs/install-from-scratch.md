@@ -548,6 +548,11 @@ Check `~/greybeard-ale/local/ale-scan.log` for direct sampling and scan activity
 The default amateur plan becomes `hfn-rtlsdr`. A custom plan must fit the receiver.
 The scanner selects the HF path automatically. No SDRplay API or acceptance flag is needed.
 
+WWV follows the station settings. Without an executable `wwv_live`, the scanner uses
+the host clock. With a decoder and a WWV plan, the scanner can run clock checks unless
+`~/greybeard-ale/local/scan/wwv-off` is present at startup. The RTL-SDR option leaves
+that file alone.
+
 Preview removal with `scripts/install.sh --remove-rtlsdr --dry-run`, then run
 `scripts/install.sh --remove-rtlsdr` on its own. It stops the receiver units and removes
 unchanged installer files. It keeps shared packages, recordings, settings and pre-existing
