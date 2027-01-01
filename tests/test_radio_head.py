@@ -65,6 +65,13 @@ if a and a[-1].startswith("# gale-rx gate: "):
         sys.exit(int(os.environ["FAKE_GATE_FAIL"]))
     script = a[-1].replace("/etc/draws-station/station.env", os.environ["FAKE_PI_ENV"])
     os.execvpe("sh", ["sh", "-c", script], dict(os.environ, PATH=os.environ["FAKE_PI_BIN"] + ":" + os.environ["PATH"]))
+if a and a[-1].startswith("# gale-rx watch"):
+    sys.exit(1)  # no watch on this fake Pi
+if a and a[-1].startswith("# gale-rx cut"):
+    # A cut order that finds no send program: the Pi shows nothing about the frame, so there is no proof.
+    print("CUT at 2026-01-01T00:00:00.000Z\nCUT found 0\nCUT gone yes\nCUT lock free\n"
+          "CUT pin 26: op dl pd | lo\nCUT end")
+    sys.exit(0)
 hz = sys.stdin.readline().strip()
 logp = os.environ["FAKE_UNIT_LOG"]
 n = sum(1 for _ in open(logp)) if os.path.exists(logp) else 0
@@ -879,6 +886,33 @@ class Run(T.Base):
         r = c.read(timeout=30)
         self.assertEqual(r["type"], sis.S_UNIDATA_REQUEST_REJECTED)
         self.assertEqual(len(self.sends()), 1, "draws-send is never run again until a restart")
+        self.stop()
+
+    def test_a_result_not_known_stops_each_send_until_the_program_starts_again(self):
+        """F11 on a frame with no proof of the cut: no send until gale-rx starts again (mARScom-station#178)."""
+        with open(self.f.envfile, "a") as f:
+            f.write("PI_TXWAV=/nonexistent/draws-txwav\n")  # the cut order's settings
+        self.env["FAKE_SEND_SLEEP"] = "4"
+        self.start(until=self.on_net)
+        c = self.client(13)
+        c.send(b"first", ttl=60)
+        self.wait(self.sends, "draws-send runs")
+        self.core.emcon = True  # F11
+        self.wait(lambda: self.status()["last"][0]["result"] == "unknown"
+                  and "EMCON" in self.status()["last"][0]["why"], "the result not known")
+        self.assertIn(": not known, may have gone out. " + radio_head.HALTED_NOW, self.status()["last"][0]["why"])
+        self.core.emcon = False
+        c.send(b"second", ttl=60)
+        self.assertEqual(c.read(timeout=30)["type"], sis.S_UNIDATA_REQUEST_REJECTED)
+        self.assertEqual(self.status()["last"][0]["why"], radio_head.HALTED_LATER)
+        self.assertEqual(len(self.sends()), 1, "draws-send is not run")
+        self.stop()
+        self.env["FAKE_SEND_SLEEP"] = "0"
+        self.start(until=self.on_net)
+        c = self.client(13)
+        c.send(b"third", ttl=60)
+        self.assertEqual(c.read(timeout=30), {"type": sis.S_MANAGEMENT_MSG_INDICATION, "data": b"third"})
+        self.assertEqual(len(self.sends()), 2)
         self.stop()
 
     def test_a_dial_off_the_unit_s_list_refuses_the_send(self):
