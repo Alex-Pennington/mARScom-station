@@ -3795,10 +3795,10 @@ class Runner:
             self.desync("readback mismatch")
             return {"set": True, "readback_ok": False, "at": utc_text(self.clock.now()), **diag}
         self.tune_failures = 0
-        if getattr(self, "tuned", None) != (hz, mode) and self.ale is not None and self.ale.has_2g():
-            proc = self.ale.modems.get("2g") if self.ale.modems else self.ale.proc
-            if proc is not None and proc.connected():
-                proc.send("DIAL-CHANGED")
+        if getattr(self, "tuned", None) != (hz, mode) and self.ale is not None:
+            for proc in list(self.ale.modems.values()) or [self.ale.proc]:  # every ALE modem: 2G and RLSU
+                if proc is not None and proc.connected():
+                    proc.send("DIAL-CHANGED")
         self.tuned = (hz, mode)
         self.at = None
         self.note_at(target, rb_mode)

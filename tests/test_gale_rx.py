@@ -12735,6 +12735,20 @@ class AleOutcomes(unittest.TestCase):
             gale_rx.Runner.tune(r, {"kind": "net", "hz": hz, "mode": gale_rx.DEFAULT_MODE})
         self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED", "DIAL-CHANGED"])
 
+    def test_dial_notice_reaches_the_rlsu_modem(self):
+        # App C C.5.2.4.5.1: a 3G call listens on its calling channel, so ale_rlsu.py is told as ale-link is.
+        for generations in (("3g",), ("2g", "3g")):
+            with self.subTest(generations=generations):
+                r = self.dial_runner()
+                procs = {g: types.SimpleNamespace(sent=[], connected=lambda: True) for g in generations}
+                for p in procs.values():
+                    p.send = p.sent.append
+                r.ale.modems, r.ale.proc = procs, procs[generations[0]]
+                r.ale.program = lambda: "ale-link" if "2g" in generations else ""
+                r.ale.default_generation = lambda: "3g"
+                gale_rx.Runner.tune(r, {"kind": "net", "hz": NET_HZ, "mode": gale_rx.DEFAULT_MODE})
+                self.assertEqual({g: p.sent for g, p in procs.items()}, {g: ["DIAL-CHANGED"] for g in generations})
+
     def test_slotted_order_and_silent_allcall(self):
         m, r, _ = self.manager()
         m.on_line("LINKED XYZ called call=allcall")
