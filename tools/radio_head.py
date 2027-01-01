@@ -515,6 +515,7 @@ WATCH_END_S = WATCH_SILENCE_S + 2.0  # the answer to "end" is waited for this lo
 WATCH_NOT_THERE = "the watch of the connection did not start on the Pi: nothing was keyed"
 WATCH_ENDED = "the watch of the connection on the Pi ended before PTT on: nothing was keyed"
 PI_ASKS = set()  # the units (their settings file) whose Pi has asked go? since gale-rx started
+PI_SILENT = set()  # and those known not to ask: a frame ran to exit 0 with no question, and none was asked since
 WATCH_CUT = "The Pi had no word; its watch stopped the frame: how much went out is not known."
 WATCH_NO_WORD = "Connection to the Pi lost: the watch stops the frame about 5 s after; amount unknown."
 WATCH_LAST_S = 1.0  # a "cut" the watch has said already is waited for this long when draws-send ends not known
@@ -1854,8 +1855,10 @@ class DrawsUnit:
             answer.stop()
         if frame.asked:
             PI_ASKS.add(self.upstream_env)
+            PI_SILENT.discard(self.upstream_env)
         elif gated and out.code == 0:  # it ran with no go?: F11 before PTT on is not checked on this Pi
             PI_ASKS.discard(self.upstream_env)
+            PI_SILENT.add(self.upstream_env)
             if frame.log:
                 frame.log("unit-go", ok=False, why_code="pi-does-not-ask-go")
         # Not keyed, with no halt: no "go" can have reached the Pi. After the copy, draws-send's only write to its
@@ -1866,8 +1869,9 @@ class DrawsUnit:
             why = None
             if frame.asked and out.code == -signal.SIGPIPE:
                 why = LOST_AT_GO
+            # "ended by itself" says nothing on a Pi known not to ask: it can have keyed
             elif not frame.go_written and (frame.asked or (out.code is not None and 0 < out.code < 128
-                                                           and out.code != 11)):
+                                                           and out.code != 11 and self.upstream_env not in PI_SILENT)):
                 code = "none" if out.code is None else out.code
                 why = (f"{out.said}: nothing was keyed" if out.said else
                        f"draws-send ended before any go (exit {code}): nothing was keyed")

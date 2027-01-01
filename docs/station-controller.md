@@ -2574,8 +2574,9 @@ That holds only when the Pi has asked `go?` for this frame, or for an earlier on
 that ends with exit 0 and was never asked takes that mark away and logs `pi-does-not-ask-go`.
 **Limit:** a connection lost during the copy reads "may have gone out" and stops the sends.
 **The Pi must ask `go?`** for this to hold: its `station.env` has no `DRAWS_TXWAV_GO=0` line, and its `draws-txwav`
-is the current one. A Pi that keys without asking can fail after PTT on with no transmit line, and the screen would
-say that nothing was keyed.
+is the current one. A Pi that keys without asking can fail after PTT on with no transmit line. Once a frame has run
+to exit 0 with no question, such an end reads "may have gone out" and stops the sends. **Limit:** on such a Pi the
+first frame after a start of gale-rx can still be wrong: the screen would say that nothing was keyed.
 
 **A frame longer than 119.75 s** (the Pi's `TX_MAX_SECONDS` less the PTT lead and tail) is refused before its
 order. On a radio head the 5066 node's longest transmission (`s5066-max-tx-ms`) is 100000 ms at most.

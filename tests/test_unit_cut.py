@@ -519,6 +519,14 @@ class Driver(unittest.TestCase):
         self.assertNotIn(self.unit.upstream_env, radio_head.PI_ASKS)
         self.assertEqual([kw["why_code"] for ev, kw in self.logged if ev == "unit-go"], ["pi-does-not-ask-go"])
 
+    def test_an_error_on_a_pi_known_not_to_ask_is_not_known(self):
+        os.environ.update(FAKE_NO_ASK="1", FAKE_AUDIO_S="0.2")
+        self.assertEqual(self.send(self.frame())().keyed, True)  # exit 0, never asked: known not to ask
+        os.environ.update(FAKE_EXIT="1", FAKE_NO_TX="1")  # then an end after PTT on with no transmit line
+        out = self.send(self.frame())()
+        self.assertEqual((out.code, out.keyed), (1, None), out.why)
+        self.assertIn(radio_head.HALTED_NOW, out.why)
+
     def test_exit_2_after_go_with_the_copy_s_line_joined_or_lost_is_not_known(self):
         for name, knob in (("a banner before it", "FAKE_BANNER"), ("no such line", "FAKE_NO_MARK")):
             with self.subTest(name), unittest.mock.patch.dict(os.environ, {knob: "1"}):
