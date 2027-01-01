@@ -81,6 +81,7 @@ unkey() {
     "$PTT" off >&2 || true
     [[ -z "$WATCHDOG" || -n "${FAKE_DOG_LEFT:-}" ]] || kill "$WATCHDOG" 2>/dev/null || true
     [[ -z "$CHILD" ]] || kill "$CHILD" 2>/dev/null || true
+    [[ -z "${FAKE_EXIT:-}" ]] || exit "$FAKE_EXIT"  # whatever ended it, it ends with this code
 }
 trap unkey EXIT
 if [[ -n "${FAKE_TXWAV_DEAF:-}" ]]; then trap '' TERM HUP; else trap 'exit 143' TERM HUP; fi
@@ -88,6 +89,7 @@ setsid bash -c 'sleep "$1"; "$2" off' _ "${FAKE_DOG_S:-60}" "$PTT" </dev/null >/
 WATCHDOG=$!
 echo "$WATCHDOG" >"$d/watchdog.pid"
 echo "$$" >"$d/txwav.pid"
+[[ -z "${FAKE_EARLY_EXIT:-}" ]] || exit "$FAKE_EARLY_EXIT"
 if [[ "${DRAWS_TXWAV_GO:-0}" == 1 ]]; then
     echo "draws-txwav: go?"
     ans=""
@@ -95,6 +97,7 @@ if [[ "${DRAWS_TXWAV_GO:-0}" == 1 ]]; then
     [[ "$ans" == go ]] || exit 4
 fi
 sleep "${FAKE_GO_TO_PTT_S:-0}"
+[[ -z "${FAKE_REFUSED:-}" ]] || exit 3  # draws-ptt refuses PTT on
 "$PTT" on
 if [[ "${FAKE_PLAYER:-aplay}" == held ]]; then
     line=""
@@ -104,7 +107,7 @@ else
     timeout --signal=KILL 60 "$d/aplay" "${FAKE_AUDIO_S:-6}"
 fi
 "$PTT" off
-printf '{"event":"tx","ptt_off":"%s","audio_s":1.0,"player":"aplay"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+[[ -n "${FAKE_NO_TX:-}" ]] || printf '{"event":"tx","ptt_off":"%s","audio_s":1.0,"player":"aplay"}\n' "$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
 sleep "${FAKE_END_DELAY_S:-0}"
 '''
 
@@ -216,7 +219,8 @@ os.execvp("bash", ["bash", "-c", script])
 
 KNOBS = ("FAKE_CUT_PI", "FAKE_OTHER_SSH", "FAKE_LOCK", "FAKE_PLAYER", "FAKE_AUDIO_S", "FAKE_PLAYER_DEAF",
          "FAKE_TXWAV_DEAF", "FAKE_GO_TO_PTT_S", "FAKE_END_DELAY_S", "FAKE_COPY_S", "FAKE_LOSE", "FAKE_MASTER_DEAD",
-         "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH", "FAKE_DOG_S", "FAKE_DOG_LEFT")
+         "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH", "FAKE_DOG_S", "FAKE_DOG_LEFT", "FAKE_EXIT", "FAKE_EARLY_EXIT",
+         "FAKE_NO_TX", "FAKE_REFUSED")
 
 
 def alive(pid):
@@ -702,6 +706,73 @@ class Driver(unittest.TestCase):
         self.on_air()
         f.cut("EMCON is on")
         self.assert_cut(result(8), f)
+
+    def test_a_cut_frame_that_ends_with_a_code_from_before_ptt_on_is_not_called_unkeyed(self):
+        for code in ("2", "3"):
+            with self.subTest(code=code):
+                os.environ["FAKE_EXIT"] = code
+                f = self.frame()
+                result = self.send(f)
+                self.on_air()
+                f.cut("EMCON is on")
+                out = result()
+                self.assertEqual(out.code, int(code))
+                self.assert_cut(out, f)
+
+    def test_with_no_proof_of_the_cut_such_a_code_is_not_known(self):
+        os.environ.update(FAKE_EXIT="2", FAKE_AUDIO_S="1", FAKE_CUT_PYTHON="/bin/false")
+        self.patch("CUT_LIMIT_S", 1.0)
+        f = self.frame()
+        result = self.send(f)
+        self.on_air()
+        f.cut("EMCON is on")
+        out = result()
+        self.assertEqual((out.code, out.keyed, out.emcon), (2, None, "not known"), out.why)
+        self.assertNotIn("nothing was keyed", out.why)
+
+    def after_go(self, code, watch=None):
+        """draws-txwav gets "go", keys, and ends with code; watch: what this frame's watch says."""
+        os.environ.update(FAKE_EXIT=code, FAKE_AUDIO_S="0.5", FAKE_NO_TX="1")
+        if watch:
+            os.environ["FAKE_WATCH"] = watch
+        out = self.send(self.frame())()
+        self.assertTrue(self.pi.keyed_ever())
+        return out
+
+    def test_exit_2_after_go_with_no_cut_is_not_known(self):
+        out = self.after_go("2")
+        self.assertEqual((out.code, out.keyed, out.emcon), (2, None, None), out.why)
+        self.assertIn(radio_head.HALTED_NOW, out.why)
+
+    def test_exit_3_after_go_with_no_cut_is_draws_ptt_refusing(self):
+        os.environ["FAKE_REFUSED"] = "1"
+        out = self.send(self.frame())()
+        self.assertEqual((out.code, out.keyed), (3, False), out.why)
+        self.assertFalse(self.pi.keyed_ever())
+
+    def test_a_result_with_a_transmit_line_is_never_unkeyed(self):
+        for code in ("2", "3", "4", "10"):
+            with self.subTest(code=code):
+                os.environ.update(FAKE_EXIT=code, FAKE_AUDIO_S="0.2")
+                out = self.send(self.frame())()
+                self.assertEqual((out.code, out.keyed), (int(code), None), out.why)
+
+    def test_exit_2_or_3_after_go_and_the_watch_s_cut_is_not_known(self):
+        for code in ("2", "3"):
+            with self.subTest(code=code):
+                out = self.after_go(code, "WATCH cut")
+                self.assertEqual((out.code, out.keyed, out.emcon), (int(code), None, "not known"), out.why)
+                self.assertTrue(out.why.startswith(radio_head.WATCH_CUT), out.why)
+
+    def test_exit_2_before_go_was_written_keys_nothing_watch_s_cut_or_not(self):
+        os.environ["FAKE_EARLY_EXIT"] = "2"
+        for watch in (None, "WATCH cut"):
+            with self.subTest(watch=watch):
+                if watch:
+                    os.environ["FAKE_WATCH"] = watch
+                out = self.send(self.frame())()
+                self.assertEqual((out.code, out.keyed), (2, False), out.why)
+                self.assertFalse(self.pi.keyed_ever())
 
     def test_with_no_thread_to_answer_go_the_send_ends_not_keyed(self):
         f = self.frame()

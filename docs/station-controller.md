@@ -2535,9 +2535,13 @@ the unit, before its cut orders have stopped.
 | `why_code` | Meaning | Effect |
 |---|---|---|
 | `not-keyed` | The Pi or `draws-send` says that nothing was keyed, or nothing was ordered | As not keyed |
-| `cut` | The proof above. Part of the frame can have gone out. The reason begins "cut on the air:", as the core puts "not keyed by the station controller:" before it | The send is rejected. Nothing stops later sends |
+| `cut` | The proof above. Part or all of the frame can have gone out. The reason begins "cut on the air:", as the core puts "not keyed by the station controller:" before it | The send is rejected. Nothing stops later sends |
 | `run-to-end` | The Pi's transmit line shows PTT off before the time of the first cut order | As sent |
 | `not-known` | All other cases | As "may have gone out": no send to the unit until gale-rx is restarted |
+
+An exit code of `draws-send` alone is not proof of "not keyed" either: a program that is ended by TERM after PTT off
+can end with 2. Once "go" can have reached the Pi, exit 2 is "may have gone out". After a cut, by EMCON or by the
+watch, exit 2 and 3 prove nothing. A result with a transmit line is never "not keyed".
 
 After a cut order, exit 0 of `draws-send` alone does not mean "sent". PTT off by itself does not stop the send
 program, which then ends with exit 0.

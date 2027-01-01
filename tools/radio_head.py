@@ -806,6 +806,7 @@ class GoAnswer:
                 word = b"stop\n"
                 try:
                     if self._go():
+                        self.frame.go_written = True  # marked before the write: from here on the Pi may key
                         word = b"go\n"
                 finally:
                     try:
@@ -1036,6 +1037,9 @@ class Frame:
         # For GoAnswer. may_go(quick): None while EMCON is off now, else the cause, in the operator's words.
         # quick: an answer or an acknowledgment, whose reply window is short.
         self.may_go, self.quick = None, False
+        self.had_go = False  # draws-send got a go file, so the Pi asks go?
+        self.asks = False  # and it is a FIFO: "go" is written only by GoAnswer
+        self.go_written = False
 
     def refuse(self, cause):
         """EMCON found at go?: no go, so nothing is keyed and there is nothing to cut."""
@@ -1153,6 +1157,14 @@ class Frame:
         """draws-send has ended with out: the Outcome as it stands when a cut was ordered."""
         with self.lock:
             ordered = self.ordered.is_set()
+            # After a cut order an exit code alone is no proof of "not keyed": a program that is cut can end
+            # with a code from before PTT on. Proof: draws-send never ran, or keyed nothing by design (dry run),
+            # or the copy failed (10), or the go? was answered stop (4), or no "go" was written to it.
+            if ordered and out.keyed is False and not (
+                    out.dry or out.code is None or out.code == 10 or (out.code == 4 and self.had_go)
+                    or (self.asks and not self.go_written)):
+                out = Outcome(None, out.code, MAY_HAVE_GONE.format(code=out.code), started=out.started,
+                              ended=out.ended, tx=out.tx, copy_end=out.copy_end)
             self.live = self.lost = out.keyed is None  # every end that is not known
         self.sure = out.keyed is False
         self.ended.set()
@@ -1188,7 +1200,7 @@ class Frame:
         if ptt_off and self.settled.is_set() and not self.unheard and self.ats and ptt_off < min(self.ats):
             return said(True, "run to its end", ", after the Pi's PTT off: the frame ran to its end")
         if self.proven:
-            return said(False, "cut", ". Part of the frame may have gone out. PTT is off (the Pi's pin reads low).")
+            return said(False, "cut", ". Part or all of the frame may have gone out. PTT is off (the Pi's pin reads low).")
         return said(None, "not known", unknown)
 
 
@@ -1751,6 +1763,7 @@ class DrawsUnit:
         gated = is_fifo(go)
         watch = Watch(self, frame.token)
         answer = None
+        frame.had_go, frame.asks = bool(go), gated
         if gated:
             try:
                 answer = GoAnswer(go, frame, watch)
@@ -1769,18 +1782,26 @@ class DrawsUnit:
         else:
             watch.end()
         ready = watch.ready.is_set()
+        # 2 and 3 are codes from before PTT on. But TERM (a cut, the watch's, a shutdown of the Pi) in a $( ) after
+        # PTT off ends draws-txwav with 2. So once "go" may have reached the Pi, 2 proves nothing; 3 is also
+        # draws-ptt refusing PTT on, and proves nothing only after a cut (F11's cut: Frame.settle).
+        past_go = (out.keyed is False and not out.dry and out.code in (2, 3)
+                   and (not frame.asks or frame.go_written))
         if frame.log:
             frame.log("unit-watch", ok=ready, why_code="cut" if watch.cut else "ran" if watch.quiet
                       else "no-answer" if ready else "not-there")
         why, state = None, None
         if out.keyed is True and (watch.cut or (ready and not watch.quiet)):
             why, keyed, state = WATCH_CUT if watch.cut else WATCH_NO_WORD, None, "not known"
-        elif out.keyed is None and watch.cut:
+        elif (out.keyed is None or past_go) and watch.cut:
             why, keyed, state = WATCH_CUT, None, "not known"
         elif out.keyed is None and ready and not watch.quiet and out.code in LOST_EXITS:
             why, keyed, state = WATCH_NO_WORD, None, None  # no cut order and no cut said
         elif out.keyed is False and gated and not frame.quick and not ready and out.code == 4:
             why, keyed = WATCH_NOT_THERE, False
+        if why is None and past_go and out.code == 2:
+            return Outcome(None, 2, MAY_HAVE_GONE.format(code=2), started=out.started, ended=out.ended,
+                           copy_end=out.copy_end)
         if why is None:
             return out
         if keyed is None:
@@ -1823,7 +1844,7 @@ class DrawsUnit:
         tx = parse_tx(p.stdout)
         if p.returncode == SEND_KEYED:
             return Outcome(True, 0, "", tx=tx, **when)
-        if p.returncode in SEND_NOT_KEYED_WHY:
+        if p.returncode in SEND_NOT_KEYED_WHY and tx is None:  # a tx line: it went through PTT, whatever the code
             return Outcome(False, p.returncode, SEND_NOT_KEYED_WHY[p.returncode], **when)
         return Outcome(None, p.returncode, MAY_HAVE_GONE.format(code=p.returncode), tx=tx, **when)
 
