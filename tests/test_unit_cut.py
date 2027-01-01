@@ -12,8 +12,9 @@ Pi's draws-txwav: the lock, the TERM trap, the watchdog in a session of its own,
 player (aplay under timeout, or a client of the held player), PTT off, the tx line. The fake
 draws-send copies the file under the name draws-send gives it, and answers go? by the go file.
 
-With DRAWS_PI_BIN naming the directory of the Pi's own programs, RealPrograms also runs the real
-draws-txwav and draws-ptt against a fake pinctrl and a fake aplay (optional: skipped without it).
+With DRAWS_PI_BIN naming the directory of the Pi's own programs, RealPrograms and RealGo also run the real
+draws-txwav and draws-ptt (RealGo: draws-send too) against a fake pinctrl and a fake aplay (optional: skipped
+without it).
 """
 import json
 import os
@@ -1158,6 +1159,138 @@ class ControllerMessage(T.Base):
         self.assertIn("nothing was keyed", self.rejected(c))
         self.assertFalse(self.pi.keyed_ever())
         self.stop()
+
+
+@unittest.skipUnless(os.environ.get("DRAWS_PI_BIN"), "DRAWS_PI_BIN: the directory of the Pi's own programs")
+class RealGo(unittest.TestCase):
+    """The real draws-send, draws-txwav and draws-ptt, with the go? through the go FIFO, and the cut script.
+    Fake: ssh (the order runs here, in a session of its own), pinctrl, sox, soxi and aplay. No radio."""
+
+    def setUp(self):
+        d = self.d = tempfile.mkdtemp(prefix="go-real-")
+        self.addCleanup(shutil.rmtree, d, True)
+        shims = os.path.join(d, "shims")
+        ssh = os.path.join(shims, "other-ssh")
+        H.write(ssh, '#!/bin/sh\nfor last; do :; done\nexec setsid -w bash -c "$last"\n', 0o755)
+        pi = self.pi = FakePi(self, d, other_ssh=ssh)
+        for name in ("draws-send", "draws-txwav", "draws-ptt"):
+            shutil.copy(os.path.join(os.environ["DRAWS_PI_BIN"], name), os.path.join(pi.bin, name))
+        # dh: "keying" is written first; PIN_ON_S later the pin goes high. ptt.log has each change of the pin.
+        H.write(os.path.join(shims, "pinctrl"), f"""#!/bin/bash
+if [ "$1" = set ]; then
+    if [ "$4" = dh ]; then : >"{pi.bin}/keying"; sleep "${{PIN_ON_S:-0}}"; echo hi >"{pi.bin}/pin"
+    else echo lo >"{pi.bin}/pin"; fi
+    echo "$4 $EPOCHREALTIME" >>"{pi.bin}/ptt.log"
+else echo "12: op -- pd | $(cat "{pi.bin}/pin" 2>/dev/null || echo lo) // GPIO12 = output"; fi
+""", 0o755)
+        H.write(os.path.join(shims, "sox"), '#!/bin/sh\nsleep "${CONVERT_S:-0}"\ncp "$2" "${11}"\n', 0o755)
+        H.write(os.path.join(shims, "soxi"), '#!/bin/sh\necho 1\n', 0o755)
+        H.write(os.path.join(shims, "aplay"), '#!/bin/sh\nexec sleep "${AUDIO_S:-1}"\n', 0o755)
+        gate, env, spool = (os.path.join(d, "tx-enabled"), os.path.join(pi.pi, "station.env"),
+                            os.path.join(pi.pi, "spool"))
+        os.makedirs(spool)
+        H.write(gate, "marker = DUMMY_LOAD_CONFIRMED\nradio = r\nhost = h\ndate = 2027-01-01\n"
+                      "written = 2027-01-01T00:00:00Z\n", 0o644)
+        H.write(env, f"DRAWS_LOCK={pi.bin}/tx.lock\nTX_ENABLE_FILE={gate}\nTX_ENABLE_RADIO=r\nTX_ENABLE_HOST=h\n"
+                     "TX_ENABLE_OWNER=$(id -un)\nPTT_GPIO_LEFT=12\nPTT_LEAD_MS=50\nPTT_TAIL_MS=50\n"
+                     "TX_MAX_SECONDS=30\n", 0o644)
+        with open(pi.envfile, "a") as f:
+            f.write(f"PI_TX_SPOOL={spool}\n")
+        patch = unittest.mock.patch.dict(os.environ, DRAWS_ENV=env, DRAWS_TXPLAY_SOCK=os.path.join(d, "none.sock"),
+                                         TMPDIR=d, PATH=shims + ":" + os.environ["PATH"])
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.unit = radio_head.DrawsUnit(pi.envfile, send_bin=os.path.join(pi.bin, "draws-send"),
+                                         env={"DRAWS_SSH": pi.ssh})
+        self.said_go = []
+
+    def send(self, may_go=None, **knobs):
+        """A frame as the controller orders it. Returns (frame, a function that waits for the Outcome)."""
+        os.environ.update(knobs)
+        for name in ("keying", "ptt.log"):
+            if os.path.exists(os.path.join(self.pi.bin, name)):
+                os.unlink(os.path.join(self.pi.bin, name))
+        wav = self.pi.wav()
+        radio_head.make_go(wav + ".go")
+        f = radio_head.Frame(self.unit, wav + ".go")
+
+        def answer(quick):
+            cause = may_go(f) if may_go else None
+            if not cause:
+                self.said_go.append(time.time())
+            return cause
+        f.may_go = answer
+        got = []
+        t = threading.Thread(target=lambda: got.append(self.unit.send(wav, 30, go=f.go, frame=f)), daemon=True)
+        t.start()
+
+        def result():
+            t.join(25)
+            self.assertEqual(len(got), 1, "draws-send ended")
+            return got[0]
+        return f, result
+
+    def changes(self, level):
+        return [float(x[1]) for x in self.pi.ptt() if x[0] == level]
+
+    def assert_never_keyed(self, out, says=("not keyed",)):
+        self.assertFalse(os.path.exists(os.path.join(self.pi.bin, "keying")), "PTT on was never asked")
+        self.assertEqual((self.changes("dh"), self.pi.pin()), ([], "lo"), out.why)
+        self.assertIn(out.emcon, says, out.why)
+
+    def assert_whole(self, result, audio_s):
+        out = result()
+        self.assertEqual((out.keyed, out.code, out.emcon), (True, 0, None), out.why)
+        on, off = self.changes("dh"), self.changes("dl")
+        self.assertEqual((len(on), len(off)), (1, 1), "one PTT on, and one PTT off")
+        self.assertGreaterEqual(off[0] - on[0], audio_s, "PTT stayed on for the whole audio")
+        return out
+
+    def test_a_good_frame_and_the_time_from_go_to_ptt_on(self):
+        _f, result = self.send()
+        out = self.assert_whole(result, 1.0)
+        self.assertTrue(out.tx["go_at"])
+        print(f"\n  the real programs on this host: 'go' to PTT on {self.changes('dh')[0] - self.said_go[0]:.3f} s",
+              file=sys.stderr)
+
+    def test_f11_before_the_go_question_keys_nothing(self):
+        f, result = self.send(CONVERT_S="3")
+        until(lambda: os.listdir(os.path.join(self.pi.pi, "spool")), what="the copy on the Pi")
+        time.sleep(0.5)
+        f.cut("EMCON is on")
+        out = result()
+        # the cut ends the send program by TERM: the result can say "cut" although nothing was keyed
+        self.assert_never_keyed(out, ("not keyed", "cut"))
+        print(f"\n  F11 before go?: {out.emcon!r}, draws-send exit {out.code}", file=sys.stderr)
+        self.assertEqual(self.said_go, [])
+
+    def test_f11_found_at_the_go_question_keys_nothing(self):
+        _f, result = self.send(may_go=lambda f: "EMCON is on")
+        self.assert_never_keyed(result())
+
+    def test_f11_between_go_and_ptt_on_leaves_ptt_off(self):
+        f, result = self.send(PIN_ON_S="1.5")
+        until(lambda: os.path.exists(os.path.join(self.pi.bin, "keying")), what="PTT on is asked")
+        f.cut("EMCON is on")
+        out = result()
+        time.sleep(2)  # a PTT on that was left would come now
+        self.assertEqual(self.pi.pin(), "lo", out.why)
+        on, off = self.changes("dh"), self.changes("dl")
+        self.assertTrue(not on or max(off) > max(on), "the last change of the pin is PTT off")
+        self.assertIn(out.emcon, ("cut", "not known"), out.why)
+
+    def test_the_frame_after_a_cut_keeps_its_ptt(self):
+        f, result = self.send(AUDIO_S="8")
+        until(lambda: self.pi.pin() == "hi", what="PTT on")
+        time.sleep(0.5)
+        t0 = time.time()
+        f.cut("EMCON is on")
+        out = result()
+        self.assertEqual((out.emcon, out.code), ("cut", 143), out.why)
+        print(f"\n  the real programs: PTT off {next(x for x in self.changes('dl') if x > t0) - t0:.3f} s after "
+              "the order", file=sys.stderr)
+        _f, result = self.send(AUDIO_S="3")
+        self.assert_whole(result, 3.0)
 
 
 @unittest.skipUnless(os.environ.get("DRAWS_PI_BIN"), "DRAWS_PI_BIN: the directory of the Pi's own programs")
