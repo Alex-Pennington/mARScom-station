@@ -2481,7 +2481,10 @@ installed on the Pi.
    KILL after 1 s. Nothing is stopped by program name alone. A `draws-ptt off` and the held player's service
    (`draws-txplay`) are never signalled. A send program that needed KILL leaves its watchdog (sleep, then PTT off),
    which could cut a later frame short. It is ended only after the proof: our processes gone and the pin low. Without
-   the proof it stays, as a guard.
+   the proof it stays, as a guard. The script says which watchdogs it noted before its first signal, and the
+   controller gives them to its next script, which can no longer find them by the send program.
+   **Known limit:** when no order gives the proof, the watchdog stays. It can then take PTT from a frame that starts
+   within 2 minutes after a new start of gale-rx.
 3. PTT off again after each step, also when the step fails or hangs.
 4. Wait at most 1 s for the transmit lock to be free. Then PTT off again, and read the pin.
 

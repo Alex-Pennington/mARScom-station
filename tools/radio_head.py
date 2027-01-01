@@ -519,7 +519,7 @@ WATCH_LAST_S = 1.0  # a "cut" the watch has said already is waited for this long
 LOST_EXITS = (None, 11, 143, 255, -9)  # draws-send's ends that a lost connection gives
 CUT_PI_PROG = r'''
 import fcntl, os, re, signal, subprocess, sys, time
-token, txwav, ptt, lock = sys.argv[1:5]
+ptt, lock, token, txwav = sys.argv[1:5]
 NAME = re.compile(r"send-[0-9]{8}T[0-9]{6}Z-[0-9]+-tx-" + re.escape(token) + r"\.wav")
 ME = os.getuid()
 TERM_S = KILL_S = LOCK_S = 1.0
@@ -617,6 +617,11 @@ def say(line):
     except OSError:
         pass
 dogs = {}  # the send program's watchdog (sleep, then PTT off): pid -> start time
+for x in sys.argv[5:]:  # those an earlier script of this frame noted: its send program may be gone
+    p, start = map(int, x.split(":"))
+    got = stat(p)
+    if got and got[1:] == (p, start):
+        dogs[p] = start
 first = alive()
 if first:
     # A child of the send program with a session of its own. A program that is stopped can leave it, whatever
@@ -625,6 +630,8 @@ if first:
     for p, (parent, sid, start) in table.items():
         if sid == p and parent in table and ends.get(parent) == table[parent][2]:
             dogs[p] = start
+    for p, start in dogs.items():
+        say("CUT dog %d:%d" % (p, start))  # the controller gives them to its next script
     # The send program first: bash holds its TERM trap while a child runs, then the children end.
     send([p for p in first if p in ends], signal.SIGTERM)
     send([p for p in alive() if p not in ends], signal.SIGTERM)
@@ -671,8 +678,9 @@ if dogs and not alive():
                     pass
 say("CUT lock %s" % state)
 '''
-# The Pi's shell part: $1 the token, $2 PI_TXWAV. It gives PTT off itself, before and after the program
-# above, so a stop that fails or hangs does not keep the PTT on. A lost connection does not end it.
+# The Pi's shell part: $1 the token, $2 PI_TXWAV, then the watchdogs of CutReport.dogs. It gives PTT off
+# itself, before and after the program above, so a stop that fails or hangs does not keep the PTT on. A lost
+# connection does not end it.
 CUT_PI_SCRIPT = r'''trap '' PIPE
 ptt="$(dirname -- "$2")/draws-ptt"
 at="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
@@ -680,7 +688,7 @@ off() { timeout -s KILL ''' + str(CUT_PTT_S) + r''' "$ptt" off </dev/null >/dev/
 off
 echo "CUT at $at"
 lock="$(. ''' + GATE_PI_ENV + ''' >/dev/null 2>&1; printf %s "${DRAWS_LOCK:-}")"
-timeout -s KILL ''' + str(CUT_PROG_S) + r''' /usr/bin/python3 -I -c ''' + shlex.quote(CUT_PI_PROG) + ''' "$1" "$2" "$ptt" "${lock:-/run/lock/draws-tx.lock}" </dev/null
+timeout -s KILL ''' + str(CUT_PROG_S) + r''' /usr/bin/python3 -I -c ''' + shlex.quote(CUT_PI_PROG) + ''' "$ptt" "${lock:-/run/lock/draws-tx.lock}" "$@" </dev/null
 off
 echo "CUT pin $(timeout -s KILL ''' + str(CUT_PTT_S) + r''' "$ptt" status </dev/null 2>/dev/null)"
 echo "CUT end"
@@ -691,6 +699,7 @@ source "$1"
 [[ -n "${DRAWS_PI_HOST:-}" && -n "${PI_TXWAV:-}" ]] || exit 2
 read -r -a extra <<<"${DRAWS_PI_SSH_OPTS:-}"
 printf -v args 'set -- %%q %%q' "$3" "$PI_TXWAV"
+for x in "${@:5}"; do printf -v x ' %%q' "$x"; args+="$x"; done
 exec "${DRAWS_SSH:-ssh}" -T -o BatchMode=yes -o ConnectTimeout=%d "${extra[@]}" "$DRAWS_PI_HOST" "# gale-rx ${4:-cut}
 $args
 $2"
@@ -1017,6 +1026,7 @@ class CutReport:
             if len(w) >= 2 and w[0] == "CUT":
                 said[w[1]] = w[2] if len(w) == 3 else ""
         self.code = code
+        self.dogs = set(re.findall(r"^CUT dog ([0-9]{1,9}:[0-9]{1,20})$", stdout or "", re.MULTILINE))
         at = said.get("at", "")
         self.at = at if TX_TIME_RE.fullmatch(at) else None
         found = said.get("found", "")
@@ -1054,6 +1064,7 @@ class Frame:
         self.ended = threading.Event()  # draws-send has ended
         self.lost = False  # and with no word from the Pi
         self.found = False  # a cut order found the frame's send program
+        self.dogs = set()  # its watchdogs that a cut order noted, "pid:start time"
         self.open = False  # a cut order's script may still run on the Pi
         self.open_until = 0.0  # and cannot any more from then on (time.monotonic())
         self.sure = False  # draws-send says that nothing was keyed
@@ -1119,8 +1130,9 @@ class Frame:
             nonlocal n, out
             n, out = n + 1, out + 1
             # after: this order starts after draws-send ended
-            threading.Thread(target=lambda k=n, after=self.ended.is_set():
-                             done.put((k, after, self.unit.cut_order(self.token, plain=plain))), daemon=True).start()
+            threading.Thread(target=lambda k=n, after=self.ended.is_set(), dogs=sorted(self.dogs):
+                             done.put((k, after, self.unit.cut_order(self.token, plain=plain, dogs=dogs))),
+                             daemon=True).start()
 
         def heard():
             nonlocal out
@@ -1172,6 +1184,7 @@ class Frame:
         else:
             self.unheard = True
         self.found = self.found or bool(rep.found)
+        self.dogs |= rep.dogs
         if rep.open:
             self.open, self.open_until = True, time.monotonic() + CUT_LOST_S
         # "cut" only when an order found the frame's send program: finding nothing shows nothing, as the frame
@@ -1735,7 +1748,7 @@ class DrawsUnit:
     def close(self):
         self.last = None
 
-    def cut_order(self, token, plain=False):
+    def cut_order(self, token, plain=False, dogs=()):
         """One cut order to the Pi for the frame named by token (CUT_PI_SCRIPT). A CutReport, never an
         exception. plain: over a connection of its own, not the held-open one."""
         env = self.child_env()
@@ -1743,8 +1756,8 @@ class DrawsUnit:
             env["DRAWS_SSH_CONTROL"] = ""
         try:
             p = subprocess.run(["bash", "-c", CUT_SSH_SCRIPT, "draws-unit-cut", self.upstream_env, CUT_PI_SCRIPT,
-                                token], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                               timeout=CUT_ORDER_TIMEOUT_S, env=env)
+                                token, "cut", *dogs], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                               errors="replace", timeout=CUT_ORDER_TIMEOUT_S, env=env)
         except subprocess.TimeoutExpired as e:
             got = e.stdout or ""
             return CutReport(got.decode(errors="replace") if isinstance(got, bytes) else got, limit=True)

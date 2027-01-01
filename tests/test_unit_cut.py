@@ -543,6 +543,20 @@ class Driver(unittest.TestCase):
         on, off = [float(x[1]) for x in self.pi.ptt() if float(x[1]) > before][:2]
         self.assertGreater(off - on, 5.8, "frame B kept PTT")
 
+    def test_a_later_cut_order_ends_the_watchdog_that_an_earlier_one_noted(self):
+        os.environ.update(FAKE_DOG_LEFT="1", FAKE_AUDIO_S="8")
+        self.pi.flag("no-pin")  # the first order has no proof, so the watchdog stays
+        f = self.frame()
+        result = self.send(f)
+        self.on_air()
+        watchdog = int(self.pi.read("watchdog.pid"))
+        f.cut("EMCON is on")
+        until(lambda: any(ev == "unit-cut" for ev, _kw in self.logged), what="the first order's answer")
+        self.assertTrue(alive(watchdog))
+        os.unlink(os.path.join(self.pi.bin, "no-pin"))
+        result()
+        until(lambda: not alive(watchdog), what="a later order ends it, with no send program left")
+
     def test_a_ptt_off_that_hangs_is_given_again(self):
         f = self.frame()
         result = self.send(f)
