@@ -2558,7 +2558,7 @@ is the current one. A Pi that keys without asking can fail after PTT on with no 
 say that nothing was keyed.
 
 **A frame longer than 119.75 s** (the Pi's `TX_MAX_SECONDS` less the PTT lead and tail) is refused before its
-order.
+order. On a radio head the 5066 node's longest transmission (`s5066-max-tx-ms`) is 100000 ms at most.
 
 After a cut order, exit 0 of `draws-send` alone does not mean "sent". PTT off by itself does not stop the send
 program, which then ends with exit 0.

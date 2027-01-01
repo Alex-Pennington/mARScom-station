@@ -1639,6 +1639,14 @@ class TheLength(unittest.TestCase):
                 self.assertEqual(r.unit_may_go(quick), gale_rx.UNIT_CUT_UNKNOWN)
                 self.assertLess(time.monotonic() - t0, most)
 
+    def test_the_node_s_longest_transmission_on_a_radio_head(self):
+        top = str(gale_rx.UNIT_NODE_MAX_TX_MS)
+        for given, got in (("", top), ("127500", top), ("90000", "90000"), ("junk", top), ("0", top)):
+            with self.subTest(given=given):
+                conf = {"s5066-max-tx-ms": given}
+                gale_rx.unit_node_max_tx(conf)
+                self.assertEqual(conf["s5066-max-tx-ms"], got)
+
 
 if __name__ == "__main__":
     unittest.main()

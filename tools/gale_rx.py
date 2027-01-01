@@ -2061,6 +2061,10 @@ UNIT_GO_QUICK_S = 0.05  # at an answer's or an acknowledgment's go?, the core ha
 UNIT_GO_ASK_S = 0.5  # at each other go?; both are a limit on the whole question, not on each step of the socket
 # The longest frame the Pi plays: its TX_MAX_SECONDS (120) less PTT lead (0.15) and tail (0.1), as delivered.
 UNIT_TX_MAX_S = 119.75
+# The 5066 node's longest transmission on a radio head. Its max_tx_ms counts the D_PDU bytes at the data rate
+# alone; the 110A waveform adds, at 75 bps long, about 4.8 s of preamble, 4.8 s to fill the last interleaver block
+# and 2.4 s of EOM and flush: 12 s, by the standard's figures and not measured. 100 s leaves more than that.
+UNIT_NODE_MAX_TX_MS = 100000
 ANSWER_ASKS_GO = True  # whether an ALE answer, an acknowledgment and a channel reply ask go? (mARScom-station#25)
 UNIT_CUT_ON = "EMCON is on"  # the words a cut's Outcome begins with
 UNIT_CUT_UNKNOWN = "EMCON could not be checked (the core does not answer)"
@@ -4480,6 +4484,8 @@ class Runner:
         CAT_SPEC = self.cat_spec()
         cat = self.cat_radio()
         CAT_UNIT = self.radios[cat] if self.unit() else None
+        if CAT_UNIT is not None:  # before the 5066 node is started
+            unit_node_max_tx(self.conf)
         for name in list(self.others):
             self.other_drop(name)
         self.others = {n: {"drv": None, "next": 0.0, "at": None, "stopped": False, "why": "not opened yet"}
@@ -10631,6 +10637,16 @@ class TunerKey:
         finally:
             self.locked = False
             self.r.tuner_lock.release()
+
+
+def unit_node_max_tx(conf):
+    """On a radio head the node's s5066-max-tx-ms is at most UNIT_NODE_MAX_TX_MS; a smaller value set stays."""
+    try:
+        value = int(conf.get("s5066-max-tx-ms") or 0)
+    except ValueError:
+        value = 0
+    if not 0 < value <= UNIT_NODE_MAX_TX_MS:
+        conf["s5066-max-tx-ms"] = str(UNIT_NODE_MAX_TX_MS)
 
 
 def unit_cut_why(frame):
