@@ -5302,7 +5302,17 @@ class Runner:
         if why:
             raise Refused(why)
         rows = got["channels"]
-        return {"ok": True, "channel": rows[0]["channel"] if rows else None,
+        if rows:
+            label = rows[0]["channel"]
+        else:  # no channel for a round: the one of a call as it is today
+            label = self.send_channel(svc)
+            row, why = self.channel_of(svc, label)
+            if why is None and self.pick_radio(row)[0] != self.ale.radio()[0]:
+                why = "the ALE radio cannot key this channel"
+            why = why or self.table_refusal(self.tables[svc], row, self.ale.control({"kind": "operator", "service": svc}))
+            if why:
+                raise Refused(why)
+        return {"ok": True, "channel": label,
                 "ranked": bool(rows) and rows[0].get("why") == "measured", **got}
 
     def round_claim_refusal(self, svc, req, kind, generation, call):

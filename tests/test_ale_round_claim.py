@@ -328,6 +328,45 @@ class AleRound(g.AleLinkBase):
         old = self.ask({"cmd": "ale_lqa_channel", "service": SVC_A, "to": self.PEER})
         self.assertEqual(set(old), {"ok", "channel", "ranked"}, "the question of today has the answer of today")
 
+    def core_list(self, amd_chars):
+        """The core's own request (mARScom-apps, api_ale.cpp), and what it checks in the answer."""
+        got = self.ask({"cmd": "ale_lqa_channel", "service": SVC_A, "to": self.PEER, "list": True,
+                        "amd_chars": amd_chars})
+        self.assertIs(got["ok"], True, got)
+        self.assertIsInstance(got["channels"], list)
+        self.assertIn(got["channel"], ("A", "B", "N1", "N2", "P1"))
+        self.assertEqual((got["calls_per_channel"], type(got["max_s"])), (1, int))
+        self.assertTrue(1 <= got["max_s"] <= 300)
+        self.assertEqual(len({e["channel"] for e in got["channels"]}), len(got["channels"]))
+        return got
+
+    def test_the_requests_of_the_core(self):
+        self.env["FAKE_ALE_MODE"] = "noanswer"
+        self.go()
+        for amd in (None, "TEST 123"):
+            with self.subTest(amd=amd):
+                got = self.core_list(len(amd or ""))
+                labels = [e["channel"] for e in got["channels"]]
+                self.assertEqual(got["channel"], labels[0])
+                keyed = len(self.keys())
+                req = {"cmd": "claim", "owner": "core", "service": SVC_A, "kind": "operator", "to": self.PEER,
+                       "channel": labels[0], "confirmed": True, "channels": labels, "round_max_s": got["max_s"]}
+                rep = self.ask(req | ({"amd": amd} if amd else {}))
+                self.assertTrue(rep["ok"], rep)
+                self.wait(lambda: self.round()["claim"] == rep["claim"] and self.round()["state"] == "ended", "its end")
+                self.assertEqual(self.called()[keyed:], labels)
+                self.wait(lambda: self.ft897()["claim"] is None, "the claim ends")
+                self.assertEqual([" AMD " + amd in x for x in self.ale_lines() if x.startswith("LINK")][-3:] if amd else [], [True] * 3 if amd else [])
+
+    def test_no_channel_for_a_round_still_names_the_channel_of_a_call(self):
+        t = json.loads(pathlib.Path(self.services, SVC_A + ".json").read_text())
+        plan = pathlib.Path(self.station, "plans", "a.plan")
+        plan.write_text(plan.read_text().replace("scan_rate 2\n", ""))  # the network does not scan
+        self.ale_table(t)
+        self.go()
+        got = self.core_list(0)
+        self.assertEqual((got["channels"], got["channel"], got["ranked"]), ([], "N1", False))
+
     def test_link_on_the_second_channel_and_no_more_calls(self):
         self.env["FAKE_ALE_ANSWER"] = "2"
         self.go()
