@@ -14562,6 +14562,68 @@ class CoreWords(unittest.TestCase):
                          ("refused", "keyed, then cut short: cut: EMCON is on"))
         self.assertEqual(self.unanswered({"result": "keyed", "why": ""}), ("keyed", ""))
 
+    def arq_why(self, tag, sent, rep, err=None):
+        """What the controller tells the 5066 node's air (RadioAir.done) for a frame that was not reported keyed."""
+        r = object.__new__(gale_rx.Runner)
+        told = []
+        air = types.SimpleNamespace(kind="radio", busy={"n": 7, "claim": "C-1"},
+                                    done=lambda n, keyed, why, **kw: told.append((keyed, why)))
+        r.arq = types.SimpleNamespace(air=air)
+        r.alc = types.SimpleNamespace(finish=lambda *a: None)
+        r.ale, r.claim_by_id, r.log = None, lambda c: None, lambda *a, **kw: None
+        r.arq_cancel_go = lambda n: None
+        r.arq_key_done(tag, 7, sent, rep, err)
+        self.assertIs(told[0][0], False)  # never counted as sent, so the node is told as before
+        return told[0][1]
+
+    def operator_reads(self, why):
+        """arq_ctl's sentence for a request whose one transmission ended so (mARScom-link, tools/arq_ctl.py)."""
+        text = gale_rx.arq_ctl.reject_text([{"result": "refused", "why": why}], "the node's why")
+        return text.split(":", 1)[0]
+
+    def test_arq_frames_of_gale_key(self):
+        no, unsure = "this station did not transmit", "this station has no confirmed transmission"
+        replies = [(self.reply(*self.key(**kw)), want) for kw, want in (
+            (dict(seconds=5, rechecks=(None, "EMCON is on")), unsure),
+            (dict(player="exit 1"), unsure),
+            (dict(off_fails=True), unsure),
+            (dict(rechecks=("EMCON is on",)), no),
+            (dict(rechecks=(OSError("no table"),)), no))]
+        replies.append(({"exit": 2, "keyed": False, "reason": "busy: keyed"}, no))
+        for rep, want in replies:
+            with self.subTest(rep=rep):
+                why = self.arq_why("arq", True, rep)
+                self.assertEqual(why.startswith("not keyed: "), want == no, why)
+                self.assertEqual(self.operator_reads(why), want, why)
+        why = self.arq_why("arq", True, None, "timed out")
+        self.assertEqual(why, "gale-key did not answer (timed out): the frame may have gone out")
+        self.assertEqual(self.operator_reads(why), unsure)
+        why = self.arq_why("arq", False, None, "no socket")
+        self.assertEqual(why, "not keyed: gale-key did not take the order (no socket)")
+        self.assertEqual(self.operator_reads(why), no)
+
+    def test_arq_frames_of_a_radio_head(self):
+        no, unsure = "this station did not transmit", "this station has no confirmed transmission"
+        head = gale_rx.radio_head
+        halted = " " + head.HALTED_NOW
+        cases = [(None, 11, head.MAY_HAVE_GONE.format(code=11), None, unsure),
+                 (None, 0, head.WATCH_CUT + halted, "not known", unsure),
+                 (None, 11, head.WATCH_NO_WORD + halted, None, unsure),
+                 (None, 0, "EMCON is on: not known, may have gone out." + halted, "not known", unsure),
+                 (False, 0, "cut on the air: EMCON is on. Part or all of the frame may have gone out.", "cut", unsure),
+                 (False, None, "EMCON is on: the frame was stopped before PTT on, and nothing was keyed",
+                  "not keyed", no),
+                 (False, 2, "the radio is not where the order says: not keyed", None, no),
+                 (False, None, head.WATCH_NOT_THERE, None, no)]
+        cases += [(False, code, text, None, no) for code, text in head.SEND_NOT_KEYED_WHY.items()]
+        for keyed, code, text, emcon, want in cases:
+            with self.subTest(text=text):
+                out = head.Outcome(keyed, code, text)
+                out.emcon = emcon
+                why = self.arq_why("arq-unit", True, (out, time.time(), SVC_A))
+                self.assertEqual(why, f"not keyed: {text}" if want == no else text)
+                self.assertEqual(self.operator_reads(why), want, why)
+
 
 # Keep the cases and shared fixtures here. Each manifest entry runs its
 # own classes so the long real-time fixtures can run in separate processes.
