@@ -5981,7 +5981,10 @@ class Runner:
         dry = self.conf.get("draws-dry-run") == "yes"
         sched = order.get("rlsu_reply") if not call else None
         go = None
-        if why is None and not dry:
+        # An answer and an acknowledgment get no go?: their reply window has no room for the question
+        # (mARScom-station#25). Every other frame of ALE asks it.
+        no_go = sched is None and state in (None, "responding", "acknowledging")
+        if why is None and not dry and not no_go:
             go, why = self.unit_rlsu_go(path) if sched is not None else self.unit_go(path, c.get("claim"))
         if why:
             self.log("ale-frame-refused", ok=False, why=why[:200], state=state or "responding")
@@ -5993,7 +5996,7 @@ class Runner:
             self.ale.radio_tx(c["radio"], True)
         self.log("send-ordered", kind=c["kind"], radio=c["radio"], to=UNIT_PTT, dry=dry,
                  ale=state if call else mode)
-        frame = self.unit_frame(drv, go) if go else None
+        frame = None if dry else self.unit_frame(drv, go)
 
         def run():
             # an ALE frame, the answer or a call's: the Pi's PTT on skips its second DUMMY LOAD attestation check
@@ -6088,6 +6091,11 @@ class Runner:
             why = self.emcon_refusal(short=True)
             if why and not frame.over.is_set():
                 frame.cut(UNIT_CUT_ON if why == EMCON_ON_WHY else UNIT_CUT_UNKNOWN)
+                if why == EMCON_ON_WHY:
+                    # The loop ends the links on its next pass (arq_emcon_watch). Its own question would read
+                    # "off" after F11 pressed twice, and the 5066 node would send the cut frame again. With no
+                    # answer from the core the link stays, as with gale-key.
+                    self.arq_emcon_on = True
                 break
             frame.wake.wait(UNIT_CUT_EVERY_S)
             frame.wake.clear()
@@ -7939,6 +7947,9 @@ class Runner:
         """None when a burst of `seconds` may be ordered to the unit now, else the reason."""
         if os.path.exists(os.path.join(POWER_DIR, "shutdown")):
             return "the station is shutting down"
+        # PTT off works on the pin, not on a frame: no next frame while a cut of the one before is ordered.
+        if any(f.ordered.is_set() and not f.settled.is_set() for f in list(self.unit_frames or ())):
+            return "the cut of the frame before has not ended: not sent"
         if seconds is None:
             return "the burst's length could not be read: not sent"
         return None

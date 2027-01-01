@@ -2447,11 +2447,22 @@ of it. The release key cuts nothing. The engineering tools that key the unit are
 
 **When.** While a frame is on its way, the controller asks the core for EMCON (`{"cmd":"emcon"}`) at once and then
 each second, from a thread of that frame. The core's `revoke` of all grants makes it ask at once. As gale-key does, it
-cuts when EMCON is on, and also when the core does not answer within 0.5 s.
+cuts when EMCON is on, and also when the core does not answer within 0.5 s. After F11, a frame can still start in
+the time until the next question (1 s at most). It is then cut.
 
-**No start.** Each frame has a go file beside its WAV (`WAV.go`, `DRAWS_SEND_GO`). EMCON removes it. The Pi asks
-`go?` as its last act before PTT on, so it does not key. This includes a frame whose copy to the Pi is not done. A
-prepared RLSU reply keeps its timed go.
+**The links.** When this question reads "EMCON is on", the controller also ends the links, as the loop does. This
+holds when F11 is pressed on and off again at once: the 5066 node does not send the cut frame again. A core that does
+not answer ends no link, as with gale-key. The node can repeat the data when the core says again that EMCON is off.
+
+**No start.** Each frame but an ALE answer and an ALE acknowledgment has a go file beside its WAV (`WAV.go`,
+`DRAWS_SEND_GO`). EMCON removes it. The Pi asks `go?` as its last act before PTT on, so it does not key. This includes
+a frame whose copy to the Pi is not done. A prepared RLSU reply keeps its timed go.
+
+**An answer and an acknowledgment** get no `go?`: their reply window has no room for the question
+(mARScom-station#25). One that is on its way to the Pi at F11 can start. The controller orders the cut again and again
+until it finds the send program, and the frame is then cut after a short time on the air (about the time of one cut
+order). When the connection is lost before a cut order arrives, the Pi sends to the end of the file, `TX_MAX_SECONDS`
+at the latest, and the screen says "not known".
 
 **The cut.** One order to the Pi, over the same ssh as the tune. The controller sends the script, so nothing is
 installed on the Pi.
@@ -2465,18 +2476,26 @@ installed on the Pi.
 3. PTT off again after each step, also when the step fails or hangs.
 4. Wait at most 1 s for the transmit lock to be free. Then PTT off again, and read the pin.
 
-**Proof.** A frame is `cut` only when its processes are gone, the transmit lock is free and the pin reads low. If one
-of these is missing, the controller orders the cut again, each second, for at most 130 s. The Pi's own limit
-(`TX_MAX_SECONDS`, 120 s) has ended the frame before that. Each second order uses a connection of its own, in case
-the held connection is the one that is lost. If the connection of `draws-send` is lost (exit 11), the controller
-continues to ask for EMCON for those 130 s and can still cut the frame.
+The cut uses the `draws-ptt` beside `PI_TXWAV`, not `DRAWS_PTT` of `station.env`.
+
+**Proof.** A frame is `cut` only when its processes are gone, the transmit lock is free and the pin reads low. An
+order that finds no send program proves this only when it started after `draws-send` ended, and, for a frame with no
+go file, only when the connection was not lost. If one of these is missing, the controller orders the cut again, each
+second, for at most 130 s. The Pi's own limit (`TX_MAX_SECONDS`, 120 s) has ended the frame before that. When the
+first order has no answer after 1 s, a second one runs beside it over a connection of its own. An order that reaches
+its limit of 12 s without an answer makes the result "not known": its script can still run on the Pi. If a result of
+`draws-send` is not known, the controller continues to ask for EMCON for those 130 s and can still cut the frame. A
+`draws-send` that does not end 2 s after the last cut order is ended on this host.
+
+**The next frame.** PTT off works on the pin, not on a frame. A frame has no result, and no next frame is ordered to
+the unit, before its cut orders have stopped.
 
 **What the operator reads.** The `why` of the send (`status.last`, the ALE outcomes, the node's frame) and the log
 (`unit-send` with `why_code`, and `unit-cut` for each cut order):
 
 | `why_code` | Meaning | Effect |
 |---|---|---|
-| `not-keyed` | The Pi got no go before PTT on, or nothing was ordered | As not keyed |
+| `not-keyed` | The Pi or `draws-send` says that nothing was keyed, or nothing was ordered | As not keyed |
 | `cut` | The proof above. Part of the frame can have gone out | The send is rejected. Nothing stops later sends |
 | `run-to-end` | The Pi's transmit line shows PTT off before the time of the first cut order | As sent |
 | `not-known` | All other cases | As "may have gone out": no send to the unit until gale-rx is restarted |

@@ -50,9 +50,11 @@ Pure on import: no environment change, no thread, no file.
 """
 import json
 import os
+import queue
 import re
 import secrets
 import shlex
+import signal
 import subprocess
 import threading
 import time
@@ -490,8 +492,11 @@ def parse_gate(stdout):
 # has a session of its own (setsid) and is never signalled, nor is a draws-ptt off. The held player's
 # service (draws-txplay) is no child of a send: it drops the file when the send's client ends.
 CUT_EVERY_S = 1.0  # a cut that is not proven is ordered again this long after
+CUT_EARLY_S = 0.02  # and this long after, while a frame with no go file can still start on the Pi
 CUT_LIMIT_S = 130.0  # and until then: the Pi's own limit (TX_MAX_SECONDS, 120 s) has ended the frame
 CUT_ORDER_TIMEOUT_S = 12.0  # one cut order, the whole of it
+CUT_HEDGE_S = 1.0  # the first order has no answer by then: a second runs beside it, over its own connection
+CUT_END_S = 2.0  # draws-send still runs this long after the last cut order: it is ended here
 CUT_PI_PROG = r'''
 import fcntl, os, re, signal, subprocess, sys, time
 token, txwav, ptt, lock = sys.argv[1:5]
@@ -585,8 +590,13 @@ def wait(seconds):
     end = time.monotonic() + seconds
     while alive() and time.monotonic() < end:
         time.sleep(0.02)
+def say(line):
+    # unbuffered, and an output that is closed (a lost connection) never ends the program
+    try:
+        os.write(1, (line + "\n").encode())
+    except OSError:
+        pass
 first = alive()
-print("CUT found %d" % len([p for p in first if p in ends]), flush=True)
 if first:
     # The send program first: bash holds its TERM trap while a child runs, then the children end.
     send([p for p in first if p in ends], signal.SIGTERM)
@@ -598,7 +608,8 @@ if first:
         send(sorted(left, key=lambda p: p not in ends), signal.SIGKILL)
         wait(KILL_S)
         off()
-print("CUT gone %s" % ("no" if alive() else "yes"), flush=True)
+say("CUT found %d" % len([p for p in first if p in ends]))  # said after the signals
+say("CUT gone %s" % ("no" if alive() else "yes"))
 state = "unknown"
 end = time.monotonic() + LOCK_S
 try:
@@ -616,7 +627,7 @@ try:
                 time.sleep(0.02)
 except OSError:
     pass
-print("CUT lock %s" % state, flush=True)
+say("CUT lock %s" % state)
 '''
 # The Pi's shell part: $1 the token, $2 PI_TXWAV. It gives PTT off itself, before and after the program
 # above, so a stop that fails or hangs does not keep the PTT on. A lost connection does not end it.
@@ -644,12 +655,52 @@ $2"
 ''' % CONNECT_TIMEOUT_S
 
 
+def kill_tree(pid):
+    """SIGKILL this host's process pid and every process under it."""
+    under = {}
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open(f"/proc/{d}/stat", "rb") as f:
+                    parent = int(f.read().rsplit(b")", 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            under.setdefault(parent, []).append(int(d))
+    family = [pid]
+    for one in family:
+        family.extend(under.get(one, []))
+    for one in family:
+        try:
+            os.kill(one, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def run_unless(give_up, argv, timeout_s, env):
+    """subprocess.run as _send uses it, and ended as well when give_up is set: draws-send then did not end
+    by itself after a cut order, and its result is that of a program that was killed."""
+    end = float("inf") if timeout_s is None else time.monotonic() + timeout_s  # None: as subprocess.run, no limit
+    with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, env=env) as p:
+        while True:
+            try:
+                out, err = p.communicate(timeout=max(0.0, min(0.2, end - time.monotonic())))
+                return subprocess.CompletedProcess(argv, p.returncode, out, err)
+            except subprocess.TimeoutExpired:
+                if give_up.is_set():
+                    kill_tree(p.pid)
+                    return subprocess.CompletedProcess(argv, -signal.SIGKILL, "", "")
+                if time.monotonic() >= end:
+                    p.kill()
+                    raise
+
+
 class CutReport:
     """One cut order's answer. proven: our processes are gone, the transmit lock is free and the PTT pin
     was read low, each said by the Pi. at: the Pi's time just before the first PTT off, or None when no
     answer came. found: the send program's processes found, gone, lock, pin: as said, or None."""
 
-    def __init__(self, stdout="", code=None):
+    def __init__(self, stdout="", code=None, limit=False):
         said = {}
         for line in (stdout or "").splitlines():
             w = line.split(None, 2)
@@ -666,6 +717,8 @@ class CutReport:
         self.pin = level[1] if level else None
         self.proven = (code == 0 and "end" in said and self.gone == "yes" and self.lock == "free"
                        and self.pin == "lo")
+        # The script may still run on the Pi: it reached the order's limit, or began and was not heard out.
+        self.open = "end" not in said and (limit or self.at is not None)
 
 
 class Frame:
@@ -673,8 +726,10 @@ class Frame:
     it orders the frame, and given to DrawsUnit.send. cut() may come from any thread, at any time. It waits
     for no thread and no lock that the send holds: self.lock guards two flags only.
 
-    go: the frame's go file; cut() removes it, so a Pi that has not keyed gets no go. live: draws-send
-    ended with no word from the Pi (the connection was lost), so the frame may still be on the air."""
+    go: the frame's go file; cut() removes it, so a Pi that has not keyed gets no go. None: the Pi asks
+    no go? for this frame (an ALE answer or acknowledgment), so it can still start after a cut order that
+    found nothing. live: draws-send runs, or ended with no word from the Pi (the connection was lost), so
+    the frame may still be on the air."""
 
     def __init__(self, unit, go=None, log=None):
         self.unit, self.go, self.log = unit, go, log
@@ -686,6 +741,11 @@ class Frame:
         self.stop = threading.Event()  # no more cut orders are needed: the Pi said not keyed
         self.over = threading.Event()  # the frame is ended: the controller's watch ends
         self.wake = threading.Event()  # the controller's watch asks at once
+        self.ended = threading.Event()  # draws-send has ended
+        self.lost = False  # and with no word from the Pi
+        self.found = False  # a cut order found the frame's send program
+        self.open = False  # a cut order's script may still run on the Pi
+        self.give_up = threading.Event()  # draws-send did not end after the cut orders: it is ended here
         self.live = False  # draws-send runs, or ended without the Pi's word
         self.until = None  # the watch of a live frame ends then (time.monotonic())
         self.cause = None
@@ -704,8 +764,10 @@ class Frame:
         if self.go:
             try:
                 os.unlink(self.go)
-            except OSError:
+            except FileNotFoundError:
                 pass
+            except OSError:
+                self.go = None  # it is still there: the Pi can still get a go
         if live:
             threading.Thread(target=self._orders, daemon=True).start()
         else:
@@ -721,36 +783,84 @@ class Frame:
             return True
 
     def _orders(self):
-        end, n = time.monotonic() + CUT_LIMIT_S, 0
+        end, n, out, plain, hung = time.monotonic() + CUT_LIMIT_S, 0, 0, False, False
+        done = queue.Queue()
+
+        def order(plain):
+            nonlocal n, out
+            n, out = n + 1, out + 1
+            # after: this order starts after draws-send ended
+            threading.Thread(target=lambda k=n, after=self.ended.is_set():
+                             done.put((k, after, self.unit.cut_order(self.token, plain=plain))), daemon=True).start()
+
+        def heard():
+            nonlocal out
+            got = done.get()
+            out -= 1
+            self._heard(*got)
+            return got
         try:
             while not self.stop.is_set():
-                # Every other order goes over a connection of its own: the held one may be the lost one.
-                rep = self.unit.cut_order(self.token, plain=bool(n % 2))
-                n += 1
+                order(plain)
                 if n == 1:
-                    # Only the first order's time: one whose answer was lost may have given PTT off earlier.
-                    self.at = rep.at
-                self.proven = rep.proven
-                if self.log:
-                    self.log("unit-cut", ok=rep.proven, why_code="cut" if rep.proven else "not-known", attempt=n,
-                             exit=rep.code, found=rep.found, gone=rep.gone, lock=rep.lock, pin=rep.pin)
-                self.tried.set()
-                if rep.proven or time.monotonic() >= end:
+                    try:
+                        done.put(done.get(timeout=CUT_HEDGE_S))
+                    except queue.Empty:  # the held connection may hang: a second order beside the first
+                        hung = True
+                        order(True)
+                _k, after, rep = heard()
+                if self.proven or time.monotonic() >= end:
                     break
-                self.stop.wait(CUT_EVERY_S)
+                # After an order that got no answer, one goes over a connection of its own: the held one
+                # may be the lost one.
+                answered = rep.code == 0
+                plain = hung or (not answered and not plain)
+                early = answered and not self.found and not after and self.go is None
+                self.stop.wait(CUT_EARLY_S if early else CUT_EVERY_S)
+            while out:  # no frame is ended while an order runs
+                heard()
+            # A local draws-send that still does not end is ended here, so the frame gets its result.
+            if not self.stop.is_set() and not self.ended.wait(CUT_END_S):
+                self.give_up.set()
         finally:
             self.tried.set()
             self.settled.set()
+
+    def _heard(self, n, after, rep):
+        """One cut order's answer."""
+        if n == 1:
+            # Only the first order's time: one whose answer was lost may have given PTT off earlier.
+            self.at = rep.at
+        self.found = self.found or bool(rep.found)
+        self.open = self.open or rep.open
+        # Finding nothing proves nothing while the frame can still start on the Pi: while draws-send runs,
+        # and, with no go file, after a lost connection.
+        proven = rep.proven and (self.found or (after and not (self.lost and self.go is None)))
+        self.proven = self.proven or proven
+        if self.log:
+            self.log("unit-cut", ok=proven, why_code="cut" if proven else "not-known", attempt=n, exit=rep.code,
+                     found=rep.found, gone=rep.gone, lock=rep.lock, pin=rep.pin)
+        self.tried.set()
 
     def settle(self, out):
         """draws-send has ended with out: the Outcome as it stands when a cut was ordered."""
         with self.lock:
             ordered = self.ordered.is_set()
-            self.live = out.keyed is None and out.code in (11, None)
+            self.live = self.lost = out.keyed is None  # every end that is not known
+        self.ended.set()
         if not ordered:
             return out
 
+        unknown = (": it is not known whether the frame was cut, and it may have gone out; it is never sent again "
+                   "automatically; check the radio and the Pi, then restart gale-rx")
+
+        def orders_ended():
+            """No result before the cut orders have stopped, so none reaches the next frame's PTT."""
+            return self.settled.wait(CUT_LIMIT_S + 2 * CUT_ORDER_TIMEOUT_S + CUT_END_S) and not self.open
+
         def said(keyed, state, why):
+            if state != "not known" and not orders_ended():
+                keyed, state, why = None, "not known", unknown
             got = Outcome(keyed, out.code, f"{self.cause}{why}", started=out.started, ended=out.ended, tx=out.tx,
                           copy_end=out.copy_end)
             got.emcon = state
@@ -761,15 +871,15 @@ class Frame:
         self.tried.wait(CUT_ORDER_TIMEOUT_S + 2)
         # Exit 0 alone says nothing after a cut order: PTT off leaves the program to run on and end well.
         ptt_off = (out.tx or {}).get("ptt_off")
-        if out.code == SEND_KEYED and ptt_off and self.at and ptt_off < self.at:
+        if ptt_off and self.at and ptt_off < self.at:  # whatever ended the program after its PTT off
+            self.stop.set()
             return said(True, "run to its end", ", after the Pi's PTT off: the frame ran to its end")
-        self.settled.wait(CUT_LIMIT_S + CUT_ORDER_TIMEOUT_S)
-        if self.proven:
+        orders_ended()
+        # Exit 0 with no order that found the program: it ran to its end, or was cut, and neither is shown.
+        if self.proven and (self.found or out.code != SEND_KEYED):
             return said(False, "cut", ": the frame was cut and PTT is off (the Pi's pin read low); part of it may "
                                       "have gone out")
-        return said(None, "not known", ": it is not known whether the frame was cut, and it may have gone out; it is "
-                                       "never sent again automatically; check the radio and the Pi, then restart "
-                                       "gale-rx")
+        return said(None, "not known", unknown)
 
 
 class Outcome:
@@ -1285,7 +1395,7 @@ class DrawsUnit:
                                timeout=CUT_ORDER_TIMEOUT_S, env=env)
         except subprocess.TimeoutExpired as e:
             got = e.stdout or ""
-            return CutReport(got.decode(errors="replace") if isinstance(got, bytes) else got)
+            return CutReport(got.decode(errors="replace") if isinstance(got, bytes) else got, limit=True)
         except OSError:
             return CutReport()
         return CutReport(p.stdout, p.returncode)
@@ -1303,7 +1413,7 @@ class DrawsUnit:
         frame: this order's Frame, for EMCON's cut. draws-send then gets the WAV under the frame's own name
         (a link beside it), and the Outcome says what a cut order came to (Outcome.emcon)."""
         if frame is None:
-            return self._send(wav, timeout_s, dry, ale_answer, go, go_wait)
+            return self._send(wav, timeout_s, dry, ale_answer, go, go_wait, None)
         named = os.path.join(os.path.dirname(os.path.abspath(wav)), f"tx-{frame.token}.wav")
         try:
             os.symlink(os.path.abspath(wav), named)
@@ -1316,14 +1426,14 @@ class DrawsUnit:
                                            "was keyed")
                 out.emcon = "not keyed"
                 return out
-            return frame.settle(self._send(named, timeout_s, dry, ale_answer, go, go_wait))
+            return frame.settle(self._send(named, timeout_s, dry, ale_answer, go, go_wait, frame))
         finally:
             try:
                 os.unlink(named)
             except OSError:
                 pass
 
-    def _send(self, wav, timeout_s, dry, ale_answer, go, go_wait):
+    def _send(self, wav, timeout_s, dry, ale_answer, go, go_wait, frame):
         started = time.time()
         argv = [self.send_bin] + (["--ale-answer"] if ale_answer else []) + [wav]
         env = self.child_env(dry)
@@ -1334,8 +1444,11 @@ class DrawsUnit:
             if go_wait:
                 env["DRAWS_SEND_GO_WAIT"] = "1"
         try:
-            p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                               timeout=timeout_s, env=env)
+            if frame is None:
+                p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                   timeout=timeout_s, env=env)
+            else:
+                p = run_unless(frame.give_up, argv, timeout_s, env)
         except subprocess.TimeoutExpired:
             return Outcome(None, None, MAY_HAVE_GONE.format(code=f"none within {timeout_s:g} s"),
                            started=started, ended=time.time())

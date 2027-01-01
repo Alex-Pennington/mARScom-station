@@ -17,6 +17,7 @@ draws-txwav and draws-ptt against a fake pinctrl and a fake aplay (optional: ski
 """
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -172,6 +173,7 @@ for line in p.stdout:
         sys.stdout.write(line)
         sys.stdout.flush()
 rc = p.wait()
+time.sleep(float(os.environ.get("FAKE_HANG_S", "0")))
 sys.exit(rc if rc >= 0 else 128 - rc)
 '''
 
@@ -198,7 +200,7 @@ os.execvp("bash", ["bash", "-c", script])
 
 KNOBS = ("FAKE_CUT_PI", "FAKE_OTHER_SSH", "FAKE_LOCK", "FAKE_PLAYER", "FAKE_AUDIO_S", "FAKE_PLAYER_DEAF",
          "FAKE_TXWAV_DEAF", "FAKE_GO_TO_PTT_S", "FAKE_END_DELAY_S", "FAKE_COPY_S", "FAKE_LOSE", "FAKE_MASTER_DEAD",
-         "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON")
+         "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S")
 
 
 def alive(pid):
@@ -537,10 +539,10 @@ class Driver(unittest.TestCase):
         self.assert_cut(result(), f)
         self.assertEqual(len(self.pi.cuts()), 3)
 
-    def test_a_held_connection_that_is_lost_does_not_hold_the_cut(self):
+    def test_a_held_connection_that_hangs_does_not_hold_the_cut(self):
+        """The real limits: PTT is off in about CUT_HEDGE_S, by a second order over its own connection. The
+        first one is never answered and its script could still run on the Pi, so the result is "not known"."""
         os.environ["FAKE_MASTER_DEAD"] = "1"
-        self.patch("CUT_ORDER_TIMEOUT_S", 2.0)
-        self.patch("CUT_LIMIT_S", 8.0)
         run = tempfile.mkdtemp(dir=self.d)
         os.chmod(run, 0o700)
         f = self.frame()
@@ -549,8 +551,13 @@ class Driver(unittest.TestCase):
         self.unit.hold = radio_head.Hold(os.path.join(run, "m.ssh"))
         if self.unit.hold.refusal() is not None:
             self.skipTest("the test's directory is too long for a Unix socket")
+        before = time.time()
         f.cut("EMCON is on")
-        self.assert_cut(result(), f)
+        until(lambda: self.pi.pin() == "lo", 3, "PTT off")
+        off = next(float(x[1]) for x in self.pi.ptt() if x[0] == "off" and float(x[1]) > before) - before
+        print(f"\n  held connection hung: F11's order to PTT off here: {off:.3f} s", file=sys.stderr)
+        out = result()
+        self.assertEqual((out.emcon, out.keyed), ("not known", None), out.why)
         argvs = [c["argv"] for c in self.pi.cuts()]
         self.assertTrue(any(x.startswith("ControlPath=") for x in argvs[0]))
         self.assertFalse(any(x.startswith("ControlPath=") for x in argvs[1]))
@@ -576,6 +583,66 @@ class Driver(unittest.TestCase):
         f.cut("EMCON is on")
         out = result()
         self.assertEqual((out.emcon, out.keyed), ("run to its end", True), out.why)
+
+    def next_frame_keeps_ptt(self, a):
+        """Frame B directly after A's result: no order of A's cut is left, and B keeps PTT to its own end."""
+        self.assertTrue(a.settled.is_set(), "A has no result before its cut orders have stopped")
+        orders = len(self.pi.cuts())
+        os.environ.update(FAKE_AUDIO_S="1.5", FAKE_END_DELAY_S="0", FAKE_COPY_S="0")
+        H.write(self.go, "C2\n", 0o644)
+        before = time.time()
+        b = self.frame()
+        out = self.send(b)()
+        self.assertEqual(out.keyed, True, out.why)
+        on, off = [float(x[1]) for x in self.pi.ptt() if float(x[1]) > before][:2]
+        self.assertGreater(off - on, 1.4, "nothing of A's cut took B's PTT")
+        self.assertEqual(len(self.pi.cuts()), orders)
+
+    def test_the_frame_after_one_that_ran_to_its_end_keeps_ptt(self):
+        os.environ.update(FAKE_AUDIO_S="0.2", FAKE_END_DELAY_S="2")
+        a = self.frame()
+        result = self.send(a)
+        until(lambda: self.pi.keyed_ever() and self.pi.pin() == "lo", what="the Pi's PTT off")
+        time.sleep(0.2)
+        a.cut("EMCON is on")
+        self.assertEqual(result().emcon, "run to its end")
+        self.next_frame_keeps_ptt(a)
+
+    def test_the_frame_after_one_that_was_not_keyed_keeps_ptt(self):
+        os.environ["FAKE_COPY_S"] = "1"
+        a = self.frame()
+        result = self.send(a)
+        until(lambda: os.path.exists(os.path.join(self.pi.pi, "send.log")), what="draws-send started")
+        a.cut("EMCON is on")
+        self.assertEqual(result().emcon, "not keyed")
+        self.next_frame_keeps_ptt(a)
+
+    def test_the_script_stops_the_send_program_with_its_output_closed(self):
+        """A connection that is lost during the cut: no line the script cannot say ends it."""
+        os.environ["FAKE_AUDIO_S"] = "8"
+        f = self.frame()
+        result = self.send(f)
+        self.on_air()
+        script = radio_head.CUT_PI_SCRIPT.replace("/etc/draws-station/station.env",
+                                                  os.path.join(self.pi.pi, "station.env"))
+        read, write = os.pipe()
+        os.close(read)
+        try:
+            subprocess.run(["bash", "-c", f"set -- {f.token} {shlex.quote(self.pi.bin + '/draws-txwav')}\n{script}"],
+                           stdin=subprocess.DEVNULL, stdout=write, stderr=write, timeout=20)
+        finally:
+            os.close(write)
+        until(lambda: self.pi.pin() == "lo" and not self.pi.send_left(), 4, "PTT off and nothing left")
+        result()
+
+    def test_a_draws_send_that_never_ends_is_ended_after_the_cut(self):
+        os.environ.update(FAKE_AUDIO_S="8", FAKE_HANG_S="60")
+        self.patch("CUT_END_S", 0.5)
+        f = self.frame()
+        result = self.send(f)
+        self.on_air()
+        f.cut("EMCON is on")
+        self.assert_cut(result(8), f)
 
     def test_a_prepared_reply_keeps_its_timed_go(self):
         os.environ["FAKE_AUDIO_S"] = "0.2"
@@ -623,11 +690,81 @@ class ControllerCall(unittest.TestCase):
     frame = T.UnitAleGrant.frame
     OWN = T.UnitAleGrant.OWN
 
-    def order(self):
+    def order(self, state="calling"):
         f = self.frame()
-        self.r.ale.frames = {7: {"state": "calling"}}
+        self.r.ale.frames = {7: {"state": state}}
         self.call("unit_ale_order", 7, dict(self.call_claim(), claim="C1"), self.call_order(f))
         return f
+
+    grant = T.UnitAleGrant.grant
+    answer_order = T.UnitAleGrant.order
+    claim = T.UnitAleGrant.claim
+
+    def answer(self):
+        """The answer to a call to this station, under the ale grant."""
+        self.grant()
+        f = self.frame()
+        self.r.ale.frames = {7: {"state": "responding"}}
+        self.call("unit_ale_order", 7, dict(self.claim(), claim="C1"), self.answer_order(f))
+        return f
+
+    def sent(self):
+        with open(os.path.join(self.pi.pi, "send.log")) as f:
+            return json.loads(f.readline())
+
+    def slow_copy_is_cut(self, order):
+        """A frame with no go? that still starts after EMCON: cut on the Pi, and never "cut" before that."""
+        os.environ.update(FAKE_COPY_S="2", FAKE_AUDIO_S="8")
+        order()
+        until(lambda: os.path.exists(os.path.join(self.pi.pi, "send.log")), what="draws-send started")
+        self.emcon = gale_rx.EMCON_ON_WHY
+        until(lambda: self.pi.cuts(), what="a cut order during the copy")
+        self.assertIsNone(self.sent()["go"], "no go?: the orders to the Pi are those of the base")
+        until(self.pi.keyed_ever, what="the frame reaches the Pi")
+        on = float(next(x[1] for x in self.pi.ptt() if x[0] == "on"))
+        self.assertEqual([k for e, k in self.events if e == "unit-cut" and k["ok"]], [], "never cut before that")
+        until(lambda: self.pi.pin() == "lo" and not self.pi.send_left(), 4, "the cut of the started frame")
+        off = next(float(x[1]) for x in self.pi.ptt() if x[0] == "off" and float(x[1]) > on)
+        print(f"\n  a frame with no go?: on the air {off - on:.3f} s here", file=sys.stderr)
+        print("DBG", on, self.pi.ptt()[-8:], [c["at"] for c in self.pi.cuts()][-6:],
+              [(k["attempt"], k["found"], k["lock"], k["pin"], k["exit"], k["ok"]) for e, k in self.events
+               if e == "unit-cut"], file=sys.stderr)
+        self.ended("cut")
+
+    def test_emcon_on_and_off_at_once_still_ends_the_links(self):
+        os.environ["FAKE_AUDIO_S"] = "8"
+        self.order()
+        until(self.pi.keyed_ever, what="the frame on the air")
+        self.emcon = gale_rx.EMCON_ON_WHY
+        until(lambda: any(f.ordered.is_set() for f in self.r.unit_frames), what="the watch's cut")
+        self.emcon = None
+        until(lambda: self.r.arq_emcon_on, 2, "the loop is told to end the links")
+        self.ended("cut")
+
+    def test_a_core_that_does_not_answer_cuts_and_ends_no_link(self):
+        os.environ["FAKE_AUDIO_S"] = "8"
+        self.order()
+        until(self.pi.keyed_ever, what="the frame on the air")
+        self.emcon = "the core does not answer"
+        self.ended("cut")
+        self.assertFalse(self.r.arq_emcon_on)
+
+    def test_emcon_during_the_copy_of_an_answer(self):
+        self.slow_copy_is_cut(self.answer)
+
+    def test_emcon_during_the_copy_of_an_acknowledgment(self):
+        self.slow_copy_is_cut(lambda: self.order("acknowledging"))
+
+    def test_a_lost_connection_before_the_cut_of_an_answer_is_not_known(self):
+        """No go?, the connection lost, and no order finds the program: never "cut"."""
+        p = unittest.mock.patch.object(radio_head, "CUT_LIMIT_S", 2.0)
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.update(FAKE_COPY_S="1", FAKE_LOSE="1", FAKE_AUDIO_S="0.2", FAKE_CUT_PYTHON="/bin/false")
+        self.answer()
+        until(lambda: os.path.exists(os.path.join(self.pi.pi, "send.log")), what="draws-send started")
+        self.emcon = gale_rx.EMCON_ON_WHY
+        self.ended("not known")
 
     def ended(self, emcon):
         until(lambda: self.r.done, 20, "the frame's end")
