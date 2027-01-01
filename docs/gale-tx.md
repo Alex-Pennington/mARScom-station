@@ -201,9 +201,9 @@ messages", "The send sequence" step 6 and "What gale-key keeps".
   `controller-unit` in the host file (default `gale-rx.service`). gale-key compares the whole
   path: the one `0::` line of `/proc/<pid>/cgroup` must equal the unit's control group. It asks
   systemd for that (`systemctl show -p ControlGroup --value UNIT`, the
-  system manager first, then `--user`) when it starts and, until it has an answer, again. A unit of the same name anywhere else, such as a user
-  unit made with `systemd-run --user --unit=gale-rx`, is not the controller. Anything else is
-  refused with "orders come from the station controller only: the peer does not run in
+  system manager first, then `--user`) when it starts and, until it has an answer, again. A unit
+  of the same name anywhere else, such as a user unit made with
+  `systemd-run --user --unit=gale-rx`, is not the controller. Anything else is refused with "orders come from the station controller only: the peer does not run in
   gale-rx.service". `status`, `revoke` and `unkey` stay open to the station user.
 - **The controller may start after gale-key.** While systemd names no control group for the
   unit, gale-key refuses every order from the controller, and `status` says so
