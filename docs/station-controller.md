@@ -2505,18 +2505,26 @@ same ssh. Nothing is installed. The controller sends it a line each 0.5 s, from 
 main loop, core or log does not stop the lines.
 
 - No line for 5 s is silence. The end of its input (gale-rx ended, ssh closed) is silence too. The watch then stops
-  the frame with the cut above. A gap of 3 s or less does not cut: TCP sends the lost lines again.
+  the frame with the cut above. In frames of 118 s with real packet loss, gaps of 1, 2 and 2.5 s never cut (2.5 s:
+  27 of 27). From a gap of 3 s a cut is possible (3 s in one of three series, 3.5 s in two of three): after a loss
+  TCP waits longer before each repeat, so the silence is longer than the gap. With the connection lost for good, PTT
+  is off 4.6 to 4.8 s after the loss.
 - It touches nothing while no process has the frame's token, so it never reaches the next frame. It ends after the
   line "end", after its cut, or after 135 s.
-- A frame that asks `go?` gets its go only when the watch says that it runs. Until then the go file says wait
-  (the timed go of `draws-send`). A watch that does not start means: not keyed.
+- A frame that asks `go?` gets its go only when the watch says that it runs (waited for at most 1 s at `go?`). A
+  watch that does not start means: not keyed.
 - An answer, an acknowledgment and a prepared RLSU reply do not wait for it. The log (`unit-watch`,
   `why_code=not-there`) says when it did not run.
 - A frame that the watch cut reads "not known". So does a frame for which a watch that ran does not say what it did.
   After the line "end" the controller waits 7 s for that answer, so a gap at a frame's end does no harm.
 - After a lost connection the controller sends no "end", and the watch cuts what is left of the frame.
-- **A lost connection of more than 5 s cuts a good frame without F11.** The screen says "not known", and no send goes
-  to the unit until gale-rx starts again. The operator does what that text says, as for each "not known".
+- **A network gap of 3 s or more can cut a good frame without F11.** The screen says "not known", and no send goes
+  to the unit until gale-rx starts again. When the watch ran and did not answer, the text says that the connection to
+  the Pi was lost and that the watch stops the frame about 5 s after that; it does not say that it did.
+
+**Start again after a halt.** The screen tells the operator to check that the radio does not transmit and then to turn
+the station computer off and on: the service starts with the computer. No button and no command is on the screen. At
+a terminal, `sudo systemctl restart gale-rx.service` does the same for gale-rx alone.
 
 **The next frame.** PTT off works on the pin, not on a frame. A frame has no result, and no next frame is ordered to
 the unit, before its cut orders have stopped.
@@ -2527,7 +2535,7 @@ the unit, before its cut orders have stopped.
 | `why_code` | Meaning | Effect |
 |---|---|---|
 | `not-keyed` | The Pi or `draws-send` says that nothing was keyed, or nothing was ordered | As not keyed |
-| `cut` | The proof above. Part of the frame can have gone out | The send is rejected. Nothing stops later sends |
+| `cut` | The proof above. Part of the frame can have gone out. The reason begins "cut on the air:", as the core puts "not keyed by the station controller:" before it | The send is rejected. Nothing stops later sends |
 | `run-to-end` | The Pi's transmit line shows PTT off before the time of the first cut order | As sent |
 | `not-known` | All other cases | As "may have gone out": no send to the unit until gale-rx is restarted |
 

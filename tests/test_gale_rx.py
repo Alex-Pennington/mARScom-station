@@ -8137,7 +8137,7 @@ class UnitAleGrant(unittest.TestCase):
         self.assertIn("allows no ale sends", self.call("unit_ale_gate", SVC_A))
         t["messages"]["automatic_modes"] = ["ale"]
         self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.call("unit_ale_gate", SVC_A))
+        self.assertIn("This radio sends nothing", self.call("unit_ale_gate", SVC_A))
         self.r.unit_halt = None
         self.emcon = "EMCON is on: nothing is sent"
         self.assertEqual(self.call("unit_ale_gate", SVC_A), "EMCON is on: nothing is sent")
@@ -8359,7 +8359,7 @@ class UnitAleGrant(unittest.TestCase):
         self.assertIn("not the one built", self.refused(o))
         self.assertIn("driver is not open", self.refused(self.order(f)))
         self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.refused(self.order(f)))
+        self.assertIn("This radio sends nothing", self.refused(self.order(f)))
         self.r.unit_halt = None
         self.r.conf["draws-ssh-hold"] = "no"
         self.assertIn("draws-ssh-hold", self.refused(self.order(f)))
@@ -8726,7 +8726,7 @@ class UnitAleGrant(unittest.TestCase):
                       "no ale grant and no attestation asked: past every gate, to the driver")
         self.assertEqual(self.reads, [], "the call read nothing back")
         self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.call_refused(self.call_claim(), self.call_order(f)))
+        self.assertIn("This radio sends nothing", self.call_refused(self.call_claim(), self.call_order(f)))
         self.r.unit_halt = None
         self.r.conf["draws-ssh-hold"] = "no"
         self.assertIn("draws-ssh-hold", self.call_refused(self.call_claim(), self.call_order(f)))

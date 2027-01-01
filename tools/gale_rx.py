@@ -5736,7 +5736,7 @@ class Runner:
         if why is None and mode not in table["messages"]["automatic_modes"]:
             why = f"service {services.shown(svc)} allows no {mode} sends (its table's automatic_modes)"
         if why is None and self.unit_halt:
-            why = f"no send to the 857Draws unit until gale-rx is restarted: {self.unit_halt}"
+            why = radio_head.HALTED_LATER
         if why is None and seconds is not None:
             why = self.unit_key_refusal(table, seconds)
         if why is None:
@@ -5896,7 +5896,7 @@ class Runner:
         if why is None and not table["transmit"]:
             why = f"service {services.shown(svc)} only receives on this station"
         if why is None and self.unit_halt:
-            why = f"no send to the 857Draws unit until gale-rx is restarted: {self.unit_halt}"
+            why = radio_head.HALTED_LATER
         if why is None:
             why = self.unit_key_refusal(table, seconds)
         if why is None:
@@ -7421,7 +7421,7 @@ class Runner:
         if self.unit():
             outbox = self.unit_spool()
             if why is None and self.unit_halt:
-                why = f"no send to the 857Draws unit until gale-rx is restarted: {self.unit_halt}"
+                why = radio_head.HALTED_LATER
             if why is None and kind != "operator":
                 if not automatic or standing not in UNIT_TRAFFIC_MODES:
                     why = "the radio head takes automatic traffic only under machine or auto_qsl"
@@ -7970,7 +7970,7 @@ class Runner:
         table = self.tables[s["c"]["service"]]
         why = self.unit_key_refusal(table, s.get("wav_s"))
         if why is None and self.unit_halt:
-            why = f"no send to the 857Draws unit until gale-rx is restarted: {self.unit_halt}"
+            why = radio_head.HALTED_LATER
         if why is None:
             # EMCON, checked again at the moment of the send: no gale-key checks it for this radio.
             why = self.emcon_refusal()

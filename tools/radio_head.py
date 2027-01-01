@@ -127,9 +127,14 @@ SEND_NOT_KEYED_WHY = {
     10: "the copy of the burst to the 857Draws unit failed or did not verify (draws-send exit 10): "
         "nothing was keyed",
 }
-RESTART = "Check that the radio does not transmit, check the Pi, then run: sudo systemctl restart gale-rx.service"
-MAY_HAVE_GONE = ("the burst may have gone out (draws-send exit {code}): it is never sent again automatically. "
-                 + RESTART)
+# What the operator reads: a person can turn the computer off and on, which starts gale-rx. Each result that halts
+# the unit ends with HALTED_NOW, each later refusal is HALTED_LATER; both stay inside the 200 characters that the
+# status and the ALE outcomes keep.
+HALTED_NOW = ("This radio sends nothing now. Check that the radio does not transmit. Then turn the station computer "
+              "off and on.")
+HALTED_LATER = ("This radio sends nothing: an earlier frame ended without proof. Check that the radio does not "
+                "transmit. Then turn the station computer off and on.")
+MAY_HAVE_GONE = "may have gone out (draws-send exit {code}): not known, never sent again. " + HALTED_NOW
 
 
 # The unit's transmit gate (docs/station-controller.md, "The dummy-load interlock"): the Pi's own
@@ -504,14 +509,14 @@ CUT_PTT_S, CUT_PROG_S = 2, 6  # the limits in the cut script: each draws-ptt, an
 CUT_LOST_S = CUT_PROG_S + 3 * CUT_PTT_S + 2
 # The watch of the connection (a script of the controller's own, on the Pi beside each frame).
 WATCH_BEAT_S = 0.5  # this host sends a line this often
-WATCH_SILENCE_S = 5.0  # no line for this long: the watch cuts the frame by itself
+WATCH_SILENCE_S = 5.0  # no line for this long: the watch cuts the frame (a network gap of 2.5 s never does)
 WATCH_LIMIT_S = 135.0  # the watch ends by itself: TX_MAX_SECONDS (120) and a margin
 WATCH_END_S = WATCH_SILENCE_S + 2.0  # the answer to "end" is waited for this long: a gap the watch itself bears
 WATCH_NOT_THERE = "the watch of the connection did not start on the Pi: nothing was keyed"
-WATCH_CUT = ("the Pi had no word from this host, and its watch stopped the frame: it is not known how much went out; "
-             "it is never sent again automatically")
-WATCH_NO_WORD = ("the watch on the Pi did not say whether it stopped the frame: it is not known whether all of it went "
-                 "out; it is never sent again automatically")
+WATCH_CUT = "The Pi had no word; its watch stopped the frame: how much went out is not known."
+WATCH_NO_WORD = "Connection to the Pi lost: the watch stops the frame about 5 s after; amount unknown."
+WATCH_LAST_S = 1.0  # a "cut" the watch has said already is waited for this long when draws-send ends not known
+LOST_EXITS = (None, 11, 143, 255, -9)  # draws-send's ends that a lost connection gives
 CUT_PI_PROG = r'''
 import fcntl, os, re, signal, subprocess, sys, time
 token, txwav, ptt, lock = sys.argv[1:5]
@@ -1130,7 +1135,7 @@ class Frame:
         if not ordered:
             return out
 
-        unknown = ": it is not known whether the frame was cut, and it may have gone out. " + RESTART
+        unknown = ": not known, may have gone out. " + HALTED_NOW
 
         def orders_ended():
             """No result before the cut orders have stopped, so none reaches the next frame's PTT."""
@@ -1139,8 +1144,10 @@ class Frame:
         def said(keyed, state, why):
             if state != "not known" and not orders_ended():
                 keyed, state, why = None, "not known", unknown
-            got = Outcome(keyed, out.code, f"{self.cause}{why}", started=out.started, ended=out.ended, tx=out.tx,
-                          copy_end=out.copy_end)
+            # The core puts "not keyed by the station controller: " before a refused send: a cut says so first.
+            fact = "cut on the air: " if state == "cut" else ""
+            got = Outcome(keyed, out.code, f"{fact}{self.cause}{why}", started=out.started, ended=out.ended,
+                          tx=out.tx, copy_end=out.copy_end)
             got.emcon = state
             return got
         if out.keyed is False:  # the Pi said so, or draws-send never ran
@@ -1157,8 +1164,7 @@ class Frame:
         if ptt_off and self.settled.is_set() and not self.unheard and self.ats and ptt_off < min(self.ats):
             return said(True, "run to its end", ", after the Pi's PTT off: the frame ran to its end")
         if self.proven:
-            return said(False, "cut", ": the frame was cut and PTT is off (the Pi's pin read low); part of it may "
-                                      "have gone out")
+            return said(False, "cut", ". Part of the frame may have gone out. PTT is off (the Pi's pin reads low).")
         return said(None, "not known", unknown)
 
 
@@ -1731,22 +1737,27 @@ class DrawsUnit:
             answer.stop()
         if out.keyed is None:
             watch.drop()  # the connection may be lost: the watch cuts after its silence
+            if watch.ready.is_set():
+                watch.answered.wait(WATCH_LAST_S)
         else:
             watch.end()
         ready = watch.ready.is_set()
         if frame.log:
-            frame.log("unit-watch", ok=ready, why_code="cut" if watch.cut else "ran" if ready else "not-there")
+            frame.log("unit-watch", ok=ready, why_code="cut" if watch.cut else "ran" if watch.quiet
+                      else "no-answer" if ready else "not-there")
         why, state = None, None
         if out.keyed is True and (watch.cut or (ready and not watch.quiet)):
             why, keyed, state = WATCH_CUT if watch.cut else WATCH_NO_WORD, None, "not known"
         elif out.keyed is None and watch.cut:
             why, keyed, state = WATCH_CUT, None, "not known"
+        elif out.keyed is None and ready and not watch.quiet and out.code in LOST_EXITS:
+            why, keyed, state = WATCH_NO_WORD, None, None  # no cut order and no cut said
         elif out.keyed is False and gated and not frame.quick and not ready and out.code == 4:
             why, keyed = WATCH_NOT_THERE, False
         if why is None:
             return out
         if keyed is None:
-            why = f"{why}. {RESTART}"
+            why = f"{why} {HALTED_NOW}"
         got = Outcome(keyed, out.code, why, started=out.started, ended=out.ended, tx=out.tx, copy_end=out.copy_end)
         got.emcon = state
         return got

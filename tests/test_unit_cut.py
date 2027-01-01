@@ -379,7 +379,7 @@ class Driver(unittest.TestCase):
 
     def assert_cut(self, out, frame):
         self.assertEqual((out.emcon, out.keyed), ("cut", False), out.why)
-        self.assertIn("the frame was cut and PTT is off", out.why)
+        self.assertIn("cut on the air: ", out.why)
         self.assertTrue(frame.proven)
         self.assertEqual(self.pi.pin(), "lo")
         self.assertEqual(self.pi.send_left(), [], "neither the send program nor its player is left")
@@ -979,7 +979,7 @@ class ControllerMessage(T.Base):
         until(lambda: self.pi.pin() == "hi", 20, "PTT on")
         t0 = time.time()
         self.f11()
-        self.assertIn("the frame was cut", self.rejected(c))
+        self.assertIn("cut on the air", self.rejected(c))
         self.assertEqual((self.pi.pin(), self.pi.send_left()), ("lo", []))
         off = next(float(x[1]) for x in self.pi.ptt() if x[0] == "off" and float(x[1]) > t0)
         print(f"\n  F11 at the controller to PTT off here (a message): {off - t0:.3f} s", file=sys.stderr)
@@ -1047,6 +1047,20 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin") // GPIO12 = output"; fi
             print(f"\n  the real programs: PTT off {time.monotonic() - t0:.3f} s after the order", file=sys.stderr)
             t.join(25)
         self.assertEqual((got[0].emcon, got[0].code), ("cut", 143), got[0].why)
+
+class TheWords(unittest.TestCase):
+    """What the operator reads at a halt stays whole where it is cut at 200 characters (status, ALE outcomes)."""
+
+    def test_the_result_of_the_frame_and_the_refusal_keep_the_instruction(self):
+        causes = (gale_rx.UNIT_CUT_ON, gale_rx.UNIT_CUT_UNKNOWN)
+        results = [f"{c}: not known, may have gone out. {radio_head.HALTED_NOW}" for c in causes]
+        results += [f"{w} {radio_head.HALTED_NOW}" for w in (radio_head.WATCH_CUT, radio_head.WATCH_NO_WORD)]
+        results += [radio_head.MAY_HAVE_GONE.format(code=c) for c in (143, "none within 136 s")]
+        for text in results + [radio_head.HALTED_LATER]:
+            with self.subTest(text=text):
+                self.assertLessEqual(len(text), 200)
+                self.assertTrue(gale_rx.plain_why(text).endswith("turn the station computer off and on."))
+
 
 class TheGo(unittest.TestCase):
     """The answer to go? through the go FIFO, with draws-send's own kind of read."""
@@ -1217,7 +1231,7 @@ class TheWatch(unittest.TestCase):
     def test_a_frame_the_watch_cut_or_may_have_cut_never_reads_sent(self):
         os.environ["FAKE_AUDIO_S"] = "0.5"
         self.patch("WATCH_END_S", 0.5)
-        for mode, words in (("WATCH cut", "its watch stopped the frame"), ("silent", "did not say whether")):
+        for mode, words in (("WATCH cut", "its watch stopped the frame"), ("silent", "Connection to the Pi lost")):
             with self.subTest(mode=mode):
                 os.environ["FAKE_WATCH"] = mode
                 f = self.frame()
