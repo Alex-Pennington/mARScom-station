@@ -943,6 +943,14 @@ above).
   A net call-up can also bind `required_channel` to its non-ARQ submission.
   The controller selects its channel as usual and refuses the submission if the
   selected label differs from that requirement.
+  The core names the message's recipient in `recipient` with every submission, and the reply repeats it.
+  While a 5066 link is up, an operator's message goes on that link with ARQ. The link reaches one
+  station, so a message for another station, for all stations or with no recipient is refused
+  before anything is keyed. The controller knows the linked station only by its addresses in the
+  service's 5066 peer map. A message for the linked station under a call that is not in that map is
+  refused too, and the reason says that the station does not know the call as an address of the
+  linked station. The controller does not guess a match. The operator ends the link, then sends the
+  message again.
   For SAP 14 the request also carries `standing` (`machine`, `routing` or
   `auto_qsl`). The binding is to the submitting process, service, SAP,
   connection and U_PDU digest. SAP 13 does not carry a standing mode.
