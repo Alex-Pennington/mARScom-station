@@ -2478,12 +2478,16 @@ installed on the Pi.
 
 The cut uses the `draws-ptt` beside `PI_TXWAV`, not `DRAWS_PTT` of `station.env`.
 
-**Proof.** A frame is `cut` only when its processes are gone, the transmit lock is free and the pin reads low. An
-order that finds no send program proves this only when it started after `draws-send` ended, and, for a frame with no
-go file, only when the connection was not lost. If one of these is missing, the controller orders the cut again, each
-second, for at most 130 s. The Pi's own limit (`TX_MAX_SECONDS`, 120 s) has ended the frame before that. When the
-first order has no answer after 1 s, a second one runs beside it over a connection of its own. An order that reaches
-its limit of 12 s without an answer makes the result "not known": its script can still run on the Pi. If a result of
+**Proof.** A frame is `cut` only when an order found its send program, its processes are gone, the transmit lock is
+free and the pin reads low. Finding nothing shows nothing: the frame can have gone to its end, or not have started.
+So F11 in a frame's last moment can read "not known" and stop the sends until gale-rx starts again; this is the safe
+side. Without a proof, the controller orders the cut again, each second, for at most 130 s, and stops early when
+`draws-send` has ended and nothing is left on the Pi. The Pi's own limit (`TX_MAX_SECONDS`, 120 s) has ended the
+frame before that. When the first order has no answer after 1 s, a second one runs beside it over a connection of its
+own. An order that was not heard to its end can still run on the Pi. With a proof from another order, or when nothing
+was keyed, the controller waits until that script cannot run any more (14 s), and then gives the result. Without one,
+the result is "not known". "run to its end" needs the program's PTT off before the earliest PTT off that any order can
+have given, and an answer from each order. If a result of
 `draws-send` is not known, the controller continues to ask for EMCON for those 130 s and can still cut the frame. A
 `draws-send` that does not end 2 s after the last cut order is ended on this host.
 
@@ -2500,7 +2504,10 @@ main loop, core or log does not stop the lines.
 - An answer, an acknowledgment and a prepared RLSU reply do not wait for it. The log (`unit-watch`,
   `why_code=not-there`) says when it did not run.
 - A frame that the watch cut reads "not known". So does a frame for which a watch that ran does not say what it did.
+  After the line "end" the controller waits 7 s for that answer, so a gap at a frame's end does no harm.
 - After a lost connection the controller sends no "end", and the watch cuts what is left of the frame.
+- **A lost connection of more than 5 s cuts a good frame without F11.** The screen says "not known", and no send goes
+  to the unit until gale-rx starts again. The operator does what that text says, as for each "not known".
 
 **The next frame.** PTT off works on the pin, not on a frame. A frame has no result, and no next frame is ordered to
 the unit, before its cut orders have stopped.

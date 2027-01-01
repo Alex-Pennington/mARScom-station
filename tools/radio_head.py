@@ -497,11 +497,14 @@ CUT_LIMIT_S = 130.0  # and until then: the Pi's own limit (TX_MAX_SECONDS, 120 s
 CUT_ORDER_TIMEOUT_S = 12.0  # one cut order, the whole of it
 CUT_HEDGE_S = 1.0  # the first order has no answer by then: a second runs beside it, over its own connection
 CUT_END_S = 2.0  # draws-send still runs this long after the last cut order: it is ended here
+CUT_PTT_S, CUT_PROG_S = 2, 6  # the limits in the cut script: each draws-ptt, and the stop program
+# A cut script that was not heard out cannot run longer than this (three draws-ptt and the program), and a margin.
+CUT_LOST_S = CUT_PROG_S + 3 * CUT_PTT_S + 2
 # The watch of the connection (a script of the controller's own, on the Pi beside each frame).
 WATCH_BEAT_S = 0.5  # this host sends a line this often
 WATCH_SILENCE_S = 5.0  # no line for this long: the watch cuts the frame by itself
 WATCH_LIMIT_S = 135.0  # the watch ends by itself: TX_MAX_SECONDS (120) and a margin
-WATCH_END_S = 2.0  # the watch's answer to "end" is waited for this long
+WATCH_END_S = WATCH_SILENCE_S + 2.0  # the answer to "end" is waited for this long: a gap the watch itself bears
 WATCH_NOT_THERE = "the watch of the connection did not start on the Pi: nothing was keyed"
 WATCH_CUT = ("the Pi had no word from this host, and its watch stopped the frame: it is not known how much went out; "
              "it is never sent again automatically")
@@ -644,13 +647,13 @@ say("CUT lock %s" % state)
 CUT_PI_SCRIPT = r'''trap '' PIPE
 ptt="$(dirname -- "$2")/draws-ptt"
 at="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
-off() { timeout -s KILL 2 "$ptt" off </dev/null >/dev/null 2>&1; }
+off() { timeout -s KILL ''' + str(CUT_PTT_S) + r''' "$ptt" off </dev/null >/dev/null 2>&1; }
 off
 echo "CUT at $at"
 lock="$(. ''' + GATE_PI_ENV + ''' >/dev/null 2>&1; printf %s "${DRAWS_LOCK:-}")"
-timeout -s KILL 6 /usr/bin/python3 -I -c ''' + shlex.quote(CUT_PI_PROG) + ''' "$1" "$2" "$ptt" "${lock:-/run/lock/draws-tx.lock}" </dev/null
+timeout -s KILL ''' + str(CUT_PROG_S) + r''' /usr/bin/python3 -I -c ''' + shlex.quote(CUT_PI_PROG) + ''' "$1" "$2" "$ptt" "${lock:-/run/lock/draws-tx.lock}" </dev/null
 off
-echo "CUT pin $(timeout -s KILL 2 "$ptt" status </dev/null 2>/dev/null)"
+echo "CUT pin $(timeout -s KILL ''' + str(CUT_PTT_S) + r''' "$ptt" status </dev/null 2>/dev/null)"
 echo "CUT end"
 '''
 # This host's part: $1 the settings file, $2 the Pi's script, $3 the token.
@@ -891,12 +894,15 @@ class Frame:
         self.lost = False  # and with no word from the Pi
         self.found = False  # a cut order found the frame's send program
         self.open = False  # a cut order's script may still run on the Pi
+        self.open_until = 0.0  # and cannot any more from then on (time.monotonic())
+        self.sure = False  # draws-send says that nothing was keyed
+        self.ats = []  # the Pi's times before the first PTT off of each answered cut order
+        self.unheard = False  # an order gave no such time: it may have given PTT off at any moment
         self.give_up = threading.Event()  # draws-send did not end after the cut orders: it is ended here
         self.live = False  # draws-send runs, or ended without the Pi's word
         self.until = None  # the watch of a live frame ends then (time.monotonic())
         self.cause = None
         self.proven = False
-        self.at = None  # the Pi's time before the first cut order's PTT off, when that order was answered
 
     def cut(self, cause):
         """Stop this frame: no start, and a cut of what is on the Pi. cause: the words the operator reads.
@@ -957,6 +963,8 @@ class Frame:
                 _k, after, rep = heard()
                 if self.proven or time.monotonic() >= end:
                     break
+                if after and rep.proven and not (self.lost and self.go is None):
+                    break  # nothing is left to stop, and nothing was found: "not known"
                 # After an order that got no answer, one goes over a connection of its own: the held one
                 # may be the lost one.
                 answered = rep.code == 0
@@ -965,6 +973,10 @@ class Frame:
                 self.stop.wait(CUT_EARLY_S if early else CUT_EVERY_S)
             while out:  # no frame is ended while an order runs
                 heard()
+            # With a proof from another order, or nothing keyed, a lost script is waited out: no halt.
+            if self.open and (self.proven or self.sure):
+                time.sleep(max(0.0, self.open_until - time.monotonic()))
+                self.open = False
             # A local draws-send that still does not end is ended here, so the frame gets its result.
             if not self.stop.is_set() and not self.ended.wait(CUT_END_S):
                 self.give_up.set()
@@ -974,14 +986,17 @@ class Frame:
 
     def _heard(self, n, after, rep):
         """One cut order's answer."""
-        if n == 1:
-            # Only the first order's time: one whose answer was lost may have given PTT off earlier.
-            self.at = rep.at
+        # Orders run side by side: any one may have given the first PTT off.
+        if rep.at:
+            self.ats.append(rep.at)
+        else:
+            self.unheard = True
         self.found = self.found or bool(rep.found)
-        self.open = self.open or rep.open
-        # Finding nothing proves nothing while the frame can still start on the Pi: while draws-send runs,
-        # and, with no go file, after a lost connection.
-        proven = rep.proven and (self.found or (after and not (self.lost and self.go is None)))
+        if rep.open:
+            self.open, self.open_until = True, time.monotonic() + CUT_LOST_S
+        # "cut" only when an order found the frame's send program: finding nothing shows nothing, as the frame
+        # may have gone to its end, or not have started yet.
+        proven = rep.proven and self.found
         self.proven = self.proven or proven
         if self.log:
             self.log("unit-cut", ok=proven, why_code="cut" if proven else "not-known", attempt=n, exit=rep.code,
@@ -993,6 +1008,7 @@ class Frame:
         with self.lock:
             ordered = self.ordered.is_set()
             self.live = self.lost = out.keyed is None  # every end that is not known
+        self.sure = out.keyed is False
         self.ended.set()
         if not ordered:
             return out
@@ -1002,7 +1018,7 @@ class Frame:
 
         def orders_ended():
             """No result before the cut orders have stopped, so none reaches the next frame's PTT."""
-            return self.settled.wait(CUT_LIMIT_S + 2 * CUT_ORDER_TIMEOUT_S + CUT_END_S) and not self.open
+            return self.settled.wait(CUT_LIMIT_S + 2 * CUT_ORDER_TIMEOUT_S + CUT_END_S + CUT_LOST_S) and not self.open
 
         def said(keyed, state, why):
             if state != "not known" and not orders_ended():
@@ -1017,12 +1033,14 @@ class Frame:
         self.tried.wait(CUT_ORDER_TIMEOUT_S + 2)
         # Exit 0 alone says nothing after a cut order: PTT off leaves the program to run on and end well.
         ptt_off = (out.tx or {}).get("ptt_off")
-        if ptt_off and self.at and ptt_off < self.at:  # whatever ended the program after its PTT off
-            self.stop.set()
-            return said(True, "run to its end", ", after the Pi's PTT off: the frame ran to its end")
+        if ptt_off and self.ats and ptt_off < min(self.ats):
+            self.stop.set()  # no further order: its PTT off could reach the next frame
         orders_ended()
-        # Exit 0 with no order that found the program: it ran to its end, or was cut, and neither is shown.
-        if self.proven and (self.found or out.code != SEND_KEYED):
+        # "run to its end" only when the program's PTT off came before the earliest that any order can have
+        # given, and each order was heard. Whatever ended the program after its PTT off.
+        if ptt_off and self.settled.is_set() and not self.unheard and self.ats and ptt_off < min(self.ats):
+            return said(True, "run to its end", ", after the Pi's PTT off: the frame ran to its end")
+        if self.proven:
             return said(False, "cut", ": the frame was cut and PTT is off (the Pi's pin read low); part of it may "
                                       "have gone out")
         return said(None, "not known", unknown)

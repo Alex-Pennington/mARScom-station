@@ -556,8 +556,8 @@ class Driver(unittest.TestCase):
         self.assertEqual(len(self.pi.cuts()), 3)
 
     def test_a_held_connection_that_hangs_does_not_hold_the_cut(self):
-        """The real limits: PTT is off in about CUT_HEDGE_S, by a second order over its own connection. The
-        first one is never answered and its script could still run on the Pi, so the result is "not known"."""
+        """The real limits: PTT is off in about CUT_HEDGE_S, by a second order over its own connection, which
+        proves the cut. The first one is never answered, so the result waits until its script cannot run."""
         os.environ["FAKE_MASTER_DEAD"] = "1"
         run = tempfile.mkdtemp(dir=self.d)
         os.chmod(run, 0o700)
@@ -572,8 +572,9 @@ class Driver(unittest.TestCase):
         until(lambda: self.pi.pin() == "lo", 3, "PTT off")
         off = next(float(x[1]) for x in self.pi.ptt() if x[0] == "off" and float(x[1]) > before) - before
         print(f"\n  held connection hung: F11's order to PTT off here: {off:.3f} s", file=sys.stderr)
-        out = result()
-        self.assertEqual((out.emcon, out.keyed), ("not known", None), out.why)
+        out = result(40)
+        self.assertGreater(time.time() - before, radio_head.CUT_ORDER_TIMEOUT_S + radio_head.CUT_LOST_S - 1)
+        self.assertEqual((out.emcon, out.keyed), ("cut", False), out.why)
         argvs = [c["argv"] for c in self.pi.cuts()]
         self.assertTrue(any(x.startswith("ControlPath=") for x in argvs[0]))
         self.assertFalse(any(x.startswith("ControlPath=") for x in argvs[1]))
@@ -1060,6 +1061,31 @@ class TheWatch(unittest.TestCase):
             while time.monotonic() < end:  # the main thread is busy
                 sum(range(1000))
         out = result(long + 25 if long else 25)
+        self.assertEqual((out.keyed, out.emcon, self.said()), (True, None, ["ran"]), out.why)
+
+    def test_a_gap_of_3_seconds_over_the_end_of_a_frame_reads_sent(self):
+        """The lines are held back, as TCP holds them, from before the frame's end until 3 s later."""
+        os.environ["FAKE_AUDIO_S"] = "2"
+        gap, held, line = threading.Event(), [], radio_head.Watch._line
+
+        def hold(w, data):
+            if gap.is_set():
+                held.append((w, data))
+            else:
+                line(w, data)
+        p = unittest.mock.patch.object(radio_head.Watch, "_line", hold)
+        p.start()
+        self.addCleanup(p.stop)
+        result = self.send(self.frame())
+        self.on_air()
+        time.sleep(1.0)
+        gap.set()
+        time.sleep(3.0)
+        gap.clear()
+        for w, data in held:
+            line(w, data)
+        self.assertIn(b"end\n", [data for _w, data in held], "the frame ended inside the gap")
+        out = result()
         self.assertEqual((out.keyed, out.emcon, self.said()), (True, None, ["ran"]), out.why)
 
     def test_the_controller_killed_in_the_middle_of_a_frame(self):
