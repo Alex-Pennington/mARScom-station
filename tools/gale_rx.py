@@ -3795,8 +3795,7 @@ class Runner:
             self.desync("readback mismatch")
             return {"set": True, "readback_ok": False, "at": utc_text(self.clock.now()), **diag}
         self.tune_failures = 0
-        # A radio head's claim tune counts as a change: its helpers cannot read a dial turned by hand.
-        if getattr(self, "tuned", None) != (hz, mode) or (unit and claim is not None):
+        if getattr(self, "tuned", None) != (hz, mode):
             self.dial_changes = getattr(self, "dial_changes", 0) + 1
             self.tell_dial()
         self.tuned = (hz, mode)
@@ -5479,12 +5478,25 @@ class Runner:
                     "the tuner did not answer: the radio is tuned, and nothing may key yet")
         return done
 
+    def unit_dial_turned(self, row):
+        """True unless a radio head's dial, read before the set, is the channel's in DIG: it may have been
+        turned by hand. A read that fails counts as turned. Nothing here logs the dial."""
+        if self.cat is None:
+            return True
+        try:
+            got = self.cat.identify()
+        except CatError:
+            return True
+        return (got["hz"], got["mode"]) != (row["dial_hz"], radio_head.DATA_MODE)
+
     def claim_tune(self, c, row):
         """Send sequence, steps 3 and 4: tune from the channel table under the claim (frequency, mode
         DIG, frequency again, read back), tell the tuner, then a fresh read: dial and mode must be
         the channel's. None when there, else the reason."""
         target = {"kind": "claim", "hz": row["dial_hz"], "mode": DEFAULT_MODE, "designator": row["label"],
                   "service": row["service"]}
+        if self.unit() and self.unit_dial_turned(row):
+            self.tuned = None  # the set below counts as a change
         r = self.tune(target, claim=c)
         if not r.get("readback_ok"):
             return "the radio was not tuned: " + str(r.get("refused") or r.get("deferred") or r.get("error")
