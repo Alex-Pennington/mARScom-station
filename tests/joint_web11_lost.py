@@ -15,12 +15,15 @@ as audio through gale-key (arq_audio), not on s5066-channel.
                     emcon (A's operator sets EMCON on), notx (A's transmitter does not run); HOW non-arq (transport non-arq: the controller puts it on
                     the link by itself) or core (no transport: the core itself asks for ARQ). Repeatable.
 
+--self-check alone: planted records through the reader and the rule, with no stand.
+
 Exit 0: the rule holds in every case. Exit 1: it does not. Exit 2: a case did not run.
 
 The other arguments are joint_web11.py's. The only addition to the station code is a log of the bytes that
 the controller's SIS server writes, appended to the stand's own copy of sis.py.
 """
 import argparse
+import datetime
 import json
 import os
 import pathlib
@@ -53,6 +56,77 @@ Server._send = _send_logged
 '''
 
 
+def settled(a, x):
+    """The exchange of the message before is complete, from both controllers' status.arq: nothing with the node, no
+    frame ordered or on the air, and X has received the ACK that A ordered after X's confirmation (DATA-ACK)."""
+    if any(q.get("state") == "with the node" for q in a.get("requests") or []):
+        return False
+    for arq in (a, x):
+        if (arq.get("test_hold") or {}).get("held"):
+            return False
+        for e in arq.get("tx") or []:
+            if e.get("state") is not None or e.get("result") not in ("sent", "refused", "cancelled"):
+                return False
+            if e.get("ptt_on") and not e.get("done_at"):
+                return False
+    confirmed = [r["at"] for r in a.get("rx") or [] if r.get("type") == "DATA-ACK"]
+    if not confirmed:
+        return False
+    acks = [e.get("ordered_at") or e["at"] for e in a.get("tx") or [] if e.get("result") == "sent"
+            and e["at"] >= confirmed[-1] and any(f.get("type") == "ACK-ONLY" for f in e.get("frames") or [])]
+    return bool(acks) and any(r.get("type") == "ACK-ONLY" and r["at"] >= acks[-1] for r in x.get("rx") or [])
+
+
+def keyed_after(tx, played, submitted):
+    """What was keyed for the message submitted at `submitted` (the controller's own stamp): each frame keyed whose
+    order came after it, and each 5066 audio that started after it."""
+    start = datetime.datetime.fromisoformat(submitted.replace("Z", "+00:00")).timestamp()
+    frames = [e for e in tx if (e.get("result") == "sent" or e.get("ptt_on") or e.get("key_at"))
+              and (e.get("ordered_at") or e["at"]) >= submitted]
+    audio = [x for x in played if "arq-" in x and json.loads(x).get("start", 0) >= start]
+    return frames, audio
+
+
+def judge(kind, state, texts, frames, audio):
+    keyed = bool(frames or audio)
+    rule = {"the message is not shown as delivered": state not in (None, "delivered", "acked"),
+            **{f'{name}: {"no " if keyed else ""}"not keyed"': bool(text) and ("not keyed" in text) != keyed
+               for name, text in texts.items()}}
+    rule["nothing was keyed" if kind == "notx" else "frames were keyed"] = keyed != (kind == "notx")
+    return rule
+
+
+def self_check():
+    """Planted records through the reader and the rule, no stand. The times are those of the run of 2027-01-01."""
+    def at(sec):
+        return f"2027-01-01T22:55:{sec}Z"
+
+    def tx(ordered, kind, done=True):
+        return {"at": at(ordered), "ordered_at": at(ordered), "ptt_on": at(ordered), "result": "sent", "state": None,
+                "frames": [{"type": kind}], **({"done_at": at(ordered)} if done else {})}
+
+    submitted, words = at("13.020"), {"row last_error": "not keyed: not delivered: this station did not transmit"}
+    ack, data = tx("08.907", "ACK-ONLY"), tx("13.500", "DATA-ONLY")
+    a = {"rx": [{"type": "DATA-ACK", "at": at("08.285")}], "tx": [ack]}
+    x = {"rx": [{"type": "ACK-ONLY", "at": at("11.815")}]}
+    seen = {}
+    for name, planted, want in (("the ACK-ONLY ordered before the submit: PASS", [ack], True),
+                                ("a frame ordered after the submit: FAIL", [ack, data], False)):
+        rule = judge("notx", "failed", words, *keyed_after(planted, [], submitted))
+        seen[f"{name} (got {'PASS' if all(rule.values()) else 'FAIL'})"] = all(rule.values()) is want
+    late = json.dumps({"start": datetime.datetime.fromisoformat(at("14.000").replace("Z", "+00:00")).timestamp(),
+                       "args": ["keyed/arq-1-1.wav"]})
+    seen["5066 audio started after the submit: FAIL"] = not all(
+        judge("notx", "failed", words, *keyed_after([ack], [late], submitted)).values())
+    seen["settled: the exchange complete"] = settled(a, x)
+    seen["not settled: the ACK not yet ordered"] = not settled({**a, "tx": []}, x)
+    seen["not settled: the ACK on the air"] = not settled({**a, "tx": [tx("08.907", "ACK-ONLY", done=False)]}, x)
+    seen["not settled: X has not received the ACK"] = not settled(a, {"rx": []})
+    for name, ok in seen.items():
+        print(f"{'ok ' if ok else 'NOT'} {name}")
+    return 0 if all(seen.values()) else 1
+
+
 def node_pid(args, side, work):
     mark = f"{work}/stand/{side}/priv/s5066-node-"
     for line in subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.splitlines():
@@ -83,7 +157,9 @@ def one_case(args, rt_stand, kind, how, work, tapfile):
         up, out["link before"] = j.link_state()
         if not up:
             raise rt_stand.StandError(f"the 5066 link is not up: {out['link before']}")
-        time.sleep(3)
+        # The event, not a time: the first message's exchange is over, and then nothing moves.
+        if not t.until(lambda: settled(j.arq(j.a), j.arq(j.x)), 60) or not j.quiet():
+            raise rt_stand.StandError(f"the first message's exchange did not complete: {j.arq(j.a).get('tx')}")
         # stand roots are named work/stand; the node's config sits under it
         if kind == "notx":
             unit = stand.units.name(j.a.kind("appa"))
@@ -95,7 +171,8 @@ def one_case(args, rt_stand, kind, how, work, tapfile):
                 raise rt_stand.StandError("X's s5066-node process is not found")
             os.kill(frozen, signal.SIGSTOP)
             out["fault"] = f"SIGSTOP of X's s5066-node, process {frozen}"
-        before = j.keyed()
+        played_before = len(j.keyed()[1])
+        earlier = {q.get("sha256") for q in j.arq(j.a).get("requests") or []}
         x_rx = len(j.arq(j.x).get("rx") or [])
         tap_before = len(t.lines(tapfile))
         core_log = os.path.join(stand.logdir, "a-core.log")
@@ -105,7 +182,11 @@ def one_case(args, rt_stand, kind, how, work, tapfile):
 
         def act():
             # Once frames of this message are keyed, end the wait in the case's way.
-            if not t.until(lambda: j.since(before)[0] or stop.is_set(), 60) or stop.is_set():
+            def keyed_now():
+                mine = [q for q in j.arq(j.a).get("requests") or [] if q.get("sha256") not in earlier]
+                return mine and keyed_after(j.arq(j.a).get("tx") or [], [], mine[-1]["submitted_at"])[0]
+
+            if not t.until(lambda: keyed_now() or stop.is_set(), 60) or stop.is_set():
                 return
             time.sleep(6)
             acted["at"] = rt_stand.utc(time.time()) if hasattr(rt_stand, "utc") else time.time()
@@ -131,14 +212,17 @@ def one_case(args, rt_stand, kind, how, work, tapfile):
             out["action"] = acted
         first_row = sent.get("row")
         time.sleep(10)  # a late answer may still change it
-        tx, play = j.since(before)
+        play = j.keyed()[1][played_before:]
         msg = sent.get("id")
         st = j.a.ctl({"cmd": "status"})
         arq = j.arq(j.a)
         sha = None
         replies = [json.loads(x) for x in t.lines(tapfile)[tap_before:]]
         replies = [r for r in replies if text.encode().hex() in r["hex"]]
-        wanted = [q for q in arq.get("requests") or []][-1:]
+        wanted = [q for q in arq.get("requests") or [] if q.get("sha256") not in earlier][-1:]
+        if not wanted:
+            raise rt_stand.StandError("the controller recorded no submit of this message")
+        tx = arq.get("tx") or []
         sha = wanted[0].get("sha256") if wanted else None
         burst = (sent.get("key_confirm") or {}).get("burst") or ""
         out.update({
@@ -146,7 +230,7 @@ def one_case(args, rt_stand, kind, how, work, tapfile):
             "send": sent,
             "row after 10 s more": j.row(j.a, msg) if msg else None,
             "row when first final": first_row,
-            "A keyed 5066": tx,
+            "A 5066 transmit record": tx,
             "A PTT gate played": play,
             "X controller rx records": (j.arq(j.x).get("rx") or [])[x_rx:],
             "SIS answers (bytes)": replies,
@@ -159,23 +243,14 @@ def one_case(args, rt_stand, kind, how, work, tapfile):
             "core log lines": [x for x in t.lines(core_log)[log_before:] if (msg and msg in x) or (burst and burst in x)
                                or "5066" in x or "EMCON" in x],
         })
-        # The rule. "Keyed" is the transmit record: a 5066 frame of the controller sent, or its audio played.
-        frames = [e for e in out["A keyed 5066"]]
-        audio = [x for x in out["A PTT gate played"] if "arq-" in x]
+        # The rule. "Keyed" is the transmit record of this message alone: what was ordered after its submit.
+        frames, audio = keyed_after(out["A 5066 transmit record"], out["A PTT gate played"], wanted[0]["submitted_at"])
         row = out["row after 10 s more"] or {}
         events = [x for x in out["core log lines"] if msg and f" {msg}: " in x and ("fail" in x or "not " in x)]
         texts = {"row last_error": row.get("last_error") or "", "core event": events[-1] if events else ""}
-        keyed = bool(frames or audio)
-        out["keyed"] = {"frames sent": len(frames), "audio played": len(audio)}
+        out["keyed"] = {"submitted": wanted[0]["submitted_at"], "frames sent": len(frames), "audio played": len(audio)}
         out["operator reads"] = texts
-        out["rule"] = {
-            "the message is not shown as delivered": row.get("state") not in (None, "delivered", "acked"),
-            **{f'{name}: {"no " if keyed else ""}"not keyed"': bool(text) and ("not keyed" in text) != keyed
-               for name, text in texts.items()}}
-        if kind == "notx":
-            out["rule"]["nothing was keyed"] = not keyed
-        else:
-            out["rule"]["frames were keyed"] = keyed
+        out["rule"] = judge(kind, row.get("state"), texts, frames, audio)
     except Exception:
         out["stopped"] = traceback.format_exc()
     finally:
@@ -208,6 +283,8 @@ def main():
         ap.add_argument("--" + name, required=True)
     ap.add_argument("--case", action="append", required=True)
     ap.add_argument("--nice", type=int, default=19)
+    if sys.argv[1:] == ["--self-check"]:
+        return self_check()
     args = ap.parse_args()
     for name in names:
         setattr(args, name, os.path.abspath(getattr(args, name)))
