@@ -906,9 +906,12 @@ class Run(T.Base):
         self.assertEqual(c.read(timeout=30)["type"], sis.S_UNIDATA_REQUEST_REJECTED)
         self.assertEqual(self.status()["last"][0]["why"], radio_head.HALTED_LATER)
         self.assertEqual(len(self.sends()), 1, "draws-send is not run")
+        self.assertTrue(self.ask({"cmd": "cpu_activity"})["tx"]["unknown"], "the stop is there up to the end")
+        old = self.proc.pid
         self.stop()
         self.env["FAKE_SEND_SLEEP"] = "0"
         self.start(until=self.on_net)
+        self.assertNotEqual(self.proc.pid, old)
         c = self.client(13)
         c.send(b"third", ttl=60)
         self.assertEqual(c.read(timeout=30), {"type": sis.S_MANAGEMENT_MSG_INDICATION, "data": b"third"})
