@@ -19,7 +19,12 @@ TABLES=$HOME/etc
 RTL_BLOCK=$HOME/blacklist RTL_USB=$HOME/usb.rules
 pin() { echo pin; }
 radio_stamp() { echo "${REV:-1}"; }
-install_packages() { echo "packages $*"; }
+install_packages() { echo "packages $*"; [[ ! -f $HOME/fail-packages ]] || exit 81; }
+if [[ -f $HOME/check-sdrplay ]]; then
+    driver_there() { return 0; }
+    ((RTL == 0)) && receiver_wanted && receiver_available
+    exit $?
+fi
 put() { if ((DRY)); then cat >/dev/null; else cat >"$1"; fi; }
 sudo() {
     case $1 in
@@ -34,9 +39,10 @@ cmake() {
     echo "$*" >>"$HOME/cmake"
     [[ ! -e $HOME/fail-build ]] || return 1
     if [[ $1 == --build ]]; then
+        if [[ -f $HOME/save-plan ]]; then echo mine >"$RECV/plans/my-plan"; fi
         for name in ale-scan ale-engine; do
-            printf '#!/bin/sh\necho "$@" >"$HOME/started"\n' >"$RECV/build/$name"
-            chmod +x "$RECV/build/$name"
+            printf '#!/bin/sh\necho "$@" >"$HOME/started"\n' >"$2/$name"
+            chmod +x "$2/$name"
         done
     fi
 }
@@ -69,6 +75,58 @@ class Receiver(unittest.TestCase):
                                 env=dict(self.env, REV=rev), text=True, capture_output=True, timeout=40)
         self.assertEqual(bool(result.returncode), fail, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_plan_saved_during_build(self):
+        (self.home / "save-plan").touch()
+        self.install("--rtlsdr")
+        self.install("--remove-rtlsdr")
+        self.assertEqual((self.recv / "plans/my-plan").read_text().strip(), "mine")
+
+    def test_inventory_required_before_teardown(self):
+        self.install("--rtlsdr")
+        state = self.home / ".local/state/marscom-install"
+        inventory = state / "rtl-files.json"
+        saved = inventory.read_bytes()
+        inventory.unlink()
+        trace = self.home / "systemctl"
+        for bad in (None, "broken", "{}", "[]"):
+            if bad is not None:
+                inventory.write_text(bad)
+            trace.write_text("")
+            self.assertIn("inventory", self.install("--remove-rtlsdr", fail=True))
+            self.assertEqual(trace.read_text(), "")
+            for path in (state / "owns-receiver", self.unit, self.home / "usb.rules",
+                         state / "receiver.stamp", self.recv / "build/ale-scan"):
+                self.assertTrue(path.exists(), path)
+        inventory.write_bytes(saved)
+        self.install("--remove-rtlsdr")
+
+    def test_early_failure_removable(self):
+        (self.home / "fail-packages").touch()
+        self.install("--rtlsdr", fail=True)
+        self.install("--remove-rtlsdr")
+        self.assertFalse((self.home / ".local/state/marscom-install/owns-receiver").exists())
+
+    def test_sdrplay_after_python_use(self):
+        self.install("--rtlsdr")
+        tools = self.recv / "tools"
+        subprocess.run(["python3", "-I", tools / "scan_set.py", "--help"],
+                       env=self.env, capture_output=True, check=True)
+        self.install("--remove-rtlsdr")
+        self.assertTrue((tools / "__pycache__").is_dir())
+        (self.home / "check-sdrplay").touch()
+        self.install()
+        (tools / "operator").touch()
+        self.install(fail=True)
+
+    def test_stop_running_catchup(self):
+        self.install("--rtlsdr")
+        trace = self.home / "systemctl"
+        trace.write_text("")
+        self.install("--remove-rtlsdr")
+        commands = trace.read_text().splitlines()
+        self.assertLess(commands.index("--user disable --now ale-catchup.timer"),
+                        commands.index("--user stop ale-catchup.service"))
 
     def test_conflict(self):
         self.assertIn("either RTL-SDR or SDRplay", self.install("--rtlsdr", "--sdrplay-run", "file", fail=True))

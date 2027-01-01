@@ -62,13 +62,16 @@ receiver_driver_ok() {
 rtl_remove() {
     local u f file marker refresh=0 verified=0
     if ((DRY)); then would "stop RTL-SDR units and remove unchanged installer-owned files and rules"; return; fi
+    rtl_files validate
     if [[ -f $STATE/installed.record ]] && cmp -s "$STATE/installed.record" <(installed_record); then verified=1; fi
     if [[ -f $USER_UNITS/marscom-health.service ]] && cmp -s "$USER_UNITS/marscom-health.service" <(health_service); then refresh=1; fi
     while read -r u f; do
         [[ -f $USER_UNITS/$u ]] || continue
         cmp -s "$USER_UNITS/$u" <("$f") || die "Receiver unit $u changed. Keeping the receiver."
     done < <(receiver_units)
-    for u in ale-catchup.timer ale-scan.service ale-engine.service ale-lqa.service; do
+    [[ ! -f $USER_UNITS/ale-catchup.timer ]] || must systemctl --user disable --now ale-catchup.timer
+    [[ ! -f $USER_UNITS/ale-catchup.service ]] || must systemctl --user stop ale-catchup.service
+    for u in ale-scan.service ale-engine.service ale-lqa.service; do
         [[ ! -f $USER_UNITS/$u ]] || must systemctl --user disable --now "$u"
     done
     rtl_files remove
@@ -80,6 +83,7 @@ rtl_remove() {
     done
     must sudo udevadm control --reload-rules
     must rm -f "$STATE/receiver.stamp" "$STATE/owns-receiver"
+    must rm -f "$STATE/rtl-files.json" "$STATE/rtl-before.json" "$STATE/rtl-no-files"
     if ((refresh)); then
         user_unit marscom-health.service health_service
     fi
@@ -228,7 +232,8 @@ receiver_available() {
     [[ ! -e $RECV/scripts && ! -e $RECV/build ]] || return 1
     [[ -e $RECV/tools ]] || return 0
     # Running the installed Python tools can leave bytecode after receiver removal.
-    ((RTL)) && [[ -d $RECV/tools && ! -L $RECV/tools && $(ls -A "$RECV/tools") == __pycache__ ]]
+    [[ -d $RECV/tools && ! -L $RECV/tools && $(ls -A "$RECV/tools") == __pycache__ &&
+       -d $RECV/tools/__pycache__ && ! -L $RECV/tools/__pycache__ ]]
 }
 
 work_receiver() {
@@ -264,8 +269,12 @@ work_receiver() {
 }
 
 receiver_files() (
-    local table u f
-    if ((RTL && !DRY)); then trap 'rtl_files after' EXIT; fi
+    local table u f build=$RECV/build
+    if ((RTL && !DRY)); then
+        # Never infer ownership from files appearing in a shared build tree.
+        build=$(mktemp -d "$STATE/rtl-build.XXXXXXXX") || die "Cannot create RTL build directory."
+        trap 'rm -rf -- "$build"; rtl_files after' EXIT
+    fi
     # Over the old files, never removing a folder: an operator's own plan files stay.
     must mkdir -p "$RECV/local" "$RECV/scripts" "$RECV/tools" "$RECV/plans" "$RECV/build" "$USER_UNITS"
     must cp -r "$TREE/tools/." "$RECV/tools/"
@@ -276,10 +285,13 @@ receiver_files() (
     # Imported by programs in $RECV/tools (prekey_check.py, through fresh_station.py).
     must install -m 644 "$STATION_SRC/scripts/station_values.py" "$RECV/scripts/"
     # shellcheck disable=SC2086  # SDR_CMAKE is a test's list of options
-    must cmake -S "$STATION_SRC" -B "$RECV/build" -DGALE_REPLAY_ONLY=OFF "$@" -DBUILD_TESTING=OFF \
+    must cmake -S "$STATION_SRC" -B "$build" -DGALE_REPLAY_ONLY=OFF "$@" -DBUILD_TESTING=OFF \
         "-DMARSCOM_MODEM=$SRC/mARScom-modem" "-DMARSCOM_LINK=$SRC/mARScom-link" $SDR_CMAKE
     ((DRY)) || say "  The receiver build can take a long time."
-    must cmake --build "$RECV/build" -j "$(nproc)" --target ale-scan ale-engine
+    must cmake --build "$build" -j "$(nproc)" --target ale-scan ale-engine
+    if ((RTL && !DRY)); then
+        must install -m 755 "$build/ale-scan" "$build/ale-engine" "$RECV/build/"
+    fi
     if ((!DRY)) && [[ -z $SDR_CMAKE ]]; then
         if ((RTL)); then
             grep -q 'librtlsdr.* => /' <(ldd "$RECV/build/ale-scan") || die "ale-scan was built without librtlsdr."
