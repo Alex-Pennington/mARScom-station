@@ -351,10 +351,14 @@ class Driver(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def frame(self, go_text="C1\n"):
+    def frame(self, go_text=None):
+        """go_text None: a go FIFO, answered by GoAnswer. Else a prepared reply's go file."""
         self.wav = self.pi.wav()
         self.go = self.wav + ".go"
-        H.write(self.go, go_text, 0o644)
+        if go_text is None:
+            radio_head.make_go(self.go)
+        else:
+            H.write(self.go, go_text, 0o644)
         return radio_head.Frame(self.unit, self.go, log=lambda ev, **kw: self.logged.append((ev, kw)))
 
     def send(self, frame, **kw):
@@ -486,13 +490,24 @@ class Driver(unittest.TestCase):
                 watchdog = int(self.pi.read("watchdog.pid"))
                 f.cut("EMCON is on")
                 self.assert_cut(result(), f)
-                self.assertTrue(alive(watchdog), "the Pi's watchdog is a guard: never signalled")
-                os.kill(watchdog, signal.SIGKILL)
+                self.assertFalse(alive(watchdog), "ended after the proof: it could cut a later frame")
                 for name in ("txwav.pid", "aplay.pid", "watchdog.pid"):
                     try:
                         os.unlink(os.path.join(self.pi.bin, name))
                     except OSError:
                         pass
+
+    def test_the_watchdog_of_a_killed_send_program_stays_while_the_pin_is_high(self):
+        os.environ.update(FAKE_TXWAV_DEAF="1", FAKE_PLAYER_DEAF="1")
+        self.pi.flag("stuck-high")
+        f = self.frame()
+        result = self.send(f)
+        self.on_air()
+        watchdog = int(self.pi.read("watchdog.pid"))
+        f.cut("EMCON is on")
+        self.assertEqual(result().emcon, "not known")
+        self.assertTrue(alive(watchdog), "with no proof it is still a guard")
+        os.kill(watchdog, signal.SIGKILL)
 
     def test_a_ptt_off_that_hangs_is_given_again(self):
         f = self.frame()
@@ -606,7 +621,6 @@ class Driver(unittest.TestCase):
         self.assertTrue(a.settled.is_set(), "A has no result before its cut orders have stopped")
         orders = len(self.pi.cuts())
         os.environ.update(FAKE_AUDIO_S="1.5", FAKE_END_DELAY_S="0", FAKE_COPY_S="0")
-        H.write(self.go, "C2\n", 0o644)
         before = time.time()
         b = self.frame()
         out = self.send(b)()
@@ -766,6 +780,30 @@ class ControllerCall(unittest.TestCase):
         self.ended("cut")
         self.assertFalse(self.r.arq_emcon_on)
 
+    def only_go_sees(self, word):
+        """The core's word reaches the question at go? and no other (the revoke is lost, F11 at the last moment)."""
+        self.r.emcon_refusal = lambda short=False, **at_go: word if at_go else None
+
+    def test_f11_that_only_the_question_at_go_finds_keys_nothing(self):
+        self.only_go_sees(gale_rx.EMCON_ON_WHY)
+        self.order()
+        self.ended("not keyed")
+        self.assertFalse(self.pi.keyed_ever())
+        self.assertTrue(self.r.arq_emcon_on)
+
+    def test_a_core_silent_at_go_keys_nothing_and_ends_no_link(self):
+        self.only_go_sees("the core does not answer")
+        self.order()
+        self.ended("not keyed")
+        self.assertFalse(self.pi.keyed_ever())
+        self.assertFalse(self.r.arq_emcon_on)
+
+    def test_a_raising_tuner_leaves_no_frame(self):
+        with unittest.mock.patch.object(gale_rx, "unit_tuner", side_effect=RuntimeError("tuner")), \
+                unittest.mock.patch.object(threading, "excepthook", lambda a: None):
+            self.order()
+            until(lambda: not self.r.unit_frames, 5, "the frame is ended")
+
     def test_emcon_during_the_copy_of_an_answer(self):
         self.slow_copy_is_cut(self.answer)
 
@@ -862,7 +900,7 @@ class Controller5066(unittest.TestCase):
         self.pi = FakePi(self, self.d)
         self.r = r = T.ArqRadio.runner(self, unit=True)
         self.emcon = None
-        r.emcon_refusal = lambda short=False: self.emcon
+        r.emcon_refusal = lambda short=False, limit=None: self.emcon
         r.unit_arq_gate = lambda c, order, seconds: None
         r.cat = radio_head.DrawsUnit(self.pi.envfile, send_bin=self.pi.send, env={"DRAWS_SSH": self.pi.ssh})
         self.claim = {"claim": "C1", "service": T.SVC_A, "ale_channel": "N1", "kind": "operator"}
@@ -1009,6 +1047,57 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin") // GPIO12 = output"; fi
             print(f"\n  the real programs: PTT off {time.monotonic() - t0:.3f} s after the order", file=sys.stderr)
             t.join(25)
         self.assertEqual((got[0].emcon, got[0].code), ("cut", 143), got[0].why)
+
+class TheGo(unittest.TestCase):
+    """The answer to go? through the go FIFO, with draws-send's own kind of read."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="go-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.go = os.path.join(self.d, "frame.go")
+        radio_head.make_go(self.go)
+        self.frame = radio_head.Frame(None, self.go)
+        self.frame.quick = True  # no watch is waited for
+
+    def reader(self):
+        p = subprocess.Popen(["bash", "-c", 'IFS= read -r w <"$1"; echo "$w"', "_", self.go], stdout=subprocess.PIPE,
+                             text=True)
+        self.addCleanup(p.kill)
+        return p
+
+    def answered(self, may_go):
+        self.frame.may_go = may_go
+        answer = radio_head.GoAnswer(self.go, self.frame, None)
+        self.addCleanup(answer.stop)
+        time.sleep(0.1)
+        return self.reader().communicate(timeout=5)[0].strip()
+
+    def test_go_when_emcon_is_off_now_and_at_once(self):
+        t0 = time.monotonic()
+        self.assertEqual(self.answered(lambda quick: None), "go")
+        self.assertLess(time.monotonic() - t0 - 0.1, 0.2)
+
+    def test_stop_when_emcon_is_on_now(self):
+        self.assertEqual(self.answered(lambda quick: "EMCON is on"), "stop")
+        self.assertEqual(self.frame.cause, "EMCON is on")
+
+    def test_stop_for_a_frame_with_a_cut(self):
+        self.frame.cut("EMCON is on")
+        radio_head.make_go(self.go)
+        self.assertEqual(self.answered(lambda quick: None), "stop")
+
+    def test_a_reader_that_waits_when_the_file_is_removed_gets_stop(self):
+        with unittest.mock.patch.object(radio_head, "GO_POLL_S", 0.5):
+            self.frame.may_go = lambda quick: None
+            answer = radio_head.GoAnswer(self.go, self.frame, None)
+            self.addCleanup(answer.stop)
+            time.sleep(0.05)
+            p = self.reader()
+            time.sleep(0.15)
+            self.assertIsNone(p.poll(), "the read waits")
+            os.unlink(self.go)
+            self.assertEqual(p.communicate(timeout=5)[0].strip(), "stop")
+
 
 class TheWatch(unittest.TestCase):
     """The watch of the connection: the real script, its real lines and times, against the fake Pi."""

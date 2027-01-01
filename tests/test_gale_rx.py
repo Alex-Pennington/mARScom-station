@@ -8095,7 +8095,7 @@ class UnitAleGrant(unittest.TestCase):
         r.tables = {SVC_A: {"service": SVC_A, "transmit": True, "messages": {"automatic_modes": ["ale"]},
                             "keying": {}, "priority": {"automatic": 5}}}
         self.emcon, self.attest, self.events = None, None, []
-        r.emcon_refusal = lambda short=False: self.emcon
+        r.emcon_refusal = lambda short=False, limit=None: self.emcon
         self.reads = []
         r.gate_sync = lambda op, text=None: (self.reads.append(op), (None, None))[1]
         r.gate_why = lambda g=None, err=None, now=None: self.attest
@@ -9652,7 +9652,7 @@ class ArqRadio(unittest.TestCase):
 
         r.ale = Ale()
         r.claims = {}
-        r.emcon_refusal = lambda short=False: None  # EMCON off; EmconEndsArq asks a core's status
+        r.emcon_refusal = lambda short=False, limit=None: None  # EMCON off; EmconEndsArq asks a core's status
         return r
 
     def test_build_wakes_controller(self):

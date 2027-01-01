@@ -2057,6 +2057,8 @@ UNIT_GO_POLL_S = 0.005
 DEFAULT_CORE_API = "127.0.0.1:4100"  # the core's local API, for EMCON, as gale-key's core-api
 ARQ_EMCON_EVERY_S = 1.0  # EMCON asked this often while EMCON has a link or a 5066 request to end (arq_emcon_watch)
 UNIT_CUT_EVERY_S = 1.0  # a radio head's frame is out: EMCON asked this often, as gale-key's RECHECK_S while keyed
+UNIT_GO_QUICK_S = 0.05  # at an answer's or an acknowledgment's go?, the core has this long to say "EMCON off"
+ANSWER_ASKS_GO = False  # whether an ALE answer and an acknowledgment ask go? (mARScom-station#25)
 UNIT_CUT_ON = "EMCON is on"  # the words a cut's Outcome begins with
 UNIT_CUT_UNKNOWN = "EMCON could not be checked (the core does not answer)"
 EMCON_ON_WHY = "EMCON is on: nothing is sent"
@@ -5983,9 +5985,9 @@ class Runner:
         go = None
         # An answer and an acknowledgment get no go?: their reply window has no room for the question
         # (mARScom-station#25). Every other frame of ALE asks it.
-        no_go = sched is None and state in (None, "responding", "acknowledging")
-        if why is None and not dry and not no_go:
-            go, why = self.unit_rlsu_go(path) if sched is not None else self.unit_go(path, c.get("claim"))
+        quick = sched is None and state in (None, "responding", "acknowledging")
+        if why is None and not dry and (ANSWER_ASKS_GO or not quick):
+            go, why = self.unit_rlsu_go(path) if sched is not None else self.unit_go(path)
         if why:
             self.log("ale-frame-refused", ok=False, why=why[:200], state=state or "responding")
             self.ale.order_done(n, True, {"ok": False, "exit": EXIT_REFUSED, "keyed": False, "reason": why}, None)
@@ -5996,14 +5998,15 @@ class Runner:
             self.ale.radio_tx(c["radio"], True)
         self.log("send-ordered", kind=c["kind"], radio=c["radio"], to=UNIT_PTT, dry=dry,
                  ale=state if call else mode)
-        frame = None if dry else self.unit_frame(drv, go)
+        frame = None if dry else self.unit_frame(drv, go, quick)
 
         def run():
             # an ALE frame, the answer or a call's: the Pi's PTT on skips its second DUMMY LOAD attestation check
             # (Alex, 2026-12-01). A call's acknowledgment has the answer's window (Twr), so it takes the same path.
-            tuner, why = unit_tuner(self, svc, order.get("channel"), c.get("claim"), dry,
-                                    lambda: gates() or self.unit_ale_again(n, c, order, state))
+            tuner = None
             try:
+                tuner, why = unit_tuner(self, svc, order.get("channel"), c.get("claim"), dry,
+                                        lambda: gates() or self.unit_ale_again(n, c, order, state))
                 if why:
                     out = radio_head.Outcome(False, EXIT_REFUSED, why)
                 elif dry:
@@ -6064,21 +6067,29 @@ class Runner:
     # -- EMCON and a radio head's frame on its way (docs/station-controller.md, "EMCON on a radio head")
     unit_frames = None  # the frames ordered and not ended (radio_head.Frame)
 
-    def unit_go(self, wav, claim):
-        """A frame's go file beside its WAV (draws-send answers the Pi's go? with go only while it is
-        there): (path, None), or (None, why)."""
+    def unit_go(self, wav):
+        """A frame's go file beside its WAV, a FIFO (radio_head.make_go): (path, None), or (None, why)."""
         go = wav + ".go"
         try:
-            with open(go, "w", encoding="utf-8") as f:
-                f.write(f"{claim}\n")
+            radio_head.make_go(go)
         except OSError as e:
             return None, f"the go file for draws-send could not be written ({type(e).__name__}): not sent"
         return go, None
 
-    def unit_frame(self, drv, go):
-        """A frame of the unit, from its order to its end: EMCON asked at once and then each second, from a
-        thread of its own (neither the loop nor the send's thread is waited for)."""
+    def unit_may_go(self, quick):
+        """At a frame's go?, from its thread: None while the core says now that EMCON is off, else the cause.
+        quick (an answer, an acknowledgment): the core has UNIT_GO_QUICK_S to say it."""
+        why = self.emcon_refusal(short=True, limit=UNIT_GO_QUICK_S if quick else None)
+        if why == EMCON_ON_WHY:
+            self.arq_emcon_on = True  # the link ends on the loop's next pass
+            return UNIT_CUT_ON
+        return None if why is None else UNIT_CUT_UNKNOWN
+
+    def unit_frame(self, drv, go, quick=False):
+        """A frame of the unit, from its order to its end: EMCON asked at once, then each second, from a
+        thread of its own (neither the loop nor the send's thread is waited for), and again at its go?."""
         frame = radio_head.Frame(drv, go, log=self.log)
+        frame.may_go, frame.quick = self.unit_may_go, quick
         if self.unit_frames is None:
             self.unit_frames = set()
         self.unit_frames.add(frame)
@@ -6145,7 +6156,8 @@ class Runner:
                 why = "the RLSU reply was cancelled before its go"
                 break
             if ready and time.time() < stop:
-                said, why = "go", ""
+                cause = self.unit_may_go(True)  # EMCON, asked just before the go
+                said, why = ("go", "") if cause is None else ("stop", f"{cause}: no go for the RLSU reply")
                 break
             time.sleep(UNIT_GO_POLL_S)
         try:
@@ -6203,14 +6215,11 @@ class Runner:
             return why
         go = None
         if self.unit():
-            # The go file (issue #95): draws-send answers the Pi's "go?" just before PTT on with go only while it is
-            # there; the link's end removes it (arq_cancel), and so does the key's end (arq_key_done).
-            go = wav + ".go"
-            try:
-                with open(go, "w", encoding="utf-8") as f:
-                    f.write(f"{c['claim']}\n")
-            except OSError as e:
-                return f"the go file for draws-send could not be written ({type(e).__name__}): not sent"
+            # The go file (issue #95): the Pi's "go?" just before PTT on is answered go only while it is there; the
+            # link's end removes it (arq_cancel), and so does the key's end (arq_key_done).
+            go, why = self.unit_go(wav)
+            if why:
+                return why
             if getattr(self, "arq_go", None) is None:
                 self.arq_go = {}
             self.arq_go[n] = go
@@ -6240,8 +6249,9 @@ class Runner:
                 return why or self.ale.frame_refusal(dict(c, keyed=False), wav) or self.unit_arq_gate(c, order, seconds)
 
             def run():
-                tuner, why = unit_tuner(self, order["service"], order["channel"], order["claim"], dry, again)
+                tuner = None
                 try:
+                    tuner, why = unit_tuner(self, order["service"], order["channel"], order["claim"], dry, again)
                     if why:
                         out = radio_head.Outcome(False, EXIT_REFUSED, why)
                     else:
@@ -7916,7 +7926,7 @@ class Runner:
         """Why ale-link's or the node's frame is not keyed, on either radio: EMCON ended its link."""
         return EMCON_ON_WHY if tag in ("ale", "arq") and order.get("claim") in self.emcon_ended else None
 
-    def emcon_refusal(self, short=False):
+    def emcon_refusal(self, short=False, limit=None):
         """None when the core says EMCON is off now, else the reason. As gale-key's emcon_check: a
         core that does not answer its status means EMCON cannot be checked, so nothing keys. short: the
         core's emcon request, as gale-key asks while keyed, not the whole status."""
@@ -7925,8 +7935,9 @@ class Runner:
             return "core-api is 127.0.0.1:PORT (the core's local API): EMCON cannot be checked, so nothing is sent"
         rep = None
         try:
-            with socket.create_connection(api, timeout=CORE_STATUS_TIMEOUT_S) as c:
-                c.settimeout(CORE_STATUS_TIMEOUT_S)
+            wait = CORE_STATUS_TIMEOUT_S if limit is None else limit
+            with socket.create_connection(api, timeout=wait) as c:
+                c.settimeout(wait)
                 c.sendall(b'{"cmd":"emcon"}\n' if short else b'{"cmd":"status"}\n')
                 buf = b""
                 while b"\n" not in buf and len(buf) < 1 << 20:
@@ -8013,7 +8024,7 @@ class Runner:
         drv = self.cat
         go = frame = None
         if not dry:
-            go, why = self.unit_go(s["wav"], s["claim"])
+            go, why = self.unit_go(s["wav"])
             if why:
                 self.finish(s, "refused", why)
                 self.after_send(c)
@@ -8035,8 +8046,9 @@ class Runner:
                          daemon=True).start()
 
     def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None, again=None, frame=None):
-        tuner, why = unit_tuner(self, service, channel, claim, dry, again)
+        tuner = None
         try:
+            tuner, why = unit_tuner(self, service, channel, claim, dry, again)
             if why:
                 out = radio_head.Outcome(False, EXIT_REFUSED, why)
             else:
@@ -8051,7 +8063,7 @@ class Runner:
                 self.done.append(("unit", sid, True, out, None))
         finally:
             self.unit_frame_end(frame)
-            if frame is not None:
+            if frame is not None and frame.go:  # None: a cut could not remove it
                 try:
                     os.unlink(frame.go)
                 except OSError:

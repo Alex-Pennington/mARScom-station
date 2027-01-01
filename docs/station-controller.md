@@ -2455,8 +2455,15 @@ holds when F11 is pressed on and off again at once: the 5066 node does not send 
 not answer ends no link, as with gale-key. The node can repeat the data when the core says again that EMCON is off.
 
 **No start.** Each frame but an ALE answer and an ALE acknowledgment has a go file beside its WAV (`WAV.go`,
-`DRAWS_SEND_GO`). EMCON removes it. The Pi asks `go?` as its last act before PTT on, so it does not key. This includes
-a frame whose copy to the Pi is not done. A prepared RLSU reply keeps its timed go.
+`DRAWS_SEND_GO`). The Pi asks `go?` as its last act before PTT on. The go file is a FIFO, and `draws-send` reads it in
+its timed go (`DRAWS_SEND_GO_WAIT=1`) only when the Pi asks. So the controller sees the question at that moment, asks
+the core for EMCON, and writes `go` or `stop`. No frame that asks `go?` starts after F11.
+
+- `go` only when the core says now that EMCON is off, the frame has no cut, its go file is not removed (EMCON, or the
+  end of its link) and its watch runs. A core that does not answer means `stop`.
+- A reader that already waits when the file is removed still gets `stop`.
+- A prepared RLSU reply keeps its timed go, a plain file. EMCON is asked just before its `go` is written.
+- F11 between `go` and PTT on ends in a cut.
 
 **An answer and an acknowledgment** get no `go?`: their reply window has no room for the question
 (mARScom-station#25). One that is on its way to the Pi at F11 can start. The controller orders the cut again and again
@@ -2471,8 +2478,10 @@ installed on the Pi.
 2. Stop the frame's own send program and its player. The controller gives `draws-send` the WAV under a name with a
    token that is used once (`tx-TOKEN.wav`, a link beside the WAV). The send program is the process of the ssh user
    that has this name and `PI_TXWAV` in its arguments. Its player is its child, in the same ssh session. TERM, then
-   KILL after 1 s. Nothing is stopped by program name alone. The watchdog of `draws-txwav`, a `draws-ptt off` and
-   the held player's service (`draws-txplay`) are never signalled.
+   KILL after 1 s. Nothing is stopped by program name alone. A `draws-ptt off` and the held player's service
+   (`draws-txplay`) are never signalled. A send program that needed KILL leaves its watchdog (sleep, then PTT off),
+   which could cut a later frame short. It is ended only after the proof: our processes gone and the pin low. Without
+   the proof it stays, as a guard.
 3. PTT off again after each step, also when the step fails or hangs.
 4. Wait at most 1 s for the transmit lock to be free. Then PTT off again, and read the pin.
 
@@ -2525,9 +2534,7 @@ the unit, before its cut orders have stopped.
 After a cut order, exit 0 of `draws-send` alone does not mean "sent". PTT off by itself does not stop the send
 program, which then ends with exit 0.
 
-**Limits.** The pin is the Pi's PTT output. It does not show what the radio does. A send program that needed KILL
-leaves its watchdog, which gives PTT off at `TX_MAX_SECONDS` and can then cut a later send short. The real unit has
-not been tested.
+**Limits.** The pin is the Pi's PTT output. It does not show what the radio does. The real unit has not been tested.
 
 ## What gale-key keeps (Physical)
 
