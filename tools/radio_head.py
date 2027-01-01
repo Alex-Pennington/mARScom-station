@@ -1915,7 +1915,7 @@ class DrawsUnit:
             why, keyed = WATCH_NOT_THERE, False
         if why is None and past_go and out.code == 2:
             return Outcome(None, 2, MAY_HAVE_GONE.format(code=2), started=out.started, ended=out.ended,
-                           copy_end=out.copy_end, verified=True, pi_may=out.pi_may)
+                           copy_end=out.copy_end, verified=out.verified, pi_may=out.pi_may)
         if why is None:
             return out
         if keyed is None:
