@@ -24,8 +24,9 @@ radio and decides whether a send is allowed. gale-key asserts PTT, only on its o
 Orders come from the controller only. A prepare, key or grant is accepted only when the peer on
 the socket (SO_PEERCRED) runs in the controller's systemd unit (controller-unit in the host file,
 default gale-rx.service): the "0::" line of /proc/<pid>/cgroup must be, whole, the unit's control
-group, which the service asks systemd for once at start (systemctl show -p ControlGroup --value,
-the system manager, then --user). A unit of the same name anywhere else is not the controller,
+group, which the service asks systemd for (systemctl show -p ControlGroup --value, the system
+manager, then --user) at start and, until it has one, again (Service.find_controller): never while
+keyed. It keeps the group it finds. A unit of the same name anywhere else is not the controller,
 and with no control group found no controller order is taken. There is no exception for root: a
 step's prepare, act and key come from the controller too, which claims and tunes the radio for a
 step that keys. Everything else is refused with the reason. status, steps, revoke and unkey stay
@@ -263,8 +264,9 @@ STEP_KEY_KINDS = ("bench", "first")
 STEPS = ("dummy_load", "bench", "ptt_line", "first_on_air")
 RX_TIMEOUT_S = 1.0
 RX_REQUEST = {"cmd": "radio"}
-SYSTEMCTL = ("/usr/bin/systemctl", "/bin/systemctl")  # asked once, at start, for the controller unit's ControlGroup
+SYSTEMCTL = ("/usr/bin/systemctl", "/bin/systemctl")  # asked for a unit's ControlGroup
 SYSTEMCTL_TIMEOUT_S = 5.0
+CGROUP_RETRY_S = 2.0  # the controller's control group not found: ask again this often (an order asks at once)
 CLAIM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")  # wav_sha256 in a key order: hashlib's hexdigest, matched whole
 BUSY_IO_S = 0.05  # while keyed, a key-socket request is read and answered within this, or dropped
@@ -369,7 +371,8 @@ def controller_cgroup(unit, run=None, test_env="GALE_KEY_TEST_CONTROLLER_CGROUP"
     """The controller unit's control group: what `systemctl show -p ControlGroup --value UNIT` says,
     asked of the system manager first and then of the user's (--user). None when neither names one
     (the unit is not running or not installed, or systemctl fails or does not answer in time).
-    The service asks once, when it starts; the approver asks for gale-key's unit on each request.
+    The service asks when it starts and again until it has an answer (Service.find_controller); the
+    approver asks for gale-key's unit on each request.
     Under --test-fakes, the environment variable test_env (GALE_KEY_TEST_CONTROLLER_CGROUP, or
     GALE_KEY_TEST_KEYER_CGROUP for the approver) stands in for the answer."""
     if FAKES and os.environ.get(test_env) is not None:
@@ -2218,15 +2221,16 @@ class Service:
         self.log_path = os.path.join(hc.state_dir, LOG_NAME)
         self.log = KeyLog(self.log_path)
         self.peer_cgroup = peer_cgroup_fn or peer_cgroup  # injectable: tests stand in a peer's cgroup
-        # The controller unit's control group, asked of systemd once, here. None: no controller order
-        # is taken until a restart finds it.
-        self.controller_cgroup = controller_cgroup(hc.controller_unit)
+        self.keyed = False
+        # The controller unit's control group, as systemd names it. None: no controller order is taken;
+        # find_controller asks again. A group that was found is kept.
+        self.controller_cgroup, self.cgroup_asked = None, None
+        self.find_controller()
         # The service tables, read once at start (docs/services.md, the loader's contract, rule 1).
         self.tables = services.load_all(owner_uid=marker_uid(), caller="gale-key", quiet=True)
         self.tables_refused = services.refused()
         self.port, self.port_why = None, "not opened yet"
         self.stop = False
-        self.keyed = False
         self.cpu_activity_instance = time.monotonic_ns()
         self.cpu_activity_keys = 0
         self.last_id = {}  # service -> time.monotonic() of its last counted ID
@@ -2251,18 +2255,31 @@ class Service:
     def core_status(self, *, emcon_only=False):
         return core_status(self.hc, emcon_only=emcon_only)
 
+    def find_controller(self, for_order=False):
+        """Ask systemd for the controller's control group while it is not found: controller_cgroup, as at
+        start. Never while keyed. Without an order, not within CGROUP_RETRY_S of the last answer."""
+        if self.controller_cgroup is not None or self.keyed:
+            return
+        again = self.cgroup_asked is not None
+        if again and not for_order and time.monotonic() - self.cgroup_asked < CGROUP_RETRY_S:
+            return
+        self.controller_cgroup = controller_cgroup(self.hc.controller_unit)
+        self.cgroup_asked = time.monotonic()  # from the answer: a hung systemctl is not asked back to back
+        if again and self.controller_cgroup is not None:
+            self.log.write("controller-found", controller_unit=self.hc.controller_unit)
+
     def from_controller(self, pid):
         """True when the peer process runs in the station controller's systemd unit: its control
         group (the "0::" line of /proc/<pid>/cgroup) is the unit's, the whole path. A unit of the
         same name elsewhere (a user unit, another slice) is not the controller. With the unit's
-        control group not found at start, no peer is."""
+        control group not found, no peer is."""
         if pid is None or self.controller_cgroup is None:
             return False
         return cgroup_v2_path(self.peer_cgroup(pid)) == self.controller_cgroup
 
     def no_cgroup_why(self):
-        return (f"{self.hc.controller_unit} has no control group that systemd named when gale-key started, so no "
-                "order from the station controller is taken: start the controller, then restart gale-key")
+        return (f"{self.hc.controller_unit} has no control group that systemd names, so no order from the station "
+                "controller is taken: start the station controller. gale-key then finds it without a restart")
 
     def order_allowed(self, cmd, req, peer_uid, peer_pid):
         """An order from the controller, and from nowhere else: the steps on the screen too (Alex,
@@ -3376,6 +3393,8 @@ class Service:
             return self.cpu_activity()
         cmd = req.get("cmd")
         self.refresh_grants()
+        if cmd in self.ORDERS:
+            self.find_controller(for_order=True)  # not found yet: the answer is true for this order
         if cmd in self.ORDERS and not self.order_allowed(cmd, req, peer_uid, peer_pid):
             where = (self.no_cgroup_why() if self.controller_cgroup is None
                      else f"the peer does not run in {self.hc.controller_unit}")
@@ -3473,6 +3492,7 @@ class Service:
                 if self.unkey_srv in r:
                     self.unkey_poll()
                     self.answer_unkeys()
+                self.find_controller()  # a controller that started after gale-key: status shows it with no order
                 if srv in r:
                     conn, _ = srv.accept()
                     try:

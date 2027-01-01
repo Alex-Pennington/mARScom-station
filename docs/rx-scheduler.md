@@ -858,8 +858,8 @@ lists them):
    write fails, the tables are put back from that backup, nothing is restarted and the run fails.
 10. The programs that read the tables are restarted (gale-rx, gale-key, the core), each only
     when it is running now. Nothing is started. They go one at a time, by `systemctl
-    try-restart`, in that order. gale-key asks systemd for the controller's control group once,
-    when it starts (`docs/gale-tx.md`), so gale-rx is restarted first and must be active, within
+    try-restart`, in that order. gale-key asks systemd for the controller's control group when it
+    starts (`docs/gale-tx.md`), so gale-rx is restarted first and must be active, within
     30 s, before gale-key's restart is asked. The core is last. After a failure the units not
     yet reached are left running as they are. At the end each is checked again, and gale-key
     is asked (`gale-key --status`) whether it found the controller's control group. The run

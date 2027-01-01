@@ -254,7 +254,7 @@ class ControllerModules(Base):
             self.assertIn("gale-key", desc[0])
 
     def test_the_system_unit_is_the_one_gale_key_starts_after_and_names_no_order_on_gale_key(self):
-        """gale-key resolves the controller's control group once, at its start, so its unit orders
+        """gale-key resolves the controller's control group at its start, so its unit orders
         itself After=gale-rx.service and nothing stronger (scripts/install_gale_key.sh). This unit
         is that one, under that name, and orders itself after nothing of gale-key's: a gale-key
         name in it would make a cycle with those lines."""

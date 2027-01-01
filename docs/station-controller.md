@@ -2545,7 +2545,7 @@ names every running file that differs from that record or from the checkout
 - **The restart order.** `scripts/install_rx_root_gangleri.sh` writes the tables (its step 9)
   and restarts the programs that read them (its step 10): gale-rx, then gale-key, then the
   core, each only when it is running, one at a time by `systemctl try-restart`. gale-key asks
-  systemd for the controller's control group once, when it starts, so gale-rx must be active,
+  systemd for the controller's control group when it starts, so gale-rx must be active,
   within 30 s, before gale-key's restart is asked. After a failure the units not yet reached
   are left running. At the end each unit is checked again and gale-key is asked for its status.
   The run exits non-zero and names the unit when a restart fails, a unit is not active, or

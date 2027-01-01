@@ -200,20 +200,20 @@ messages", "The send sequence" step 6 and "What gale-key keeps".
   the peer on the socket (`SO_PEERCRED`) runs in the controller's systemd unit, which is
   `controller-unit` in the host file (default `gale-rx.service`). gale-key compares the whole
   path: the one `0::` line of `/proc/<pid>/cgroup` must equal the unit's control group. It asks
-  systemd for that once, when it starts (`systemctl show -p ControlGroup --value UNIT`, the
-  system manager first, then `--user`). A unit of the same name anywhere else, such as a user
-  unit made with `systemd-run --user --unit=gale-rx`, is not the controller. Anything else is
-  refused with "orders come from the station controller only: the peer does not run in
+  systemd for that (`systemctl show -p ControlGroup --value UNIT`, the
+  system manager first, then `--user`) when it starts and, until it has an answer, again. A unit
+  of the same name anywhere else, such as a user unit made with
+  `systemd-run --user --unit=gale-rx`, is not the controller. Anything else is refused with "orders come from the station controller only: the peer does not run in
   gale-rx.service". `status`, `revoke` and `unkey` stay open to the station user.
-- **The controller must be running when gale-key starts.** If systemd names no control group for
-  the unit then, gale-key refuses every order from the controller until it is restarted, and
-  `status` says so (`controller_cgroup: unresolved`, and why in `why_not`). The steps on the
-  screen are refused too: they come from the controller.
-  The installed unit is ordered `After=gale-rx.service`, so at boot gale-key finds the control group. It has no
-  `Wants=`, `PartOf=`, `Requires=` or `BindsTo=` on gale-rx: gale-key keeps holding the PTT port low whatever
-  gale-rx does, and never starts a controller that was stopped. Known limit: if gale-rx is not running when
-  gale-key starts (it failed at boot and was started by hand later, or the udev rule started gale-key alone),
-  gale-key refuses orders until it is restarted. That fails closed.
+- **The controller may start after gale-key.** While systemd names no control group for the
+  unit, gale-key refuses every order from the controller, and `status` says so
+  (`controller_cgroup: unresolved`, and why in `why_not`). The steps on the screen are refused
+  too: they come from the controller. gale-key then asks again, about each 2 s and once for each
+  order that arrives, never while keyed. No restart of gale-key is necessary. A group that it
+  found is kept until gale-key stops; a restart of the controller gives the unit the same group.
+  The installed unit is ordered `After=gale-rx.service`. It has no `Wants=`, `PartOf=`,
+  `Requires=` or `BindsTo=` on gale-rx: gale-key keeps holding the PTT port low whatever gale-rx
+  does, and never starts a controller that was stopped.
 - During [UPS shutdown](gale-power.md), gale-key refuses new orders and ends any key
   on its next recheck.
 - **No exception for root.** The confirm-dummy-load and first on-air steps are on the operator
