@@ -875,14 +875,19 @@ class Driver(unittest.TestCase):
                 self.assertEqual((out.code, out.keyed, out.emcon), (int(code), None, "not known"), out.why)
                 self.assertTrue(out.why.startswith(radio_head.WATCH_CUT), out.why)
 
-    def test_exit_2_or_3_of_a_frame_not_asked_on_a_pi_never_seen_to_ask_is_not_known(self):
+    def test_exit_2_of_a_frame_not_asked_on_a_pi_never_seen_to_ask_is_not_known(self):
         os.environ.update(FAKE_NO_ASK="1", FAKE_AUDIO_S="0.2", FAKE_NO_TX="1")
-        for code in ("2", "3"):
-            with self.subTest(code=code):
-                os.environ["FAKE_EXIT"] = code
-                out = self.send(self.frame())()
-                self.assertEqual((out.code, out.keyed), (int(code), None), out.why)
-                self.assertIn(radio_head.HALTED_NOW, out.why)
+        os.environ["FAKE_EXIT"] = "2"
+        out = self.send(self.frame())()
+        self.assertEqual((out.code, out.keyed), (2, None), out.why)
+        self.assertIn(radio_head.HALTED_NOW, out.why)
+
+    def test_keying_off_on_the_first_frame_is_not_keyed_and_does_not_halt(self):
+        os.environ["FAKE_EARLY_EXIT"] = "3"  # the interlock check comes before go?
+        out = self.send(self.frame())()
+        self.assertEqual((out.code, out.keyed), (3, False), out.why)
+        self.assertNotIn(radio_head.HALTED_NOW, out.why)
+        self.assertFalse(self.pi.keyed_ever())
 
     def test_exit_2_before_go_was_written_keys_nothing_watch_s_cut_or_not(self):
         self.good_frame()  # this Pi asks go?

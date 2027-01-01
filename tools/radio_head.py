@@ -1106,7 +1106,7 @@ class Frame:
 
     def unasked_code(self, out):
         """Exit 2 or 3 after a confirmed copy, this frame not asked, and no go? from this Pi since gale-rx started:
-        a Pi that does not ask can have keyed, as bash's false 2 after PTT off says."""
+        no proof of "not keyed" after a cut, nor for 2 without one (bash's false 2 after PTT off)."""
         return (out.code in (2, 3) and out.verified and not self.asked
                 and (self.unit is None or self.unit.upstream_env not in PI_ASKS))
 
@@ -1913,8 +1913,8 @@ class DrawsUnit:
             why, keyed = WATCH_ENDED, False
         elif out.keyed is False and gated and not frame.quick and not ready and out.code == 4:
             why, keyed = WATCH_NOT_THERE, False
-        if why is None and past_go and (out.code == 2 or frame.unasked_code(out)):
-            return Outcome(None, out.code, MAY_HAVE_GONE.format(code=out.code), started=out.started, ended=out.ended,
+        if why is None and past_go and out.code == 2:
+            return Outcome(None, 2, MAY_HAVE_GONE.format(code=2), started=out.started, ended=out.ended,
                            copy_end=out.copy_end, verified=True, pi_may=out.pi_may)
         if why is None:
             return out

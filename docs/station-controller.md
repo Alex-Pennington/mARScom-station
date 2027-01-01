@@ -2575,9 +2575,9 @@ That holds only when the Pi has asked `go?` for this frame, or for an earlier on
 that ends with exit 0 and was never asked takes that mark away and logs `pi-does-not-ask-go`.
 **Limit:** a connection lost during the copy reads "may have gone out" and stops the sends.
 **The Pi must ask `go?`** for this to hold: its `station.env` has no `DRAWS_TXWAV_GO=0` line, and its `draws-txwav`
-is the current one. A Pi that keys without asking can fail after PTT on with no transmit line. Exit 2 or 3 after a
-confirmed copy, of a frame that was not asked, reads "may have gone out" until the Pi has asked once since gale-rx
-started. Once a frame has run to exit 0 with no question (or left a transmit line, or `draws-txwav` said "may have
+is the current one. A Pi that keys without asking can fail after PTT on with no transmit line. Until the Pi has asked once since gale-rx started,
+exit 2 after a confirmed copy, of a frame that was not asked, reads "may have gone out"; so does exit 3 after a cut
+that has no proof. Exit 3 with no cut stays "nothing was keyed": the Pi's keying is off. Once a frame has run to exit 0 with no question (or left a transmit line, or `draws-txwav` said "may have
 gone out"), every such end reads "may have gone out" and stops the sends. **Limit:** until then, on such a Pi, EACH
 frame that fails with another code (the player fails) can read "nothing was keyed", not only the first one.
 
