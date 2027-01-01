@@ -27,6 +27,9 @@
 #   --peer-station-files DIR        the station files of another station: the 5066 peer map is built
 #                                   from its identity files. Give it once for each station
 #
+# Stage 9, choose one receive-only SDR. The installed choice is remembered on updates.
+#   --rtlsdr                       use the distribution RTL-SDR driver and amateur hfn-rtlsdr
+#   --remove-rtlsdr                remove this installer's RTL-SDR setup only (also with --dry-run)
 # Stage 9, the SDRplay receiver (receive only). The vendor's driver is installed only with both:
 #   --sdrplay-run FILE              the SDRplay API 3.15.2 installer for Linux, from the vendor
 #   --accept-sdrplay-licence        you have read the vendor's licence and you accept it
@@ -114,6 +117,8 @@ KIOSK_FILES=("gale-kiosk-launch $KIOSK_DIR/gale-kiosk-launch 755" "wait.html $KI
              "gale-kiosk.pam /etc/pam.d/gale-kiosk 644"
              "gale-kiosk-policy.json /etc/chromium/policies/managed/gale-kiosk.json 644")
 SCREEN=''
+RTL=0 REMOVE_RTL=0
+[[ $(cat "$STATE/owns-receiver" 2>/dev/null) != rtlsdr ]] || RTL=1
 SDR_RUN='' SDR_ACCEPT=0 MELPE_SRC=''
 # SDRplay_RSP_API-Linux-3.15.2.run. The MARSCOM_ name is for tests with a stand-in.
 SDR_SHA=${MARSCOM_SDRPLAY_SHA:-3a97ca764263bbe76fb0f2220e6408942357e8864c19e1408a6d6987af382fe3}
@@ -157,6 +162,8 @@ while (($#)); do
         --to) TO=${2-}; shift ;;
         --station-files) VALUES=${2-}; [[ -n $VALUES ]] || { echo "A directory is missing after --station-files." >&2; exit 2; }; shift ;;
         --peer-station-files) [[ -n ${2-} ]] || { echo "A directory is missing after --peer-station-files." >&2; exit 2; }; PEERS+=("$2"); shift ;;
+        --rtlsdr) RTL=1 ;;
+        --remove-rtlsdr) REMOVE_RTL=1 ;;
         --sdrplay-run) SDR_RUN=${2-}; [[ -n $SDR_RUN ]] || { echo "A file is missing after --sdrplay-run." >&2; exit 2; }; shift ;;
         --accept-sdrplay-licence) SDR_ACCEPT=1 ;;
         --melpe-source) MELPE_SRC=${2-}; [[ -n $MELPE_SRC ]] || { echo "A directory is missing after --melpe-source." >&2; exit 2; }; shift ;;
@@ -166,6 +173,15 @@ while (($#)); do
     esac
     shift || { echo "A value is missing after the last option." >&2; exit 2; }
 done
+if ((REMOVE_RTL)); then
+    for arg in "${ARGS[@]}"; do
+        [[ $arg == --remove-rtlsdr || $arg == --dry-run ]] || { echo "Use --remove-rtlsdr alone or with --dry-run." >&2; exit 2; }
+    done
+elif ((RTL)); then
+    [[ -z $SDR_RUN && $SDR_ACCEPT == 0 ]] || { echo "Choose either RTL-SDR or SDRplay. Remove an installed RTL-SDR first." >&2; exit 2; }
+    [[ ! -e $STATE/owns-receiver || $(cat "$STATE/owns-receiver") == rtlsdr ]] ||
+        { echo "An SDRplay receiver is already installed. It will not be replaced." >&2; exit 2; }
+fi
 ((!${#PEERS[@]})) || [[ -n $VALUES ]] || { echo "--peer-station-files goes with --station-files." >&2; exit 2; }
 if ((REVIEW)) && { [[ -z $VALUES ]] || ((FRESH || ${#PEERS[@]})); }; then
     echo "Use --review-values with one local --station-files folder only." >&2
@@ -1745,6 +1761,7 @@ load_parts() {
     fi
 }
 receiver_possible() {
+    ((!RTL)) || declare -F rtl_setup >/dev/null || die "--rtlsdr needs a current mARScom-station checkout."
     [[ -z $MELPE_SRC || -f $STATION_SRC/scripts/install_modems.sh ]] || ((DRY)) ||
         die "--melpe-source cannot be honoured: the mARScom-station sources here have no scripts/install_modems.sh. Run this script from a current mARScom-station checkout."
     [[ -z $SDR_RUN ]] || ((RECEIVER_PART || DRY)) ||
@@ -1769,6 +1786,11 @@ installed_record() {
                /etc/systemd/system/gale-{rtp-send,live-110a,live-110d,appa-tx}.service; do
           [[ -f $u ]] && printf '%s\0' "$u"
       done
+      if ((RTL)); then
+          for u in "$RTL_BLOCK" "$RTL_USB" "$RECV/scripts/rtlsdr.enabled" "$RECV/plans/amateur/hfn-rtlsdr"; do
+              [[ ! -f $u ]] || printf '%s\0' "$u"
+          done
+      fi
       modem_files | while read -r u; do [[ ! -f $u ]] || printf '%s\0' "$u"; done
     } | LC_ALL=C sort -z | xargs -0 -r sha256sum | sed -E "s|  $HOME/|  ~/|" | sed 's/^/file /'
     for u in gale-rx.service "${STORE_UNIT##*/}" chrony.service gale-kiosk.service gale-key.service gale-key-approver.service gale-appa-tx.service run-greybeard-tx.mount; do
@@ -2235,6 +2257,10 @@ finish() {
     say "$(printf '      %-22s %s' "Station call" "$call")"
     local side="manual"
     [[ ! -e $STATE/radio-side.done ]] || side="radio installed; receiver manual"
+    if ((RTL && !DRY)) && [[ -f $RECV/scripts/rtlsdr.enabled && -x $RECV/scripts/station_scan.sh ]]; then
+        side="RTL-SDR receiver"
+        "$RECV/scripts/station_scan.sh" --rtl-present || side+=" (scanner waits for a dongle)"
+    fi
     say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
     local own chans=manual
     ((!APPLIED)) || chans="plan from the station values and the service channel tables; check your licence"
@@ -2307,6 +2333,13 @@ if ((!DRY)); then
     mkdir -p "$STATE" || { echo "Cannot make $STATE" >&2; exit 1; }
     LOG=$STATE/run-$(date -u +%Y%m%dT%H%M%SZ)-$$.log
     : >"$LOG"
+fi
+if ((REMOVE_RTL)); then
+    ((EUID != 0)) || die "Run as the station user."
+    ((RTL)) || { say "No installer-owned RTL-SDR receiver."; exit 0; }
+    receiver_possible
+    rtl_remove
+    exit $?
 fi
 if ((UNDO)); then
     ((EUID != 0)) || die "Do not run this script as root. Run it as the station user."

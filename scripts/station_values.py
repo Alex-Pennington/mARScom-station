@@ -414,8 +414,9 @@ def data_files(files):
 
 def no_table(files):
     """Why radios.json is no radio table and nothing installs it as one, or None when it is to be one.
-    {}: there is no table. The receiver's row alone, under "radios": stage 9 takes sdrInput from it
-    (scripts/install_receiver.sh); its value is checked by that reader, tools/sdr_input.py."""
+    {}: there is no table. The receiver's row alone, under "radios": stage 9 takes sdrInput from it for SDRplay only
+    (scripts/install_receiver.sh). tools/sdr_input.py checks the letter. With --rtlsdr the scanner
+    chooses direct sampling automatically and ignores this SDRplay input."""
     try:
         table = json.loads(files.get("radios.json", "null"))
     except ValueError:
