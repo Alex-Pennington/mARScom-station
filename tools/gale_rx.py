@@ -3815,14 +3815,24 @@ class Runner:
             self.desync("readback mismatch")
             return {"set": True, "readback_ok": False, "at": utc_text(self.clock.now()), **diag}
         self.tune_failures = 0
-        if getattr(self, "tuned", None) != (hz, mode) and self.ale is not None and self.ale.has_2g():
-            proc = self.ale.modems.get("2g") if self.ale.modems else self.ale.proc
-            if proc is not None and proc.connected():
-                proc.send("DIAL-CHANGED")
+        if getattr(self, "tuned", None) != (hz, mode):
+            self.dial_changes = getattr(self, "dial_changes", 0) + 1
+            self.tell_dial()
         self.tuned = (hz, mode)
         self.at = None
         self.note_at(target, rb_mode)
         return {"set": True, "readback_ok": True, "at": utc_text(self.clock.now()), **diag}
+
+    def tell_dial(self):
+        """DIAL-CHANGED to each ALE modem, 2G and RLSU, that does not know of the last change: at the tune,
+        and from the loop when a modem's control connection comes up after it."""
+        n = getattr(self, "dial_changes", 0)
+        if not n or self.ale is None:
+            return
+        for proc in list(self.ale.modems.values()) or [self.ale.proc]:
+            if proc is not None and proc.connected() and getattr(proc, "dial_told", 0) != n:
+                proc.send("DIAL-CHANGED")
+                proc.dial_told = n
 
     def note_at(self, target, mode):
         """Where the radio now is, by channel label and service, and the mode CAT read back, for
@@ -5490,12 +5500,25 @@ class Runner:
                     "the tuner did not answer: the radio is tuned, and nothing may key yet")
         return done
 
+    def unit_dial_turned(self, row):
+        """True unless a radio head's dial, read before the set, is the channel's in DIG: it may have been
+        turned by hand. A read that fails counts as turned. Nothing here logs the dial."""
+        if self.cat is None:
+            return True
+        try:
+            got = self.cat.identify()
+        except CatError:
+            return True
+        return (got["hz"], got["mode"]) != (row["dial_hz"], radio_head.DATA_MODE)
+
     def claim_tune(self, c, row):
         """Send sequence, steps 3 and 4: tune from the channel table under the claim (frequency, mode
         DIG, frequency again, read back), tell the tuner, then a fresh read: dial and mode must be
         the channel's. None when there, else the reason."""
         target = {"kind": "claim", "hz": row["dial_hz"], "mode": DEFAULT_MODE, "designator": row["label"],
                   "service": row["service"]}
+        if self.unit() and self.unit_dial_turned(row):
+            self.tuned = None  # the set below counts as a change
         r = self.tune(target, claim=c)
         if not r.get("readback_ok"):
             return "the radio was not tuned: " + str(r.get("refused") or r.get("deferred") or r.get("error")
@@ -5510,6 +5533,7 @@ class Runner:
             self.cat_drop()
             return f"read back failed: {e}"
         if hz != row["dial_hz"] or name != DEFAULT_MODE:
+            self.tuned = None  # turned by hand: the next tune sets it again, as a change
             return "read back differs"
         return None
 
@@ -7336,8 +7360,10 @@ class Runner:
         service, sap = req.get("service"), req.get("sap")
         digest, mode = req.get("sha256"), req.get("payload_mode")
         peer = req.get("arq_peer", "")
+        recipient = req.get("recipient", "")
         required_channel = req.get("required_channel", "")
-        if not isinstance(service, str) or type(sap) is not int or not isinstance(mode, str) or not isinstance(peer, str):
+        if not isinstance(service, str) or type(sap) is not int or not isinstance(mode, str) or not isinstance(peer, str) \
+                or not isinstance(recipient, str):
             return {"ok": False, "reason": "invalid SIS submission metadata"}
         if not isinstance(required_channel, str):
             return {"ok": False, "reason": "invalid SIS channel requirement"}
@@ -7359,7 +7385,8 @@ class Runner:
         voice = gale_voice.melpe_mode_profile(mode) if gale_voice is not None else None
         voice_allowed = voice and voice in radio.get("voice_modes", ()) and not peer and not automatic
         if not voice_allowed and ((mode and mode not in modes) or
-                                  (not modes and not peer and not automatic and not required_channel)):
+                                  (not modes and not peer and not recipient and not automatic and
+                                   not required_channel)):
             return {"ok": False, "reason": "payload mode is not configured for this service"}
         pid = sis.peer_pid(conn)
         bound = [client for client in self.sis.clients.values()
@@ -7370,8 +7397,26 @@ class Runner:
         queue = bound[0].payload_metadata
         if len(queue) >= 16:
             return {"ok": False, "reason": "too many outstanding payload mode registrations"}
-        queue.append((digest, mode, time.monotonic() + 10, peer, standing, required_channel))
-        return {"ok": True, **({"required_channel": required_channel} if required_channel else {})}
+        queue.append((digest, mode, time.monotonic() + 10, peer or recipient, standing, required_channel))
+        # The reply repeats the recipient: the core knows by it that this controller checks it (arq_recipient_refusal).
+        return {"ok": True, **({"required_channel": required_channel} if required_channel else {}),
+                **({"recipient": recipient} if recipient else {})}
+
+    def arq_recipient_refusal(self, svc, recipient):
+        """Why a message may not go to the 5066 node, or None. The node sends to the linked station alone, so a message
+        for another station, for all stations or for no named recipient is refused (mARScom-web #11). With no link up
+        the node gives its own reason."""
+        peer, addr, _, _ = self.arq.link()
+        if peer is None or (recipient and self.arq.node_addr(recipient) == addr):
+            return None
+        label = self.arq.peer_label(svc, peer)
+        if not recipient:
+            said = "the core did not say who this message is for"
+        elif recipient.upper() == "ALL" or self.arq.node_addr(recipient) is not None:
+            said = f"this message is for {recipient}"
+        else:
+            said = f"this station does not know {recipient} as an address of {label}"
+        return f"the link to {label} is up, and {said}. End that link, then send the message again"
 
     def sis_submit(self, cid, svc, kind, req):
         """Send sequence, step 1, for a message on svc's socket; then the burst is built (from a
@@ -7425,6 +7470,9 @@ class Runner:
                 return sis.UD_REJ_UNKNOWN, "a required channel is only supported for non-ARQ submissions"
             if getattr(self, "arq", None) is None:
                 return sis.UD_REJ_UNKNOWN, "tools/arq_ctl.py is not installed: no ARQ"
+            why = self.arq_recipient_refusal(svc, peer)
+            if why:
+                return sis.UD_REJ_UNKNOWN, why
             # The node always requests ARQ delivery confirmation. Keep the core's
             # mode so SIS answers a promoted receipt with LOCAL_SENT only then.
             return self.arq.submit(cid, svc, kind, dict(req, arq_peer=peer, standing=standing))
@@ -8924,6 +8972,7 @@ class Runner:
                 self.alc.poll(mono)
             if self.ale is not None:
                 self.ale.poll(mono)
+                self.tell_dial()
             if getattr(self, "arq", None) is not None:
                 self.arq.poll(mono)
             self.check_disk(mono)

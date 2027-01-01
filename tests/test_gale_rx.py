@@ -10098,6 +10098,80 @@ class ArqRadio(unittest.TestCase):
         self.assertIn("5066 sync", kw.get("why") or "")
 
 
+class ArqRecipient(unittest.TestCase):
+    """A made 5066 link takes an operator's message only for the station it reaches (mARScom-web #11). The core's
+    metadata request and the submission are the controller's own; the 5066 node's connection keeps what it is given."""
+
+    X, Y, X_ADDR, Y_ADDR = "AA1AAA", "BB2BBB", 0x0000101, 0x0000102
+
+    def setUp(self):
+        r = self.r = object.__new__(gale_rx.Runner)
+        r.conf = {"s5066-node": "node", "sap-operator": "13", "sap-automatic": "14", "waveform-mode": "600S"}
+        r.tables = {SVC_A: {"transmit": True, "radio": {}, "messages": {"automatic_modes": []}}}
+        r.lock, r.grants, r.last, self.log = threading.Lock(), {}, [], []
+        r.log = lambda event, **kw: self.log.append((event, kw))
+        claim = {"claim": "C-1", "ale": "linked", "service": SVC_A, "ale_channel": "N1"}
+        r.claim_by_id = lambda cid: claim if cid == "C-1" else None
+        r.ale = types.SimpleNamespace(links={self.X: {"claim": "C-1", "role": "caller"}})
+        m = r.arq = gale_rx.arq_ctl.Manager(r)
+        m.proc_key = (SVC_A, 1, ((self.X, self.X_ADDR), (self.Y, self.Y_ADDR)))
+        m.ready = lambda: True
+        m.phys[self.X] = {"state": "made", "claim": "C-1"}
+        self.node = []  # what the 5066 node is given to send
+        m.sis[13] = {"conn": types.SimpleNamespace(send=self.node.append)}
+        self.client = types.SimpleNamespace(service=SVC_A, sap=13, sock=None, payload_metadata=[])
+        r.sis = types.SimpleNamespace(clients={1: self.client})
+        r.send_channel = lambda svc: self.fail("the message reached the plain burst path")
+        self.assertTrue(m.established(SVC_A))
+
+    def submit(self, tx_mode=sis.TX_NON_ARQ, **told):
+        """One operator's message, as the core hands it down: its metadata when it tells any, then the request."""
+        data = b"operator message"
+        digest, metadata = hashlib.sha256(data).hexdigest(), None
+        if told:
+            with unittest.mock.patch.object(gale_rx.sis, "peer_pid", return_value=1):
+                rep = self.r.req_sis_payload_mode({"service": SVC_A, "sap": 13, "sha256": digest, "payload_mode": "",
+                                                   **told}, None)
+            self.assertTrue(rep["ok"], rep)
+            metadata = self.client.payload_metadata.pop()
+        return self.r.sis_submit(1, SVC_A, "operator", {
+            "priority": 0, "dest_sap": 13, "dest_addr": 0, "ttl": 0, "updu": data, "sha256": digest,
+            "tx_mode": tx_mode, "payload_metadata": metadata})
+
+    def node_addresses(self):
+        return [sis.decode(raw[5:])["dest_addr"] for raw in self.node]
+
+    def test_a_message_for_another_station_is_not_given_to_the_linked_one(self):
+        self.r.tables[SVC_A]["radio"]["payload_modes"] = ["600S"]  # the core sends metadata with every message
+        for name, told, why in (
+                ("another station", {"arq_peer": "", "recipient": self.Y}, f"this message is for {self.Y}"),
+                ("all stations", {"arq_peer": "", "recipient": "ALL"}, "this message is for ALL"),
+                ("a call that is not in the peer map", {"arq_peer": "", "recipient": "CC3CCC"},
+                 f"this station does not know CC3CCC as an address of {self.X}"),
+                ("a core that does not tell the recipient", {"arq_peer": ""},
+                 "the core did not say who this message is for")):
+            with self.subTest(name):
+                out = self.submit(**told)
+                self.assertEqual(self.node_addresses(), [], "given to the node for the linked station's address")
+                self.assertEqual(out[0], sis.UD_REJ_UNKNOWN)
+                self.assertIn(f"the link to {self.X} is up, and {why}. ", out[1])
+                self.assertIn("End that link, then send the message again", out[1])
+
+    def test_no_metadata_at_all_is_refused_on_a_made_link(self):
+        out = self.submit()
+        self.assertEqual(self.node_addresses(), [], "given to the node for the linked station's address")
+        self.assertIn("End that link, then send the message again", out[1])
+
+    def test_a_message_for_the_linked_station_goes_on_its_link(self):
+        """The receipt on a link the other side made, and a message sent with transport non-arq: as before."""
+        for role in ("caller", "called"):
+            self.r.ale.links[self.X]["role"] = role
+            self.assertIsNone(self.submit(arq_peer="", recipient=self.X.lower()))
+            self.assertIsNone(self.submit(sis.TX_ARQ, arq_peer=self.X, recipient=self.X))
+            self.assertEqual(self.node_addresses(), [self.X_ADDR, self.X_ADDR])
+            self.node.clear()
+
+
 class EmconEndsArq(unittest.TestCase):
     """EMCON on a station with gale-key (issue #160): it ends this station's 5066 link at once, with nothing on the air,
     and no further key order is made for it. The real arq_ctl and ale_ctl managers on the controller's own loop methods,
@@ -10214,7 +10288,7 @@ class EmconEndsArq(unittest.TestCase):
 
     def message(self):
         """A message with the node, as arq.submit takes it from the core."""
-        req = {"priority": 0, "dest_sap": 3, "ttl": 60, "updu": b"TEXT", "sha256": "cd" * 32}
+        req = {"arq_peer": self.PEER, "priority": 0, "dest_sap": 3, "ttl": 60, "updu": b"TEXT", "sha256": "cd" * 32}
         with unittest.mock.patch.object(self.arq_ctl.sis, "unidata_request", lambda *a: b"request"):
             self.assertIsNone(self.a.submit("cid", SVC_A, "operator", req))
 
@@ -12721,6 +12795,7 @@ class AleOutcomes(unittest.TestCase):
         r.cat = types.SimpleNamespace(tune=lambda hz, mode: (hz, mode), diag=lambda: {})
         r.clock = types.SimpleNamespace(now=lambda: datetime.datetime.now(datetime.timezone.utc))
         r.note_at = lambda *args: None
+        r.tell_dial = lambda: gale_rx.Runner.tell_dial(r)
         return r
 
     def test_first_tune_without_previous_dial_sends_notice(self):
@@ -12735,6 +12810,63 @@ class AleOutcomes(unittest.TestCase):
         for hz in (NET_HZ, NET_HZ, NET2_HZ):
             gale_rx.Runner.tune(r, {"kind": "net", "hz": hz, "mode": gale_rx.DEFAULT_MODE})
         self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED", "DIAL-CHANGED"])
+
+    def test_dial_notice_reaches_the_rlsu_modem(self):
+        # App C C.5.2.4.5.1: a 3G call listens on its calling channel, so ale_rlsu.py is told as ale-link is.
+        for generations in (("3g",), ("2g", "3g")):
+            with self.subTest(generations=generations):
+                r = self.dial_runner()
+                procs = {g: types.SimpleNamespace(sent=[], connected=lambda: True) for g in generations}
+                for p in procs.values():
+                    p.send = p.sent.append
+                r.ale.modems, r.ale.proc = procs, procs[generations[0]]
+                r.ale.program = lambda: "ale-link" if "2g" in generations else ""
+                r.ale.default_generation = lambda: "3g"
+                gale_rx.Runner.tune(r, {"kind": "net", "hz": NET_HZ, "mode": gale_rx.DEFAULT_MODE})
+                self.assertEqual({g: p.sent for g, p in procs.items()}, {g: ["DIAL-CHANGED"] for g in generations})
+
+    def test_a_radio_head_dial_turned_by_hand_is_a_change(self):
+        # The dial is read before the set: only a difference, or a read that fails, starts the listening again.
+        row = {"dial_hz": NET_HZ, "label": "C1", "service": SVC_A}
+        dig = gale_rx.radio_head.DATA_MODE
+        for read, notices in (((NET_HZ, dig), 0), ((NET2_HZ, dig), 1), ((NET_HZ, "USB"), 1), (None, 1)):
+            with self.subTest(read=read):
+                r = self.dial_runner()
+
+                def identify(read=read):
+                    if read is None:
+                        raise gale_rx.CatError("no answer")
+                    return {"hz": read[0], "mode": read[1]}
+                r.cat.identify, r.cat.read = identify, lambda: (NET_HZ, gale_rx.DEFAULT_MODE)
+                r.tuned, r.tuner_follow = (NET_HZ, gale_rx.DEFAULT_MODE), lambda *a: None
+                r.unit_dial_turned = lambda row, r=r: gale_rx.Runner.unit_dial_turned(r, row)
+                r.tune = lambda target, claim=None, r=r: gale_rx.Runner.tune(r, target, claim=claim)
+                r.claims, r.sched_deferred = {}, None
+                r.log, r.note_at = lambda *a, **k: None, lambda *a: None
+                self.assertIsNone(gale_rx.Runner.claim_tune(r, {"claim": 1}, row))
+                self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED"] * notices)
+
+    def test_dial_notice_reaches_a_modem_that_connects_after_the_tune(self):
+        r = self.dial_runner()
+        up = [False]
+        r.ale.proc.connected = lambda: up[0]
+        gale_rx.Runner.tune(r, {"kind": "net", "hz": NET_HZ, "mode": gale_rx.DEFAULT_MODE})
+        self.assertEqual(r.ale.proc.sent, [])
+        up[0] = True
+        for _ in range(2):  # the loop's passes
+            gale_rx.Runner.tell_dial(r)
+        self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED"])
+
+    def test_a_dial_turned_by_hand_is_set_again_as_a_change(self):
+        # gale-key's radio: read back differs, then the operator turns it back.
+        r = self.dial_runner()
+        row = {"dial_hz": NET_HZ, "label": "C1", "service": SVC_A}
+        r.tune, r.tuner_follow = lambda target, claim=None: {"readback_ok": True}, lambda *a: None
+        r.cat.read = lambda: (NET2_HZ, gale_rx.DEFAULT_MODE)
+        r.unit = lambda: False
+        r.tuned = (NET_HZ, gale_rx.DEFAULT_MODE)
+        self.assertEqual(gale_rx.Runner.claim_tune(r, {"claim": 1}, row), "read back differs")
+        self.assertIsNone(r.tuned)
 
     def test_slotted_order_and_silent_allcall(self):
         m, r, _ = self.manager()

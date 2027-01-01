@@ -943,6 +943,14 @@ above).
   A net call-up can also bind `required_channel` to its non-ARQ submission.
   The controller selects its channel as usual and refuses the submission if the
   selected label differs from that requirement.
+  The core names the message's recipient in `recipient` with every submission, and the reply repeats it.
+  While a 5066 link is up, an operator's message goes on that link with ARQ. The link reaches one
+  station, so a message for another station, for all stations or with no recipient is refused
+  before anything is keyed. The controller knows the linked station only by its addresses in the
+  service's 5066 peer map. A message for the linked station under a call that is not in that map is
+  refused too, and the reason says that the station does not know the call as an address of the
+  linked station. The controller does not guess a match. The operator ends the link, then sends the
+  message again.
   For SAP 14 the request also carries `standing` (`machine`, `routing` or
   `auto_qsl`). The binding is to the submitting process, service, SAP,
   connection and U_PDU digest. SAP 13 does not carry a standing mode.
@@ -2685,7 +2693,7 @@ names every running file that differs from that record or from the checkout
 - **The restart order.** `scripts/install_rx_root_gangleri.sh` writes the tables (its step 9)
   and restarts the programs that read them (its step 10): gale-rx, then gale-key, then the
   core, each only when it is running, one at a time by `systemctl try-restart`. gale-key asks
-  systemd for the controller's control group once, when it starts, so gale-rx must be active,
+  systemd for the controller's control group when it starts, so gale-rx must be active,
   within 30 s, before gale-key's restart is asked. After a failure the units not yet reached
   are left running. At the end each unit is checked again and gale-key is asked for its status.
   The run exits non-zero and names the unit when a restart fails, a unit is not active, or

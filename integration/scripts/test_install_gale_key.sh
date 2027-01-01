@@ -135,8 +135,8 @@ for l in "User=root" "Group=gale-ptt" "RuntimeDirectory=gale-key-approver" "Runt
          "WantedBy=multi-user.target"; do
   check "approver unit: $l" grep -qxF "$l" "$A"
 done
-# Start order (item 8): gale-key resolves the controller's control group once, at its own start, so
-# it must start after gale-rx and be restarted whenever gale-rx is.
+# Start order (item 8): gale-key starts after gale-rx, so it finds the controller's control group at
+# its own start.
 unit_head() { sed -n '/^\[Service\]/q;p' "$U"; }
 check "unit: After= names gale-rx.service" grep -Eq '^After=(.* )?gale-rx\.service( .*)?$' <(unit_head)
 check "unit: After= keeps local-fs.target" grep -Eq '^After=(.* )?local-fs\.target( .*)?$' <(unit_head)

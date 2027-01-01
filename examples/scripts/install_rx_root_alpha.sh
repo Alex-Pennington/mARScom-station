@@ -70,7 +70,7 @@
 #      that is not running is never started. A restart drops gale-key's standing grants and
 #      ends a recording or a send under way (docs/gale-tx.md).
 #      One at a time, by systemctl try-restart, in that order: gale-key asks systemd for the
-#      controller's control group once, when it starts, so gale-rx is restarted first and must
+#      controller's control group when it starts, so gale-rx is restarted first and must
 #      be active (within 30 s) before gale-key's restart is asked; then the core. After a
 #      failure the units not yet reached are left running as they are. At the end each is
 #      checked again, and gale-key is asked (gale-key --status) whether it found the
@@ -117,7 +117,7 @@ TABLE_BACKUPS=/var/backups/greybeard-ale
 # The restart step 10 owes: there from before this run's first write until a restart that succeeded.
 PENDING=/var/lib/greybeard-ale/tables-restart-pending
 # The programs that read the tables, each at its start only: the controller, gale-key, the core.
-# In the order they are restarted: gale-key asks systemd for the controller's control group once,
+# In the order they are restarted: gale-key asks systemd for the controller's control group
 # when it starts, so the controller is up first (docs/gale-tx.md, "Orders come from the controller").
 CONTROLLER=gale-rx.service KEYER=gale-key.service
 TABLE_READERS=("$CONTROLLER" "$KEYER" appliance-core.service)
