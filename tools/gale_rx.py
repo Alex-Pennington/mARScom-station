@@ -2273,7 +2273,7 @@ def played_start(rep):
 def unit_why_code(out):
     """One send's why_code on a radio head: keyed, not-keyed or unknown; after EMCON's cut order,
     not-keyed, cut, run-to-end or not-known."""
-    if out.emcon:
+    if getattr(out, "emcon", None):
         return {"run to its end": "run-to-end"}.get(out.emcon, out.emcon.replace(" ", "-"))
     return "keyed" if out.keyed else "unknown" if out.keyed is None else "not-keyed"
 
@@ -5982,7 +5982,7 @@ class Runner:
         sched = order.get("rlsu_reply") if not call else None
         go = None
         if why is None and not dry:
-            go, why = self.unit_rlsu_go(path) if sched is not None else self.unit_go(path, c["claim"])
+            go, why = self.unit_rlsu_go(path) if sched is not None else self.unit_go(path, c.get("claim"))
         if why:
             self.log("ale-frame-refused", ok=False, why=why[:200], state=state or "responding")
             self.ale.order_done(n, True, {"ok": False, "exit": EXIT_REFUSED, "keyed": False, "reason": why}, None)
@@ -6099,7 +6099,7 @@ class Runner:
         watched, and may cut it, until the Pi's own limit has ended it."""
         if frame is None:
             return
-        if frame.live:
+        if frame.live and not frame.ordered.is_set():
             frame.until = time.monotonic() + radio_head.CUT_LIMIT_S
             return
         frame.over.set()
@@ -6351,7 +6351,7 @@ class Runner:
                     if lead else {}))
         if air is not None and air.kind == "radio":
             # a cut frame was keyed in part: "not keyed" would not be true of it
-            cut = tag == "arq-unit" and out.emcon in ("cut", "not known")
+            cut = tag == "arq-unit" and getattr(out, "emcon", None) in ("cut", "not known")
             air.done(n, keyed, "" if keyed else said if cut else f"not keyed: {said}", key_at=key_at, lead=lead)
         if self.ale is not None and getattr(self.ale, "after_arq", None):
             self.ale.arq_over(n, keyed)  # an ALE frame waiting on this one: ordered now, or refused if it keyed

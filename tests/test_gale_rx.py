@@ -8933,7 +8933,7 @@ class UnitAleGrant(unittest.TestCase):
         self.r.claims, self.r.line = {"draws857": c}, []
         self.r.target = "03DALE under the claim"  # release() sets it to None: the loop then tunes the park
         self.r.sched_deferred = None
-        go, sent = threading.Event(), []
+        release, sent = threading.Event(), []
 
         class Drv(gale_rx.radio_head.DrawsUnit):
             def __init__(self):
@@ -8941,7 +8941,7 @@ class UnitAleGrant(unittest.TestCase):
 
             def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 sent.append(wav)
-                go.wait(10)
+                release.wait(10)
                 return gale_rx.radio_head.Outcome(True, 0, "")
 
             def hold_refusal(self):
@@ -8951,7 +8951,7 @@ class UnitAleGrant(unittest.TestCase):
                 return True
         self.r.cat = Drv()
         self.r.grant = lambda: None
-        return m, c, lines, go, sent
+        return m, c, lines, release, sent
 
     def test_idle_ends_and_failed_calls_reset_the_modem_even_without_a_local_hold(self):
         for event, path in (("UNLINKED {} no activity for Twa", "twa"),
