@@ -1088,7 +1088,7 @@ stage3() {
     act ufw allow in on wg0 to any port 22 proto tcp comment 'ssh from the mesh only' || rc=1
   fi
   if printf '%s\n' "$s" | grep -qx 'missing saga'; then
-    act ufw allow in on "$up" proto tcp from "$SAGA_LAN_ADDR" to any port 22 comment 'ssh from saga on the LAN (Alex 2026-12-03: use the LAN)' || rc=1
+    act ufw allow in on "$up" proto tcp from "$SAGA_LAN_ADDR" to any port 22 comment 'ssh from saga on the LAN' || rc=1
   fi
   # The retired link's two rules, exactly: ufw deletes only the rule equal in every field but
   # the comment (ufw 0.36.2 backend_iptables.py:1049). No other rule is touched.

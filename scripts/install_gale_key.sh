@@ -358,4 +358,5 @@ if [ -z "$NO_SYSTEMCTL" ]; then
 fi
 echo "install_gale_key: installed and enabled. Not started now: the service starts at the next plug-in of the SCU-17's USB"
 echo "  cable or the next boot (after gale-rx.service, which install_rx_root_gangleri.sh enables). Do that with the radio on the dummy load, then follow docs/gale-tx.md"
-echo "  (the dummy-load, bench and confirm-PTT steps, on the kiosk). The first on-air key is the first on-air step."
+echo "  (the dummy-load step on the STEPS screen; the bench key and the PTT line step in mARScom Station Setup)."
+echo "  The first on-air key is the first on-air step, on the STEPS screen."

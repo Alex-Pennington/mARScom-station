@@ -163,6 +163,16 @@ class Operator(Station):
         self.assertTrue(self.peer.exists())
         self.assertEqual(set(self.live), {"FAR", "LOCAL"})
 
+    def test_a_row_that_the_core_would_refuse_stops_apply_before_a_contact_is_removed(self):
+        self.seed()
+        self.files["book.csv"] = HEAD + ROW.replace("TESTB", "AB")
+        plan = self.plan()
+        self.assertTrue(any("messages cannot go to AB" in c for c in plan.conflicts), plan.conflicts)
+        with self.assertRaisesRegex(sv.Refused, "messages cannot go to AB"):
+            plan.apply(lambda: True)
+        self.assertNotIn("book_remove", self.commands)
+        self.assertEqual(self.live["FAR"]["call"], "TESTB")
+
     def test_contact_name_collision_across_services_blocks_apply(self):
         self.seed()
         self.files["book.csv"] += ROW.replace("amateur", "other")

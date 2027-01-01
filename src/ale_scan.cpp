@@ -165,7 +165,7 @@ void usage() {
         "  --stop-at UNIX       exit cleanly at the first visit end after this UTC (schedules)\n"
         "  --no-wwv             skip WWV clock-sync blocks this run (e.g. during a net)\n"
         "  --wwv-defer-mins M   no WWV block in this run's first M minutes; later ones as before (a restart\n"
-        "                       for a new build scans ALE at once: Alex, 2026-12-01)\n"
+        "                       for a new build scans ALE at once)\n"
         "control (off unless --control is given):\n"
         "  --control PATH       local control socket (mode 0600): status, hold, release, record, plan\n"
         "  --plan-dir DIR       where \"plan NAME\" looks for NAME or NAME.plan (default: --plan's directory)\n"

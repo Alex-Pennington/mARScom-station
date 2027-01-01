@@ -727,9 +727,15 @@ class Setup:
 
     def book_file(self, path):
         text = read_file(path)
-        names = double_names(sv.rows(text, "book.csv", sv.BOOK_COLUMNS, ("name", "service")))
+        rows = sv.rows(text, "book.csv", sv.BOOK_COLUMNS, ("name", "service"))
+        names = double_names(rows)
         if names:
             raise sv.Refused(f"the file has a name two times: {', '.join(names)}. Give each station a different name")
+        had = {name_key(r["name"]): r.get("call") or r["name"] for r in book_rows(self.files)}
+        bad = [c for c in (sv.no_message_call(r, had.get(name_key(r["name"]))) for r in rows) if c]
+        if bad:
+            raise sv.Refused(f"messages cannot go to: {', '.join(bad)}. Use {sv.MESSAGE_CALL}. For ALE calls only, "
+                             "give the ALE address in the column 'ale'")
         return {"book.csv": text}
 
     def book(self):
@@ -779,6 +785,12 @@ class Setup:
                 self.screen.say("Nothing was changed.")
                 return True
         call = self.screen.ask("Type its address in the service, for example TESTB.").upper()
+        before = rows[same[0]] if same else {}
+        if re.fullmatch(r"[A-Z0-9-]{2,12}", call) and sv.no_message_call(
+                {"call": call, "ale": before.get("ale")}, before.get("call")):
+            self.screen.say(f"Nothing was saved. Messages go only to an address of {sv.MESSAGE_CALL}.",
+                            "For ALE calls only, add the station on the BOOK screen, with its ALE address.")
+            return True
         services = self.chosen() or sorted(self.tables())
         n = 0 if len(services) == 1 else self.screen.choose("Select the service.", [self.title(s) for s in services])
         svc = services[n]
@@ -822,7 +834,7 @@ class Setup:
             return True
         except sv.Refused as e:
             self.screen.refused(e, "add the station again. The name has letters, digits, spaces, '-', '/' or '.', "
-                                   "at most 64. The address has 2 to 12 letters, digits or '-'.")
+                                   "at most 64. The address has 3 to 12 letters, digits or '-', with one letter or more.")
 
     # -- the radio
 

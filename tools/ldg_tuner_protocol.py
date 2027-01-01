@@ -27,7 +27,7 @@ The tuner's ports on Gangleri: ANT1 the dummy load, ANT2 the MFJ-1708SDR and the
   2 receive-only A-B-A-B-A on the first channel, under gale-rx's claim, with gale-key read unkeyed
                     at every S-meter read: ANT1, ANT2, ANT1, ANT2, ANT1, each switch confirmed by
                     the tuner's antenna reply (4), window_s (30 s) of S-meter on each. ANT2 (11)
-                    is sent here and nowhere else (Alex, 2026-12-03). Pass requires every switch confirmed
+                    is sent here and nowhere else. Pass requires every switch confirmed
                     and a final confirmed return to ANT1 (exit 5 if that return fails). S-meter
                     readings are recorded and reported only.
   3 keyed, ANT1, bypass, no tune: the bench step's carrier (1000 Hz, 5 s, the radio's 20 W panel
@@ -995,8 +995,7 @@ def main(argv=None, out=sys.stdout):
         print("FAIL pre channels: two different channel labels", file=out)
         return EXIT_REFUSED
     if o.rsp2:
-        print("FAIL pre RSP2: no RSP2 reader is wired here, and the RSP2 is not connected to the 1708SDR "
-              "(Alex, 2026-12-03)", file=out)
+        print("FAIL pre RSP2: no RSP2 reader is wired here, and the RSP2 is not connected to the 1708SDR", file=out)
         return EXIT_REFUSED
     try:
         conf = lt.load_conf(o.conf)
