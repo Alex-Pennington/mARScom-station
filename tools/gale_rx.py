@@ -549,6 +549,7 @@ BACKENDS = ("native",)
 FAKES = False  # --test-fakes, tests only: set by main()
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
+EXIT_CUT = 4  # gale-key's: keyed, then cut short
 
 
 class ParseError(ValueError):
@@ -7720,7 +7721,8 @@ class Runner:
                     if getattr(self, "metadata", None):
                         self.metadata.finish(("data", s["send"]), {"keyed": (res or {}).get("result") == "keyed"})
                     self.finish(s, "keyed" if res and res["result"] == "keyed" else "refused",
-                                str((res or {}).get("why") or "gale-key did not answer and wrote no result"))
+                                str(res.get("why") or "") if res else
+                                "gale-key did not answer and wrote no result: the frame may have gone out")
         self.poll_link_waits(mono)
         self.grant()
         for s in list(self.sends.values()):
@@ -7826,7 +7828,10 @@ class Runner:
             s["why"] = f"gale-key did not answer ({why})"
         else:
             keyed = rep.get("exit") == EXIT_OK and rep.get("keyed") is True
-            self.finish(s, "keyed" if keyed else "refused", "" if keyed else str(rep.get("reason") or "not keyed"),
+            why = "" if keyed else str(rep.get("reason") or "not keyed")
+            if not keyed and rep.get("keyed") is True:  # as gale-key's write_result: the core reads the start
+                why = ("keyed, then cut short: " if rep.get("exit") == EXIT_CUT else "keyed, then: ") + why
+            self.finish(s, "keyed" if keyed else "refused", why,
                         sis.UD_REJ_TTL_EXPIRED if rep.get("ttl") else None)
         if c is not None:
             self.key_off(c, played_start(rep))

@@ -1577,7 +1577,11 @@ def key_and_play(o, ptt, wav48, seconds, log, fields):
                                 f"{time.monotonic() - played_mono:.1f} s of {seconds:.1f} s of audio. Examine the sound "
                                 "card."), EXIT_CUT
     except BaseException as e:  # noqa: BLE001 - anything while keyed ends in the unkey below
-        reason, code = f"cut: {type(e).__name__}: {e}"[:200], EXIT_CUT if keyed else EXIT_FAILED
+        # "cut:" only when keyed: the core reads it as "stopped on the air".
+        if keyed:
+            reason, code = f"cut: {type(e).__name__}: {e}"[:200], EXIT_CUT
+        else:
+            reason, code = f"{type(e).__name__}: {e}"[:189] + "; not keyed", EXIT_FAILED
     # Cleanup. Signals are blocked, so nothing is raised into it; each step is guarded anyway.
     if player is not None:
         try:
@@ -1604,8 +1608,10 @@ def key_and_play(o, ptt, wav48, seconds, log, fields):
     except OSError:
         pass
     if keyed and not ok:
-        reason, code = (reason + "; PTT OFF COULD NOT BE SENT: switch the radio off "
-                        "(the watchdog is trying)"), EXIT_UNKEY
+        # First in the reason: a reader that cuts it, or reads only its start, still has the warning. No "cut:" in
+        # front: the key may not have stopped.
+        reason, code = ("PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit "
+                        f"(the watchdog is trying); {reason}"), EXIT_UNKEY
     try:
         # The line is low or the watchdog has taken over. Keep key-up before key-down.
         if queued and not log.finish_key_up():
