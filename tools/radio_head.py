@@ -497,6 +497,16 @@ CUT_LIMIT_S = 130.0  # and until then: the Pi's own limit (TX_MAX_SECONDS, 120 s
 CUT_ORDER_TIMEOUT_S = 12.0  # one cut order, the whole of it
 CUT_HEDGE_S = 1.0  # the first order has no answer by then: a second runs beside it, over its own connection
 CUT_END_S = 2.0  # draws-send still runs this long after the last cut order: it is ended here
+# The watch of the connection (a script of the controller's own, on the Pi beside each frame).
+WATCH_BEAT_S = 0.5  # this host sends a line this often
+WATCH_SILENCE_S = 5.0  # no line for this long: the watch cuts the frame by itself
+WATCH_LIMIT_S = 135.0  # the watch ends by itself: TX_MAX_SECONDS (120) and a margin
+WATCH_END_S = 2.0  # the watch's answer to "end" is waited for this long
+WATCH_NOT_THERE = "the watch of the connection did not start on the Pi: nothing was keyed"
+WATCH_CUT = ("the Pi had no word from this host, and its watch stopped the frame: it is not known how much went out; "
+             "it is never sent again automatically")
+WATCH_NO_WORD = ("the watch on the Pi did not say whether it stopped the frame: it is not known whether all of it went "
+                 "out; it is never sent again automatically")
 CUT_PI_PROG = r'''
 import fcntl, os, re, signal, subprocess, sys, time
 token, txwav, ptt, lock = sys.argv[1:5]
@@ -649,10 +659,146 @@ source "$1"
 [[ -n "${DRAWS_PI_HOST:-}" && -n "${PI_TXWAV:-}" ]] || exit 2
 read -r -a extra <<<"${DRAWS_PI_SSH_OPTS:-}"
 printf -v args 'set -- %%q %%q' "$3" "$PI_TXWAV"
-exec "${DRAWS_SSH:-ssh}" -T -o BatchMode=yes -o ConnectTimeout=%d "${extra[@]}" "$DRAWS_PI_HOST" "# gale-rx cut
+exec "${DRAWS_SSH:-ssh}" -T -o BatchMode=yes -o ConnectTimeout=%d "${extra[@]}" "$DRAWS_PI_HOST" "# gale-rx ${4:-cut}
 $args
 $2"
 ''' % CONNECT_TIMEOUT_S
+
+
+# The watch's program: argv token, PI_TXWAV, the cut script above, the silence and the limit in seconds.
+# It reads lines of this host from stdin. "end": it ends with no cut. No line for the silence, and the end of
+# stdin is silence too (the controller ended, ssh closed): while a process of this frame is there, it runs
+# the cut script, once. It touches nothing while no process has this frame's token, so it never reaches the
+# next frame. Neither HUP nor a closed output ends it.
+WATCH_PI_PROG = r'''
+import os, select, signal, subprocess, sys, time
+token, txwav, cut = sys.argv[1:4]
+silence, limit = float(sys.argv[4]), float(sys.argv[5])
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+end_of_name = ("-tx-%s.wav" % token).encode()
+def say(line):
+    try:
+        os.write(1, (line + "\n").encode())
+    except OSError:
+        pass
+def ours():
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open("/proc/%s/cmdline" % d, "rb") as f:
+                    argv = f.read().split(b"\0")
+            except OSError:
+                continue
+            if any(a.startswith(b"send-") and a.endswith(end_of_name) for a in argv):
+                return True
+    return False
+say("WATCH ready")
+end = time.monotonic() + limit
+heard, closed, rest = time.monotonic(), False, b""
+while time.monotonic() < end:
+    left = heard + silence - time.monotonic()
+    if closed:
+        time.sleep(min(max(left, 0), 0.1))
+    elif select.select([0], [], [], min(max(left, 0), 0.2))[0]:
+        got = os.read(0, 4096)
+        if not got:
+            closed = True
+            continue
+        heard = time.monotonic()
+        lines = (rest + got).split(b"\n")
+        rest = lines.pop()
+        if b"end" in lines:
+            say("WATCH end")
+            break
+        continue
+    if time.monotonic() < heard + silence:
+        continue
+    if ours():
+        say("WATCH cut")
+        subprocess.run(["bash", "-c", cut, "cut", token, txwav], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        break
+    time.sleep(0.2)
+'''
+
+
+def watch_pi_script():
+    return ("trap '' PIPE HUP\nexec /usr/bin/python3 -I -c " + shlex.quote(WATCH_PI_PROG) + ' "$1" "$2" '
+            + shlex.quote(CUT_PI_SCRIPT) + f" {WATCH_SILENCE_S:g} {WATCH_LIMIT_S:g}\n")
+
+
+class Watch:
+    """This host's end of one frame's watch: a thread of its own sends the lines, so a slow loop, core or log
+    does not stop them. ready: the watch runs on the Pi. cut: it says that it cut the frame. quiet: it says
+    that it ended with no cut."""
+
+    def __init__(self, unit, token, on_ready=None, on_gone=None):
+        self.ready, self.answered, self.stop = threading.Event(), threading.Event(), threading.Event()
+        self.cut, self.quiet = False, False
+        self.lock = threading.Lock()
+        self.on_ready, self.on_gone = on_ready, on_gone
+        try:
+            self.p = subprocess.Popen(["bash", "-c", CUT_SSH_SCRIPT, "draws-unit-watch", unit.upstream_env,
+                                       watch_pi_script(), token, "watch"], stdin=subprocess.PIPE,
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=unit.child_env())
+        except OSError:
+            self.p = None
+            self.answered.set()
+            if on_gone:
+                on_gone()
+            return
+        threading.Thread(target=self._read, daemon=True).start()
+        threading.Thread(target=self._beat, daemon=True).start()
+
+    def _read(self):
+        try:
+            for line in self.p.stdout:
+                said = line.decode(errors="replace").strip()
+                if said == "WATCH ready":
+                    self.ready.set()
+                    if self.on_ready:
+                        self.on_ready()
+                elif said == "WATCH cut":
+                    self.cut = True
+                    self.answered.set()
+                elif said == "WATCH end":
+                    self.quiet = True
+                    self.answered.set()
+        finally:
+            self.answered.set()
+            if not self.ready.is_set() and self.on_gone:
+                self.on_gone()
+            self.p.wait()
+
+    def _line(self, data):
+        with self.lock:
+            try:
+                self.p.stdin.write(data)
+                self.p.stdin.flush()
+            except (OSError, ValueError):
+                pass
+
+    def _beat(self):
+        while not self.stop.wait(WATCH_BEAT_S):
+            self._line(b"beat\n")
+
+    def drop(self):
+        """No more lines, and no "end": the watch cuts what is left of the frame after its silence."""
+        self.stop.set()
+        if self.p is not None:
+            with self.lock:
+                try:
+                    self.p.stdin.close()
+                except (OSError, ValueError):
+                    pass
+
+    def end(self):
+        """The frame is over: "end", and the watch's answer is waited for."""
+        self.stop.set()
+        if self.p is not None:
+            self._line(b"end\n")
+            self.answered.wait(WATCH_END_S)
+        self.drop()
 
 
 def kill_tree(pid):
@@ -1426,12 +1572,54 @@ class DrawsUnit:
                                            "was keyed")
                 out.emcon = "not keyed"
                 return out
-            return frame.settle(self._send(named, timeout_s, dry, ale_answer, go, go_wait, frame))
+            return frame.settle(self._watched(named, timeout_s, dry, ale_answer, go, go_wait, frame))
         finally:
             try:
                 os.unlink(named)
             except OSError:
                 pass
+
+    def _watched(self, wav, timeout_s, dry, ale_answer, go, go_wait, frame):
+        """_send with the watch of the connection beside it. A frame that asks go? gets its go only when the
+        watch runs (the go file says wait until then). An answer, an acknowledgment and a prepared reply do
+        not wait for it."""
+        if dry:
+            return self._send(wav, timeout_s, dry, ale_answer, go, go_wait, frame)
+
+        def say(word):
+            try:
+                fd = os.open(go, os.O_WRONLY | os.O_TRUNC)  # never made again: EMCON removes it
+            except OSError:
+                return
+            try:
+                os.write(fd, f"{word}\n".encode())
+            finally:
+                os.close(fd)
+        gated = go is not None and not go_wait
+        if gated:
+            say("wait")
+        watch = Watch(self, frame.token, on_ready=(lambda: say("go")) if gated else None,
+                      on_gone=(lambda: say("stop")) if gated else None)
+        out = self._send(wav, timeout_s, dry, ale_answer, go, go_wait or gated, frame)
+        if out.keyed is None:
+            watch.drop()  # the connection may be lost: the watch cuts after its silence
+        else:
+            watch.end()
+        ready = watch.ready.is_set()
+        if frame.log:
+            frame.log("unit-watch", ok=ready, why_code="cut" if watch.cut else "ran" if ready else "not-there")
+        why, state = None, None
+        if out.keyed is True and (watch.cut or (ready and not watch.quiet)):
+            why, keyed, state = WATCH_CUT if watch.cut else WATCH_NO_WORD, None, "not known"
+        elif out.keyed is None and watch.cut:
+            why, keyed, state = WATCH_CUT, None, "not known"
+        elif out.keyed is False and gated and not ready and out.code == 4:
+            why, keyed = WATCH_NOT_THERE, False
+        if why is None:
+            return out
+        got = Outcome(keyed, out.code, why, started=out.started, ended=out.ended, tx=out.tx, copy_end=out.copy_end)
+        got.emcon = state
+        return got
 
     def _send(self, wav, timeout_s, dry, ale_answer, go, go_wait, frame):
         started = time.time()

@@ -182,9 +182,25 @@ sys.exit(rc if rc >= 0 else 128 - rc)
 FAKE_SSH = r'''#!/usr/bin/env python3
 import json, os, sys, time
 a = sys.argv[1:]
-if not (a and a[-1].startswith("# gale-rx cut\n")):
+kind = a[-1].split("\n", 1)[0] if a else ""
+if kind not in ("# gale-rx cut", "# gale-rx watch"):
     os.execv(os.environ["FAKE_OTHER_SSH"], [os.environ["FAKE_OTHER_SSH"]] + a)
 pi = os.environ["FAKE_CUT_PI"]
+if kind == "# gale-rx watch":
+    with open(os.path.join(pi, "watch.log"), "a") as f:
+        f.write(json.dumps({"argv": a[:-1], "at": time.time()}) + "\n")
+    mode = os.environ.get("FAKE_WATCH")
+    if os.environ.get("FAKE_MASTER_DEAD") and any(x.startswith("ControlPath=") for x in a):
+        time.sleep(30)
+    if mode == "dead":
+        sys.exit(255)
+    if mode:  # a watch that is ready, and then says this or nothing at all
+        print("WATCH ready", flush=True)
+        if mode != "silent":
+            print(mode, flush=True)
+        sys.exit(0)
+    script = a[-1].replace("/etc/draws-station/station.env", os.path.join(pi, "station.env"))
+    os.execvp("bash", ["bash", "-c", script])
 log = os.path.join(pi, "cut.log")
 n = sum(1 for _ in open(log)) if os.path.exists(log) else 0
 with open(log, "a") as f:
@@ -200,7 +216,7 @@ os.execvp("bash", ["bash", "-c", script])
 
 KNOBS = ("FAKE_CUT_PI", "FAKE_OTHER_SSH", "FAKE_LOCK", "FAKE_PLAYER", "FAKE_AUDIO_S", "FAKE_PLAYER_DEAF",
          "FAKE_TXWAV_DEAF", "FAKE_GO_TO_PTT_S", "FAKE_END_DELAY_S", "FAKE_COPY_S", "FAKE_LOSE", "FAKE_MASTER_DEAD",
-         "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S")
+         "FAKE_CUT_FAIL_FIRST", "FAKE_CUT_PYTHON", "FAKE_HANG_S", "FAKE_WATCH")
 
 
 def alive(pid):
@@ -992,6 +1008,127 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin") // GPIO12 = output"; fi
             print(f"\n  the real programs: PTT off {time.monotonic() - t0:.3f} s after the order", file=sys.stderr)
             t.join(25)
         self.assertEqual((got[0].emcon, got[0].code), ("cut", 143), got[0].why)
+
+class TheWatch(unittest.TestCase):
+    """The watch of the connection: the real script, its real lines and times, against the fake Pi."""
+
+    setUp, patch, frame, send, on_air = Driver.setUp, Driver.patch, Driver.frame, Driver.send, Driver.on_air
+
+    def mute(self):
+        """No line of this host reaches a watch while the returned event is set (a network gap)."""
+        gap, line = threading.Event(), radio_head.Watch._line
+        p = unittest.mock.patch.object(radio_head.Watch, "_line",
+                                       lambda w, data: None if gap.is_set() else line(w, data))
+        p.start()
+        self.addCleanup(p.stop)
+        return gap
+
+    def said(self):
+        return [k["why_code"] for e, k in self.logged if e == "unit-watch"]
+
+    def test_a_normal_frame_ends_the_watch_with_no_cut(self):
+        os.environ["FAKE_AUDIO_S"] = "0.5"
+        out = self.send(self.frame())()
+        self.assertEqual((out.keyed, out.emcon, self.said()), (True, None, ["ran"]), out.why)
+
+    def test_silence_cuts_the_frame(self):
+        os.environ["FAKE_AUDIO_S"] = "20"
+        gap = self.mute()
+        result = self.send(self.frame())
+        self.on_air()
+        gap.set()
+        t0 = time.time()
+        until(lambda: self.pi.pin() == "lo" and not self.pi.send_left(), 8, "the watch's cut")
+        off = next(float(x[1]) for x in self.pi.ptt() if x[0] == "off" and float(x[1]) > t0) - t0
+        print(f"\n  silence to PTT off by the watch here: {off:.3f} s", file=sys.stderr)
+        self.assertTrue(4.0 < off < 6.0, off)
+        out = result()
+        self.assertEqual((out.keyed, out.emcon), (None, "not known"), out.why)
+        self.assertIn("its watch stopped the frame", out.why)
+
+    def test_gaps_of_1_2_and_3_seconds_do_not_cut_also_under_a_busy_main_thread(self):
+        long = float(os.environ.get("WATCH_LONG_S", "0"))
+        os.environ["FAKE_AUDIO_S"] = str(long or 14)
+        gap = self.mute()
+        result = self.send(self.frame())
+        self.on_air()
+        for seconds in (1, 2, 3):
+            gap.set()
+            time.sleep(seconds)
+            gap.clear()
+            end = time.monotonic() + 1.0
+            while time.monotonic() < end:  # the main thread is busy
+                sum(range(1000))
+        out = result(long + 25 if long else 25)
+        self.assertEqual((out.keyed, out.emcon, self.said()), (True, None, ["ran"]), out.why)
+
+    def test_the_controller_killed_in_the_middle_of_a_frame(self):
+        os.environ["FAKE_AUDIO_S"] = "20"
+        f = self.frame()
+        prog = ("import sys, radio_head\n"
+                "u = radio_head.DrawsUnit(sys.argv[1], send_bin=sys.argv[2], env={'DRAWS_SSH': sys.argv[3]})\n"
+                "u.send(sys.argv[4], 30, go=sys.argv[4] + '.go', frame=radio_head.Frame(u, sys.argv[4] + '.go'))\n")
+        tools = os.path.dirname(os.path.abspath(radio_head.__file__))
+        p = self.pi.start([sys.executable, "-c", prog, self.pi.envfile, self.pi.send, self.pi.ssh, self.wav],
+                          PYTHONPATH=tools)
+        self.on_air()
+        time.sleep(1.0)
+        p.kill()
+        t0 = time.time()
+        until(lambda: self.pi.pin() == "lo" and not self.pi.send_left(), 9, "the watch's cut")
+        print(f"\n  controller killed to nothing left here: {time.time() - t0:.3f} s", file=sys.stderr)
+
+    def test_the_connection_of_the_send_lost_the_watch_cuts(self):
+        os.environ.update(FAKE_LOSE="1", FAKE_AUDIO_S="20")
+        result = self.send(self.frame())
+        out = result()
+        self.assertEqual(out.keyed, None, out.why)
+        until(lambda: self.pi.pin() == "lo" and not self.pi.send_left(), 9, "the watch's cut")
+
+    def test_a_watch_that_does_not_start_keys_no_frame_that_asks_go(self):
+        os.environ.update(FAKE_WATCH="dead", FAKE_AUDIO_S="0.2")
+        out = self.send(self.frame())()
+        self.assertEqual((out.keyed, out.why), (False, radio_head.WATCH_NOT_THERE))
+        self.assertFalse(self.pi.keyed_ever())
+
+    def test_a_watch_that_does_not_start_lets_an_answer_go(self):
+        os.environ.update(FAKE_WATCH="dead", FAKE_AUDIO_S="0.2")
+        f = self.frame()
+        self.go = None
+        f.go = None
+        out = self.send(f)()
+        self.assertEqual((out.keyed, self.said()), (True, ["not-there"]), out.why)
+
+    def test_a_frame_the_watch_cut_or_may_have_cut_never_reads_sent(self):
+        os.environ["FAKE_AUDIO_S"] = "0.5"
+        self.patch("WATCH_END_S", 0.5)
+        for mode, words in (("WATCH cut", "its watch stopped the frame"), ("silent", "did not say whether")):
+            with self.subTest(mode=mode):
+                os.environ["FAKE_WATCH"] = mode
+                f = self.frame()
+                self.go = None  # an answer: it does not wait for the watch
+                f.go = None
+                time.sleep(0.1)
+                out = self.send(f)()
+                self.assertEqual((out.code, out.keyed, out.emcon), (0, None, "not known"), out.why)
+                self.assertIn(words, out.why)
+
+    def test_the_watch_of_one_frame_does_not_touch_the_next_and_ends_by_itself(self):
+        self.patch("WATCH_SILENCE_S", 1.0)
+        self.patch("WATCH_LIMIT_S", 6.0)
+        first = radio_head.Watch(self.unit, "0" * 32)
+        self.addCleanup(first.drop)
+        self.assertTrue(first.ready.wait(5))
+        first.drop()  # silence from here on
+        self.patch("WATCH_SILENCE_S", 5.0)
+        self.patch("WATCH_LIMIT_S", 135.0)
+        os.environ["FAKE_AUDIO_S"] = "3"
+        out = self.send(self.frame())()
+        self.assertEqual(out.keyed, True, out.why)
+        on, off = [float(x[1]) for x in self.pi.ptt()][:2]
+        self.assertGreater(off - on, 2.8)
+        self.assertFalse(first.cut)
+        until(lambda: first.p.poll() is not None, 8, "no watch is left")
 
 
 if __name__ == "__main__":

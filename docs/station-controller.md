@@ -2461,8 +2461,8 @@ a frame whose copy to the Pi is not done. A prepared RLSU reply keeps its timed 
 **An answer and an acknowledgment** get no `go?`: their reply window has no room for the question
 (mARScom-station#25). One that is on its way to the Pi at F11 can start. The controller orders the cut again and again
 until it finds the send program, and the frame is then cut after a short time on the air (about the time of one cut
-order). When the connection is lost before a cut order arrives, the Pi sends to the end of the file, `TX_MAX_SECONDS`
-at the latest, and the screen says "not known".
+order). When the connection is lost before a cut order arrives, the watch of the connection (below) stops the frame
+after 5 s, and the screen says "not known".
 
 **The cut.** One order to the Pi, over the same ssh as the tune. The controller sends the script, so nothing is
 installed on the Pi.
@@ -2486,6 +2486,21 @@ first order has no answer after 1 s, a second one runs beside it over a connecti
 its limit of 12 s without an answer makes the result "not known": its script can still run on the Pi. If a result of
 `draws-send` is not known, the controller continues to ask for EMCON for those 130 s and can still cut the frame. A
 `draws-send` that does not end 2 s after the last cut order is ended on this host.
+
+**The watch of the connection.** One more script of the controller's own runs on the Pi beside each frame, over the
+same ssh. Nothing is installed. The controller sends it a line each 0.5 s, from a thread of that frame, so a slow
+main loop, core or log does not stop the lines.
+
+- No line for 5 s is silence. The end of its input (gale-rx ended, ssh closed) is silence too. The watch then stops
+  the frame with the cut above. A gap of 3 s or less does not cut: TCP sends the lost lines again.
+- It touches nothing while no process has the frame's token, so it never reaches the next frame. It ends after the
+  line "end", after its cut, or after 135 s.
+- A frame that asks `go?` gets its go only when the watch says that it runs. Until then the go file says wait
+  (the timed go of `draws-send`). A watch that does not start means: not keyed.
+- An answer, an acknowledgment and a prepared RLSU reply do not wait for it. The log (`unit-watch`,
+  `why_code=not-there`) says when it did not run.
+- A frame that the watch cut reads "not known". So does a frame for which a watch that ran does not say what it did.
+- After a lost connection the controller sends no "end", and the watch cuts what is left of the frame.
 
 **The next frame.** PTT off works on the pin, not on a frame. A frame has no result, and no next frame is ordered to
 the unit, before its cut orders have stopped.
