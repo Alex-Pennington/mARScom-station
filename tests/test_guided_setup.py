@@ -380,6 +380,11 @@ class Complete(Base):
         self.assertEqual(after, before.replace("TESTB", "TESTD"))
         self.assertEqual(after.count("Far"), 1)
 
+    def test_the_rule_of_a_contact_address_is_before_the_question(self):
+        _before, _after, text = self.add_again("Y", "testd", "")
+        asked = " ".join(text[text.index("Type its address in the service"):].split())
+        self.assertIn(gs.sv.MESSAGE_CALL, asked.split("For example TESTB.")[0])
+
     def peers_after(self, *replace):
         """Far and Near with node addresses; then Far replaced. The peer list."""
         self.play(CALL, *SERVICE, str(len(models()) + 1), "Far", "testb", "0x0000102", "Near", "testc", "0x0000103",
@@ -657,6 +662,50 @@ class Peers(Base):
         self.assertIn("CHANNELS of INVENTED", text)
         self.assertIn("INVENTED: channels: (empty)", text)
         self.assertNotIn("node address", text.lower())
+
+
+class ContactRule(Base):
+    """The rule before the question of a contact address, against what the setup then saves."""
+
+    def invented(self):
+        """The file of a service that runs no ARQ."""
+        with open(os.path.join(REPO, "plans/services/amateur.json"), encoding="utf-8") as f:
+            table = json.load(f)
+        table.update(service="invented", display_name="INVENTED", transmit=False)
+        table["keying"]["identity_file"] = "invented/own_address.txt"
+        path = os.path.join(self.root, "stick.json")
+        put(path, json.dumps(table))
+        return path
+
+    def question(self, text):
+        return " ".join(text[text.index("Type its address in the service"):].split()).split(" For example TESTB.")[0]
+
+    def saved(self):
+        return [r["call"] for r in gs.book_rows(self.files())]
+
+    def test_a_service_that_runs_arq_takes_no_hyphen(self):
+        _, text = self.play(CALL, *SERVICE, str(len(models()) + 1), "One", "test-b", "Two", "ab", "Three", "all",
+                            "Four", "testb", "", "")
+        self.assertIn(gs.sv.MESSAGE_CALL, self.question(text))
+        self.assertIn("In ARS, use no '-'.", self.question(text))
+        self.assertIn("TEST-B cannot have a node address", text)
+        self.assertEqual(self.saved(), ["TESTB"])
+
+    def test_a_service_with_no_arq_takes_a_hyphen(self):
+        _, text = self.play(CALL, "2", self.invented(), "1", "Y", "testa", "", str(len(models()) + 1),
+                            "One", "test-b", "Two", "ab", "Three", "all", "", "")
+        self.assertEqual(self.question(text), f"Type its address in the service: {gs.sv.MESSAGE_CALL}.")
+        self.assertEqual(self.saved(), ["TEST-B"])
+
+    def test_with_two_services_the_one_that_takes_no_hyphen_is_named(self):
+        self.play(CALL, *SERVICE, str(len(models()) + 1), *BOOK)
+        with open(self.invented(), encoding="utf-8") as f:
+            put(os.path.join(self.dir, "services", "invented.json"), f.read())
+        book = re.search(r"(\d+)  Address book", self.play()[1]).group(1)
+        _, text = self.play(book, "1", "One", "test-b", "2", "")
+        self.assertIn("In ARS, use no '-'.", self.question(text))
+        self.assertNotIn("INVENTED", self.question(text))
+        self.assertEqual(self.saved(), ["TESTB", "TEST-B"])
 
 
 class Devices(Base):
