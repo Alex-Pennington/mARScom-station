@@ -2387,6 +2387,94 @@ class Confirmation(InProcess):
         self.assertIn("over 120 s old", self.key(token=tok)["reason"])
 
 
+class ErrorAfterTheKey(InProcess):
+    """An error that no gate caught, after the key started: the reply and BURST.key.json never say "not keyed"."""
+
+    def setUp(self):
+        super().setUp()
+        self.enable_air()
+        p = unittest.mock.patch.dict(os.environ, {"GALE_KEY_APLAY": self.aplay, "GALE_KEY_ASOUND": self.asound,
+                                                  "FAKE_APLAY_LOG": self.aplay_log})
+        p.start()
+        self.addCleanup(p.stop)
+        self.s.port.close()
+        self.write_conf(outbox=self.outbox)
+        self.s = self.service()
+        self.burst = os.path.join(self.outbox, "E-1.wav")
+        write_wav(self.burst, 0.5)
+        self.ran = []
+
+    def order(self):
+        return hashed({"cmd": "key", "kind": "air", "control": "local", "final": True, "wav": self.burst,
+                       "service": "amateur", "channel": "TEST1A", "claim": CLAIM})
+
+    def keyed_as(self, code, reason):
+        """key_and_play stood in for: it ran and gave (code, reason)."""
+        def key_and_play(*a):
+            self.ran.append(code)
+            return code, reason, 0.5, []
+        p = unittest.mock.patch.object(gale_key, "key_and_play", key_and_play)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def fail_after_the_key(self, name="refresh_grants"):
+        real = getattr(self.s, name)
+
+        def fail(*a, **kw):
+            if self.ran:
+                raise KeyError("after")
+            return real(*a, **kw)
+        setattr(self.s, name, fail)
+
+    def why(self):
+        with open(os.path.join(self.outbox, "E-1.key.json")) as f:
+            res = json.load(f)
+        self.assertEqual(res["result"], "refused")
+        return res["why"]
+
+    def test_it_says_keyed_and_cut(self):
+        self.keyed_as(gale_key.EXIT_OK, "played")
+        self.fail_after_the_key()
+        rep = self.h(self.order())
+        self.assertEqual(self.ran, [gale_key.EXIT_OK], rep)
+        self.assertEqual((rep["keyed"], rep["exit"]), (True, gale_key.EXIT_CUT), rep)
+        self.assertEqual(self.why(), "keyed, then cut short: KeyError after the key: the frame may have gone out")
+        self.assertIs(self.s.keyed, False)
+
+    def test_the_ptt_warning_stays(self):
+        warning = "PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit (the watchdog is trying); x"
+        self.keyed_as(gale_key.EXIT_UNKEY, warning)
+        self.fail_after_the_key()
+        rep = self.h(self.order())
+        self.assertEqual((rep["keyed"], rep["exit"], rep["reason"]), (True, gale_key.EXIT_UNKEY, warning))
+        self.assertEqual(self.why(), "keyed, then: " + warning)
+
+    def test_the_socket_s_own_handler_says_keyed_too(self):
+        self.keyed_as(gale_key.EXIT_OK, "played")
+        self.fail_after_the_key("write_result")
+        mine, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(mine.close)
+        self.addCleanup(theirs.close)
+        mine.sendall(json.dumps(self.order()).encode() + b"\n")
+        self.s.one(theirs)
+        rep = json.loads(mine.recv(65536))
+        self.assertEqual(self.ran, [gale_key.EXIT_OK], rep)
+        self.assertEqual((rep["keyed"], rep["exit"]), (True, gale_key.EXIT_CUT), rep)
+
+    def test_an_error_before_the_key_is_still_not_keyed(self):
+        self.keyed_as(gale_key.EXIT_OK, "played")
+        self.assertTrue(self.h(self.order())["keyed"])
+        os.unlink(os.path.join(self.outbox, "E-1.key.json"))
+        write_wav(self.burst, 0.5)
+
+        def fail(*a, **kw):
+            raise KeyError("before")
+        self.s.plan = fail  # the last order's key does not count for this one
+        rep = self.h(self.order())
+        self.assertEqual((rep["keyed"], rep["exit"], rep["reason"]), (False, gale_key.EXIT_FAILED, "KeyError"))
+        self.assertEqual(self.why(), "KeyError")
+
+
 class LeanSis(InProcess):
     """Lean SIS (Alex, #18 D11 and D13): the operator's y is checked in the kiosk and the core, so
     the controller orders an operator's air key with no token (feat/sis-server's keyer_order).

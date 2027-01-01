@@ -3197,9 +3197,15 @@ class Service:
                                rlsu_gate=(lambda: self.rlsu_gate(schedule, p["claim"], o)) if schedule else None)
         self.cpu_activity_keys += 1
         self.keyed = True
+        self.key_ran = (EXIT_CUT, None)  # from here an error no gate caught cannot say "not keyed" (error_reply)
         try:
             code, reason, keyed_s, late = key_and_play(o, ptt, wav48, seconds, self.log, fields)
+            if code == EXIT_FAILED:
+                self.key_ran = None
+            elif code == EXIT_UNKEY:
+                self.key_ran = (code, reason)  # its warning stays
         except Failed as e:
+            self.key_ran = None
             self.log.write("failed", reason=str(e), **steps.fields(), **fields)
             return dict(out, ok=False, exit=EXIT_FAILED, reason=str(e))
         finally:
@@ -3394,7 +3400,20 @@ class Service:
                 "counts": {"send": self.cpu_activity_keys},
                 "active": ["send"] if self.keyed else []}
 
+    # This request's key, once it has started: (exit, reason or None); None: nothing was keyed.
+    key_ran = None
+
+    def error_reply(self, e):
+        """The reply for an error that no gate caught; None when the request keyed nothing. Once the key has
+        started it says keyed, so that no reader says "not keyed" for a frame that may have gone out."""
+        if self.key_ran is None:
+            return None
+        code, reason = self.key_ran
+        return {"ok": False, "exit": code, "keyed": True,
+                "reason": reason or f"{type(e).__name__} after the key: the frame may have gone out"}
+
     def handle(self, req, peer_uid, peer_pid=None):
+        self.key_ran = None
         if req.get("cmd") == "cpu_activity":
             return self.cpu_activity()
         cmd = req.get("cmd")
@@ -3435,9 +3454,10 @@ class Service:
                 return {"ok": False, "exit": EXIT_REFUSED, "reason": str(e), "keyed": False}
             try:
                 rep = self.prepare(req, peer_uid) if cmd == "prepare" else self.key(req, peer_uid, peer_pid)
-            except Exception as e:  # noqa: BLE001 - the core still gets a result, never "keyed"
+            except Exception as e:  # noqa: BLE001 - the core still gets a result, never the result "keyed"
                 self.log.write("request-error", error=f"{type(e).__name__}: {e}"[:200])
-                rep = {"ok": False, "exit": EXIT_FAILED, "reason": f"{type(e).__name__}", "keyed": False}
+                rep = self.error_reply(e) or {"ok": False, "exit": EXIT_FAILED, "reason": f"{type(e).__name__}",
+                                              "keyed": False}
             if name and cmd == "key":  # a refused prepare writes none: it does not fail the message
                 self.write_result(name, rep)
             return rep
@@ -3563,7 +3583,7 @@ class Service:
                     rep = self.handle(req, uid, pid)
                 except Exception as e:  # noqa: BLE001 - one bad request never ends the service
                     self.log.write("request-error", error=f"{type(e).__name__}: {e}"[:200])
-                    rep = {"ok": False, "exit": EXIT_FAILED, "reason": f"{type(e).__name__}"}
+                    rep = self.error_reply(e) or {"ok": False, "exit": EXIT_FAILED, "reason": f"{type(e).__name__}"}
         try:
             conn.settimeout(BUSY_IO_S if busy else 5.0)
             conn.sendall(json.dumps(rep).encode() + b"\n")
