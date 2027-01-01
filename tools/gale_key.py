@@ -24,9 +24,10 @@ radio and decides whether a send is allowed. gale-key asserts PTT, only on its o
 Orders come from the controller only. A prepare, key or grant is accepted only when the peer on
 the socket (SO_PEERCRED) runs in the controller's systemd unit (controller-unit in the host file,
 default gale-rx.service): the "0::" line of /proc/<pid>/cgroup must be, whole, the unit's control
-group, which the service asks systemd for (systemctl show -p ControlGroup --value, the system
-manager, then --user) at start and, until it has one, again (Service.find_controller): never while
-keyed. It keeps the group it finds. A unit of the same name anywhere else is not the controller,
+group, which the service asks systemd for (systemctl show -p LoadState -p ControlGroup: the system
+manager, and --user only when the system manager has no such unit) at start and, until it has one,
+again (Service.find_controller): never while keyed. It keeps the group it finds. A unit of the same
+name anywhere else is not the controller,
 and with no control group found no controller order is taken. There is no exception for root: a
 step's prepare, act and key come from the controller too, which claims and tunes the radio for a
 step that keys. Everything else is refused with the reason. status, steps, revoke and unkey stay
@@ -267,6 +268,7 @@ RX_REQUEST = {"cmd": "radio"}
 SYSTEMCTL = ("/usr/bin/systemctl", "/bin/systemctl")  # asked for a unit's ControlGroup
 SYSTEMCTL_TIMEOUT_S = 5.0
 CGROUP_RETRY_S = 2.0  # the controller's control group not found: ask again this often (an order asks at once)
+NO_ANSWER = "systemd did not answer"  # controller_cgroup's cause: systemctl failed or ran out of time
 CLAIM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")  # wav_sha256 in a key order: hashlib's hexdigest, matched whole
 BUSY_IO_S = 0.05  # while keyed, a key-socket request is read and answered within this, or dropped
@@ -367,10 +369,13 @@ def systemctl_path():
     return SYSTEMCTL[0]
 
 
-def controller_cgroup(unit, run=None, test_env="GALE_KEY_TEST_CONTROLLER_CGROUP"):
-    """The controller unit's control group: what `systemctl show -p ControlGroup --value UNIT` says,
-    asked of the system manager first and then of the user's (--user). None when neither names one
-    (the unit is not running or not installed, or systemctl fails or does not answer in time).
+def controller_cgroup(unit, run=None, test_env="GALE_KEY_TEST_CONTROLLER_CGROUP", cause=None):
+    """The controller unit's control group: what `systemctl show -p LoadState -p ControlGroup UNIT` says,
+    asked of the system manager, and of the user's (--user) only when the system manager has no such unit
+    (LoadState=not-found): a system unit that is stopped, or that systemd gave no answer about, is never
+    replaced by a user unit of its name. None when there is no group that can be believed (the unit is not
+    running or not installed); also when systemctl fails or does not answer in time, and then NO_ANSWER
+    is added to the list cause.
     The service asks when it starts and again until it has an answer (Service.find_controller); the
     approver asks for gale-key's unit on each request.
     Under --test-fakes, the environment variable test_env (GALE_KEY_TEST_CONTROLLER_CGROUP, or
@@ -384,16 +389,23 @@ def controller_cgroup(unit, run=None, test_env="GALE_KEY_TEST_CONTROLLER_CGROUP"
         if scope:  # a system service has no XDG_RUNTIME_DIR: the user manager's bus is found by it
             env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
         try:
-            r = run([exe, *scope, "show", "-p", "ControlGroup", "--value", unit], stdin=subprocess.DEVNULL,
+            r = run([exe, *scope, "show", "-p", "LoadState", "-p", "ControlGroup", unit], stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=SYSTEMCTL_TIMEOUT_S, env=env)
             out = r.stdout.decode("utf-8") if isinstance(r.stdout, bytes) else r.stdout
         except (OSError, subprocess.SubprocessError, ValueError):
-            continue
-        if r.returncode != 0 or not isinstance(out, str):
-            continue
-        got = unit_cgroup(out[:-1] if out.endswith("\n") else out, unit)
-        if got is not None:
-            return got
+            out = None
+        shown = None
+        if out is not None and r.returncode == 0:
+            lines = (out[:-1] if out.endswith("\n") else out).split("\n")
+            got = dict(ln.split("=", 1) for ln in lines if "=" in ln)
+            if len(lines) == 2 and set(got) == {"LoadState", "ControlGroup"}:
+                shown = got
+        if shown is None:
+            if cause is not None:
+                cause.append(NO_ANSWER)
+            return None
+        if shown["LoadState"] != "not-found":
+            return unit_cgroup(shown["ControlGroup"], unit)
     return None
 
 
@@ -2225,6 +2237,7 @@ class Service:
         # The controller unit's control group, as systemd names it. None: no controller order is taken;
         # find_controller asks again. A group that was found is kept.
         self.controller_cgroup, self.cgroup_asked = None, None
+        self.cgroup_cause = []  # why the last question gave none: NO_ANSWER, or nothing
         self.find_controller()
         # The service tables, read once at start (docs/services.md, the loader's contract, rule 1).
         self.tables = services.load_all(owner_uid=marker_uid(), caller="gale-key", quiet=True)
@@ -2263,7 +2276,8 @@ class Service:
         again = self.cgroup_asked is not None
         if again and not for_order and time.monotonic() - self.cgroup_asked < CGROUP_RETRY_S:
             return
-        self.controller_cgroup = controller_cgroup(self.hc.controller_unit)
+        self.cgroup_cause = []
+        self.controller_cgroup = controller_cgroup(self.hc.controller_unit, cause=self.cgroup_cause)
         self.cgroup_asked = time.monotonic()  # from the answer: a hung systemctl is not asked back to back
         if again and self.controller_cgroup is not None:
             self.log.write("controller-found", controller_unit=self.hc.controller_unit)
@@ -2278,6 +2292,9 @@ class Service:
         return cgroup_v2_path(self.peer_cgroup(pid)) == self.controller_cgroup
 
     def no_cgroup_why(self):
+        if self.cgroup_cause:
+            return (f"{NO_ANSWER} about {self.hc.controller_unit}, so no order from the station controller is "
+                    "taken: gale-key asks again")
         return (f"{self.hc.controller_unit} has no control group that systemd names, so no order from the station "
                 "controller is taken: start the station controller. gale-key then finds it without a restart")
 

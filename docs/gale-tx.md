@@ -200,11 +200,15 @@ messages", "The send sequence" step 6 and "What gale-key keeps".
   the peer on the socket (`SO_PEERCRED`) runs in the controller's systemd unit, which is
   `controller-unit` in the host file (default `gale-rx.service`). gale-key compares the whole
   path: the one `0::` line of `/proc/<pid>/cgroup` must equal the unit's control group. It asks
-  systemd for that (`systemctl show -p ControlGroup --value UNIT`, the
-  system manager first, then `--user`) when it starts and, until it has an answer, again. A unit
-  of the same name anywhere else, such as a user unit made with
-  `systemd-run --user --unit=gale-rx`, is not the controller. Anything else is refused with "orders come from the station controller only: the peer does not run in
-  gale-rx.service". `status`, `revoke` and `unkey` stay open to the station user.
+  systemd for that (`systemctl show -p LoadState -p ControlGroup UNIT`) when it starts and,
+  until it has an answer, again. It asks the system manager. It asks the user's manager
+  (`--user`) only when the system manager has no unit of that name (`LoadState=not-found`).
+  So on a station with a system unit, a unit of the same name anywhere else, such as a user
+  unit made with `systemd-run --user --unit=gale-rx`, is not the controller, also while the
+  system unit is stopped or systemd does not answer. Where the controller is a user unit (no
+  system unit of that name), any process of the station user can start a unit of its name.
+  Anything else is refused with "orders come from the station controller only: the peer does not
+  run in gale-rx.service". `status`, `revoke` and `unkey` stay open to the station user.
 - **The controller may start after gale-key.** While systemd names no control group for the
   unit, gale-key refuses every order from the controller, and `status` says so
   (`controller_cgroup: unresolved`, and why in `why_not`). The steps on the screen are refused
@@ -350,8 +354,8 @@ station user is trusted. The approvals and the operator's y guard against mistak
 software on the box. So any process running as the station user:
 
 - can write CAT PTT (`08`) to `/dev/scu17-cat` (the station user's ACL on the CAT port);
-- can run itself under a unit named like the controller's (a user unit called `gale-rx.service`)
-  and so pass the order check, which guards against mistakes, not against the station user;
+- where the system manager has no unit of the controller's name, can run itself under a user
+  unit of that name (`gale-rx.service`) and so pass the order check, which guards against mistakes, not against the station user;
 - can SIGSTOP the service while it is keyed;
 - names the standing mode a key goes under (the caller names it; gale-key cannot tell machine
   mode from routing);
