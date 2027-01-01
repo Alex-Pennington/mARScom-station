@@ -59,7 +59,7 @@ LOAD, OFF = "load", "off"
 STATE = os.path.expanduser("~/.local/state/marscom-install")  # STATE in install.sh
 NODE_FORM = "type 0x and 1 to 7 of 0-9 and A-F, from 0x1 to 0xFFFFFFE, for example "
 # What a station with a USB radio needs to transmit, in the order of the units. A new installation enables none. gale-key
-# starts after gale-rx: it asks systemd for the controller's control group once, at its own start (docs/gale-tx.md).
+# starts after gale-rx: it takes no order until systemd names the controller's control group (docs/gale-tx.md).
 CONTROLLER, KEYER, APPA = "gale-rx.service", "gale-key.service", "gale-appa-tx.service"
 KEYING = {KEYER: "controls the transmit line of the radio",
           "gale-key-approver.service": "records the transmit steps that you do on the station screen",

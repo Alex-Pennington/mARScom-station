@@ -337,7 +337,7 @@ class Install(Base):
         self.assertIn(b"gale-ptt", read(self.path(ri.RULES)))
 
     def test_the_boot_order_of_the_keying_units(self):
-        """gale-key asks for the controller's control group once, at its start: it starts after gale-rx, and gale-rx
+        """gale-key asks for the controller's control group at its start: it starts after gale-rx, and gale-rx
         waits for the radio's sound card before its program starts. No unit releases EMCON."""
         code, _, err = self.goj("--radio", "ft897d", "--ptt-line", "rts", "--no-keying-start")
         self.assertEqual(code, 0, err)
@@ -351,7 +351,7 @@ class Install(Base):
         self.assertRegex(units["gale-rx"], r"(?m)^ExecStartPre=-/bin/sh -c '.*/proc/asound/CODEC/id.*'\nExecStart=")
 
     def test_a_restart_of_gale_rx_leaves_a_running_gale_key_its_controller(self):
-        """gale-key reads the controller's control group once, at its start. A restart of gale-rx keeps that group
+        """gale-key keeps the controller's control group that it found. A restart of gale-rx keeps that group
         (the unit's name and slice do not change) and does not stop or restart gale-key (no Requires, BindsTo or
         PartOf on it), so the new process of gale-rx is the controller to the same gale-key."""
         code, _, err = self.goj("--radio", "ft897d", "--ptt-line", "rts", "--no-keying-start")

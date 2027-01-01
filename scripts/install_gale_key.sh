@@ -221,12 +221,10 @@ cat > "$WORK/gale-key.service" <<EOF
 [Unit]
 Description=gale-key, the station's keying service
 After=local-fs.target gale-rx.service
-# Ordered after gale-rx so that, at boot, gale-key finds the controller's control group: it asks
-# systemd for that once, at its own start (docs/gale-tx.md). No Wants= or PartOf= (nor Requires=
-# or BindsTo=): gale-key must keep holding the PTT port low whatever gale-rx does, and must never
-# start a controller that was stopped. Known limit: if gale-rx is not running when gale-key starts
-# (it failed at boot and was started by hand later, or the udev rule started gale-key alone),
-# gale-key refuses orders until it is restarted. That fails closed.
+# Ordered after gale-rx so that, at boot, gale-key finds the controller's control group at once. If
+# gale-rx is not running then, gale-key refuses orders and asks systemd again (docs/gale-tx.md). No
+# Wants= or PartOf= (nor Requires= or BindsTo=): gale-key must keep holding the PTT port low whatever
+# gale-rx does, and must never start a controller that was stopped.
 # Never give up restarting: the backoff below bounds the rate instead.
 StartLimitIntervalSec=0
 

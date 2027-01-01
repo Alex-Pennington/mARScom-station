@@ -117,7 +117,7 @@ cannot then turn on the radio silence of the real station.
 
 | Order | Unit | Function |
 | --- | --- | --- |
-| Must run before | `gale-rx.service` | The station controller. The setup does not start it. `gale-key` looks for it only at its own start |
+| Must run before | `gale-rx.service` | The station controller. The setup does not start it. `gale-key` takes no order until it finds it |
 | 1 | `gale-key.service` | Controls the PTT line |
 | 2 | `gale-key-approver.service` | Records the transmit steps. It must run after `gale-key` |
 | 3 | `gale-appa-tx.service`, if installed | Makes the audio of STANAG 5066 data. It keys nothing |

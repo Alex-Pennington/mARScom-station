@@ -1191,13 +1191,146 @@ class ControllerOnly(InProcess):
             self.assertTrue(self.h({"cmd": "status"})["ok"])
         self.assertEqual(self.h({"cmd": "status"})["controller_cgroup"], "resolved")
 
-    def test_controller_started_after_keyer_requires_keyer_restart(self):
+    # -- the controller starts after gale-key (mARScom-station#148) --
+    ORDER = {"cmd": "prepare", "kind": "air", "channel": "TEST1A", "service": "amateur"}
+
+    def without_controller(self, peer=CONTROLLER_CGROUP):
+        """A service that started while systemd named no control group for the controller."""
         with unittest.mock.patch.dict(os.environ, GALE_KEY_TEST_CONTROLLER_CGROUP=""):
-            service = self.service_with_peer(CONTROLLER_CGROUP)
-            self.assertFalse(service.from_controller(os.getpid()))
-        self.assertFalse(service.from_controller(os.getpid()))
-        self.assertIsNone(service.controller_cgroup)
-        self.assertTrue(self.service_with_peer(CONTROLLER_CGROUP).from_controller(os.getpid()))
+            s = self.service_with_peer(peer)
+        self.assertIsNone(s.controller_cgroup)
+        return s
+
+    def order(self, s):
+        return s.handle(dict(self.ORDER, wav=self.wav), os.getuid() + 1, os.getpid())
+
+    def systemd(self, answer):
+        """The real controller_cgroup asks answer[0] through subprocess.run, no stand-in: a control group,
+        a return code, or an exception. Returns the keyword arguments of each call."""
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(kw)
+            got = answer[0]
+            if isinstance(got, Exception):
+                raise got
+            rc, out = (got, "") if isinstance(got, int) else (0, got + "\n")
+            return types.SimpleNamespace(returncode=rc, stdout=out)
+        env = {k: v for k, v in os.environ.items() if k != "GALE_KEY_TEST_CONTROLLER_CGROUP"}
+        for p in (unittest.mock.patch.dict(os.environ, env, clear=True),
+                  unittest.mock.patch.object(gale_key.subprocess, "run", run)):
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def test_a_controller_started_after_gale_key_is_taken_at_the_next_order(self):
+        s = self.without_controller()
+        with unittest.mock.patch.dict(os.environ, GALE_KEY_TEST_CONTROLLER_CGROUP=""):
+            rep = self.order(s)
+        self.assertEqual((rep["ok"], rep["exit"]), (False, gale_key.EXIT_REFUSED), rep)
+        self.assertIn("has no control group", rep["reason"])
+        self.assertIn("start the station controller", rep["reason"])
+        self.assertNotIn("restart gale-key", rep["reason"])
+        rep = self.order(s)  # at once: no wait for the periodic question
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(s.handle({"cmd": "status"}, os.getuid(), os.getpid())["controller_cgroup"], "resolved")
+        self.assertIn("controller-found", self.events())
+
+    def test_a_late_controller_passes_the_same_check(self):
+        """A wrong unit or a path that is not absolute is not believed; once the group is found, a peer on
+        another path is refused as before."""
+        s = self.without_controller(SPOOF_CGROUP)
+        answer = ["/system.slice/other.service"]
+        self.systemd(answer)
+        for wrong in ("/system.slice/other.service", "system.slice/gale-rx.service", "/"):
+            answer[0] = wrong
+            self.assertIn("has no control group", self.order(s)["reason"], wrong)
+            self.assertIsNone(s.controller_cgroup, wrong)
+        answer[0] = CONTROLLER_PATH
+        rep = self.order(s)
+        self.assertEqual(s.controller_cgroup, CONTROLLER_PATH)
+        self.assertFalse(rep["ok"], rep)
+        self.assertIn("the peer does not run in gale-rx.service", rep["reason"])
+
+    def test_the_question_is_rate_limited_and_ends_when_the_group_is_found(self):
+        s = self.without_controller()
+        answer = [""]
+        calls = self.systemd(answer)
+        for _ in range(20):
+            s.find_controller()
+            s.handle({"cmd": "status"}, os.getuid(), os.getpid())
+        self.assertEqual(len(calls), 0)  # within CGROUP_RETRY_S of the question at start
+        self.assertGreaterEqual(gale_key.CGROUP_RETRY_S, 2.0)
+        s.cgroup_asked -= gale_key.CGROUP_RETRY_S
+        for _ in range(20):
+            s.find_controller()
+        self.assertEqual(len(calls), 2)  # one question: the system manager, then the user's
+        self.order(s)
+        self.assertEqual(len(calls), 4)  # an order asks at once, one time
+        answer[0] = CONTROLLER_PATH
+        self.assertTrue(self.order(s)["ok"])
+        self.assertEqual(len(calls), 5)
+        answer[0] = "/user.slice/gale-rx.service"  # found: kept, and never asked again
+        s.cgroup_asked -= gale_key.CGROUP_RETRY_S
+        s.find_controller()
+        self.assertTrue(self.order(s)["ok"])
+        self.assertEqual((len(calls), s.controller_cgroup), (5, CONTROLLER_PATH))
+
+    def test_systemd_is_not_asked_while_keyed(self):
+        s = self.without_controller()
+        calls = self.systemd([CONTROLLER_PATH])
+        s.cgroup_asked -= gale_key.CGROUP_RETRY_S
+        s.keyed = True
+        s.find_controller()
+        s.find_controller(for_order=True)
+        here, there = socket.socketpair()  # an order that arrives during a key (busy_poll)
+        with here, there:
+            there.sendall(json.dumps(dict(self.ORDER, wav=self.wav)).encode() + b"\n")
+            s.one(here, busy=True)
+            self.assertIn("busy: keyed", there.recv(4096).decode())
+        self.assertEqual(calls, [])
+        s.keyed = False
+        s.find_controller()
+        self.assertEqual((len(calls), s.controller_cgroup), (1, CONTROLLER_PATH))
+
+    def test_a_systemctl_that_hangs_or_fails_refuses_and_is_asked_again(self):
+        s = self.without_controller()
+        answer = [1]
+        calls = self.systemd(answer)
+        for bad in (subprocess.TimeoutExpired("systemctl", gale_key.SYSTEMCTL_TIMEOUT_S), OSError("no systemctl"), 1):
+            answer[0] = bad
+            rep = self.order(s)
+            self.assertEqual(rep["exit"], gale_key.EXIT_REFUSED, (bad, rep))
+            self.assertIn("start the station controller", rep["reason"], bad)
+        self.assertEqual({kw["timeout"] for kw in calls}, {gale_key.SYSTEMCTL_TIMEOUT_S})
+        answer[0] = CONTROLLER_PATH
+        self.assertTrue(self.order(s)["ok"])
+
+    def test_the_serving_loop_finds_a_late_controller_with_no_order(self):
+        s = self.without_controller()
+        asked = []
+
+        def resolve(unit, **kw):
+            asked.append(time.monotonic())
+            if len(asked) < 2:
+                return None
+            s.stop = True
+            return CONTROLLER_PATH
+        s.cgroup_asked = time.monotonic()
+        signals = [(n, signal.getsignal(n)) for n in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)]
+        guard = threading.Timer(10, lambda: setattr(s, "stop", True))
+        self.addCleanup(lambda: [signal.signal(n, h) for n, h in signals])
+        with unittest.mock.patch.object(gale_key, "controller_cgroup", resolve), \
+                unittest.mock.patch.object(gale_key, "CGROUP_RETRY_S", 0.2), \
+                unittest.mock.patch.object(gale_key, "PORT_RETRY_S", 0.02):
+            guard.start()
+            try:
+                self.assertEqual(s.serve(), gale_key.EXIT_OK)
+            finally:
+                guard.cancel()
+        self.assertEqual(s.controller_cgroup, CONTROLLER_PATH)
+        self.assertEqual(len(asked), 2)
+        self.assertGreaterEqual(asked[1] - asked[0], 0.2)
 
     def test_unresolved_it_takes_no_controller_order(self):
         """No control group for the unit at start (not running, not installed, no systemctl): every
