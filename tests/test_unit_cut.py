@@ -1393,8 +1393,13 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin" 2>/dev/null || echo lo) // GPIO12
         out = result()
         self.assertEqual((out.keyed, out.code, out.emcon), (True, 0, None), out.why)
         on, off = self.changes("dh"), self.changes("dl")
-        self.assertEqual((len(on), len(off)), (1, 1), "one PTT on, and one PTT off")
+        # draws-txwav gives PTT off after the audio, and again as it exits
+        self.assertEqual(len(on), 1, "one PTT on")
+        self.assertTrue(off, "PTT off")
         self.assertGreaterEqual(off[0] - on[0], audio_s, "PTT stayed on for the whole audio")
+        self.assertLessEqual(off[0] - on[0], audio_s + 0.5, "PTT went off soon after the audio")
+        self.assertLess(on[0], off[0], "no PTT on after PTT off")
+        self.assertEqual(self.pi.pin(), "lo")
         return out
 
     def test_a_good_frame_and_the_time_from_go_to_ptt_on(self):
