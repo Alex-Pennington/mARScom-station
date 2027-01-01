@@ -556,7 +556,10 @@ that file alone.
 Preview removal with `scripts/install.sh --remove-rtlsdr --dry-run`, then run
 `scripts/install.sh --remove-rtlsdr` on its own. It stops the receiver units and removes
 unchanged installer files. It keeps shared packages, recordings, settings and pre-existing
-rules. If the installer reports a missing or invalid inventory, it stops before
+rules. Edits to supplied plans made during compilation also survive removal.
+The installer checks the saved inventory against its checksum before stopping
+services. For older inventories without a checksum, it checks the required
+receiver files. If the inventory is missing or invalid, removal stops before
 disabling services. Restore `~/.local/state/marscom-install/rtl-files.json` from a
 backup of the same installation before retrying. Keep the other installer state
 files intact. Reconnect the dongle to apply the remaining USB rules.

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Offline checks for install.sh's receiver stage. No system directories or devices are changed."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -40,6 +41,11 @@ cmake() {
     [[ ! -e $HOME/fail-build ]] || return 1
     if [[ $1 == --build ]]; then
         if [[ -f $HOME/save-plan ]]; then echo mine >"$RECV/plans/my-plan"; fi
+        if [[ -f $HOME/edit-plan ]]; then
+            echo edited >"$RECV/plans/amateur/hfn"
+            echo edited >"$RECV/tools/scan_set.py"
+            echo edited >"$RECV/scripts/lib_store.sh"
+        fi
         for name in ale-scan ale-engine; do
             printf '#!/bin/sh\necho "$@" >"$HOME/started"\n' >"$2/$name"
             chmod +x "$2/$name"
@@ -81,6 +87,55 @@ class Receiver(unittest.TestCase):
         self.install("--rtlsdr")
         self.install("--remove-rtlsdr")
         self.assertEqual((self.recv / "plans/my-plan").read_text().strip(), "mine")
+
+    def test_supplied_plan_edited_during_build(self):
+        (self.home / "edit-plan").touch()
+        self.install("--rtlsdr")
+        plan = self.recv / "plans/amateur/hfn"
+        self.assertEqual(plan.read_bytes(), b"edited\n")
+        self.install("--remove-rtlsdr")
+        self.assertEqual(plan.read_bytes(), b"edited\n")
+        for name in ("tools/scan_set.py", "scripts/lib_store.sh"):
+            self.assertEqual((self.recv / name).read_bytes(), b"edited\n")
+        self.assertFalse((self.recv / "plans/amateur/hfn-rtlsdr").exists())
+
+    def test_partial_inventory_blocks_teardown(self):
+        self.install("--rtlsdr")
+        state = self.home / ".local/state/marscom-install"
+        inventory = state / "rtl-files.json"
+        saved = inventory.read_bytes()
+        trace = self.home / "systemctl"
+        trace.write_text("")
+        for name in ("scripts/station_scan.sh", "tools/scan_set.py", "plans/amateur/hfn"):
+            partial = json.loads(saved)
+            del partial[str(self.recv / name)]
+            inventory.write_text(json.dumps(partial))
+            self.assertIn("inventory", self.install("--remove-rtlsdr", fail=True))
+            self.assertEqual(trace.read_text(), "")
+            for path in (state / "owns-receiver", state / "receiver.stamp", self.unit,
+                         self.home / "usb.rules", self.recv / name, self.recv / "build/ale-scan"):
+                self.assertTrue(path.exists(), path)
+        inventory.write_bytes(saved)
+        self.install("--remove-rtlsdr")
+        self.assertFalse((self.recv / "scripts/station_scan.sh").exists())
+        self.install("--rtlsdr")
+
+    def test_legacy_inventory_requires_launcher(self):
+        self.install("--rtlsdr")
+        inventory = self.home / ".local/state/marscom-install/rtl-files.json"
+        entries = json.loads(inventory.read_text())
+        entries.pop("inventory_sha256")
+        launcher = str(self.recv / "scripts/station_scan.sh")
+        digest = entries.pop(launcher)
+        inventory.write_text(json.dumps(entries))
+        trace = self.home / "systemctl"
+        trace.write_text("")
+        self.assertIn("inventory", self.install("--remove-rtlsdr", fail=True))
+        self.assertEqual(trace.read_text(), "")
+        entries[launcher] = digest
+        inventory.write_text(json.dumps(entries))
+        self.install("--remove-rtlsdr")
+        self.assertFalse(Path(launcher).exists())
 
     def test_inventory_required_before_teardown(self):
         self.install("--rtlsdr")

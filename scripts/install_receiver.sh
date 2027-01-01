@@ -25,7 +25,7 @@ rtl_usb() {
 rtl_files() {
     local units=() u f
     while read -r u f; do units+=("$USER_UNITS/$u"); done < <(receiver_units)
-    must python3 -I "$STATION_SRC/scripts/rtl_files.py" "$1" "$STATE" "$RECV" "$TREE" "${units[@]}"
+    must python3 -I "$STATION_SRC/scripts/rtl_files.py" "$1" "$STATE" "$RECV" "$TREE" "${2:-.}" "${units[@]}"
 }
 rtl_check_rule() {
     [[ ! -L $1 ]] && { [[ ! -e $1 ]] || cmp -s "$1" <("$2"); } || die "Keep the existing $1. Resolve the conflict first."
@@ -268,12 +268,19 @@ work_receiver() {
     ((DRY)) || receiver_stamp >"$STATE/receiver.stamp"
 }
 
+rtl_finish_build() {
+    local rc=0
+    (rtl_files after "$1") || rc=$?
+    must rm -rf -- "$1"
+    ((rc == 0)) || exit "$rc"
+}
+
 receiver_files() (
     local table u f build=$RECV/build
     if ((RTL && !DRY)); then
         # Never infer ownership from files appearing in a shared build tree.
         build=$(mktemp -d "$STATE/rtl-build.XXXXXXXX") || die "Cannot create RTL build directory."
-        trap 'rm -rf -- "$build"; rtl_files after' EXIT
+        trap 'rtl_finish_build "$build"' EXIT
     fi
     # Over the old files, never removing a folder: an operator's own plan files stay.
     must mkdir -p "$RECV/local" "$RECV/scripts" "$RECV/tools" "$RECV/plans" "$RECV/build" "$USER_UNITS"
@@ -284,6 +291,10 @@ receiver_files() (
         "$STATION_SRC/scripts/ale_records_station.sh" "$STATION_SRC/scripts/ale_catchup_station.sh" "$RECV/scripts/"
     # Imported by programs in $RECV/tools (prekey_check.py, through fresh_station.py).
     must install -m 644 "$STATION_SRC/scripts/station_values.py" "$RECV/scripts/"
+    if ((RTL)); then
+        # Stage 9 may run alone with an older stage 8 tree.
+        must install -m 755 "$STATION_SRC/tools/scan_set.py" "$RECV/tools/"
+    fi
     # shellcheck disable=SC2086  # SDR_CMAKE is a test's list of options
     must cmake -S "$STATION_SRC" -B "$build" -DGALE_REPLAY_ONLY=OFF "$@" -DBUILD_TESTING=OFF \
         "-DMARSCOM_MODEM=$SRC/mARScom-modem" "-DMARSCOM_LINK=$SRC/mARScom-link" $SDR_CMAKE
@@ -299,14 +310,19 @@ receiver_files() (
             grep -q libsdrplay_api <(ldd "$RECV/build/ale-scan") || die "ale-scan was built without the SDRplay driver."
         fi
     fi
-    if ((RTL)); then
-        # Stage 9 may run alone with an older stage 8 tree.
-        must install -m 755 "$STATION_SRC/tools/scan_set.py" "$RECV/tools/"
-        record "$RECV/scripts/rtlsdr.enabled" rtlsdr
-    fi
     if table=$(table_wanted) && ! table_kept; then
         record "$(sdr_table)" "$table"
         ((DRY)) || sha256sum <"$(sdr_table)" >"$STATE/sdr-table.sha"
     fi
-    while read -r u f; do user_unit "$u" "$f"; done < <(receiver_units)
+    if ((RTL && !DRY)); then
+        # Retain the generator output until the inventory has been written.
+        record "$build/rtlsdr.enabled" rtlsdr
+        must install -m 644 "$build/rtlsdr.enabled" "$RECV/scripts/"
+        while read -r u f; do
+            "$f" >"$build/$u" || die "Cannot generate $u"
+            must install -m 644 "$build/$u" "$USER_UNITS/"
+        done < <(receiver_units)
+    else
+        while read -r u f; do user_unit "$u" "$f"; done < <(receiver_units)
+    fi
 )
