@@ -8048,7 +8048,7 @@ class Runner:
         if seconds is None:
             return "the burst's length could not be read: not sent"
         if seconds > UNIT_TX_MAX_S:
-            return (f"not keyed: this frame is {int(seconds) + (seconds > int(seconds))} s long; this radio sends at "
+            return (f"this frame is {int(seconds) + (seconds > int(seconds))} s long; this radio sends at "
                     f"most {int(UNIT_TX_MAX_S)} s. Make the message shorter or use a faster mode.")
         return None
 
@@ -10713,8 +10713,9 @@ def unit_node_max_tx(conf):
 
 def unit_cut_why(frame):
     """The refusal of a radio head's frame that has a cut ordered, for the gates that run again after the tuner's
-    waits: the cut removed the go file, and another gate may have another reason by now, or none. Else None."""
-    return f"{frame.cause}: not keyed" if frame is not None and frame.ordered.is_set() else None
+    waits: the cut removed the go file, and another gate may have another reason by now, or none. Else None. The
+    cause alone: the core and the node put "not keyed" in front."""
+    return frame.cause if frame is not None and frame.ordered.is_set() else None
 
 
 def unit_tuner(runner, service, channel, claim, dry, again=None):

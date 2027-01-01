@@ -16,9 +16,11 @@ With DRAWS_PI_BIN naming the directory of the Pi's own programs, RealPrograms an
 draws-txwav and draws-ptt (RealGo: draws-send too) against a fake pinctrl and a fake aplay (optional: skipped
 without it).
 """
+import fcntl
 import json
 import re
 import os
+import pathlib
 import shlex
 import shutil
 import signal
@@ -839,6 +841,16 @@ class Driver(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 6.0)
         self.assertFalse(self.pi.keyed_ever())
 
+    def test_a_go_answer_that_fails_ends_the_send_not_keyed(self):
+        f = self.frame()
+        t0 = time.monotonic()
+        with unittest.mock.patch.object(threading, "excepthook", lambda a: None), \
+                unittest.mock.patch.object(radio_head.GoAnswer, "_go", side_effect=ZeroDivisionError):
+            out = self.send(f)(8)
+        self.assertEqual(out.keyed, False, out.why)
+        self.assertLess(time.monotonic() - t0, 6.0)
+        self.assertFalse(self.pi.keyed_ever())
+
     def test_a_prepared_reply_keeps_its_timed_go(self):
         os.environ["FAKE_AUDIO_S"] = "0.2"
         f = self.frame("wait\n")
@@ -1103,6 +1115,22 @@ class ControllerCall(unittest.TestCase):
         self.assertFalse(os.path.exists(f + ".go"))
         until(lambda: not self.r.unit_frames, what="the frame leaves the list")
 
+    def test_the_length_limit_for_a_message_an_ale_frame_and_a_5066_frame(self):
+        wav = self.frame()
+        sha = gale_rx.sha256_file(wav)[0]
+        claim, order = self.call_claim(), {"standing": None, "control": "local", "wav": wav, "wav_sha256": sha}
+        for seconds, refused in ((119.75, False), (119.76, True)):
+            for kind, why in (
+                    ("message", self.call("unit_send_gates", {"c": {"service": T.SVC_A, "control": "local"},
+                                                              "wav": wav, "wav_sha256": sha, "wav_s": seconds})),
+                    ("ALE", self.call("unit_call_gate", T.SVC_A, seconds)),
+                    ("5066", self.call("unit_arq_gate", claim, order, seconds))):
+                with self.subTest(kind=kind, seconds=seconds):
+                    if refused:
+                        self.assertIn("this radio sends at most 119 s", why or "")
+                    else:
+                        self.assertIsNone(why)
+
 
 class Controller5066(unittest.TestCase):
     """A 5066 frame, through gale-rx's own order (arq_order), its watch and its end."""
@@ -1238,8 +1266,9 @@ if [ "$1" = set ]; then
 else echo "12: op -- pd | $(cat "{pi.bin}/pin" 2>/dev/null || echo lo) // GPIO12 = output"; fi
 """, 0o755)
         H.write(os.path.join(shims, "sox"), '#!/bin/sh\nsleep "${CONVERT_S:-0}"\ncp "$2" "${11}"\n', 0o755)
-        H.write(os.path.join(shims, "soxi"), '#!/bin/sh\necho 1\n', 0o755)
-        H.write(os.path.join(shims, "aplay"), '#!/bin/sh\nexec sleep "${AUDIO_S:-1}"\n', 0o755)
+        H.write(os.path.join(shims, "soxi"), '#!/bin/sh\necho "${SOXI_S:-1}"\n', 0o755)
+        H.write(os.path.join(shims, "aplay"),
+                '#!/bin/sh\n[ -z "$APLAY_EXIT" ] || exit "$APLAY_EXIT"\nexec sleep "${AUDIO_S:-1}"\n', 0o755)
         gate, env, spool = (os.path.join(d, "tx-enabled"), os.path.join(pi.pi, "station.env"),
                             os.path.join(pi.pi, "spool"))
         os.makedirs(spool)
@@ -1347,6 +1376,31 @@ else echo "12: op -- pd | $(cat "{pi.bin}/pin" 2>/dev/null || echo lo) // GPIO12
               "the order", file=sys.stderr)
         _f, result = self.send(AUDIO_S="3")
         self.assert_whole(result, 3.0)
+
+    def test_an_error_before_ptt_keys_nothing_and_the_next_frame_goes(self):
+        for name, knobs in (("another transmission runs", {}), ("no audio", {"SOXI_S": "0"}),
+                            ("too long for the Pi", {"SOXI_S": "40"})):
+            with self.subTest(name), open(os.path.join(self.pi.bin, "tx.lock"), "a") as lock:
+                if not knobs:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                _f, result = self.send(**knobs)
+                out = result()
+                self.assertEqual((out.keyed, out.code), (False, 1), out.why)
+                self.assertTrue(out.why.startswith("draws-txwav: "), out.why)
+                self.assertIn("nothing was keyed", out.why)
+                self.assertEqual((self.changes("dh"), self.said_go), ([], []))
+                print(f"\n  {name}: {out.why!r}", file=sys.stderr)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                os.environ["SOXI_S"] = "1"
+                self.assert_whole(self.send()[1], 1.0)
+                self.said_go.clear()
+
+    def test_exit_1_after_go_halts(self):
+        _f, result = self.send(APLAY_EXIT="1")
+        out = result()
+        self.assertEqual((out.keyed, out.code), (None, 1), out.why)
+        self.assertIn(radio_head.HALTED_NOW, out.why)
+        self.assertEqual((len(self.said_go), self.pi.pin()), (1, "lo"))
 
 
 @unittest.skipUnless(os.environ.get("DRAWS_PI_BIN"), "DRAWS_PI_BIN: the directory of the Pi's own programs")
@@ -1790,7 +1844,7 @@ class TheLength(unittest.TestCase):
         r = self.runner()
         self.assertIsNone(r.unit_key_refusal({}, 119.75))
         why = r.unit_key_refusal({}, 119.8)
-        self.assertEqual(why, "not keyed: this frame is 120 s long; this radio sends at most 119 s. Make the message "
+        self.assertEqual(why, "this frame is 120 s long; this radio sends at most 119 s. Make the message "
                               "shorter or use a faster mode.")
         self.assertIsNone(re.search(r"\d{6}|MHZ|KHZ|HZ\b|\bMC\b|\bKC\b|FREQ", why.upper()))
 
@@ -1819,6 +1873,143 @@ class TheLength(unittest.TestCase):
                 conf = {"s5066-max-tx-ms": given}
                 gale_rx.unit_node_max_tx(conf)
                 self.assertEqual(conf["s5066-max-tx-ms"], got)
+
+    def test_only_a_radio_head_limits_the_node_s_setting(self):
+        """load_tables on the station's own tables: a radio at the computer (gale-key) keeps its value."""
+        d = tempfile.mkdtemp(prefix="cap-")
+        self.addCleanup(shutil.rmtree, d, True)
+        T.copy_radio_files(d)
+        os.mkdir(os.path.join(d, "services"), 0o755)
+        top = str(gale_rx.UNIT_NODE_MAX_TX_MS)
+        self.addCleanup(setattr, gale_rx, "CAT_SPEC", gale_rx.CAT_SPEC)
+        self.addCleanup(setattr, gale_rx, "CAT_UNIT", gale_rx.CAT_UNIT)
+        for table, got in (("radios.json", "127500"), ("radios-har.json", top)):
+            with self.subTest(table):
+                path = os.path.join(d, "radios.json")
+                H.write(path, pathlib.Path(H.EXAMPLE, "plans", table).read_text(), 0o644)
+                r = gale_rx.Runner.__new__(gale_rx.Runner)
+                r.conf = {"services-dir": os.path.join(d, "services"), "radio-table": path,
+                          "channels-dir": os.path.join(d, "none"), "s5066-max-tx-ms": "127500"}
+                r.owner_uid, r.log, r.no_radio, r.others = os.getuid, lambda *a, **k: None, False, {}
+                r.load_tables()
+                self.assertTrue(r.radios, r.radios_why)
+                self.assertEqual(r.conf["s5066-max-tx-ms"], got)
+
+
+# arq_ctl.UNCONFIRMED: a reason with one of these words says that the frame may have gone out; a reason with none
+# says that this station did not transmit. A copy of mARScom-link 8d9120b, used when that module is not there.
+UNCONFIRMED_COPY = ("keyed, then cut short: ", "keyed, then: ", "cut on the air: ", "may have gone out",
+                    "The Pi had no word", "Connection to the Pi lost")
+UNCONFIRMED = getattr(getattr(gale_rx, "arq_ctl", None), "UNCONFIRMED", UNCONFIRMED_COPY)
+
+
+class TheSentences(unittest.TestCase):
+    """Each result of a radio head's frame, from the code that makes it: the words that the 5066 node reads say
+    what happened, also cut at 200 characters and with words in front."""
+
+    setUp, patch, frame, send = Driver.setUp, Driver.patch, Driver.frame, Driver.send
+
+    def check(self, label, out, may_have_gone):
+        with self.subTest(label, why=out.why):
+            self.assertEqual(out.keyed is None or out.emcon == "cut", may_have_gone, out.keyed)
+            self.assertNotEqual(out.keyed, True)
+            self.words(out.why, may_have_gone)
+            self.node(out, may_have_gone)
+
+    def words(self, why, may_have_gone):
+        for text in (why, why[:200], f"not keyed by the station controller: {why}"[:200], f"not keyed: {why}"[:200],
+                     f"the ALE link ended; {why}"[:200]):
+            self.assertEqual(any(w in text for w in UNCONFIRMED), may_have_gone, text)
+
+    def node(self, out, may_have_gone):
+        """The reason that arq_key_done gives the node's air."""
+        r = T.ArqRadio.runner(self, unit=True)
+        got = []
+        air = types.SimpleNamespace(kind="radio", busy=None, done=lambda n, keyed, why, **kw: got.append(why))
+        r.arq = types.SimpleNamespace(air=air)
+        r.arq_key_done("arq-unit", 1, True, (out, time.time(), T.SVC_A), None)
+        self.assertEqual(any(w in got[0] for w in UNCONFIRMED), may_have_gone, got[0])
+        self.assertEqual(got[0].startswith("not keyed: "), not may_have_gone, got[0])
+        self.assertNotIn("not keyed: not keyed", got[0])
+
+    def test_draws_send_s_own_ends(self):
+        script = os.path.join(self.d, "ends")
+        H.write(script, '#!/bin/sh\nsleep "${END_SLEEP:-0}"\n[ -z "$END_ERR" ] || echo "$END_ERR" >&2\n'
+                        '[ -z "$END_TX" ] || echo "$END_TX"\nexit "${END_RC:-0}"\n', 0o755)
+        unit = radio_head.DrawsUnit(self.pi.envfile, send_bin=script, env={"DRAWS_SSH": self.pi.ssh})
+        tx = '{"event":"tx","audio_s":1.0,"ptt_off":"2027-01-01T00:00:00.000Z","player":"aplay"}'
+        wav = self.pi.wav()
+
+        def run(timeout=10, dry=False, **env):
+            with unittest.mock.patch.dict(os.environ, {k: str(v) for k, v in env.items()}):
+                return unit.send(wav, timeout, dry=dry)
+        for code in (2, 3, 4, 10):
+            self.check(f"exit {code}", run(END_RC=code), False)
+            self.check(f"exit {code} with a transmit line", run(END_RC=code, END_TX=tx), True)
+        for code in (1, 11, 130, 143):
+            self.check(f"exit {code}", run(END_RC=code), True)
+        self.check("no end in time", run(timeout=0.2, END_SLEEP=3), True)
+        self.check("a dry run", run(dry=True), False)
+        self.check("a dry run that fails", run(dry=True, END_RC=2), False)
+        unit.send_bin = os.path.join(self.d, "not-there")
+        self.check("draws-send cannot run", unit.send(wav, 10), False)
+
+    def test_the_watched_send_s_ends(self):
+        base = dict(os.environ, FAKE_AUDIO_S="0.5")
+        for label, knobs, may in (
+                ("the watch did not start", {"FAKE_WATCH": "dead"}, False),
+                ("the watch cut", {"FAKE_WATCH": "WATCH cut"}, True),
+                ("the watch had no word", {"FAKE_WATCH": "silent"}, True),
+                ("exit 2 after go", {"FAKE_EXIT": "2", "FAKE_NO_TX": "1"}, True),
+                ("the connection lost at go?", {"FAKE_SIGPIPE": "1"}, False),
+                ("an error before go", {"FAKE_EARLY_EXIT": "1"}, False),
+                ("the connection lost on the air", {"FAKE_LOSE": "1"}, True)):
+            with unittest.mock.patch.dict(os.environ, dict(base, **knobs), clear=True):
+                out = self.send(self.frame())()
+            self.check(label, out, may)
+        f = self.frame()
+        f.cut("EMCON is on")
+        self.check("cut before the order", self.send(f)(), False)
+
+    def test_the_ends_after_a_cut(self):
+        tx = {"ptt_off": "2027-01-01T00:00:00.000Z"}
+
+        def settled(cause, keyed, code, proven=False, tx=None, **flags):
+            f = radio_head.Frame(None)
+            f.cause, f.proven, f.asks, f.had_go = cause, proven, True, True
+            for k, v in flags.items():
+                setattr(f, k, v)
+            for event in (f.ordered, f.tried, f.settled):
+                event.set()
+            why = radio_head.MAY_HAVE_GONE.format(code=code) if keyed is None else "not keyed by the program"
+            return f.settle(radio_head.Outcome(keyed, code, why, tx=tx))
+        for cause in (gale_rx.UNIT_CUT_ON, gale_rx.UNIT_CUT_UNKNOWN):
+            self.check("stop at go?", settled(cause, False, 4), False)
+            self.check("proven, no go", settled(cause, None, 143, proven=True), False)
+            self.check("proven, go written", settled(cause, None, 143, proven=True, go_written=True), True)
+            self.check("no proof", settled(cause, None, 143), True)
+            self.check("no proof, no go", settled(cause, None, 143, go_written=False), True)
+            self.check("a code from before PTT on, after go", settled(cause, False, 3, go_written=True), True)
+            self.check("a script that may still run", settled(cause, None, 143, proven=True, open=True), True)
+            run = settled(cause, None, 143, tx=tx, ats=["2027-01-01T00:00:01.000Z"], go_written=True)
+            self.assertEqual((run.keyed, run.emcon), (True, "run to its end"), run.why)
+
+    def test_the_refusals_before_the_order(self):
+        r = TheLength.runner(self)
+        texts = [r.unit_key_refusal({}, None), r.unit_key_refusal({}, 200.0), radio_head.HALTED_LATER]
+        with unittest.mock.patch.object(gale_rx.os.path, "exists", return_value=True):
+            texts.append(r.unit_key_refusal({}, 1.0))
+        f = radio_head.Frame(None)
+        f.ordered.set()
+        r.unit_frames = {f}
+        texts.append(r.unit_key_refusal({}, 1.0))
+        for f.cause in (gale_rx.UNIT_CUT_ON, gale_rx.UNIT_CUT_UNKNOWN):
+            texts.append(gale_rx.unit_cut_why(f))
+        for why in texts:
+            with self.subTest(why=why):
+                self.assertFalse(why.startswith("not keyed"), "the node and the core put that in front")
+                self.assertFalse(why.endswith(": not keyed"))
+                self.words(why, False)
 
 
 if __name__ == "__main__":
