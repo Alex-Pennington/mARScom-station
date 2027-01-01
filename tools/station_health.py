@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """The station health (tools/ale_health.py) plus an early warning for the records store
 (docs/install-from-scratch.md, stage 9). It only reads the store: it never moves or deletes a
-recording. gale-rx pauses recording below min-free-gb (10 GB); this warns long before that.
+recording. Below min-free-gb gale-rx moves nothing to the store; this warns long before that (--warn-gb).
 
   station_health.py --dir DIR --out DIR [--store PATH] [--warn-gb N] [ale_health options]
 
@@ -53,6 +53,17 @@ def host_clock(problems, run=subprocess.run, wwv=None):
     return out
 
 
+def pause_gb():
+    """gale-rx's limit of free space (min-free-gb), in words: its own setting, read as it reads it. The
+    health is still written when it cannot be read."""
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import gale_rx
+        return f"{float(gale_rx.load_conf(gale_rx.private_dir())['min-free-gb']):g} GB"
+    except Exception:  # a bad gale-rx.conf stops gale-rx too, and this must then still say so
+        return "min-free-gb of gale-rx.conf, which cannot be read now"
+
+
 def store_problems(store, warn_gb):
     """What is wrong with the records store, as messages for the operator."""
     if not os.path.ismount(store):
@@ -61,8 +72,11 @@ def store_problems(store, warn_gb):
     free = st.f_bavail * st.f_frsize / 1e9
     if free >= warn_gb:
         return free, []
-    return free, [f"records store: {free:.1f} GB free; recording pauses below 10 GB. Copy recordings "
-                  "to another disk. Nothing is deleted automatically"]
+    pause = pause_gb()  # gale-rx: a full store takes no recording; it pauses for the disk of its buffer
+    comma = "," if "," in pause else ""  # the text for a value that cannot be read ends a clause
+    return free, [f"records store: {free:.1f} GB free, below the warning level of {warn_gb:g} GB. Below {pause}{comma} no "
+                  f"recording moves to it. Recording pauses when this computer's disk is below {pause}. Copy "
+                  "recordings to another disk. Nothing is deleted automatically"]
 
 
 def main(argv=None):

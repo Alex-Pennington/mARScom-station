@@ -597,8 +597,9 @@ Stage 9, records folder:
 Stage 9, station health and time:
 
 - `marscom-health.timer` runs `tools/station_health.py` every 5 minutes. It is the station health of
-  `tools/ale_health.py`, plus a warning when the records store has less than 30 GB free. gale-rx
-  pauses recording below 10 GB. Nothing deletes a recording. The core shows the file
+  `tools/ale_health.py`, plus a warning when the records store has less than 30 GB free. Below 10 GB
+  free on the store no recording moves to it. gale-rx pauses recording when the computer's own disk has less
+  than 10 GB free. Nothing deletes a recording. The core shows the file
   (`health-file`). With no WWV program (`wwv_live`) there is no WWV clock fix, so the health judges
   the host's clock: it warns only when chrony does not answer, is not synchronised, or has an error
   bound over 0.5 s. No standard governs that limit.
