@@ -12721,6 +12721,7 @@ class AleOutcomes(unittest.TestCase):
         r.cat = types.SimpleNamespace(tune=lambda hz, mode: (hz, mode), diag=lambda: {})
         r.clock = types.SimpleNamespace(now=lambda: datetime.datetime.now(datetime.timezone.utc))
         r.note_at = lambda *args: None
+        r.tell_dial = lambda: gale_rx.Runner.tell_dial(r)
         return r
 
     def test_first_tune_without_previous_dial_sends_notice(self):
@@ -12749,6 +12750,49 @@ class AleOutcomes(unittest.TestCase):
                 r.ale.default_generation = lambda: "3g"
                 gale_rx.Runner.tune(r, {"kind": "net", "hz": NET_HZ, "mode": gale_rx.DEFAULT_MODE})
                 self.assertEqual({g: p.sent for g, p in procs.items()}, {g: ["DIAL-CHANGED"] for g in generations})
+
+    def test_a_radio_head_dial_turned_by_hand_is_a_change(self):
+        # The dial is read before the set: only a difference, or a read that fails, starts the listening again.
+        row = {"dial_hz": NET_HZ, "label": "C1", "service": SVC_A}
+        dig = gale_rx.radio_head.DATA_MODE
+        for read, notices in (((NET_HZ, dig), 0), ((NET2_HZ, dig), 1), ((NET_HZ, "USB"), 1), (None, 1)):
+            with self.subTest(read=read):
+                r = self.dial_runner()
+
+                def identify(read=read):
+                    if read is None:
+                        raise gale_rx.CatError("no answer")
+                    return {"hz": read[0], "mode": read[1]}
+                r.cat.identify, r.cat.read = identify, lambda: (NET_HZ, gale_rx.DEFAULT_MODE)
+                r.tuned, r.tuner_follow = (NET_HZ, gale_rx.DEFAULT_MODE), lambda *a: None
+                r.unit_dial_turned = lambda row, r=r: gale_rx.Runner.unit_dial_turned(r, row)
+                r.tune = lambda target, claim=None, r=r: gale_rx.Runner.tune(r, target, claim=claim)
+                r.claims, r.sched_deferred = {}, None
+                r.log, r.note_at = lambda *a, **k: None, lambda *a: None
+                self.assertIsNone(gale_rx.Runner.claim_tune(r, {"claim": 1}, row))
+                self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED"] * notices)
+
+    def test_dial_notice_reaches_a_modem_that_connects_after_the_tune(self):
+        r = self.dial_runner()
+        up = [False]
+        r.ale.proc.connected = lambda: up[0]
+        gale_rx.Runner.tune(r, {"kind": "net", "hz": NET_HZ, "mode": gale_rx.DEFAULT_MODE})
+        self.assertEqual(r.ale.proc.sent, [])
+        up[0] = True
+        for _ in range(2):  # the loop's passes
+            gale_rx.Runner.tell_dial(r)
+        self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED"])
+
+    def test_a_dial_turned_by_hand_is_set_again_as_a_change(self):
+        # gale-key's radio: read back differs, then the operator turns it back.
+        r = self.dial_runner()
+        row = {"dial_hz": NET_HZ, "label": "C1", "service": SVC_A}
+        r.tune, r.tuner_follow = lambda target, claim=None: {"readback_ok": True}, lambda *a: None
+        r.cat.read = lambda: (NET2_HZ, gale_rx.DEFAULT_MODE)
+        r.unit = lambda: False
+        r.tuned = (NET_HZ, gale_rx.DEFAULT_MODE)
+        self.assertEqual(gale_rx.Runner.claim_tune(r, {"claim": 1}, row), "read back differs")
+        self.assertIsNone(r.tuned)
 
     def test_slotted_order_and_silent_allcall(self):
         m, r, _ = self.manager()
