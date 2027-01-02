@@ -24,6 +24,7 @@ under GALE_REHEARSE_BUILD; core_binary below).
 Without it that part fails under the harness (HARNESS_UNIT_DIR) and is skipped when a person runs this file.
 The last part (RestartChain) runs the real core, station controller and gale-key together. It needs T1's inputs and
 T1's fixed ports, so it runs only with GALE_CHAIN_MODEM and GALE_CHAIN_WEB set, and never in a T0 unit."""
+import base64
 import contextlib
 import glob
 import hashlib
@@ -1986,6 +1987,49 @@ class Practice(NoKey):
 @unittest.skipUnless(os.environ.get("GALE_CHAIN_MODEM") and os.environ.get("GALE_CHAIN_WEB"),
                      "the chain of real programs needs GALE_CHAIN_MODEM (rt_stand.build_modem's bin directory), "
                      "GALE_CHAIN_WEB (the built gale-web) and appliance-core")
+def ws_open(port, target):
+    """A WebSocket to the core's web port, as gale-web opens it (loopback, no Origin header)."""
+    s = socket.create_connection(("127.0.0.1", port), timeout=30)
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+              f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
+    head = b""
+    while not head.endswith(b"\r\n\r\n"):
+        byte = s.recv(1)
+        assert byte, head
+        head += byte
+    assert head.split(b" ")[1] == b"101", head
+    return s
+
+
+def ws_text(obj):
+    """One masked text frame of a client, under 126 bytes of payload."""
+    data, mask = json.dumps(obj).encode(), os.urandom(4)
+    assert len(data) < 126
+    return bytes([0x81, 0x80 | len(data)]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+
+
+def ws_reply(s, rid):
+    """The reply with this rid; pushes before it are left."""
+    def take(n):
+        got = b""
+        while len(got) < n:
+            chunk = s.recv(n - len(got))
+            assert chunk, "the core closed the WebSocket"
+            got += chunk
+        return got
+    while True:
+        first, second = take(2)
+        n = second & 0x7f
+        if n > 125:
+            n = int.from_bytes(take(2 if n == 126 else 8), "big")
+        payload = take(n)
+        if first & 0x0f == 1:
+            obj = json.loads(payload)
+            if str(obj.get("rid")) == str(rid):
+                return obj
+
+
 class RestartChain(NoKey):
     """Station A of the T1 stand (tests/rt_stand.py): the real message core, station controller and gale-key, each a
     unit of its own, with the simulated FT-897D and the fake PTT port that the counter reads. Each case runs after a
@@ -2048,6 +2092,15 @@ class RestartChain(NoKey):
         self.a.wait(lambda: not set(names) & set(self.a.units.active()), "the end of the programs")
         subprocess.run(["systemctl", "--user", "reset-failed", *names], capture_output=True, timeout=60)
 
+    def up(self, progs):
+        for prog in progs:
+            self.a.start(prog)
+        for prog in progs:
+            self.a.ready(prog)
+        sv = self.rt.SERVICE
+        self.a.wait(lambda: sv in ((self.a.ctl({"cmd": "status"}).get("sis") or {}).get("sockets") or []),
+                    "the service's socket")
+
     def after_each_restart(self):
         """After a stop and after a kill of the three programs: EMCON is on, and a message waits."""
         for self.how in ("stop", "kill"):
@@ -2057,13 +2110,7 @@ class RestartChain(NoKey):
             waits = self.message()
             self.end(self.PROGS, self.how)
             self.mark()
-            for prog in self.PROGS:
-                self.a.start(prog)
-            for prog in self.PROGS:
-                self.a.ready(prog)
-            sv = self.rt.SERVICE
-            self.a.wait(lambda: sv in ((self.a.ctl({"cmd": "status"}).get("sis") or {}).get("sockets") or []),
-                        "the service's socket")
+            self.up(self.PROGS)
             self.assertEqual({k: self.ok(cmd="status")[k] for k in ("emcon", "emcon_cause")},
                              {"emcon": True, "emcon_cause": "restart"})
             self.assertEqual([os.path.exists(self.a.p("gk/state", n)) for n in
@@ -2193,6 +2240,137 @@ class RestartChain(NoKey):
         self.assertEqual(setup.confirm_steps(), 0)
         self.assertIn("ALE ANSWER granted through the core's step", " ".join(said))
         self.a.wait(grants, "the ALE ANSWER grant")
+
+    # ---- EMCON and a core that is away, while station A is keyed (docs/gale-tx.md "Rechecked while keyed") ----
+
+    ON_FOR_S = 2.0  # PTT has been on this long when the order comes: in the middle of the frame
+    ALLOW_S = 0.5  # the test computer (a run at nice 19): the start of systemctl, the scheduling of two processes
+    # gale_key.py RECHECK_S (EMCON read again while keyed) and CORE_TIMEOUT_S (no answer: EMCON cannot be checked)
+    CUT_WITHIN_S = gale_key.RECHECK_S + gale_key.CORE_TIMEOUT_S + ALLOW_S
+    LONG_TEXT = " ".join(["TEST"] * 60)  # 299 characters; at 75 bit/s one frame of most of a minute
+
+    def long_send(self):
+        """A long message in the slowest data mode of the stand's service, and the operator's y: PTT goes on.
+        Returns the message's id and the time of PTT on from the port's record."""
+        to = self.rt.address(self.b.s)
+        msg = self.ok(cmd="compose_send", template="FREE_FORM", service=self.rt.SERVICE, routing=to, to=to,
+                      text=self.LONG_TEXT, payload_mode="75L", transport="non-arq")["id"]
+        self.mark()
+        r = self.y(msg)
+        self.assertTrue(r.get("ok"), r)
+        return msg, self.ptt_time(True, 90)
+
+    def ptt_time(self, on, timeout):
+        """The time the fake PTT port's own record gives for the first PTT on (or, after it, off) since mark()."""
+        deadline, seen_on = time.monotonic() + timeout, False
+        while True:
+            with open(self.a.p("gk/ptt.fake")) as f:
+                records = [json.loads(line) for line in f if line.endswith("\n") and line.strip()]
+            seen_on = False
+            for r in records[self.at[0]:]:
+                high = bool(r["rts"] or r["dtr"])
+                if on and high or not on and seen_on and not high:
+                    return r["t"]
+                seen_on = seen_on or high
+            self.assertLess(time.monotonic(), deadline, f"PTT did not go {'on' if on else 'off'} in {timeout:g} s")
+            time.sleep(0.02)
+
+    def state_of(self, msg):
+        return self.ok(cmd="get", id=msg)["messages"][0]["state"]
+
+    def key_down(self):
+        """gale-key's last key-down record: why the key ended."""
+        with open(self.a.p("gk/state/keylog.jsonl")) as f:
+            downs = [r for r in map(json.loads, f) if r["event"] == "key-down"]
+        return {k: downs[-1].get(k) for k in ("reason", "keyed_s", "exit", "unkey")}
+
+    def released_station(self):
+        """The three programs, started again, no message that waits, and EMCON released by the two calls."""
+        self.end(self.PROGS, "stop")
+        self.up(self.PROGS)
+        for row in self.ok(cmd="queue", limit="100")["messages"]:
+            if row["state"] in ("queued", "written"):
+                self.ok(cmd="cancel", id=row["id"])
+        Practice.release(self)
+
+    def sends_whole(self, case):
+        """The long send with nothing done to it: keyed to its end, and shown as sent."""
+        msg, on = self.long_send()
+        off = self.ptt_time(False, 150)
+        print(f"{case}: control, ptt on for: {(off - on) * 1000:.0f} ms", flush=True)
+        self.assertGreater(off - on, self.ON_FOR_S + self.CUT_WITHIN_S + 10, self.key_down())
+        self.a.wait(lambda: self.state_of(msg) == "sent", "the message shown as sent", timeout=60)
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+
+    def cut(self, case, what, order, undo, before=lambda: None):
+        """PTT is on; order() is given; PTT goes off in time, nothing keys again and the message is not sent.
+        undo() brings the core back. Then the same send keys after the release: the counter-proof."""
+        self.released_station()
+        before()
+        msg, on = self.long_send()
+        time.sleep(max(0.0, on + self.ON_FOR_S - time.time()))
+        self.assertIs(self.key_status().get("keyed"), True, "not keyed at the time of the order")
+        try:
+            t0 = time.time()
+            order()
+            off = self.ptt_time(False, 150)
+            print(f"{case}: {what} to ptt off: {(off - t0) * 1000:.0f} ms", flush=True)
+            time.sleep(self.WAIT_S)
+            print(f"{case}: gale-key {self.key_down()}", flush=True)
+            self.assertGreater(off, t0, "PTT was off before the order")
+            self.assertLessEqual(off - t0, self.CUT_WITHIN_S, self.key_down())
+            self.assertEqual(len(self.count().seen), 1, self.count().seen)
+        finally:
+            undo()
+        time.sleep(self.WAIT_S)
+        state = self.state_of(msg)
+        print(f"{case}: the message after it: {state}", flush=True)
+        self.assertNotEqual(state, "sent")
+        self.assertEqual(len(self.count().seen), 1, self.count().seen)
+        self.released_station()
+        self.sends_whole(case)
+
+    def test_h_control_a_long_send_is_keyed_to_its_end(self):
+        self.released_station()
+        self.sends_whole("h")
+
+    def test_i_f11_while_keyed(self):
+        """EMCON on as the page's F11 sends it (apps/gale-web src/screens/settings/acts.ts askEmcon: api.emcon(true),
+        on its own WebSocket, src/core/client.ts URGENT_QUERY)."""
+        page, replies = [], []
+
+        def order():
+            page[0].sendall(ws_text({"cmd": "emcon", "on": "Y", "expect_store": "real", "rid": 1}))
+
+        def undo():
+            replies.append(ws_reply(page[0], 1))
+            page[0].close()
+            self.assertIs(replies[0].get("emcon"), True, replies[0])
+        def before():
+            page.append(ws_open(self.a.s["web"], "/ws?emcon"))
+            self.addCleanup(page[0].close)
+        self.cut("i (F11)", "emcon", order, undo, before)
+
+    def test_j_emcon_by_the_line_api_while_keyed(self):
+        self.cut("j (line API)", "emcon", lambda: self.ok(cmd="emcon", on="Y"), lambda: None)
+
+    def core_signal(self, name):
+        subprocess.run(["systemctl", "--user", "kill", f"--signal={name}", self.a.units.name(self.a.kind("core"))],
+                       check=True, timeout=60)
+
+    def test_k_the_core_killed_while_keyed(self):
+        def undo():
+            self.end(("core",), "stop")
+            self.up(("core",))
+            self.assertIs(self.ok(cmd="status")["emcon"], True)
+        self.cut("k", "core killed", lambda: self.core_signal("SIGKILL"), undo)
+
+    def test_l_the_core_stopped_while_keyed(self):
+        """The core's process is there and does not answer."""
+        def order():
+            self.addCleanup(self.core_signal, "SIGCONT")  # so that the stand can always close
+            self.core_signal("SIGSTOP")
+        self.cut("l", "core stopped", order, lambda: self.core_signal("SIGCONT"))
 
     def test_f_the_guided_setup_starts_the_keying_services(self):
         """The real core, controller and gale-key. systemctl and the approver, which is root's, are stand-ins."""
