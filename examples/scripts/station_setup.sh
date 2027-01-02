@@ -184,9 +184,9 @@ arg_of() {
 
 # launcher_arg NAME < appliance-core-launch: the value the launcher passes for NAME, with every
 # simple VAR=value assignment in the file expanded. The current launcher form is install_core.sh's
-# (install_gale_term.sh is frozen, and its launcher form is read as well):
+# (the older launcher form, written by the retired install_gale_term.sh, is read as well):
 #   install_core.sh           L=... DB=... CAPS=... OUTBOX=...  FIXED=(--db-dir "$DB" ...)
-#   install_gale_term.sh      L=...  FIXED=(--db-dir "$L/core" --captures "$L/captures" ...)
+#   older launchers           L=...  FIXED=(--db-dir "$L/core" --captures "$L/captures" ...)
 # A value naming a variable the file does not set simply is printed with its $ left in;
 # the caller reads that as unknown. Arrays and $(...) are not assignments it follows.
 launcher_arg() {
@@ -691,16 +691,13 @@ health() {
   if [ -z "$LAN_ADDR" ]; then warn+=("ssh on the LAN: unknown, no LAN address ($LAN_BAD)")
   elif ss -Hltn 'sport = :22' 2>/dev/null | listen_set "$WG_ADDR:22" "$LAN_ADDR:22"; then ok+=("ssh on $WG_ADDR:22 and $LAN_ADDR:22 only")
   else warn+=("ssh listens on '$(ss -Hltn 'sport = :22' 2>/dev/null | awk '{print $4}' | xargs)', not exactly $WG_ADDR:22 and $LAN_ADDR:22"); fi
-  # tty1: the gale-web kiosk when it is there, else gale-term. Read only: tty1 is never touched.
+  # tty1: the gale-web kiosk when it is there. Read only: tty1 is never touched.
   if kiosk_on /; then
     s=$(systemctl is-active gale-kiosk.service 2>/dev/null)
     if [ "$s" = active ]; then ok+=("gale-kiosk active on tty1 (tty1 is the kiosk's; left alone)")
     else warn+=("gale-kiosk.service is ${s:-unknown} (tty1 is the kiosk's; left alone)"); fi
-  elif [ -f /etc/systemd/system/getty@tty1.service.d/gale-term.conf ]; then
-    s=$(systemctl is-active getty@tty1.service 2>/dev/null)
-    if [ "$s" = active ]; then ok+=("gale-term on tty1"); else warn+=("getty@tty1 (gale-term) is ${s:-unknown}"); fi
   else
-    warn+=("nothing set up on tty1: no gale-term drop-in and no gale-web kiosk")
+    warn+=("no gale-web kiosk on tty1 (tty1 left alone)")
   fi
   a=$(core_path --db-dir)
   case ${a% (*} in
@@ -1134,7 +1131,6 @@ s4_app_info() {
   home=$(station_home)
   local scan=("$home/greybeard-ale/scripts/ale_scan_alpha.sh" "$home/.config/systemd/user/ale-scan.service"
               "$home"/.config/systemd/user/ale-scan.service.d/*.conf)
-  local term=(/etc/systemd/system/getty@tty1.service.d/gale-term.conf)
   say "  where the apps write now (information only; nothing is changed):"
   info() {  # WHAT DIR FILES...
     local what=$1 dir=$2; shift 2
@@ -1143,12 +1139,6 @@ s4_app_info() {
   }
   info "the scanner's words (ale-scan launcher and unit)" "$base/words" "${scan[@]}"
   info "the scanner's log (ale-scan launcher and unit)" "$base/scan-log" "${scan[@]}"
-  if kiosk_on /; then
-    say "    note  tty1 is the gale-web kiosk's: gale-term's tty1 drop-in is not checked"
-  else
-    info "gale-term's words (tty1 drop-in)" "$base/words" "${term[@]}"
-    info "gale-term's scan log (tty1 drop-in)" "$base/scan-log" "${term[@]}"
-  fi
   core_info() {  # WHAT NAME WANT
     local v; v=$(core_path "$2")
     case ${v% (*} in
