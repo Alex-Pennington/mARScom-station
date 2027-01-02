@@ -14465,6 +14465,8 @@ class NoRadio(Base):
             self.assertEqual(status["radios"], [])  # the radio table on this computer is not read
             self.assertIn("no radio is connected", status["why"])
             self.assertEqual(status["sis"]["sockets"], [])
+            # No ALE link control here: the channel label is still there, and it is not "clear" (mARScom-link#14).
+            self.assertEqual(status["ale"]["channel"], {"state": "unknown"})
             self.assertEqual(ask_unix(self.sock, {"cmd": "scan_status"})["receivers"], [])
             for req in self.REFUSED:
                 out = ask_unix(self.sock, req)
