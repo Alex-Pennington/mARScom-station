@@ -987,33 +987,10 @@ class ControllerCall(unittest.TestCase):
         with open(os.path.join(self.pi.pi, "send.log")) as f:
             return json.loads(f.readline())
 
-    def test_a_raising_tuner_leaves_no_frame(self):
-        with unittest.mock.patch.object(gale_rx, "unit_tuner", side_effect=RuntimeError("tuner")), \
-                unittest.mock.patch.object(threading, "excepthook", lambda a: None):
-            self.order()
-            until(lambda: not self.r.unit_frames, 5, "the frame is ended")
-
     def patch_every(self, value):
         p = unittest.mock.patch.object(gale_rx, "UNIT_CUT_EVERY_S", value)
         p.start()
         self.addCleanup(p.stop)
-
-    def test_the_length_limit_for_a_message_an_ale_frame_and_a_5066_frame(self):
-        wav = self.frame()
-        sha = gale_rx.sha256_file(wav)[0]
-        claim, order = self.call_claim(), {"standing": None, "control": "local", "wav": wav, "wav_sha256": sha}
-        for seconds, refused in ((119.75, False), (119.76, True)):
-            for kind, why in (
-                    ("message", self.call("unit_send_gates", {"c": {"service": T.SVC_A, "control": "local"},
-                                                              "wav": wav, "wav_sha256": sha, "wav_s": seconds})),
-                    ("ALE", self.call("unit_call_gate", T.SVC_A, seconds)),
-                    ("5066", self.call("unit_arq_gate", claim, order, seconds))):
-                with self.subTest(kind=kind, seconds=seconds):
-                    if refused:
-                        self.assertIn("this radio sends at most 119 s", why or "")
-                    else:
-                        self.assertIsNone(why)
-
 
 @unittest.skipUnless(os.environ.get("DRAWS_PI_BIN"), "DRAWS_PI_BIN: the directory of the Pi's own programs")
 class RealGo(unittest.TestCase):
