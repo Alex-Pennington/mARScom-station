@@ -8125,8 +8125,12 @@ class UnitAleGrant(unittest.TestCase):
 
     # ---- each gate ----
     def test_long_frame_passes_unit_gate(self):
-        self.assertIsNone(self.call("unit_ale_gate", SVC_A, 9.0))
-        self.assertIsNone(self.call("unit_ale_gate", SVC_A, 121.0))
+        # no quota counts frames together (greybeard-ale#254); only the Pi's fixed limit on one frame refuses
+        for seconds in (9.0, 119.0, 119.0, 119.0, 119.0, 119.0):
+            self.assertIsNone(self.call("unit_ale_gate", SVC_A, seconds))
+        self.assertEqual(self.call("unit_ale_gate", SVC_A, 121.0),
+                         "this frame is 121 s long; this radio sends at most 119 s. Make the message shorter "
+                         "or use a faster mode.")
 
     def test_each_gate_refuses_with_its_reason(self):
         self.assertIsNone(self.call("unit_ale_gate", SVC_A))
