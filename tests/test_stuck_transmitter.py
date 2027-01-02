@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """A transmission is ended by an ordinary stop of gale-key and by the operator's unkey command; and gale-key makes no
-disk sync between an order and PTT on (issue #99). The real message core, station controller, gale-key and its watchdog
-on station A of the T1 stand (tests/rt_stand.py), each case in the middle of one long send. The radio, the PTT port (a
-plain file) and the player are simulated.
+disk sync between an order and PTT on, and its key-up line's sync does not hold the audio (issue #99). The real message
+core, station controller, gale-key and its watchdog on station A of the T1 stand (tests/rt_stand.py), each case in the
+middle of one long send. The radio, the PTT port (a plain file) and the player are simulated.
 
   python3 -I tests/test_stuck_transmitter.py       (in the assembled station tree)
 
@@ -72,6 +72,7 @@ class StuckTransmitter(SNK.NoKey):
     # Nothing keys again, watched this long: over gale-key's PORT_RETRY_S 2 s and RECHECK_S 1 s, the controller's
     # GRANTS_POLL_S 2 s and the installed unit's RestartSec 2 s.
     WATCH_S = 12
+    HELD_S = 0.6  # how long GUARD_KEYLOG_FSYNC (tests/test_gale_key.py GUARD) holds the key-up line's sync
 
     @classmethod
     def setUpClass(cls):
@@ -85,9 +86,10 @@ class StuckTransmitter(SNK.NoKey):
         self.assertEqual((gale_key.UNKEY_BUDGET_S, gale_key.KEY_MARGIN_S), (self.UNKEY_S, self.DEADLINE_S))
         self.assertEqual(self.unit_file, {"KillMode": "mixed", "TimeoutStopSec": "15", "RestartSec": "2"})
         # The settings of gale-key's unit from its next start: the installed unit's. And test_gale_key's GUARD, under
-        # which the stand runs gale-key, records each disk sync that gale-key asks for.
+        # which the stand runs gale-key, records each disk sync that gale-key asks for, and holds the key-up line's.
         type(self).key_unit = [*(f"{k}={self.unit_file[k]}" for k in ("KillMode", "TimeoutStopSec")),
-                               "Environment=GUARD_SYNC_TRACE=1"]
+                               "Environment=GUARD_SYNC_TRACE=1",
+                               f"Environment=GUARD_KEYLOG_FSYNC={self.a.p('gk/state/keylog.jsonl')}"]
 
     # -- what is there
     def unit(self):
@@ -129,6 +131,7 @@ class StuckTransmitter(SNK.NoKey):
         self.released_station()
         self.assertEqual((self.show("KillMode"), self.show("TimeoutStopUSec")), (self.unit_file["KillMode"], "15s"))
         self.log_at = len(self.jsonl("gk/state/keylog.jsonl"))
+        self.played_at, self.held_at = len(self.played()), len(self.held_syncs())
         self.msg, self.on = self.long_send()
         self.a.wait(lambda: self.logged("key-up"), "the key-up record")
         up = self.logged("key-up")[0]
@@ -139,6 +142,7 @@ class StuckTransmitter(SNK.NoKey):
         self.assertTrue(self.off_record() is None and self.key_status().get("keyed") is True, "PTT is not on")
         print(f"{case}: ptt on, audio {self.seconds:g} s, deadline {self.playback_s:g} s", flush=True)
         self.no_sync_before_ptt(case, up)
+        self.held_sync_does_not_stall_audio(case)
 
     def no_sync_before_ptt(self, case, up):
         """Issue #99: a 4 KB fsync held 1.4 s inside a writeback burst on Gangleri. gale-key makes no fsync, fdatasync
@@ -148,6 +152,29 @@ class StuckTransmitter(SNK.NoKey):
         order = self.on - up["t_total_ms"] / 1000
         print(f"{case}: order to ptt on {up['t_total_ms']:g} ms", flush=True)
         self.assertEqual([r for r in syncs if order <= r["t"] <= self.on], [], "gale-key synced to disk before PTT on")
+
+    def played(self):
+        """The player's own records, one for each start; no file before the first."""
+        return self.jsonl("aplay.jsonl") if os.path.exists(self.a.p("aplay.jsonl")) else []
+
+    def held_syncs(self):
+        return [r for r in self.jsonl("key_guard.jsonl") if "keylog_sync_pid" in r]
+
+    def held_sync_does_not_stall_audio(self, case):
+        """Issue #99: the key-up line's sync is another process's, and the player starts while it is held."""
+        self.a.wait(lambda: self.held_syncs()[self.held_at:], "the end of the held key-up sync")
+        held = self.held_syncs()[self.held_at:]
+        self.assertEqual(len(held), 1, held)
+        pid = held[0]["keylog_sync_pid"]
+        self.assertNotEqual(pid, self.main, "gale-key itself synced the key-up line")
+        # The guard writes the sync's time before it holds it; the player's own record has its start.
+        sync = [r["t"] for r in self.jsonl("key_guard.jsonl") if "sync" in r and r["pid"] == pid and r["t"] >= self.on]
+        self.assertEqual(len(sync), 1, sync)
+        played = [r["start"] for r in self.played()[self.played_at:] if "start" in r]
+        self.assertEqual(len(played), 1, played)
+        print(f"{case}: after ptt on: the key-up line's sync at {(sync[0] - self.on) * 1000:.0f} ms, held for "
+              f"{self.HELD_S * 1000:g} ms; the player's start at {(played[0] - self.on) * 1000:.0f} ms", flush=True)
+        self.assertLess(played[0], sync[0] + self.HELD_S, "the player waited for the key-up line's sync")
 
     def middle(self):
         time.sleep(max(0.0, self.on + self.ON_FOR_S - time.time()))
