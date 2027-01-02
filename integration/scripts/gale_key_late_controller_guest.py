@@ -38,6 +38,20 @@ the install left it (no_radio). That is enough for this order: the prepare of th
 neither the radio nor CAT (gale-key's step_gates, the PTT_CLEAR_STEP branch, and gale-rx's
 req_step_prepare for a step that keys nothing), and the one question of #148 is whether gale-key takes
 the order from the controller's control group.
+
+The controller-cgroup mode (run.json "sender": "controller-cgroup", the host half's --sender controller-cgroup)
+replaces only the order after the controller starts, and puts CGROUP_PREFIX before every check name. Steps 1 to 3
+are the same. Then the real installed gale-rx.service is started with systemctl (radio = none, as a fresh station
+has it) and waited for until it is active with a ControlGroup. A sender process the test starts is moved, as root,
+into that running control group by writing its pid to /sys/fs/cgroup<ControlGroup>/cgroup.procs, and
+/proc/<pid>/cgroup is checked to show exactly that group. The sender sends gale-key the order gale-rx builds
+(tools/gale_rx.py:6659, sent as ask_socket does at :2393) over gale-key's real socket. It never sends the act. The
+reply must be ok with a confirm phrase. gale-key's journal must show controller-found after gale-rx started and
+before the reply. gale-key's and gale-rx.service's MainPID, InvocationID and NRestarts must be unchanged. The senders
+of step 5 are then still refused. In red, the order from the process in gale-rx.service's group is still refused, and
+the result line is CGROUP_RED_LINE. The sender is the test, not gale-rx's code. So this mode does not prove that
+gale-rx's own code sends the order, nor the core -> gale-rx route (that needs a radio, or gale-rx's --test-fakes,
+which is not used).
 """
 import errno
 import hashlib
@@ -63,6 +77,12 @@ HOSTS_FILE = "hosts.addr"               # NAME -> address, written by the host h
 # (tools/gale_key.py KeyLog.write_record, :1235): "gale-key: <utc> <EVENT> <json>". The private key log file is not read.
 JOURNAL_LINE = re.compile(r"^gale-key: \S+ ([A-Z0-9_-]+) (\{.*\})$")
 RED_LINE = "RED: controller started, order still refused"
+# The second mode (run.json "sender"): the host half's --sender. Its checks all carry CGROUP_PREFIX.
+SENDER_CORE, SENDER_CGROUP = "core-route", "controller-cgroup"
+CGROUP_PREFIX = "controller-cgroup mode: "
+CGROUP_RED_LINE = ("RED (controller-cgroup mode): gale-rx.service started, the order from a process in its control group "
+                   "still refused")
+CGROUP_FS = "/sys/fs/cgroup"
 INSTALLED_KEY = "/usr/local/lib/greybeard-ale/gale_key.py"
 INSTALL_BASE = os.path.expanduser("~/.local/share/marscom-install")     # scripts/install.sh BASE
 INSTALL_RECORD = os.path.expanduser("~/.local/state/marscom-install/installed.record")
@@ -90,11 +110,13 @@ class Checks:
         self.cannots = []
         self.hosts = []
         self.secrets = []  # strings that never go into a record (the station hosts' addresses)
+        self.prefix = ""   # put before every check name: CGROUP_PREFIX in the controller-cgroup mode
 
     def note(self, name, **facts):
         self._write({"note": name, **facts})
 
     def check(self, name, ok, **facts):
+        name = self.prefix + name  # "" in the core-route mode: its names are as they were
         self._write({"check": name, "pass": bool(ok), **facts})
         if not ok:
             self.failed += 1
@@ -494,6 +516,9 @@ def body(c, share, conf):
                     reply=rep, sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
                     controller_cgroup=after.get("controller_cgroup"))
 
+    if conf.get("sender", SENDER_CORE) == SENDER_CGROUP:
+        return controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad)
+
     # -- 4. the controller started with systemctl: its next order is accepted, gale-key not restarted --
     events0 = len(gale_key_events())  # every event before this line was logged before gale-rx started
     sudo("systemctl", "start", CONTROLLER_UNIT)
@@ -565,7 +590,11 @@ def body(c, share, conf):
     st = ask_unix(KEY_SOCK, {"cmd": "status"})
     c.check("gale-key's status: the control group is found", st.get("controller_cgroup") == "resolved",
             controller_cgroup=st.get("controller_cgroup"), why_not=st.get("why_not"))
+    return still_refused(c, unit, why, last_key_ns, user_bad)
 
+
+def still_refused(c, unit, why, last_key_ns, user_bad):
+    """Steps 5 and 6 of both modes: a program that is not the controller is still refused; nothing keyed."""
     # -- 5. a program that is not the controller is still refused --
     user = user_name()
     senders = {
@@ -604,11 +633,247 @@ def body(c, share, conf):
     return EXIT_FAIL if c.failed else EXIT_PASS
 
 
+# ---- the controller-cgroup mode (run.json "sender": "controller-cgroup") ------------------------------------
+# The core -> gale-rx route cannot run in this VM: gale-rx runs with radio = none, and step_peer_refusal
+# (tools/gale_rx.py:5599-5603) then refuses every step from the core. The radio simulators run only under gale-rx's
+# --test-fakes (tests/radio_sims.py:6-7), which changes how the installed gale-rx runs, so it is not used. This mode
+# proves the part of #148 that lives in gale-key and systemd, with no stand-in for either: gale-key's decision rests
+# only on the peer's control group (from_controller, tools/gale_key.py:2293-2300). A process the test starts joins
+# the REAL control group of the running gale-rx.service and sends gale-key the order gale-rx would carry.
+
+def sender_code():
+    """The test's sender: prints its pid, then for each "go" line on stdin prints its own control group and sends
+    gale-key one order, exactly as gale-rx sends it (ask_socket, tools/gale_rx.py:2393: json.dumps(req) and a newline;
+    the message is req_step_prepare's, tools/gale_rx.py:6659, {"cmd": "prepare", "kind": "step:" + step}), then prints
+    gale-key's reply line. Any other line ends it. It never sends the act of the step (the typed CLEAR)."""
+    return ("import json,os,socket,sys\n"
+            "print(json.dumps({'sender_pid':os.getpid()}),flush=True)\n"
+            "for ln in sys.stdin:\n"
+            "    if ln.strip()!='go':\n"
+            "        break\n"
+            "    print(json.dumps({'sender_cgroup':open('/proc/self/cgroup').read().strip()}),flush=True)\n"
+            "    try:\n"
+            "        s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);s.settimeout(10);s.connect(%r)\n"
+            "        s.sendall(json.dumps(%r).encode()+b'\\n')\n"
+            "        print(s.makefile().readline().strip(),flush=True);s.close()\n"
+            "    except OSError as e:\n"
+            "        print(json.dumps({'send_error':type(e).__name__}),flush=True)\n" % (KEY_SOCK, ORDER))
+
+
+class Sender:
+    """The sender process, started by the test as the station user. Its lines are read from the pipe's fd with a
+    time limit (select on the raw fd, no read-ahead buffer in between)."""
+
+    def __init__(self):
+        import select
+        self.select = select.select
+        self.p = subprocess.Popen([sys.executable, "-I", "-c", sender_code()], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.buf = b""
+        first = self.line(15)
+        self.pid = first.get("sender_pid") if isinstance(first, dict) else None
+        if self.pid != self.p.pid:
+            raise CannotRun(f"the sender did not report its own pid ({first!r})")
+
+    def line(self, limit):
+        fd = self.p.stdout.fileno()
+        end = time.monotonic() + limit
+        while b"\n" not in self.buf:
+            left = end - time.monotonic()
+            if left <= 0 or not self.select([fd], [], [], left)[0]:
+                raise CannotRun(f"the sender gave no line within {limit:g} s")
+            d = os.read(fd, 65536)
+            if not d:
+                raise CannotRun(f"the sender ended (exit {self.p.poll()}): {self.buf[-300:]!r}")
+            self.buf += d
+        ln, self.buf = self.buf.split(b"\n", 1)
+        try:
+            return json.loads(ln)
+        except ValueError:
+            raise CannotRun(f"the sender wrote a line that is not JSON: {ln[-300:]!r}") from None
+
+    def order(self):
+        """One order: (the sender's own /proc/self/cgroup text, gale-key's reply or None, send error or None)."""
+        self.p.stdin.write(b"go\n")
+        self.p.stdin.flush()
+        cg = self.line(15)
+        rep = self.line(30)
+        if not isinstance(cg, dict) or "sender_cgroup" not in cg:
+            raise CannotRun(f"the sender did not report its control group ({cg!r})")
+        if isinstance(rep, dict) and "send_error" in rep:
+            return cg["sender_cgroup"], None, rep["send_error"]
+        return cg["sender_cgroup"], (rep if isinstance(rep, dict) else None), None
+
+    def close(self):
+        try:
+            self.p.stdin.write(b"quit\n")
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            return self.p.wait(10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            return self.p.wait(10)
+
+
+def proc_cgroup(pid):
+    """The "0::" path of /proc/<pid>/cgroup (gale-key's own reading, cgroup_v2_path), or None."""
+    try:
+        text = open(f"/proc/{int(pid)}/cgroup", encoding="ascii").read()
+    except (OSError, ValueError, TypeError):
+        return None
+    return cgroup_v2_path_of(text)
+
+
+def cgroup2_mounted():
+    """True when the last mount on /sys/fs/cgroup is cgroup2 (the unified hierarchy gale-key reads)."""
+    fstype = None
+    for ln in open("/proc/self/mounts", encoding="utf-8", errors="replace"):
+        f = ln.split()
+        if len(f) >= 3 and f[1] == CGROUP_FS:
+            fstype = f[2]
+    return fstype == "cgroup2"
+
+
+def unit_group_path(cg):
+    """cg when it is a ControlGroup systemd can have written for the controller unit (one absolute normal path ending
+    in /gale-rx.service), else None: the path the test writes a pid under is never anything else."""
+    if (isinstance(cg, str) and cg.startswith("/") and not cg.startswith("//") and "\n" not in cg
+            and os.path.normpath(cg) == cg and cg.endswith("/" + CONTROLLER_UNIT) and ".." not in cg.split("/")):
+        return cg
+    return None
+
+
+def shown_reply(rep):
+    """gale-key's reply for the record: the one-shot token is never written (it is not used, and it expires)."""
+    if not isinstance(rep, dict):
+        return rep
+    return {k: ("<token, never used>" if k == "token" else v) for k, v in rep.items()}
+
+
+RX_IDENT = ("MainPID", "InvocationID", "NRestarts", "ActiveState", "ControlGroup")
+
+
+def controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad):
+    red = conf["mode"] == "red"
+    stopped = why[0] if why else None  # the stopped-controller reason of step 3 (gale-key's status and refusal)
+
+    # -- 4. the real installed gale-rx.service started with systemctl (radio = none, as a fresh station has it) --
+    events0 = len(gale_key_events())  # every event before this line was logged before gale-rx started
+    sudo("systemctl", "start", CONTROLLER_UNIT)
+
+    def rx_up():
+        s = unit_show(CONTROLLER_UNIT, "ActiveState", "ControlGroup", "MainPID")
+        return s.get("ActiveState") == "active" and bool(s.get("ControlGroup")) and s.get("MainPID") not in (None, "", "0")
+    wait(f"{CONTROLLER_UNIT} active with a ControlGroup", rx_up, CONTROLLER_UP_S)
+    rx0 = unit_show(CONTROLLER_UNIT, *RX_IDENT)
+    cg = unit_group_path(rx0.get("ControlGroup"))
+    main_cg = proc_cgroup(rx0.get("MainPID"))
+    c.note("gale-rx.service started", **rx0, main_pid_cgroup=main_cg)
+    c.check("gale-rx.service started with systemctl: active, with a control group, its MainPID in it "
+            "(the real installed unit, radio = none)",
+            rx0.get("ActiveState") == "active" and cg is not None and main_cg == cg,
+            control_group=rx0.get("ControlGroup"), main_pid_cgroup=main_cg)
+    if cg is None:
+        raise CannotRun(f"{CONTROLLER_UNIT}'s ControlGroup {rx0.get('ControlGroup')!r} is not one path ending in "
+                        f"/{CONTROLLER_UNIT}: no pid is written under it")
+    if not cgroup2_mounted():
+        raise CannotRun(f"{CGROUP_FS} is not the cgroup2 (unified) hierarchy gale-key reads")
+    group_dir = CGROUP_FS + cg
+    try:
+        subtree = open(os.path.join(group_dir, "cgroup.subtree_control"), encoding="ascii").read().strip()
+    except OSError as e:
+        raise CannotRun(f"{group_dir}/cgroup.subtree_control cannot be read ({type(e).__name__})") from None
+    if subtree:
+        # A group that hands controllers to children takes no process itself (cgroup v2's no-internal-process rule).
+        raise CannotRun(f"{CONTROLLER_UNIT}'s group delegates controllers ({subtree}): a process cannot join it")
+
+    # -- 5. the test's sender joins the running gale-rx.service's control group, as root, by its cgroup.procs --
+    sender = Sender()
+    try:
+        before = proc_cgroup(sender.pid)
+        r = sudo("sh", "-c", 'printf "%s\\n" "$1" > "$2"', "sh", str(sender.pid), os.path.join(group_dir, "cgroup.procs"),
+                 check=False)
+        moved = proc_cgroup(sender.pid)
+        c.check("the test's sender joined the running gale-rx.service's control group: /proc/<pid>/cgroup shows exactly "
+                "its ControlGroup", r.returncode == 0 and moved == cg and before != cg,
+                before=before, after=moved, control_group=cg, write_exit=r.returncode, write_out=r.stdout[-300:])
+        if moved != cg:
+            raise CannotRun(f"the sender is not in {CONTROLLER_UNIT}'s group after the write (it is in {moved!r})")
+        n2 = len(refusals())
+        own_cg, rep, send_err = sender.order()
+        events1 = gale_key_events()  # read at once after the reply: what it holds was logged before the reply
+        if rep is None:
+            raise CannotRun(f"gale-key gave the sender no reply ({send_err})")
+        confirm = rep.get("confirm") or {}
+        accepted = (rep.get("ok") is True and rep.get("exit") == 0 and bool(rep.get("token"))
+                    and confirm.get("kind") == "step" and confirm.get("step") == STEP and bool(confirm.get("phrase")))
+        if accepted:
+            gk_refused = new_refusals(n2, 0)
+        elif red:
+            # Red: a refusal counts only when it is a prepare refusal logged after gale-rx started (n2) and carries
+            # the stopped/unresolved-controller reason of step 3.
+            gk_refused = new_refusals(n2, 10, contains=stopped) if stopped else []
+        else:
+            gk_refused = new_refusals(n2, 10)
+        c.check("a process in the running gale-rx.service's control group: its order is accepted, with a confirm "
+                "phrase (the sender is the test, not gale-rx's code)",
+                accepted and cgroup_v2_path_of(own_cg) == cg,
+                reply=shown_reply(rep), sender_cgroup=own_cg, control_group=cg,
+                gale_key_refused=[x.get("reason") for x in gk_refused])
+        c.check("a process in the running gale-rx.service's control group: gale-key refused no order from it",
+                not gk_refused, refused=[x.get("reason") for x in gk_refused])
+        if not red:
+            # Green only (d90913f^ has no such event): found late, after gale-rx started, before the reply. Once.
+            found = [i for i, (e, _f) in enumerate(events1) if e == "controller-found"]
+            c.check("gale-key logged controller-found after gale-rx.service started, before the reply to the order "
+                    "from its control group", accepted and len(found) == 1 and found[0] >= events0,
+                    accepted=accepted, events_before_start=events0, found_at=found, events_at_reply=len(events1))
+        if red and not accepted and gk_refused:
+            c.result(CGROUP_RED_LINE, reasons=[x.get("reason") for x in gk_refused], reply=shown_reply(rep))
+        c.note("gale-key's events after gale-rx.service started", events=[e for e, _f in gale_key_events()][-20:])
+        if red and not accepted:
+            time.sleep(RED_AGAIN_S)
+            own2, again, err2 = sender.order()
+            c.note(f"red: the order from gale-rx.service's control group again, {RED_AGAIN_S:g} s later",
+                   reply=shown_reply(again), error=err2, sender_cgroup=own2)
+    finally:
+        code = sender.close()
+    c.note("the sender ended", exit=code, pid_gone=not os.path.exists(f"/proc/{sender.pid}"))
+
+    now = unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts")
+    c.check("gale-key was not restarted (MainPID, InvocationID, NRestarts)", now == ident, before=ident, after=now)
+    st = ask_unix(KEY_SOCK, {"cmd": "status"})
+    c.check("gale-key's status: the control group is found", st.get("controller_cgroup") == "resolved",
+            controller_cgroup=st.get("controller_cgroup"), why_not=st.get("why_not"))
+    rx1 = unit_show(CONTROLLER_UNIT, *RX_IDENT)
+    main_cg1 = proc_cgroup(rx1.get("MainPID"))
+    c.check("gale-rx.service was not stopped, restarted or altered by the sender's move (MainPID, InvocationID, "
+            "NRestarts, ActiveState, ControlGroup; its MainPID still in its group)",
+            rx1 == rx0 and rx1.get("ActiveState") == "active" and main_cg1 == cg, before=rx0, after=rx1,
+            main_pid_cgroup=main_cg1)
+
+    # -- 6 and 7: with gale-rx.service running, a program that is not the controller is still refused; nothing keyed --
+    return still_refused(c, unit, why, last_key_ns, user_bad)
+
+
+def cgroup_v2_path_of(text):
+    """The path of the one "0::" line of a /proc/<pid>/cgroup text, or None (as gale-key's cgroup_v2_path)."""
+    got = [ln[3:] for ln in (text or "").split("\n") if ln.startswith("0::")]
+    return got[0] if len(got) == 1 else None
+
+
 def main():
     share = sys.argv[sys.argv.index("--share") + 1] if "--share" in sys.argv else "/mnt/share"
     c = Checks(os.path.join(share, "result.jsonl"))
     try:
         conf = json.load(open(os.path.join(share, "run.json"), encoding="utf-8"))
+        sender = conf.get("sender", SENDER_CORE)
+        if sender not in (SENDER_CORE, SENDER_CGROUP):
+            raise CannotRun(f"run.json names an unknown sender {sender!r}")
+        if sender == SENDER_CGROUP:
+            c.prefix = CGROUP_PREFIX
         c.hosts = read_hosts(share, conf["hosts"])
         c.secrets = [h["addr"] for h in c.hosts]
         return body(c, share, conf)

@@ -4,7 +4,8 @@
 (gale-rx) that started after it, with no restart of gale-key.
 
   python3 -I integration/scripts/test_gale_key_late_controller_qemu.py --base IMAGE.qcow2 --work DIR [--red]
-        [--red-ref REF] [--controller branch|installed] [--nbd /dev/nbdN] [--mem MB] [--smp N] [--keep-overlay]
+        [--red-ref REF] [--controller branch|installed] [--sender core-route|controller-cgroup] [--nbd /dev/nbdN]
+        [--mem MB] [--smp N] [--keep-overlay]
 
 IMAGE is a station as scripts/install.sh --guided leaves it (gale-rx.service, the user unit
 appliance-core.service, no gale-key), with a shell on the serial console and a 9p mount tag "hostshare".
@@ -50,6 +51,25 @@ run under nice); the size is printed before it starts.
 The radio end is absent, not simulated: no radio, no sound device, gale-key holds no PTT port, and the
 only order is the prepare of the PTT line's clear step, which keys nothing (the guest half says why that
 is enough). Prints one line per check, then "test_gale_key_late_controller_qemu: PASS|FAIL|CANNOT RUN".
+
+Two senders, chosen with --sender:
+  core-route (the default): the order after the controller starts goes the core -> gale-rx -> gale-key, as above. On
+     an image whose gale-rx runs with radio = none, gale-rx refuses every step from the core (step_peer_refusal,
+     tools/gale_rx.py:5599-5603), so this mode ends CANNOT RUN there; it is kept as it is.
+  controller-cgroup: the real installed gale-rx.service is started with systemctl and waited for until it is active
+     with a ControlGroup. A sender process the test starts joins that running control group (as root in the VM, its
+     pid written to /sys/fs/cgroup<ControlGroup>/cgroup.procs; gale-rx is not stopped, restarted or changed) and
+     sends gale-key the order gale-rx builds (tools/gale_rx.py:6659) over gale-key's real socket. It never sends the
+     act. Every check name starts "controller-cgroup mode: ", REQUIRED_CHECKS_CGROUP lists the ones a PASS needs, and
+     the red result line is CGROUP_RED_LINE. The guest half's docstring gives the sequence.
+     What this mode proves: gale-key's real lookup against the real systemd finds a controller unit
+     (gale-rx.service) started after gale-key, with no restart of gale-key, and the check of who gives the order
+     is no weaker: a plain process, a transient system unit and a user unit named gale-rx.service are still
+     refused.
+     What this mode does NOT prove: that gale-rx's own code sends the order (the sender is the test, in
+     gale-rx.service's control group), nor the core -> gale-rx -> gale-key route, which needs a radio this VM
+     cannot have without gale-rx's --test-fakes.
+  The same two sentences go in run.json ("proves", "does_not_prove").
 """
 import argparse
 import hashlib
@@ -543,12 +563,15 @@ def prepare(o, work, share):
     dirty = git("status", "--porcelain", "--", "tools", "plans", "scripts").decode().split("\n")
     shutil.copyfile(GUEST, os.path.join(share, os.path.basename(GUEST)))
     conf = {"mode": "red" if o.red else "green", "commit": commit, "red_ref": o.red_ref if o.red else None,
-            "gale_key_sha256": hashlib.sha256(key).hexdigest(), "controller": o.controller,
+            "gale_key_sha256": hashlib.sha256(key).hexdigest(), "controller": o.controller, "sender": o.sender,
             "hosts": [h["name"] for h in hosts],  # names only: the addresses are in HOSTS_FILE, for the guest
             "base_image": {"size_bytes": size, "sha256": base_sha, "qemu_img_info_backing_chain": info_base}}
+    if o.sender == SENDER_CGROUP:
+        conf["proves"] = CGROUP_PROVES
+        conf["does_not_prove"] = CGROUP_NOT_PROVEN
     write_conf(share, conf)
     say(f"base image sha256 {base_sha}")
-    say(f"mode {conf['mode']}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']}, controller {o.controller}"
+    say(f"mode {conf['mode']}{', sender ' + o.sender if o.sender != SENDER_CORE else ''}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']}, controller {o.controller}"
         + (f", uncommitted changes under tools, plans or scripts not shipped: {len([d for d in dirty if d])}"
            if any(dirty) else ""))
     return conf, hosts
@@ -575,8 +598,53 @@ GREEN_ONLY = ("controller started: gale-key logged controller-found after gale-r
 # ^ the red file (d90913f^) has no controller-found event (tools/gale_key.py logs it from d90913f): not required in red
 RED_LINE = "RED: controller started, order still refused"
 
+# ---- the controller-cgroup mode (--sender controller-cgroup) ----
+SENDER_CORE, SENDER_CGROUP = "core-route", "controller-cgroup"
+CGROUP_PREFIX = "controller-cgroup mode: "  # before every check name of this mode (the guest half's Checks.prefix)
+CGROUP_PROVES = ("gale-key's real lookup against the real systemd finds a controller unit (gale-rx.service) started after "
+                 "gale-key, with no restart of gale-key, and the check of who gives the order is no weaker: a plain "
+                 "process, a transient system unit and a user unit named gale-rx.service are still refused.")
+CGROUP_NOT_PROVEN = ("that gale-rx's own code sends the order (the sender is the test, in gale-rx.service's control "
+                     "group), nor the core -> gale-rx -> gale-key route, which needs a radio this VM cannot have without "
+                     "gale-rx's --test-fakes.")
+REQUIRED_CHECKS_CGROUP = tuple(CGROUP_PREFIX + n for n in (
+    "no network device: the guest's links are lo only",
+    "controller stopped: an order is refused with the status's reason",
+    "controller stopped: an order from a user unit named gale-rx.service is refused, gale-key stays unresolved",
+    "gale-rx.service started with systemctl: active, with a control group, its MainPID in it "
+    "(the real installed unit, radio = none)",
+    "the test's sender joined the running gale-rx.service's control group: /proc/<pid>/cgroup shows exactly "
+    "its ControlGroup",
+    "a process in the running gale-rx.service's control group: its order is accepted, with a confirm phrase "
+    "(the sender is the test, not gale-rx's code)",
+    "a process in the running gale-rx.service's control group: gale-key refused no order from it",
+    "gale-key logged controller-found after gale-rx.service started, before the reply to the order from its "
+    "control group",
+    "gale-key was not restarted (MainPID, InvocationID, NRestarts)",
+    "gale-rx.service was not stopped, restarted or altered by the sender's move (MainPID, InvocationID, NRestarts, "
+    "ActiveState, ControlGroup; its MainPID still in its group)",
+    "an order from a plain process is refused",
+    "an order from a transient system unit is refused",
+    "an order from a transient user unit named gale-rx.service is refused",
+    "nothing keyed",
+    "gale-key's journal has no key, held port, grant, step or marker event"))
+GREEN_ONLY_CGROUP = (CGROUP_PREFIX + "gale-key logged controller-found after gale-rx.service started, before the reply "
+                     "to the order from its control group",)
+# ^ as GREEN_ONLY: the red file (d90913f^) has no controller-found event
+CGROUP_RED_LINE = ("RED (controller-cgroup mode): gale-rx.service started, the order from a process in its control group "
+                   "still refused")
+MODES = {SENDER_CORE: (REQUIRED_CHECKS, GREEN_ONLY, RED_LINE),
+         SENDER_CGROUP: (REQUIRED_CHECKS_CGROUP, GREEN_ONLY_CGROUP, CGROUP_RED_LINE)}
 
-def report(share, red_mode=False):
+
+def doc_states_cgroup_scope():
+    """The docstring carries the two sentences run.json carries, word for word (spacing aside)."""
+    flat = " ".join(__doc__.split())
+    return CGROUP_PROVES in flat and CGROUP_NOT_PROVEN in flat
+
+
+def report(share, red_mode=False, sender=SENDER_CORE):
+    required, green_only, red_line = MODES[sender]
     checks = failed = 0
     cannot = None
     red = False
@@ -592,12 +660,12 @@ def report(share, red_mode=False):
             failed += not r["pass"]
             names.add(r["check"])
             say(f"{'PASS' if r['pass'] else 'FAIL'} {r['check']}")
-        elif r.get("result") == RED_LINE:
+        elif r.get("result") == red_line:
             red = True
-            say(RED_LINE)
+            say(red_line)
         elif r.get("note") == "cannot run":
             cannot = cannot or r.get("reason")
-    return checks, failed, cannot, red, [n for n in REQUIRED_CHECKS if n not in names and not (red_mode and n in GREEN_ONLY)]
+    return checks, failed, cannot, red, [n for n in required if n not in names and not (red_mode and n in green_only)]
 
 
 def main(argv=None):
@@ -608,12 +676,18 @@ def main(argv=None):
     ap.add_argument("--red-ref", default=RED_REF)
     ap.add_argument("--controller", choices=("branch", "installed"), default="branch",
                     help="branch: this checkout's controller files, placed as scripts/install.sh does (default)")
+    ap.add_argument("--sender", choices=(SENDER_CORE, SENDER_CGROUP), default=SENDER_CORE,
+                    help="core-route: the core -> gale-rx -> gale-key route (default); controller-cgroup: a process the "
+                         "test moves into the running gale-rx.service's control group sends the order (see above)")
     ap.add_argument("--nbd", default="/dev/nbd7", help="the fixed nbd device of the fixture step; must be free")
     ap.add_argument("--mem", type=int, default=4096)
     ap.add_argument("--smp", type=int, default=2)
     ap.add_argument("--boot-timeout", type=int, default=300)
     ap.add_argument("--keep-overlay", action="store_true")
     o = ap.parse_args(argv)
+    if o.sender == SENDER_CGROUP and not doc_states_cgroup_scope():
+        say("CANNOT RUN: the docstring does not carry the controller-cgroup mode's two sentences that run.json carries")
+        return EXIT_CANNOT
     o.base = os.path.realpath(o.base)
     work = os.path.realpath(o.work)
     if os.path.exists(work):
@@ -671,7 +745,7 @@ def main(argv=None):
             code = EXIT_CANNOT
         if os.path.exists(overlay) and not o.keep_overlay and state != "still running":
             os.remove(overlay)
-    checks, failed, cannot, red, missing = report(share, o.red)
+    checks, failed, cannot, red, missing = report(share, o.red, o.sender)
     if cannot:
         say(f"CANNOT RUN: {cannot}")
         code = EXIT_CANNOT
@@ -679,7 +753,10 @@ def main(argv=None):
         say("CANNOT RUN: the guest's record lacks required checks: " + "; ".join(missing))
         code = EXIT_CANNOT
     if o.red and red and code == EXIT_FAIL:
-        say("red run: gale-key's journal shows the refusal of the controller's order; the exit is 1 at the accept check")
+        say("red run: gale-key's journal shows the refusal of the controller's order; the exit is 1 at the accept check"
+            if o.sender == SENDER_CORE else
+            "red run: gale-key's journal shows the refusal of the order from gale-rx.service's control group; the exit is 1 "
+            "at the accept check")
     if code == EXIT_PASS and (failed or not checks):
         code = EXIT_FAIL if failed else EXIT_CANNOT
     if code == EXIT_FAIL and not failed:
