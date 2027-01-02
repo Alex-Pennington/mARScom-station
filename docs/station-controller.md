@@ -1895,8 +1895,9 @@ last, its end is stamped (`status.arq.ale_ends`), and every frame passed for it 
     133 ms after PTT on against 130 to 132 ms without the go (lead 100 ms; phoenix_nest_mars
     `stations/draws-pi/tests/dry-run.sh`, 4c').
 - *Already keying*: let finish, and reported. The single-PTT-owner rule puts the end of a key with its owner, and the
-  controller never drops PTT. gale-key's unkey would cut a burst, but draws-send has no cut short of a kill, which
-  is exit 11, "may have gone out", and stops every send to the unit. A cut 110A burst carries nothing either: it
+  controller never drops PTT at the end of a link. gale-key's unkey would cut a burst. On a radio head the controller
+  has a cut too, but only EMCON and the transmit watch use it ("EMCON on a radio head"); the end of a link does not.
+  A cut 110A burst carries nothing either: it
   has no EOM, and the far modem waits out its sync. 141B ends a link with a TWAS, never with a cut transmission. The
   far station's receive filter drops a frame heard after its own end, so the frame draws no answer. Because the gate
   restarts Twa, only a key that outlasts Twa from its gate pass can be on the air at a Twa end. The frame is `sent`,
