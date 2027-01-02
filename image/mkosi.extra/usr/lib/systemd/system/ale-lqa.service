@@ -1,0 +1,16 @@
+# The LQA database, following the word log. Adapted from scripts/deploy_engine.sh.
+[Unit]
+Description=greybeard-ale LQA database (follows words.jsonl)
+RequiresMountsFor=/var/lib/gale
+After=systemd-tmpfiles-setup.service
+
+[Service]
+User=gale
+ExecStart=/usr/bin/python3 -I /opt/greybeard-ale/tools/lqa_db.py --db /var/lib/gale/local/lqa.sqlite --words /var/lib/gale/local/words.jsonl --follow
+StandardOutput=null
+Restart=on-failure
+RestartSec=30
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

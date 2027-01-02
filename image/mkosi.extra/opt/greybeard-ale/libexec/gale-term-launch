@@ -1,0 +1,39 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# gale-term on tty1 (unit gale-term.service, as user gale). tty1 always shows something:
+#   - the data partition is mounted at /var/lib/gale: gale-term on local/, as before;
+#   - it is not: gale-term --data-error, one full-screen line saying so, with systemd's
+#     own state of the mount unit and of the partition's device unit.
+# /var is a tmpfs (systemd.volatile=state), so without the partition systemd-tmpfiles
+# still makes /var/lib/gale/local there: whether the directory exists says nothing.
+# mountpoint is the test. gale-term itself shows "no data partition" when local/ is
+# missing or read-only (tools/gale_term.py, dir_problem).
+set -u
+
+G=/opt/greybeard-ale
+D=/var/lib/gale
+DEV=/dev/disk/by-partlabel/gale-data
+GALE_TERM=(/usr/bin/python3 -I "$G/tools/gale_term.py")
+
+# With the message core in the image (appliance-core.service, on 127.0.0.1:4100), Send
+# and compose go through it and Messages shows its queue, log and net.
+CORE=()
+[ -x "$G/bin/appliance-core" ] && CORE=(--core-port 4100)
+
+if mountpoint -q "$D"; then
+  exec "${GALE_TERM[@]}" --dir "$D/local" --control /run/gale/ale-scan.sock "${CORE[@]}"
+fi
+
+show() {  # UNIT PROPERTY: the value, or ? when systemctl cannot say
+  local v
+  v=$(systemctl show -P "$2" -- "$1" 2>/dev/null) && [ -n "$v" ] && echo "$v" || echo "?"
+}
+MOUNT=$(systemd-escape -p --suffix=mount "$D")
+DEVU=$(systemd-escape -p --suffix=device "$DEV")
+why="$MOUNT $(show "$MOUNT" ActiveState) ($(show "$MOUNT" SubState)), result $(show "$MOUNT" Result)"
+case "$(show "$DEVU" SubState)" in
+  plugged) why="$why; $DEV present" ;;
+  *) why="$why; $DEV not seen ($(show "$DEVU" SubState))" ;;
+esac
+exec "${GALE_TERM[@]}" --data-error "data partition not mounted: $why"

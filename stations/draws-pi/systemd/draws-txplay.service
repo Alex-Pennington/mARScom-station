@@ -1,0 +1,25 @@
+[Unit]
+Description=857Draws unit: the transmit audio device held open, playing silence between bursts
+# draws-txwav hands it each converted burst over /run/draws-txplay/txplay.sock. It never keys:
+# PTT, the tx-enabled check, the watchdog and the time limit stay in draws-txwav. While it is
+# down, draws-txwav plays with aplay, as before, and logs that it did.
+After=sound.target draws-ptt-safe.service
+Wants=draws-ptt-safe.service
+
+[Service]
+User=draws
+Group=audio
+Environment=DRAWS_ENV=/etc/draws-station/station.env DRAWS_TXPLAY_SOCK=/run/draws-txplay/txplay.sock
+RuntimeDirectory=draws-txplay
+RuntimeDirectoryMode=0750
+ExecStart=/usr/local/bin/draws-txplay
+Restart=always
+RestartSec=2
+Nice=-10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

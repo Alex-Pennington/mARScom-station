@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2000-01-01T00:00:00Z",
+  "template_version": "example",
+  "label": "alpha",
+  "call": null,
+  "approval_state": "unknown",
+  "grant": {"status": "unknown", "wording_version": "example"},
+  "rows": [
+    {
+      "id": "example",
+      "title": "Example station check",
+      "group": "PC",
+      "status": "not run",
+      "reason": "Example only",
+      "results": [],
+      "date": null,
+      "script": null,
+      "commit": null
+    }
+  ]
+}

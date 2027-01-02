@@ -1,0 +1,21 @@
+# The MARS message core (appliance-core, from phoenix_nest_mars src/appliance-core):
+# the message store, the precedence queue, acks, the station book, nets and the
+# operator log, on 127.0.0.1:4100 only. gale-term talks to it (--core-port 4100).
+# Its data and its one settings file are on the data partition (local/core,
+# local/appliance.conf). It is a build input (scripts/build_image.sh --core): an
+# image built without it has no binary, and this unit is skipped, not failed.
+[Unit]
+Description=MARS message core (queue, acks, station book, nets, log)
+RequiresMountsFor=/var/lib/gale
+ConditionPathExists=/opt/greybeard-ale/bin/appliance-core
+After=systemd-tmpfiles-setup.service ale-scan.service
+
+[Service]
+User=gale
+ExecStart=/opt/greybeard-ale/libexec/appliance-core-launch
+NotifyAccess=all
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,17 @@
+# The scanner. Adapted from scripts/ale_scan_gangleri.sh and the ale-scan unit in
+# scripts/install_scan_unit.sh, with the engine on this box. Without the SDRplay API
+# it stays up in a "no radio" state (see the launcher).
+[Unit]
+Description=greybeard-ale scanner (RSP2, decoding on this box)
+RequiresMountsFor=/var/lib/gale
+Wants=ale-engine.service
+After=systemd-tmpfiles-setup.service gale-repair-captures.service ale-engine.service
+
+[Service]
+ExecStart=/opt/greybeard-ale/libexec/ale-scan-launch
+NotifyAccess=all
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

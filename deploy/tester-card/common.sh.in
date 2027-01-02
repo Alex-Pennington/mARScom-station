@@ -1,0 +1,82 @@
+# shellcheck shell=bash disable=SC2154
+# The steps the Pi card (deploy/tester-card/vendor-data.in) and the PC setup (deploy/tester-pc/marscom-setup.sh.in)
+# share: ModemManager, the marscom user and its groups, its sudo drop-in and its sshd drop-in. tools/tester_card.py
+# puts this body in place of the template's "# @@COMMON@@" line, without the lines above "# ---- common body ----",
+# this one among them. It expects R (the root prefix, empty on a station), say() and refuse() from the template,
+# and runs under set -euo pipefail.
+# ---- common body ----
+# 0. A user marscom that is there already must be ours, or nothing is changed. Ours carries the GECOS mark below. One
+#    the earlier card made has an empty GECOS, is in plugdev, and holds this key in its authorized_keys: it is ours
+#    too, and step 2 marks it.
+MARSCOM_GECOS="MARSCOM tester access"
+MARSCOM_KEY='@@PUBKEY@@'
+MARSCOM_PW="$(getent passwd marscom || true)"
+if [ -n "$MARSCOM_PW" ]; then
+    MARSCOM_HAS="$(printf '%s\n' "$MARSCOM_PW" | cut -d: -f5)"
+    if [ "$MARSCOM_HAS" != "$MARSCOM_GECOS" ]; then
+        PLUGDEV_MEMBERS="$(getent group plugdev | cut -d: -f4 || true)"
+        if [ -n "$MARSCOM_HAS" ]; then
+            refuse 3 "a user named marscom is already here, and this setup did not make it; it was left as it is"
+        fi
+        case ",$PLUGDEV_MEMBERS," in
+        *,marscom,*) ;;
+        *) refuse 3 "a user named marscom is already here, and this setup did not make it; it was left as it is" ;;
+        esac
+        if ! grep -qxF -- "$MARSCOM_KEY" "$R/home/marscom/.ssh/authorized_keys" 2>/dev/null; then
+            refuse 3 "a user named marscom is already here, and this setup did not make it; it was left as it is"
+        fi
+    fi
+fi
+
+# 1. ModemManager: masked first, before anything can reach the radio's port.
+systemctl mask ModemManager.service
+systemctl stop ModemManager.service 2>/dev/null || true
+say "ModemManager masked"
+
+# 2. The marscom user: no password (locked), saga's key and no other; in plugdev for the SDR, dialout for the radio's
+#    serial port and audio for its sound card, each made as a system group when it is missing; marked as ours.
+if [ -z "$MARSCOM_PW" ]; then
+    useradd --create-home --shell /bin/bash --user-group --comment "$MARSCOM_GECOS" marscom
+fi
+usermod --lock --comment "$MARSCOM_GECOS" marscom
+for MARSCOM_GROUP in plugdev dialout audio; do
+    if ! getent group "$MARSCOM_GROUP" >/dev/null; then
+        groupadd --system "$MARSCOM_GROUP"
+    fi
+done
+usermod --append --groups plugdev,dialout,audio marscom
+install -d -m 0700 "$R/home/marscom/.ssh"
+printf '%s\n' "$MARSCOM_KEY" >"$R/home/marscom/.ssh/authorized_keys"
+chmod 0600 "$R/home/marscom/.ssh/authorized_keys"
+chown -R marscom:marscom "$R/home/marscom/.ssh"
+say "user marscom set up, key only"
+
+# 2b. sudo for marscom, with no password: the tester's grant lets us operate the station. A drop-in, written beside
+#     its place under a name sudo skips (it holds a dot), checked by visudo, and moved in only when it passes. When
+#     the check fails, the checked copy is removed, so a broken drop-in never lands, and setup says so and goes on.
+if [ ! -d "$R/etc/sudoers.d" ]; then
+    install -d -m 0755 "$R/etc/sudoers.d"
+fi
+SUDOERS_NEW="$(mktemp "$R/etc/sudoers.d/.marscom.XXXXXX")"
+printf '%s\n' 'marscom ALL=(ALL) NOPASSWD:ALL' >"$SUDOERS_NEW"
+chmod 0440 "$SUDOERS_NEW"
+if visudo -cf "$SUDOERS_NEW" >/dev/null 2>&1; then
+    mv -f "$SUDOERS_NEW" "$R/etc/sudoers.d/marscom"
+    say "sudo for marscom set up"
+else
+    rm -f "$SUDOERS_NEW"
+    say "sudo for marscom NOT set up: its drop-in failed visudo's check, so it was left out"
+fi
+
+# 3. sshd: marscom by key only. Every other account keeps what its owner chose. Debian's
+#    sshd_config includes sshd_config.d/*.conf at its top, so this Match block is read before
+#    any setting of the main file, and it ends with this file.
+install -d -m 0755 "$R/etc/ssh/sshd_config.d"
+cat >"$R/etc/ssh/sshd_config.d/00-marscom.conf" <<'MARSCOM_SSHD_EOF'
+# MARSCOM alpha tester card: marscom by ssh key only. Other accounts are left as they are.
+Match User marscom
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+MARSCOM_SSHD_EOF
+chmod 0644 "$R/etc/ssh/sshd_config.d/00-marscom.conf"

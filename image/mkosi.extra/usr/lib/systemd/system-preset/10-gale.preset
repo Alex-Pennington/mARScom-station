@@ -1,0 +1,13 @@
+# mkosi runs systemctl preset-all after mkosi.postinst: these stay enabled.
+enable gale-repair-captures.service
+enable ale-engine.service
+enable ale-scan.service
+enable ale-lqa.service
+enable gale-term.service
+enable appliance-core.service
+enable gale-selfcheck.service
+enable systemd-networkd.service
+enable gale-boot-check.service
+enable ssh.service
+enable gpm.service
+disable ssh.socket

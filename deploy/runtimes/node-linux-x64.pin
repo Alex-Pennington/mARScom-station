@@ -1,0 +1,15 @@
+# The Node.js release Gangleri's round trip runs (docs/deploy-station.md, "The deploy-owned runtime").
+# gangleri.map's runtime line names this file; tools/deploy_station.py reads it (read_pin).
+#
+# Release: Node.js v22.23.5 "Jod" (LTS), https://nodejs.org/dist/v22.23.5/, dated 2026-11-11 in
+# https://nodejs.org/dist/index.json. The sha256 is the release's own, from
+# https://nodejs.org/dist/v22.23.5/SHASUMS256.txt, line "node-v22.23.5-linux-x64.tar.xz".
+# Why: @playwright/test 1.65.1 needs Node 20 or later (apps/gale-web/package-lock.json, engines), and
+# the stations' apt gives 18.19.1.
+#
+# To move it: change all four lines together, then the PATH= lines of deploy/units/gale-roundtrip*.service
+# (ShippedRuntime.test_round_trip_units_run_the_pinned_node holds them to this file).
+version v22.23.5
+file    node-v22.23.5-linux-x64.tar.xz
+sha256  cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8
+url     https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz

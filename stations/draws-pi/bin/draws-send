@@ -1,0 +1,189 @@
+#!/bin/bash
+# draws-send: run on the upstream host. Send one burst WAV out the DRAWS Pi.
+#
+#   draws-send [--ale-answer] BURST.wav
+#
+# --ale-answer: the burst is an ALE answer frame (Har's gale-rx); the Pi runs
+# draws-txwav --ale-answer, whose PTT on skips the second run of the DUMMY
+# LOAD attestation check (Alex, 2026-12-01). draws-txwav's own run of it
+# stays. Every other send keeps both.
+#
+# DRAWS_SEND_GO=FILE (greybeard-ale#95: Har's gale-rx sets it for a 5066
+# frame): the send order runs draws-txwav with DRAWS_TXWAV_GO=1, which asks
+# "draws-txwav: go?" just before PTT on. This answers "go" when FILE exists
+# then, else "stop", and passes every other line on. gale-rx removes FILE when
+# the ALE link the frame was ordered for ends, so a frame held here then is
+# not keyed (draws-txwav exit 4). Unset: no go? is asked, as before.
+#
+# DRAWS_SEND_GO_WAIT=1, with DRAWS_SEND_GO (greybeard-ale: a radio head's
+# prepared RLSU reply, sent while the channel is still being listened to):
+# the timed go. The answer to go? is held until the go file's first line is
+# "go", then go. A first line "stop", the file gone, or GO_HOLD_S without a
+# go is "stop": draws-txwav exits 4 and nothing is keyed. GO_HOLD_S is under
+# draws-txwav's own GO_WAIT_S, so the stop always gets there. Any other first
+# line (gale-rx writes "wait") keeps it held, and so does an empty file. The
+# writer puts each line in whole, in one write (gale-rx writes go or stop
+# over wait in place, so a file this has removed is never made again).
+# Unset: the go? is answered at once, as above. DRAWS_SEND_GO_WAIT without DRAWS_SEND_GO is
+# exit 2, and nothing is sent.
+#
+# One order, one file:
+#   1. copies the file whole over ssh into the Pi's TX spool, under a hidden
+#      .part name;
+#   2. reads the copy's SHA-256 on the Pi and compares it with the local file;
+#   3. only if they match: renames it, runs draws-txwav on exactly that file,
+#      and deletes it from the spool whatever draws-txwav did.
+# Prints draws-txwav's output and exits with draws-txwav's exit status.
+#
+# This helper never keys and decides nothing about keying. Every guard is on
+# the Pi, in draws-txwav: the tx-enabled file, the hard time limit, the
+# watchdog, PTT low on every exit, one transmission at a time. There is no
+# spool watcher: a file in the spool is never sent unless this order names it.
+#
+# Settings come from DRAWS_UPSTREAM_ENV (default
+# ~/.config/draws-station/upstream.env): DRAWS_PI_HOST, DRAWS_PI_SSH_OPTS,
+# PI_TX_SPOOL, PI_TXWAV.
+# Exit codes: draws-txwav's own (0 sent, 1 error, 2 usage, 3 keying is off,
+# 4 no go before PTT on),
+# 2 usage or config here, 10 the copy failed or did not verify (nothing was
+# keyed), 11 ssh failed while the send order was running.
+#
+# Exit 11 means the burst MAY HAVE GONE OUT: the connection can drop after
+# the Pi has keyed. Never retry it automatically; a person checks the radio
+# and the Pi's log first. Ctrl-C here does not stop a burst in progress
+# either: the Pi carries on, and draws-txwav ends it at the end of the file,
+# or at TX_MAX_SECONDS through its time limit and watchdog.
+# DRAWS_DRY_RUN=1 prints the ssh commands instead of running them.
+# DRAWS_SSH replaces ssh, for tests.
+set -euo pipefail
+
+die() { echo "draws-send: $1" >&2; exit "${2:-1}"; }
+
+CONF="${DRAWS_UPSTREAM_ENV:-$HOME/.config/draws-station/upstream.env}"
+[[ -r "$CONF" ]] || die "no settings file: $CONF" 2
+# shellcheck source=/dev/null
+source "$CONF"
+for v in DRAWS_PI_HOST PI_TX_SPOOL PI_TXWAV; do
+    [[ -n "${!v:-}" ]] || die "$v is not set in $CONF" 2
+done
+
+TXWAV_ARGS=""
+if [[ $# -eq 2 && "$1" == --ale-answer ]]; then
+    TXWAV_ARGS="--ale-answer "
+    shift
+fi
+[[ $# -eq 1 && "$1" != -* ]] || die "usage: draws-send [--ale-answer] BURST.wav" 2
+IN="$1"
+[[ -f "$IN" && -r "$IN" ]] || die "no such file: $IN" 2
+GO_TIMED=0
+case "${DRAWS_SEND_GO_WAIT:-}" in
+    "") ;;
+    1) [[ -n "${DRAWS_SEND_GO:-}" ]] || die "DRAWS_SEND_GO_WAIT=1 needs DRAWS_SEND_GO, the go file" 2
+       GO_TIMED=1 ;;
+    *) die "DRAWS_SEND_GO_WAIT must be 1 or unset" 2 ;;
+esac
+# The timed go's longest hold, in ms: under draws-txwav's GO_WAIT_S (2 s), with room for the answer to cross ssh.
+GO_HOLD_MS=1500
+GO_POLL_S=0.002
+
+SSH="${DRAWS_SSH:-ssh}"
+SSH_OPTS=(-T -o BatchMode=yes -o ConnectTimeout=10)
+# Extra ssh options from the settings file (identity, HostKeyAlias, ...).
+read -r -a EXTRA_SSH_OPTS <<<"${DRAWS_PI_SSH_OPTS:-}"
+SSH_OPTS+=("${EXTRA_SSH_OPTS[@]}")
+
+# The name on the Pi: unique, and only characters that need no quoting.
+base="$(basename -- "$IN")"
+base="$(printf '%s' "${base%.*}" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-60)"
+NAME="send-$(date -u +%Y%m%dT%H%M%SZ)-$$-$base.wav"
+PART=".$NAME.part"
+SIZE="$(stat -Lc %s -- "$IN")"
+SUM="$(sha256sum < "$IN" | cut -d' ' -f1)"
+
+q() { printf '%q' "$1"; }
+SPOOL="$(q "$PI_TX_SPOOL")"
+# Only the WAV occupies the first SIZE bytes of stdin. The optional go
+# answer follows later. The Pi continues immediately after reporting a match.
+GO_ENV=""
+[[ -z "${DRAWS_SEND_GO:-}" ]] || GO_ENV="DRAWS_TXWAV_GO=1 "
+REMOTE_SEND="cd $SPOOL || exit 10
+trap 'rm -f -- $PART $NAME' EXIT
+(umask 002 && head -c $SIZE > $PART) || exit 10
+got=\$(sha256sum < $PART) || exit 10
+got=\${got%% *}
+if [ \"\$got\" != $SUM ]; then
+    echo draws-mismatch \"\$got\"
+    exit 10
+fi
+echo draws-verified || exit 10
+mv -- $PART $NAME && $GO_ENV$(q "$PI_TXWAV") $TXWAV_ARGS$NAME"
+
+if [[ "${DRAWS_DRY_RUN:-0}" == 1 ]]; then
+    echo "DRY: $SSH ${SSH_OPTS[*]} $DRAWS_PI_HOST $(q "$REMOTE_SEND") < $(q "$IN")"
+    exit 0
+fi
+
+# The timed go's answer (DRAWS_SEND_GO_WAIT=1): go once the go file's first line is go; stop on a stop line, the
+# file gone, or GO_HOLD_MS without a go. Times are EPOCHREALTIME in microseconds: no fork while it waits.
+go_answer() {
+    local first now deadline
+    now="${EPOCHREALTIME//[!0-9]/}"
+    deadline=$(( 10#$now + GO_HOLD_MS * 1000 ))
+    while :; do
+        first=""
+        if ! IFS= read -r first 2>/dev/null <"$DRAWS_SEND_GO"; then
+            [[ -e "$DRAWS_SEND_GO" ]] || { echo stop; return; }
+        fi
+        case "$first" in
+            go) echo go; return ;;
+            stop) echo stop; return ;;
+        esac
+        now="${EPOCHREALTIME//[!0-9]/}"
+        (( 10#$now < deadline )) || { echo stop; return; }
+        read -r -t "$GO_POLL_S" -u "$NAP" _ || true
+    done
+}
+
+# From here the Pi may key. Ctrl-C does not stop it; say so.
+trap 'echo "draws-send: interrupted; the Pi may still be sending. draws-txwav ends it at the end of the file or at TX_MAX_SECONDS." >&2; exit 130' INT
+# Save stdout before Bash reaps the coprocess. Use the original stdin so closing GO_IN sends EOF.
+coproc SENDER { exec "$SSH" "${SSH_OPTS[@]}" "$DRAWS_PI_HOST" "$REMOTE_SEND"; }
+SENDER_CHILD="$SENDER_PID"
+exec {GO_OUT}<&"${SENDER[0]}"
+GO_IN="${SENDER[1]}"
+# Bound the local read too, so a growing file cannot supply its own go.
+if ! head -c "$SIZE" < "$IN" >&"$GO_IN" ||
+   [[ -z "${DRAWS_SEND_GO:-}" ]] || (( $(stat -Lc %s -- "$IN" || echo 0) < SIZE )); then
+    exec {GO_IN}>&-
+fi
+(( ! GO_TIMED )) || exec {NAP}<> <(:)
+verified=0
+mismatch=""
+while IFS= read -r line <&"$GO_OUT"; do
+    if [[ "$line" == draws-verified ]]; then
+        printf 'draws-copy-end %s\n' "$EPOCHREALTIME" >&2
+        verified=1
+    elif [[ "$line" == draws-mismatch\ * ]]; then
+        mismatch="${line#* }"
+    elif [[ "$line" == "draws-txwav: go?" && -n "${DRAWS_SEND_GO:-}" ]]; then
+        if (( GO_TIMED )); then
+            go_answer >&"$GO_IN"
+        elif [[ -e "$DRAWS_SEND_GO" ]]; then echo go >&"$GO_IN"; else echo stop >&"$GO_IN"; fi
+    else
+        printf '%s\n' "$line"
+    fi
+done
+exec {GO_OUT}<&-
+rc=0
+wait "$SENDER_CHILD" || rc=$?
+if [[ -n "$mismatch" ]]; then
+    die "the copy on $DRAWS_PI_HOST does not match (local $SUM, Pi $mismatch); nothing was keyed" 10
+fi
+if (( ! verified && rc == 10 )); then
+    die "the copy to $DRAWS_PI_HOST failed; nothing was keyed" 10
+fi
+# A dropped connection can lose even the verification message.
+if (( rc == 255 )); then
+    die "ssh to $DRAWS_PI_HOST failed during the send order: the burst MAY HAVE GONE OUT. Do not retry automatically; check the radio and the Pi first" 11
+fi
+exit "$rc"

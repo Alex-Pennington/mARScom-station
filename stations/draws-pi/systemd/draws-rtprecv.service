@@ -1,0 +1,22 @@
+[Unit]
+Description=857Draws unit: live receive audio from RTP into the Draws857 ALSA loopback
+Wants=network-online.target
+After=network-online.target sound.target systemd-modules-load.service
+
+[Service]
+DynamicUser=yes
+SupplementaryGroups=audio
+Environment=DRAWS_RTP_ENV=/etc/draws-station/rtp.env
+RuntimeDirectory=draws-rtp
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/bin/draws-rtp recv
+Restart=always
+RestartSec=5
+Nice=-10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

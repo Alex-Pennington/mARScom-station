@@ -1,0 +1,9 @@
+# SUPERSEDED 2026-11-26 (docs/station-build-voror.md, Finding 11): the private store link is
+# retired. The store is shared over the station LAN instead (station-setup stage 3). Kept for
+# the record; station-setup never installs it.
+# /etc/exports.d/greybeard-store.exports
+# Only the private link subnet. All client users map to the station user on the store, so the
+# big brain writes files the station terminal can read and clear without root.
+# @STATION_UID@ and @STATION_GID@ are the station user's uid and gid (id -u, id -g); the
+# install step in README.md fills them in.
+/srv/greybeard-store  10.77.0.0/24(rw,sync,no_subtree_check,all_squash,anonuid=@STATION_UID@,anongid=@STATION_GID@,sec=sys)

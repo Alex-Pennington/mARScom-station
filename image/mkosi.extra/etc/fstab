@@ -1,0 +1,17 @@
+# The root is read-only (dm-verity, found by systemd-gpt-auto from roothash=).
+# /var is a tmpfs (systemd.volatile=state on the kernel command line).
+# The data partition, read-write. Pass 0: no systemd-fsck at boot. The kernel replays
+# the ext4 journal when it mounts it after a power cut. In QEMU, a boot-time fsck that
+# had a journal to replay was once stopped mid-boot, and with it the mount and every
+# greybeard-ale unit (docs/factory-image.md, Power cut).
+# nofail: a mount that fails does not fail local-fs.target, whose OnFailure= would take
+# the box to emergency.target, stop gale-term and leave tty1 blank (the emergency shell
+# is on the serial console, with root locked). x-systemd.before=local-fs.target keeps
+# the order nofail would drop: the boot still waits for this mount, up to the device
+# timeout. The other units still need it (RequiresMountsFor=); gale-term says it failed.
+PARTLABEL=gale-data  /var/lib/gale  ext4   defaults,noatime,nodev,nosuid,nofail,x-systemd.before=local-fs.target,x-systemd.device-timeout=30s  0 0
+# The ESP, at /boot when first used (automount), for systemd-bless-boot and
+# scripts/push_update.sh. systemd-gpt-auto-generator does not mount it here: measured, no
+# boot.automount with root=/dev/mapper/root on the command line. umask=0077: root only.
+PARTLABEL=gale-esp   /boot          vfat   umask=0077,noauto,nofail,x-systemd.automount,x-systemd.idle-timeout=60  0 0
+tmpfs                /tmp           tmpfs  mode=1777,nosuid,nodev,size=256M                             0 0

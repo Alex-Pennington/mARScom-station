@@ -1,0 +1,14 @@
+# The unit's ssh host key, for sshd (ssh.service). Kept on the data partition, so it is
+# the same in either root slot and munin's known_hosts holds across updates. Without the
+# data partition, a key for this boot only, so munin can still reach the box.
+[Unit]
+Description=greybeard-ale ssh host key
+ConditionPathExists=/etc/ssh/gale_authorized_keys
+Wants=var-lib-gale.mount
+After=var-lib-gale.mount systemd-tmpfiles-setup.service
+Before=ssh.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/greybeard-ale/libexec/gale-ssh-hostkey

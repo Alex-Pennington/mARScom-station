@@ -1,0 +1,287 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# MARSCOM alpha tester PC setup, station @@LABEL@@.
+#
+# For a Linux PC (Linux Mint, Ubuntu, Debian: apt-based only). Its owner runs it once, by hand, as root:
+#     sudo bash marscom-setup.sh
+# It works under any file name. Running it again is safe: it finds what it did and redoes it the same way.
+#
+# It sets up six things, the same as the Pi card without the Pi's boot steps:
+#   - ModemManager masked (its port probe can key a radio through RTS/DTR);
+#   - a user marscom with no password, reached only by saga's ssh key, in groups plugdev, dialout and audio;
+#   - sudo for marscom with no password, by the drop-in /etc/sudoers.d/marscom, checked by visudo first;
+#   - openssh-server, with marscom by key only, by the drop-in /etc/ssh/sshd_config.d/00-marscom.conf
+#     (sshd_config itself and every other account are left as they are). When the PC had no ssh server and this
+#     installs one, a second drop-in, 00-marscom-no-passwords.conf, makes it take keys only, for every account: no
+#     user had ssh before, so none loses a login, and no password login opens on the owner's LAN;
+#   - wireguard-tools and the station's tunnel, /etc/wireguard/marscom.conf, up at every start;
+#   - rtl-sdr (rtl_test, rtl_sdr, rtl_power), whose udev rules give the dongle to plugdev.
+# When ufw is active it adds one rule, ssh in on the tunnel only (see step 7). It changes no other firewall rule,
+# no other WireGuard tunnel and no network setting.
+#
+# It refuses, changing nothing:
+#   exit 2  not run as root, not run by bash, not an apt-based system, older than Debian 11, Ubuntu 20.04 or
+#           Linux Mint 20, or an sshd_config that does not Include sshd_config.d (the drop-ins would be ignored);
+#   exit 3  a WireGuard interface or config named marscom that this setup did not make, an ssh server that is
+#           not OpenSSH, or a user marscom that this setup did not make.
+# Exit 1: a step failed (the last line says which). Exit 0: done.
+#
+# Rendered by tools/tester_card.py from deploy/tester-pc/marscom-setup.sh.in and deploy/tester-card/common.sh.in.
+# Edit those, not this.
+if [ -z "${BASH_VERSION:-}" ]; then
+    echo "marscom-setup: refused: run it with bash: sudo bash $0. Nothing was changed"
+    exit 2
+fi
+set -euo pipefail
+umask 077
+
+# Empty on a PC. tests/test_tester_card.py sets it to a scratch tree.
+R="${TESTER_CARD_ROOT:-}"
+
+LAST="starting"
+FINISHED=""
+say() {
+    LAST="$*"
+    echo "marscom-setup: $*"
+}
+refuse() {
+    local code="$1"
+    shift
+    FINISHED=1
+    echo "marscom-setup: refused: $*. Nothing was changed"
+    exit "$code"
+}
+failed() {
+    FINISHED=1
+    echo "marscom-setup: FAILED: $*. What was done is kept; fix that and run this file again (it is safe to)"
+    exit 1
+}
+# A command that fails under set -e ends the run here: the last line says after which step.
+on_exit() {
+    local rc=$?
+    if [ -z "$FINISHED" ] && [ "$rc" -ne 0 ]; then
+        echo "marscom-setup: FAILED (exit $rc) after: $LAST. What was done is kept; run this file again (it is safe to)"
+    fi
+}
+trap on_exit EXIT
+
+# ---------------------------------------------------------------- checks: nothing is changed before they pass
+
+if [ -z "$R" ] && [ "$(id -u)" -ne 0 ]; then
+    refuse 2 "run it as root: sudo bash $0"
+fi
+
+# Only apt-based systems: ID or ID_LIKE in os-release names debian or ubuntu (Linux Mint: ID=linuxmint,
+# ID_LIKE="ubuntu debian").
+OS_RELEASE="$R/etc/os-release"
+if [ ! -r "$OS_RELEASE" ]; then
+    OS_RELEASE="$R/usr/lib/os-release"
+fi
+if [ ! -r "$OS_RELEASE" ]; then
+    refuse 2 "this PC has no /etc/os-release, so which Linux it runs cannot be told; this setup is for Linux Mint, Ubuntu or Debian"
+fi
+os_field() {
+    sed -n "s/^$1=//p" "$OS_RELEASE" | head -n 1 | tr -d "\"'" | tr '[:upper:]' '[:lower:]'
+}
+OS_IDS=" $(os_field ID) $(os_field ID_LIKE) "
+OS_NAME="$(sed -n 's/^PRETTY_NAME=//p' "$OS_RELEASE" | head -n 1 | tr -d "\"'")"
+case "$OS_IDS" in
+*" debian "* | *" ubuntu "*) ;;
+*) refuse 2 "this setup is for Linux Mint, Ubuntu or Debian (apt-based); this PC runs ${OS_NAME:-an unknown system}" ;;
+esac
+if ! command -v apt-get >/dev/null 2>&1; then
+    refuse 2 "this PC has no apt-get; this setup is for Linux Mint, Ubuntu or Debian"
+fi
+
+# Old releases: their sshd_config has no Include of sshd_config.d, so the drop-ins would be ignored. Debian before 11
+# (Linux Mint Debian Edition 4 and older: DEBIAN_CODENAME), Ubuntu before 20.04 (Linux Mint 19 and older:
+# UBUNTU_CODENAME). A release with no VERSION_ID (Debian testing) is judged by its sshd_config below.
+TOO_OLD="this setup needs Debian 11, Ubuntu 20.04, Linux Mint 20 or newer; this PC runs ${OS_NAME:-an older system}"
+OS_MAJOR="$(os_field VERSION_ID)"
+OS_MAJOR="${OS_MAJOR%%.*}"
+if [[ "$OS_MAJOR" =~ ^[0-9]+$ ]]; then
+    if [ "$(os_field ID)" = debian ] && [ "$OS_MAJOR" -lt 11 ]; then
+        refuse 2 "$TOO_OLD"
+    fi
+    if [ "$(os_field ID)" = ubuntu ] && [ "$OS_MAJOR" -lt 20 ]; then
+        refuse 2 "$TOO_OLD"
+    fi
+fi
+case "$(os_field UBUNTU_CODENAME) $(os_field DEBIAN_CODENAME)" in
+trusty* | xenial* | bionic* | *" jessie" | *" stretch" | *" buster") refuse 2 "$TOO_OLD" ;;
+esac
+# An sshd_config there already must read the drop-in directory (Debian's and Ubuntu's own do, at their top).
+SSHD_CONFIG="$R/etc/ssh/sshd_config"
+if [ -e "$SSHD_CONFIG" ] && ! grep -Eqi '^[[:space:]]*Include[[:space:]]+(/etc/ssh/)?sshd_config\.d/' "$SSHD_CONFIG"; then
+    refuse 2 "this PC's /etc/ssh/sshd_config does not read /etc/ssh/sshd_config.d, where this setup puts its ssh settings"
+fi
+
+# The tunnel's name must be ours. Ours is the config whose first line is this mark: a rerun finds it and redoes the
+# tunnel. Any other marscom (a config, a live interface, a NetworkManager connection) is someone else's.
+WG_MARK="# marscom-setup: the MARSCOM tester tunnel. Written by marscom-setup.sh; run that again to change it."
+WG_CONF="$R/etc/wireguard/marscom.conf"
+OURS=""
+if [ -e "$WG_CONF" ]; then
+    if [ "$(head -n 1 "$WG_CONF")" = "$WG_MARK" ]; then
+        OURS=1
+    else
+        refuse 3 "this PC already has a WireGuard tunnel named marscom (/etc/wireguard/marscom.conf) that this setup did not make; it was left as it is"
+    fi
+fi
+if [ -e "$R/usr/local/etc/wireguard/marscom.conf" ]; then
+    refuse 3 "this PC already has a WireGuard tunnel named marscom (/usr/local/etc/wireguard/marscom.conf); it was left as it is"
+fi
+if [ -e "$R/sys/class/net/marscom" ] && [ -z "$OURS" ]; then
+    refuse 3 "this PC already has a network interface named marscom that this setup did not make; it was left as it is"
+fi
+for nm in "$R/etc/NetworkManager/system-connections" "$R/run/NetworkManager/system-connections"; do
+    if [ -d "$nm" ] && grep -rqsx 'interface-name=marscom' "$nm"; then
+        refuse 3 "this PC already has a NetworkManager connection on an interface named marscom; it was left as it is"
+    fi
+done
+
+# The ssh server must be OpenSSH: the drop-in is OpenSSH's. Installed already, it is kept; else another server on
+# the PC, or anything listening on port 22, refuses, as openssh-server could not take the port.
+installed() {
+    [ "$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null || true)" = "install ok installed" ]
+}
+SSH_FRESH=""
+if installed openssh-server; then
+    SSH_STATE="OpenSSH is installed; kept, with its settings"
+else
+    SSH_FRESH=1
+    for other in dropbear dropbear-bin tinysshd lsh-server; do
+        if installed "$other"; then
+            refuse 3 "this PC's ssh server is $other, not OpenSSH; it was left as it is"
+        fi
+    done
+    if [ -n "$(ss -Hltn 'sport = :22' 2>/dev/null || true)" ]; then
+        refuse 3 "something that is not OpenSSH already listens for ssh (port 22) on this PC; it was left as it is"
+    fi
+    SSH_STATE="no ssh server yet; OpenSSH will be installed, taking keys only"
+fi
+
+# ufw: read now, acted on in step 7.
+UFW="absent"
+if command -v ufw >/dev/null 2>&1; then
+    case "$(ufw status 2>/dev/null || true)" in
+    "Status: active"*) UFW="active" ;;
+    *) UFW="inactive" ;;
+    esac
+fi
+
+say "this PC: ${OS_NAME:-unknown}; apt-based, supported"
+say "ssh: $SSH_STATE"
+case "$UFW" in
+active) say "firewall: ufw is active; one rule will be added, ssh in on the marscom tunnel only" ;;
+inactive) say "firewall: ufw is installed but not active; no rule will be added" ;;
+*) say "firewall: no ufw; no rule will be added" ;;
+esac
+if [ -n "$OURS" ]; then
+    say "the marscom tunnel is this setup's own, from an earlier run: running again"
+fi
+
+# ---------------------------------------------------------------- 1 to 3: shared with the Pi card
+
+# @@COMMON@@
+
+# 3b. A PC with no ssh server before: the one installed takes keys only, for every account. Its own settings come
+#     after the drop-ins, and sshd keeps the first value it reads, so these hold. Written before the install, so sshd
+#     never starts without them. A rerun finds OpenSSH installed and leaves this as it is.
+if [ -n "$SSH_FRESH" ]; then
+    cat >"$R/etc/ssh/sshd_config.d/00-marscom-no-passwords.conf" <<'MARSCOM_NOPW_EOF'
+# marscom-setup: this PC had no ssh server, and the one it installed takes keys only, for every account.
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+MARSCOM_NOPW_EOF
+    chmod 0644 "$R/etc/ssh/sshd_config.d/00-marscom-no-passwords.conf"
+    say "ssh: new on this PC, so remote login takes keys only, for every account"
+fi
+
+# ---------------------------------------------------------------- 4. packages
+
+say "installing openssh-server, wireguard-tools and rtl-sdr (this can take a few minutes)"
+export DEBIAN_FRONTEND=noninteractive
+if ! apt-get update -q; then
+    failed "the package lists did not download; check that this PC is on the internet"
+fi
+if ! apt-get install -y -q openssh-server wireguard-tools rtl-sdr; then
+    failed "the software did not install (openssh-server, wireguard-tools, rtl-sdr)"
+fi
+say "openssh-server, wireguard-tools and rtl-sdr installed"
+
+# ---------------------------------------------------------------- 5. ssh
+
+# Ubuntu 22.10 and later (Linux Mint 22) start sshd from ssh.socket on the first connection: that is left as it is,
+# and a running sshd re-reads its config. Else ssh.service is enabled and reloaded (started when it is not running).
+# A reload keeps every open ssh session.
+if systemctl is-enabled --quiet ssh.socket 2>/dev/null; then
+    systemctl try-reload-or-restart ssh.service
+    say "ssh: started on demand by ssh.socket, as it was; marscom by key only"
+else
+    systemctl enable ssh.service
+    systemctl reload-or-restart ssh.service
+    say "ssh: on, and on at every start; marscom by key only"
+fi
+
+# ---------------------------------------------------------------- 6. the tunnel
+
+# Its config is the station's own and holds its private key: root only. Written beside its place, and moved in
+# only when it differs; an unchanged tunnel that is up is left up.
+install -d -m 0700 "$R/etc/wireguard"
+WG_NEW="$(mktemp "$R/etc/wireguard/.marscom.XXXXXX")"
+{
+    printf '%s\n' "$WG_MARK"
+    cat <<'MARSCOM_WG_EOF'
+@@WG_CONF@@
+MARSCOM_WG_EOF
+} >"$WG_NEW"
+chmod 0600 "$WG_NEW"
+systemctl enable wg-quick@marscom.service
+if cmp -s "$WG_NEW" "$WG_CONF" && systemctl is-active --quiet wg-quick@marscom.service; then
+    rm -f "$WG_NEW"
+    say "tunnel marscom unchanged and up"
+else
+    mv -f "$WG_NEW" "$WG_CONF"
+    systemctl restart wg-quick@marscom.service
+    say "tunnel marscom up, and up at every start"
+fi
+
+# ---------------------------------------------------------------- 7. the firewall
+
+# What wg-quick does with this config, and so what a firewall must let through:
+#   - The config has no DNS, no hooks, no Table and no AllowedIPs of /0 (tools/tester_card.py refuses them). So
+#     wg-quick up only makes the interface marscom, gives it the Address, and adds a route in the main table for each
+#     AllowedIPs entry (wg-quick's add_route: "ip route add <net> dev marscom"). Its nftables or iptables rules and
+#     its src_valid_mark sysctl come from add_default, which runs for a /0 only: none here. The owner's other
+#     routes, tunnels and firewall are untouched.
+#   - The outer WireGuard UDP needs no rule. The PC sends first (the [Peer] Endpoint, and PersistentKeepalive every
+#     25 s), so the droplet's packets back are replies to it: conntrack holds them ESTABLISHED, and ufw's
+#     before.rules accept RELATED,ESTABLISHED. No port is opened for the tunnel.
+#   - The ssh inside the tunnel does need one. Saga's ssh reaches this PC through the droplet: its TCP SYN to port
+#     22 comes out of the tunnel on interface marscom as a NEW connection, and ufw's default "deny incoming" drops
+#     it. So, with ufw active, one rule: tcp 22 in on marscom, and nothing else. Only the droplet can use it:
+#     WireGuard's cryptokey routing accepts a packet from the tunnel only when its source lies in the peer's
+#     AllowedIPs, the droplet's own address. ssh on the LAN and the internet stays as ufw had it.
+#   - With ufw installed but inactive, or absent, nothing is added: nothing filters the tunnel.
+# ufw skips a rule it already has, so a rerun adds nothing twice.
+case "$UFW" in
+active)
+    ufw allow in on marscom to any port 22 proto tcp comment marscom-setup
+    say "firewall: ufw is active: allowed ssh (tcp port 22) in on the marscom tunnel only; nothing else was opened"
+    ;;
+inactive)
+    say "firewall: ufw is not active: no rule added; ssh reaches marscom over the tunnel"
+    ;;
+*)
+    say "firewall: no ufw: no rule added; ssh reaches marscom over the tunnel"
+    ;;
+esac
+say "saga reaches marscom by ssh over the marscom tunnel, with saga's key only"
+
+# ---------------------------------------------------------------- the end
+
+say "restart the PC once to finish: the RTL-SDR's driver change takes effect then"
+say "this file holds your station's tunnel key: keep it private, or delete it now"
+FINISHED=1
+say "done"

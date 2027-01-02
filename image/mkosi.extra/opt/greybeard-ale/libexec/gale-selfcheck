@@ -1,0 +1,316 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The terminal's self-check: unit gale-selfcheck.service, run as root once per boot.
+# It waits for the end of boot, appends one line to local/boots.log (the record a
+# power cut must not lose), and prints a report between "GALE-SELFCHECK BEGIN" and
+# "GALE-SELFCHECK END" lines, as KEY: VALUE lines, to stdout (the unit sends it to the
+# journal and to the console, which is the serial port) and to local/selfcheck/.
+# When a replay recording is playing (ale-scan-launch, local/replay/run) it prints a
+# second report once the replay is over, at most 10 minutes later.
+# It writes the boot record, the report files and one probe file (local/selfcheck/
+# rw-BOOT), and one thing more: when the message core is not running but left its
+# -wal (killed, or the power cut), the read-only read of its database (core_db, below)
+# rebuilds the database's -shm, the WAL index, as any SQLite reader does there.
+# Measured after a power cut under the core: -shm 4096 bytes before, 32768 after, with
+# the database and its -wal unchanged. It makes no file, and touches nothing else under
+# local/core. The report lists local/core before and after that read
+# (core_files_before, core_files_after), so a change shows.
+# scripts/test_image_qemu.sh reads these reports.
+# It runs whether or not the data partition mounted (gale-selfcheck.service). When
+# /var/lib/gale is not a mountpoint it writes nothing there (not even to the tmpfs
+# under it): no boot record, no report file. It prints a shorter report to the console
+# only, with "data_mounted: no", the units' states, systemd-repart's, and the text on
+# tty1 (TTY1| lines, read from /dev/vcsa1), then the same report again 90 s later and
+# twice more, 60 s apart, so a restart after the first (a unit's, or gale-term's after
+# q on tty1) shows. It skips everything that reads the partition or the message core.
+# With a scan plan on the partition (local/plans/scan.plan) it prints two more reports,
+# 45 s and 105 s after the first, so the scanner's state after its first try at the
+# radio, and whether anything restarts (ale-scan's RestartSec is 30 s), show.
+set -u
+L=/var/lib/gale/local
+G=/opt/greybeard-ale
+BOOT=$(cat /proc/sys/kernel/random/boot_id)
+
+systemctl is-system-running --wait >/dev/null 2>&1
+
+# /var is a tmpfs, so local/ exists either way: mountpoint is the test.
+MOUNTED=0
+mountpoint -q /var/lib/gale && MOUNTED=1
+
+# The boot record: written and flushed before anything else.
+if [ "$MOUNTED" = 1 ]; then
+  PREV=$(tail -n 1 "$L/boots.log" 2>/dev/null | cut -d' ' -f1)
+  echo "$BOOT $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$L/boots.log"
+  sync -d "$L/boots.log" 2>/dev/null || sync
+fi
+
+# Each unit's Restart= and RestartUSec=, and the start limit, as systemd has them.
+restart_policy() {
+  local u
+  for u in gale-term ale-engine ale-scan ale-lqa appliance-core; do
+    printf '%s=%s/%s/%s/%s ' "$u" $(systemctl show -P Restart $u.service) $(systemctl show -P RestartUSec $u.service) \
+      $(systemctl show -P StartLimitIntervalUSec $u.service) $(systemctl show -P StartLimitBurst $u.service)
+  done
+}
+
+# The boot: which root slot runs and from which boot entry (docs/factory-image.md, Updates).
+#   image_version   os-release IMAGE_VERSION (scripts/build_image.sh --image-version)
+#   boot_entry      the UKI systemd-boot started (EFI variable LoaderEntrySelected); a
+#                   counted entry carries +LEFT-DONE in its name
+#   boot_assessment systemd-bless-boot status: clean (not counted), indeterminate (a try,
+#                   not yet marked good), good, bad
+#   root_slot       the running root and verity partitions, with their labels
+#   ssh             ssh.service, and the host key's fingerprint
+boot_lines() {
+  local t dd hd
+  echo "image_version: $(sed -n 's/^IMAGE_VERSION="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' /usr/lib/os-release)"
+  echo "boot_entry: $(python3 -I -c '
+try:
+    d = open("/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f", "rb").read()[4:]
+    print(d.decode("utf-16-le").rstrip("\0"))
+except OSError:
+    print("unknown")')"
+  echo "boot_assessment: $(/usr/lib/systemd/systemd-bless-boot status 2>&1)"
+  read -r _ _ _ _ dd hd _ < <(dmsetup table root 2>/dev/null)
+  t=
+  for d in "$dd" "$hd"; do
+    [ -n "$d" ] && [ -e "/sys/dev/block/$d" ] || continue
+    d=$(basename "$(readlink -f "/sys/dev/block/$d")")
+    t="$t /dev/$d $(lsblk -dno PARTLABEL "/dev/$d" 2>/dev/null)"
+  done
+  echo "root_slot:$t"
+  echo "unit_gale-boot-check: $(systemctl is-active gale-boot-check.service) $(systemctl show -p Result --value gale-boot-check.service)"
+  echo "ssh: $(systemctl is-active ssh.service) $(ssh-keygen -l -f /run/gale-ssh/ssh_host_ed25519_key.pub 2>/dev/null | cut -d' ' -f2)"
+}
+
+# Without the data partition: the box's state, and what tty1 shows. Reads nothing
+# under /var/lib/gale and asks nothing of the message core (it does not run then).
+report_unmounted() {  # SEQ
+  local seq=$1
+  echo "GALE-SELFCHECK BEGIN boot=$BOOT seq=$seq"
+  echo "commit: $(cat $G/COMMIT 2>/dev/null)"
+  echo "data_mounted: no"
+  boot_lines
+  echo "system_state: $(systemctl is-system-running)"
+  echo "multi_user: $(systemctl is-active multi-user.target)"
+  echo "emergency: $(systemctl is-active emergency.target) $(systemctl is-active rescue.target)"
+  echo "boot_time: $(systemd-analyze 2>&1 | head -1)"
+  echo "data_source: $(findmnt -no SOURCE,FSTYPE,OPTIONS /var/lib/gale)"
+  echo "data_mount: $(systemctl show -p ActiveState,Result --value var-lib-gale.mount | tr '\n' ' ')"
+  echo "data_device: $(systemctl show -p ActiveState,SubState --value "$(systemd-escape -p --suffix=device /dev/disk/by-partlabel/gale-data)" | tr '\n' ' ')"
+  echo "ext4_kernel: $(journalctl -k -b -o cat 2>/dev/null | grep 'EXT4-fs' | tr '\n' ';' | cut -c1-300)"
+  # Could anything re-create the partition? systemd-repart runs only with definitions.
+  # The journal carries the initrd's systemd-repart.service as well as the root's.
+  echo "repart: $(systemctl show -p ActiveState,ConditionResult --value systemd-repart.service | tr '\n' ' ')defs=$(cat /usr/lib/repart.d/* /usr/local/lib/repart.d/* /etc/repart.d/* /run/repart.d/* 2>/dev/null | grep -c .)"
+  echo "repart_journal: $(journalctl -b -o cat -u systemd-repart.service 2>/dev/null | tr '\n' ';' | cut -c1-400)"
+  echo "getty: $(pgrep -a 'agetty|getty' | tr '\n' ';' || true)"
+  echo "tty1: $(ps -t tty1 -o user=,comm=,args= | tr -s ' ' | tr '\n' ';')"
+  echo "active_vt: $(cat /sys/class/tty/tty0/active 2>/dev/null)"
+  for u in gale-term ale-engine ale-scan ale-lqa gale-repair-captures appliance-core gale-selfcheck; do
+    echo "unit_$u: $(systemctl is-active $u.service) $(systemctl show -p Result --value $u.service) restarts=$(systemctl show -p NRestarts --value $u.service)"
+  done
+  echo "journal_gale-term: $(journalctl -b -u gale-term.service -n 2 -o cat --no-pager 2>/dev/null | tr '\n' ';' | cut -c1-200)"
+  echo "failed_units: $(systemctl list-units --failed --plain --no-legend | awk '{print $1}' | tr '\n' ' ')"
+  echo "restart_policy: $(restart_policy)"
+  echo "network: $(ip -br link | awk '$1 != "lo" {print $1"="$2}' | tr '\n' ' ')"
+  # tty1's own text, from the console's screen memory (a character and an attribute
+  # byte per cell, after a 4-byte header: rows, columns, cursor).
+  python3 -I -c '
+try:
+    d = open("/dev/vcsa1", "rb").read()
+    rows, cols = d[0], d[1]
+    cells = d[4:4 + 2 * rows * cols:2]
+    for r in range(rows):
+        line = cells[r * cols:(r + 1) * cols].decode("latin-1").rstrip()
+        if line:
+            print("TTY1| " + line)
+except OSError as e:
+    print("TTY1| (cannot read /dev/vcsa1: %s)" % e)
+'
+  echo "GALE-SELFCHECK END boot=$BOOT seq=$seq"
+}
+if [ "$MOUNTED" = 0 ]; then
+  sleep 5   # gale-term draws its first screen
+  report_unmounted 1
+  sleep 90  # what the units do after the first report
+  report_unmounted 2
+  sleep 60  # scripts/test_image_qemu.sh presses q on tty1 between these
+  report_unmounted 3
+  sleep 60
+  report_unmounted 4
+  exit 0
+fi
+
+core_files() {  # local/core's files: name size mtime (full-iso) sha256 (16), "; " between
+  ( cd "$L/core" 2>/dev/null && for f in *; do
+      [ -f "$f" ] || continue
+      echo "$f $(stat -c %s "$f") $(date -r "$f" -u '+%Y-%m-%dT%H:%M:%S.%NZ') $(sha256sum < "$f" | cut -c1-16)"
+    done ) | paste -sd';' | sed 's/;/; /g'
+}
+
+report() {  # SEQ
+  local seq=$1
+  echo "GALE-SELFCHECK BEGIN boot=$BOOT seq=$seq"
+  echo "commit: $(cat $G/COMMIT 2>/dev/null)"
+  echo "system_state: $(systemctl is-system-running)"
+  echo "multi_user: $(systemctl is-active multi-user.target)"
+  echo "boot_time: $(systemd-analyze 2>&1 | head -1)"
+  echo "root_source: $(findmnt -no SOURCE /)"
+  echo "root_options: $(findmnt -no OPTIONS /)"
+  if touch /.gale-rw-test 2>/dev/null; then rm -f /.gale-rw-test; echo "root_write: writable"; else echo "root_write: refused"; fi
+  echo "verity: $(dmsetup table root 2>/dev/null | awk '{print $3}')"
+  boot_lines
+  echo "data_source: $(findmnt -no SOURCE,FSTYPE,OPTIONS /var/lib/gale)"
+  local probe=$L/selfcheck/rw-$BOOT
+  if echo "$BOOT" > "$probe" && sync -d "$probe" && [ "$(cat "$probe")" = "$BOOT" ]; then
+    echo "data_write: ok"
+  else
+    echo "data_write: FAILED"
+  fi
+  echo "var: $(findmnt -no FSTYPE /var)"
+  echo "boots_logged: $(wc -l < "$L/boots.log")"
+  if [ -n "$PREV" ]; then
+    grep -q "^$PREV " "$L/boots.log" && echo "prev_boot_record: present $PREV" || echo "prev_boot_record: MISSING $PREV"
+  else
+    echo "prev_boot_record: none (first boot)"
+  fi
+  # The root is erofs, so every ext4 line is the data partition's: mount, journal recovery.
+  echo "ext4_kernel: $(journalctl -k -b -o cat 2>/dev/null | grep 'EXT4-fs' | tr '\n' ';' | cut -c1-300)"
+  echo "data_mount: $(systemctl show -p ActiveState,Result --value var-lib-gale.mount | tr '\n' ' ')"
+  echo "getty: $(pgrep -a 'agetty|getty' | tr '\n' ';' || true)"
+  echo "tty1: $(ps -t tty1 -o user=,comm=,args= | tr -s ' ' | tr '\n' ';')"
+  echo "active_vt: $(cat /sys/class/tty/tty0/active 2>/dev/null)"
+  for u in gale-term ale-engine ale-scan ale-lqa gale-repair-captures appliance-core; do
+    echo "unit_$u: $(systemctl is-active $u.service) $(systemctl show -p Result --value $u.service) restarts=$(systemctl show -p NRestarts --value $u.service)"
+  done
+  for u in ale-engine ale-scan ale-lqa gale-term appliance-core; do
+    echo "journal_$u: $(journalctl -b -u $u.service -n 2 -o cat --no-pager 2>/dev/null | tr '\n' ';' | cut -c1-200)"
+  done
+  echo "failed_units: $(systemctl list-units --failed --plain --no-legend | awk '{print $1}' | tr '\n' ' ')"
+  echo "restart_policy: $(restart_policy)"
+  echo "scan_status: $(systemctl show -p StatusText --value ale-scan.service)"
+  echo "radio_json: $(cat "$L/radio.json" 2>/dev/null)"
+  echo "scan_log_last: $(grep '^\[ale_scan_gangleri\]' "$L/ale-scan.log" 2>/dev/null | tail -n 1 | cut -d' ' -f3-)"
+  # The SDRplay API, in a private image only (scripts/build_image.sh --sdrplay).
+  echo "sdrplay: $(sed -n 2p $G/SDRPLAY 2>/dev/null || true)"
+  echo "sdrplay_private: $(head -n 1 $G/SDRPLAY 2>/dev/null | cut -c1-60 || true)"
+  echo "scan_ldd: $(ldd $G/bin/ale-scan 2>/dev/null | grep sdrplay | xargs)"
+  echo "unit_sdrplay: $(systemctl is-active sdrplay.service) $(systemctl show -p Result --value sdrplay.service) restarts=$(systemctl show -p NRestarts --value sdrplay.service) file=$(systemctl show -p FragmentPath --value sdrplay.service) state=$(systemctl show -p UnitFileState --value sdrplay.service)"
+  echo "sdrplay_starts: $(journalctl -b -u sdrplay.service -o cat 2>/dev/null | grep -c '^Started ')"
+  # The keying and voice tools gale-term runs, as gale: --help only (argparse prints and
+  # exits; gale-key opens no port and no sound device), where gale_voice finds Codec2, and
+  # gale_voice encoding 0.2 s of silence and decoding it again with it, in a scratch
+  # directory under /var/tmp (the tmpfs) that it removes. No sound device.
+  echo "voice_tools: $(runuser -u gale -- bash -c '
+    for t in gale_key gale_voice; do python3 -I -B "$1/$t.py" --help >/dev/null 2>&1; printf "%s_help=%s " "$t" "$?"; done
+    python3 -I -B -c "import sys; sys.path.insert(0, sys.argv[1]); import gale_voice as v
+print(\"c2enc=%s c2dec=%s found=%s\" % (v.coder(\"c2enc\")[0], v.coder(\"c2dec\")[0], v.found()), end=\" \")" "$1" 2>&1
+    d=$(mktemp -d /var/tmp/gale-voicecheck.XXXXXX) || { echo "voicecheck=no-scratch"; exit; }
+    python3 -I -c "import sys, wave
+w = wave.open(sys.argv[1], \"wb\"); w.setnchannels(1); w.setsampwidth(2); w.setframerate(8000)
+w.writeframes(bytes(3200)); w.close()" "$d/s.wav"
+    f=$(python3 -I -B "$1/gale_voice.py" encode "$d/s.wav" "$d/v.c2" 2>&1 | tail -n 1 | sed -n "s/.*\"frames\": \([0-9]*\).*/\1/p")
+    python3 -I -B "$1/gale_voice.py" decode "$d/v.c2" "$d/o.wav" >/dev/null 2>&1; rc=$?
+    printf "encode_frames=%s decode_rc=%s decode_bytes=%s\n" "${f:-none}" "$rc" "$(stat -c %s "$d/o.wav" 2>/dev/null || echo none)"
+    rm -f "$d/s.wav" "$d/v.c2" "$d/o.wav"; rmdir "$d"
+  ' _ "$G/tools")"
+  echo "journal_sdrplay: $(journalctl -b -u sdrplay.service -n 4 -o cat --no-pager 2>/dev/null | tr '\n' ';' | cut -c1-300)"
+  echo "scan_radio_tries: $(journalctl -b -u ale-scan.service -o cat 2>/dev/null | grep -c 'starting ale-scan: plan')"
+  echo "scan_err_last: $(grep -a '^ale-scan: ' "$L/ale-scan.log" 2>/dev/null | tail -n 1 | cut -c1-120)"
+  echo "journal_ale-scan: $(journalctl -b -u ale-scan.service -n 3 -o cat --no-pager 2>/dev/null | tr '\n' ';' | cut -c1-300)"
+  echo "words: $(wc -l < "$L/words.jsonl" 2>/dev/null)"
+  echo "words_sha256: $(sha256sum "$L/words.jsonl" 2>/dev/null | cut -c1-16)"
+  echo "replay: $(ls "$L/replay" 2>/dev/null | grep -E '^(run|done\.)' | tr '\n' ' ')"
+  echo "lqa_integrity: $(python3 -I -c '
+import sqlite3, sys
+try:
+    db = sqlite3.connect("file:/var/lib/gale/local/lqa.sqlite?mode=ro", uri=True)
+    ok = db.execute("PRAGMA integrity_check").fetchone()[0]
+    n = db.execute("SELECT COUNT(*) FROM transmissions").fetchone()[0]
+    print(ok, "transmissions=%d" % n)
+except Exception as e:
+    print("error", type(e).__name__, e)
+')"
+  # The message core (appliance-core.service), when the image carries it: its state, what
+  # it answers on 127.0.0.1:4100, its newest messages, and its database's integrity.
+  echo "core_commit: $(cat $G/CORE_COMMIT 2>/dev/null || echo none)"
+  echo "core_unit_status: $(systemctl show -p StatusText --value appliance-core.service)"
+  echo "core_json: $(cat "$L/core.json" 2>/dev/null)"
+  if [ -x "$G/bin/appliance-core" ]; then
+    # The API's answers as gale-term gets them (tools/gale_msg.py), one line each.
+    runuser -u gale -- python3 -I - "$G/tools" <<'PYEOF'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import gale_msg
+st = gale_msg.status(4100)
+keep = ("ok", "error", "station", "modem", "queued", "sent", "acked", "failed", "received", "on_duty", "net")
+print("core_api:", json.dumps({k: st[k] for k in keep if k in st})[:400])
+nn = st.get("next_net")
+print("core_net:", "open %s" % st["net"] if st.get("net") else
+      "%s %s at %s" % (nn.get("state"), nn.get("name"), nn.get("start")) if isinstance(nn, dict) else "none")
+ms = gale_msg.listing(4100, 5).get("messages") or []
+print("core_list:", "; ".join("%s %s %s %s" % (m.get("id"), m.get("to"), m.get("state"), m.get("body", "")[:40])
+                              for m in ms if isinstance(m, dict)) or "none")
+ev = gale_msg.log(4100, 0).get("events") or []
+texts = [str(e.get("text", "")) for e in ev if isinstance(e, dict)]
+print("core_log:", " | ".join(t[:80] for t in texts[-6:]) or "none")
+print("core_log_net:", ([t[:120] for t in texts if t.startswith("scheduled net ")] or ["none"])[-1])
+PYEOF
+    # As gale, never as root, read-only, and never so that SQLite makes a file. A
+    # read-only open of a WAL database makes its -wal and -shm files when they are not
+    # there (measured on SQLite 3.45.1, noble's). immutable=1 makes none, but it reads
+    # the main file only, so it misses what is still in a -wal (measured: 10 rows of 15
+    # with the writer live). So: with a -wal there (the core running, or killed), a
+    # plain read-only open, which reads it; with none (the core stopped cleanly, so
+    # everything is in the main file), immutable=1. The read-only open makes a -shm if
+    # the -wal is there without one, and rewrites the -shm that is there (the WAL
+    # index) when it is not current, as after a power cut under the core:
+    # core_files_before and core_files_after show what it touched.
+    echo "core_files_before: $(core_files)"
+    echo "core_db: $(runuser -u gale -- python3 -I - "$L/core" <<'PYEOF'
+import glob, os, sqlite3, sys
+out = []
+for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.db"))):
+    mode = "ro" if os.path.exists(f + "-wal") else "ro,immutable"
+    try:
+        db = sqlite3.connect("file:%s?mode=ro%s" % (f, "" if mode == "ro" else "&immutable=1"), uri=True)
+        out.append("%s %s messages=%d (%s)" % (os.path.basename(f), db.execute("PRAGMA integrity_check").fetchone()[0],
+                                              db.execute("SELECT COUNT(*) FROM messages").fetchone()[0], mode))
+        db.close()
+    except Exception as e:
+        out.append("%s error %s %s" % (os.path.basename(f), type(e).__name__, e))
+print("; ".join(out) or "none")
+PYEOF
+)"
+    echo "core_files_after: $(core_files)"
+  fi
+  echo "network: $(ip -br link | awk '$1 != "lo" {print $1"="$2}' | tr '\n' ' ')"
+  local cols=80 rows=25 core=()
+  [ -x "$G/bin/appliance-core" ] && core=(--core-port 4100)
+  for view in main details send; do
+    echo "screen_$view:"
+    runuser -u gale -- python3 -I $G/tools/gale_term.py --dir "$L" --control /run/gale/ale-scan.sock \
+      "${core[@]}" --once --size ${cols}x${rows} --view $view 2>&1 | sed 's/^/SCREEN| /'
+  done
+  echo "GALE-SELFCHECK END boot=$BOOT seq=$seq"
+}
+
+out() {  # SEQ
+  report "$1" | tee "$L/selfcheck/boot-$BOOT-$1.txt"
+}
+
+out 1
+seq=1
+if [ -f "$L/replay/run" ]; then
+  for _ in $(seq 600); do
+    [ -f "$L/replay/run" ] || break
+    sleep 1
+  done
+  sleep 5   # the LQA follower and gale-term catch up
+  seq=$((seq + 1)); out $seq
+fi
+if [ -f "$L/plans/scan.plan" ]; then
+  sleep 45; seq=$((seq + 1)); out $seq
+  sleep 60; seq=$((seq + 1)); out $seq
+fi

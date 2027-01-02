@@ -1,0 +1,12 @@
+# Ethernet by DHCP when a cable is in. Nothing on the unit waits for the network
+# (systemd-networkd-wait-online is masked in mkosi.postinst).
+[Match]
+Type=ether
+Name=en* eth*
+
+[Network]
+DHCP=yes
+LinkLocalAddressing=no
+
+[DHCPv4]
+UseDomains=no

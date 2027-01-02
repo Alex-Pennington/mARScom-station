@@ -1,0 +1,88 @@
+# Local Claude Code state. `.claude/*` rather than `.claude/`: git never
+# descends into an excluded directory, so a negation inside one never matches.
+# settings.json is tracked so its rules reach every worktree; settings.local.json,
+# session worktrees and local agent state stay out of git, where `git add` would
+# otherwise embed a worktree as a nested repository.
+.claude/*
+!.claude/settings.json
+
+# Claude Code resume note
+notes.txt
+
+# Secrets. Never commit them.
+.env
+.env.*
+*.key
+*.pem
+
+# Editor and OS noise
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# Station deployment marker written by tools/deploy_station.py
+/DEPLOYED_COMMIT
+
+# Build output
+/build/
+/build-s5066*/
+
+# MARS ALE channel files (.qrg) hold CUI frequencies. Never commit them,
+# in any folder or any letter case. They live only on local disk.
+/sources/alex/mars-ale-qrg/
+*.[qQ][rR][gG]
+
+# Local, untracked: channel plans made from .qrg files (they carry the same
+# frequencies), recordings, run logs.
+/local/
+
+# The SDRplay API is a private build input, not ours to redistribute (SDRplay EULA,
+# docs/terminal-plan.md section 6). Its installer, its files and any image made with
+# it (scripts/build_image.sh --sdrplay) never enter git, in any folder.
+SDRplay_RSP_API-*
+libsdrplay_api.so*
+sdrplay_apiService
+sdrplay_api*.h
+sdrplay_license.txt
+PRIVATE-SDRPLAY.txt
+/.tmp/image-private/
+gale-terminal*.raw*
+
+# Python bytecode
+__pycache__/
+
+# Worker scratch (TMPDIR for sessions in this tree)
+/.tmp/
+/.t/
+
+# Station-only inputs managed by tools/station_files.py
+/station_private/
+/deploy/stations/*.map
+/deploy/munin/
+/results/station-characterization/*/
+/deploy/units/gale-roundtrip-preflight.service
+/deploy/units/gale-roundtrip-start.path
+/deploy/units/gale-roundtrip.service
+/deploy/units/gale-roundtrip.tmpfiles
+/deploy/units/gale-rx-gangleri.service
+/deploy/units/gale-rx-har.service
+/deploy/units/gale-rx-payload-tx-gangleri.conf
+/deploy/units/gale-rx-payload-tx-har.conf
+/plans/radios-har.json
+/plans/radios.json
+/scripts/ale_scan_gangleri.sh
+/scripts/become_gangleri.sh
+/scripts/deploy_gangleri.sh
+/scripts/install_rx_root_gangleri.sh
+/scripts/migrate_munin_records.sh
+/scripts/station_build_voror.sh
+/scripts/station_setup.sh
+/scripts/units/gale-appa-tx-ft897d.service
+/scripts/units/gale-appa-tx.service
+/scripts/units/gale-live-110a-ft897d.service
+/scripts/units/gale-live-110a.service
+/scripts/units/gale-live-110d-ft897d.service
+/scripts/units/gale-live-110d.service
+/scripts/units/gale-rtp-send-ft897d.service

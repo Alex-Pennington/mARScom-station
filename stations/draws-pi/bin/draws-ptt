@@ -1,0 +1,69 @@
+#!/bin/bash
+# draws-ptt: key, unkey or show the PTT line of the DRAWS port in station.env.
+#
+#   draws-ptt on       key the radio (refused, exit 3, unless the tx-enabled
+#                      interlock holds: draws-txwav --check, the one check)
+#   draws-ptt on --checked
+#                      key the radio for draws-txwav --ale-answer, which ran
+#                      the same check itself a moment before (Alex, 2026-12-01:
+#                      an ALE answer frame skips this second run). Taken only
+#                      while a transmission holds the tx lock (DRAWS_LOCK, the
+#                      lock draws-txwav holds); otherwise the check runs as for
+#                      plain "on". The check is the operator's DUMMY LOAD
+#                      attestation; there is no sensor.
+#   draws-ptt off      unkey the radio (always allowed)
+#   draws-ptt status   show the GPIO state
+#
+# Uses pinctrl with plain BCM numbers, so newer kernels' sysfs GPIO numbering
+# does not matter. DRAWS_DRY_RUN=1 prints the commands instead of running them.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+ENV_FILE="${DRAWS_ENV:-/etc/draws-station/station.env}"
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+
+run() {
+    if [[ "${DRAWS_DRY_RUN:-0}" == 1 ]]; then echo "DRY: $*"; else "$@"; fi
+}
+
+case "${DRAWS_PORT:-left}" in
+    left)  PIN="$PTT_GPIO_LEFT" ;;
+    right) PIN="$PTT_GPIO_RIGHT" ;;
+    *) echo "draws-ptt: DRAWS_PORT must be left or right" >&2; exit 2 ;;
+esac
+
+case "${1:-}" in
+    on)
+        # The interlock, from draws-txwav beside this script, so the two cannot
+        # drift. It does not expire by time: it holds until the operator clears
+        # it on STEPS or the antenna setup changes. Any failure, draws-txwav
+        # missing included, refuses. --checked skips it only while the tx lock
+        # is held, by another open of it (draws-txwav's): flock -n reports the
+        # conflict as 75; any other answer runs the check.
+        checked=0
+        if [[ "${2:-}" == --checked && $# -eq 2 ]]; then
+            rc=0
+            flock -n -E 75 "${DRAWS_LOCK:-/run/lock/draws-tx.lock}" true 2>/dev/null || rc=$?
+            [[ $rc == 75 ]] && checked=1
+        elif [[ $# -ne 1 ]]; then
+            echo "usage: draws-ptt on [--checked]|off|status" >&2
+            exit 2
+        fi
+        if (( ! checked )) && ! "$HERE/draws-txwav" --check >/dev/null; then
+            echo "draws-ptt: keying is off (the tx-enabled interlock does not hold)" >&2
+            exit 3
+        fi
+        run pinctrl set "$PIN" op dh
+        ;;
+    off)
+        run pinctrl set "$PIN" op dl
+        ;;
+    status)
+        run pinctrl get "$PIN"
+        ;;
+    *)
+        echo "usage: draws-ptt on [--checked]|off|status" >&2
+        exit 2
+        ;;
+esac

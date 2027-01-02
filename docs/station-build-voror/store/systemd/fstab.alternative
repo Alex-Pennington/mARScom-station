@@ -1,0 +1,4 @@
+# Alternative to the mount unit: ONE of the two, never both. scripts/store_first_run.sh uses
+# the unit and refuses to run when /etc/fstab already mounts /srv/greybeard-store.
+# Append to /etc/fstab after the format, with the real UUID.
+UUID=00000000-0000-0000-0000-000000000000  /srv/greybeard-store  ext4  noatime,nodev,nosuid,noexec,nofail,x-systemd.device-timeout=30s  0  2

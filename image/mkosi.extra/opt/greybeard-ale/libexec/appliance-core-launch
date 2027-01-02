@@ -1,0 +1,93 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The message core on the terminal image: unit appliance-core.service, as user gale.
+#
+# One settings file, on the data partition: local/appliance.conf (appliance-core's own
+# key = value format, phoenix_nest_mars src/appliance-core/docs/quick-start.md). At the
+# first start it is copied from the image's /opt/greybeard-ale/share/appliance.conf.
+# The image fixes where things are, on the command line, which wins over the file:
+#   --db-dir local/core       messages, station book, nets, logs (one SQLite file)
+#   --captures local/captures the engine's captures, where decoded bursts arrive
+#   --api-port 4100           127.0.0.1 only; gale-term-launch passes the same port
+#   --link-socket /run/gale/ale-scan.sock   link state from the scanner, when it reports it
+#   --tx-cmd /opt/greybeard-ale/bin/gale-tx the program that makes a burst, from the
+#                             read-only image, never from the writable data partition
+# For the same reason the file may not set tx-cmd, tx-arg or advisor (programs the core
+# starts, or their arguments). The core sends only by gale-tx's burst WAV, so the file may
+# not set link (the route) either, or the keys that point the core at another route:
+# s5066-peers, s5066-port, s5066-sap, s5066-ttl, s5066-confirm, s5066-broadcast (a
+# STANAG 5066 node on 127.0.0.1) and appa-port (an Appendix A modem on 127.0.0.1). A file
+# that sets any of them is "bad settings", naming the key.
+#
+# The station's call: `station` in the file, else the first address in
+# local/own_address.txt (gale-term's own address). With neither, the unit stays active
+# in a "no station" state and says so in its status text (systemctl status
+# appliance-core) and in local/core.json. It does nothing more: it does not watch the
+# files, so a fix takes effect only at the next start (systemctl restart appliance-core,
+# or a reboot). The same for settings refused here or by the core's --check ("bad
+# settings", with the core's own words). A gale-tx that is not in the image is not a
+# reason to stop: the core runs, keeps the queue and says why a send failed.
+# A start that passes --check and then fails is restarted by the unit
+# (Restart=on-failure), every 10 s, for as long as it keeps failing.
+set -u
+
+G=/opt/greybeard-ale
+L=/var/lib/gale/local
+CONF=$L/appliance.conf
+CORE=$G/bin/appliance-core
+PORT=4100
+FIXED=(--db-dir "$L/core" --captures "$L/captures" --api-port "$PORT" --link-socket /run/gale/ale-scan.sock
+       --tx-cmd "$G/bin/gale-tx")
+cd "$L" || exit 1
+
+status() { systemd-notify --status="$1" 2>/dev/null || true; }
+core_json() {  # STATE WHY
+  # Control characters (tab, newline, ...) become spaces, so the JSON is always valid.
+  local why=${2//[[:cntrl:]]/ }
+  why=${why//\\/\\\\}
+  why=${why//\"/\\\"}
+  printf '{"t": %s, "core": "%s", "why": "%s"}\n' "$(date +%s)" "$1" "$why" > "$L/core.json.new"
+  mv -f "$L/core.json.new" "$L/core.json"
+}
+wait_here() {  # STATE WHY: stay active, doing nothing, in a clear state, until the next start
+  echo "appliance-core not started; $1: $2"
+  core_json "$1" "$2"
+  status "$1: $2"
+  exec sleep infinity
+}
+
+[ -f "$CONF" ] || { cp "$G/share/appliance.conf" "$CONF.new" && chmod 644 "$CONF.new" && mv -f "$CONF.new" "$CONF"; }
+
+# Programs the core starts, and its transmit route, come from the image only (see the
+# top of this file).
+REFUSED='tx-cmd|tx-arg|advisor|link|s5066-peers|s5066-port|s5066-sap|s5066-ttl|s5066-confirm|s5066-broadcast|appa-port'
+KEY=$(sed -n -E "s/^[[:space:]]*($REFUSED)[[:space:]]*=.*/\\1/p" "$CONF" | head -n 1)
+[ -z "$KEY" ] || wait_here "bad settings" "$KEY is set in local/appliance.conf; the image fixes it: remove that line"
+
+ARGS=(--config "$CONF" "${FIXED[@]}")
+if ! grep -Eq '^[[:space:]]*station[[:space:]]*=[[:space:]]*[^[:space:]#]' "$CONF"; then
+  OWN=$(sed -e 's/#.*//' "$L/own_address.txt" 2>/dev/null | awk 'NF {print toupper($1); exit}')
+  [ -n "$OWN" ] || wait_here "no station" "set station in local/appliance.conf, or an address in local/own_address.txt"
+  ARGS+=(--station "$OWN")
+fi
+
+# The core's own check. Its problems stop the start, except a gale-tx that is not there.
+CHECK=$("$CORE" "${ARGS[@]}" --check 2>&1)
+# The core says its service tables first ("services: ..." lines on stderr), then the settings
+# line. Those lines are skipped; the first line left must be the settings line, so a core that
+# says an error first is refused, with that error shown (the same rule as scripts/install_core.sh).
+# A file it cannot read stops it before the check: its first line says why.
+CHECK_FIRST=$(printf '%s\n' "$CHECK" | grep -v '^services: ' | head -n 1 || true)
+case $CHECK_FIRST in
+  'appliance-core settings'*) ;;
+  *) wait_here "bad settings" "$(printf '%s\n' "$CHECK_FIRST" | sed "s|$L/||g")" ;;
+esac
+PROBLEM=$(printf '%s\n' "$CHECK" | sed -n 's/^problem: //p' | grep -v '^tx-cmd: ' | head -n 1)
+[ -z "$PROBLEM" ] || wait_here "bad settings" "$PROBLEM"
+TX=$(printf '%s\n' "$CHECK" | sed -n 's/^problem: \(tx-cmd: .*\)/\1/p' | head -n 1)
+
+core_json running "${TX:-ready}"
+status "running on 127.0.0.1:$PORT${TX:+; $TX}"
+echo "appliance-core starting: ${ARGS[*]}${TX:+ ($TX)}"
+exec "$CORE" "${ARGS[@]}"

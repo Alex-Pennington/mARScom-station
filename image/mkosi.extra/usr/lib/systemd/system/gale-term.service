@@ -1,0 +1,29 @@
+# The terminal owns tty1, as an unprivileged user. No getty runs on any console
+# (they are masked in mkosi.postinst), so there is no login prompt anywhere.
+# It is the one unit that does not need the data partition: it waits for the mount,
+# as every unit does, but starts whether or not it mounted. Without it, the launcher
+# shows "data partition not mounted" on tty1 instead of a blank screen.
+[Unit]
+Description=greybeard-ale terminal on tty1
+Wants=var-lib-gale.mount
+After=var-lib-gale.mount systemd-tmpfiles-setup.service systemd-user-sessions.service
+Conflicts=getty@tty1.service
+
+[Service]
+User=gale
+# "-": a missing directory does not stop the unit (the launcher says why).
+WorkingDirectory=-/var/lib/gale/local
+Environment=TERM=linux LANG=C.UTF-8
+ExecStart=/opt/greybeard-ale/libexec/gale-term-launch
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

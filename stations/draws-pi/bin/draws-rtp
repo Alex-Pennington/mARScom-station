@@ -1,0 +1,1004 @@
+#!/usr/bin/python3 -I
+"""draws-rtp: the 857Draws unit's live receive audio over the LAN, as RTP.
+
+    draws-rtp send      on the Pi: capture the DRAWS port, send it as RTP
+    draws-rtp recv      on the upstream host: receive it, play it into an ALSA loopback
+
+Receive only. Nothing here keys, touches PTT or talks CAT. Transmit stays a file
+moved whole and played on the Pi (draws-send, draws-txwav).
+
+The stream (README, "Live receive over RTP"):
+- RTP (RFC 3550) over UDP, payload L16 (RFC 3551 section 4.5.11): 16-bit
+  signed, network byte order, 48 kHz, one channel, payload type 96 (dynamic;
+  SDP a=rtpmap:96 L16/48000/1). 480 samples (10 ms) per packet, 972 bytes of
+  UDP payload, so no packet is fragmented on a 1500-byte LAN. Lossless: the
+  samples are the codec's, bit for bit.
+- The channel is the one DRAWS_PORT names (left = channel 1 of the card,
+  right = channel 2), read from the shared capture (dsnoop, RX_PCM), so
+  draws-rxrec and draws-findport can run beside it.
+- RTCP (port + 1) carries a sender report every RTCP_INTERVAL_S seconds:
+  the Pi's clock (chrony on the GPS PPS when it is selected) against the RTP
+  timestamp, so the receiver maps RTP time to UTC. The SDES item NOTE says
+  which time source the Pi's clock was on: "time=PPS", "time=NTP" or
+  "time=none".
+- An RTP timestamp is the sampling instant (RFC 3550 5.1). Frames are counted
+  between overruns; after a capture overrun the timestamp jumps by the frames
+  lost, measured from the capture times, and the marker bit is set. A capture
+  time is ALSA's stamp when the plugin gives a real one, else the read time
+  less the frames still buffered; the smallest offset over 10 s is kept.
+
+The receiver places audio by timestamp, not by arrival. A missing packet, or
+the sender gone, is played as silence of the same length, so the loopback
+never stops and its clock never jumps. A packet that comes after its slot was
+played is dropped and counted. It holds the loopback's fill at
+RTP_TARGET_MS by steering the snd-aloop "PCM Rate Shift 100000" control, which
+changes the loopback's clock, never the samples; so the Pi's codec clock and
+the upstream host's clock can differ without a sample being added or dropped.
+It writes the same audio to RTP_LOOPBACK_SUBDEVICES playback subdevices of
+RTP_LOOPBACK_DEV, so that many programs can each open the capture side
+(hw:CARD=<card>,DEV=0 when playback is on DEV=1), as gale-rx does.
+
+Settings: DRAWS_RTP_ENV (default /etc/draws-station/rtp.env), and for send
+DRAWS_ENV (station.env: DRAWS_PORT, RX_PCM). Status: send logs a JSON line
+every 60 s; recv logs one every 60 s and writes RTP_STATUS (JSON) every 5 s.
+
+For tests only: DRAWS_RTP_INPUT (send: read raw 48 kHz stereo S16_LE from
+this file at real-time pace instead of ALSA, then stop), DRAWS_RTP_OUTPUT
+(recv: write raw 48 kHz mono S16_LE to this file through a simulated sink
+instead of ALSA), DRAWS_RTP_SKEW_PPM (the simulated sink's clock error),
+DRAWS_RTP_DROP (send: drop every Nth packet), DRAWS_RTP_RUN_S (recv: stop
+after this many seconds).
+"""
+
+import collections
+import ctypes
+import ctypes.util
+import errno
+import json
+import os
+import random
+import select
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+RATE = 48000
+FRAMES = 480                      # 10 ms per packet
+PT = 96
+RTP_VERSION = 2
+NTP_UNIX = 2208988800             # seconds from 1900 to 1970
+# SO_TIMESTAMPNS (and SCM_TIMESTAMPNS): 35 on Linux, include/uapi/asm-generic/socket.h
+# (SO_TIMESTAMPNS_OLD; x86-64 and arm64 use the generic value). Python does not name it.
+SO_TIMESTAMPNS = getattr(socket, "SO_TIMESTAMPNS", 35)
+KP, KI = 20.0, 0.2                # loopback clock steering, ppm per ms and per ms*s
+# The socket buffer asked for; the kernel doubles it, up to net.core.rmem_max (raised to
+# match by config/draws-rtp-sysctl.conf). README, "Live receive over RTP", gives what it holds.
+RCVBUF = 1 << 20
+STEP_S = 0.5                      # a capture-time jump this large is a clock step
+TRIM_MS = 150                     # fill held this far over the target is trimmed, not steered
+MAX_QUEUED = 2 * RATE              # more than 2 s queued in the receiver is a resync
+MAX_EXPECTED_GAP = 2 * RATE       # a timestamp jump larger than 2 s starts a new stream
+
+DEFAULTS = {
+    "RTP_DEST": "239.192.85.7",   # organisation-local scope (RFC 2365)
+    "RTP_PORT": "5004",           # RTCP on RTP_PORT + 1
+    "RTP_TTL": "1",
+    "RTP_IFACE": "",              # send: the interface to send on (e.g. eth0); recv: to join on
+    "RTP_SOURCE": "",             # recv: accept packets from this address only
+    "RTCP_INTERVAL_S": "5",
+    "RTP_LOOPBACK_CARD": "Draws857",
+    "RTP_LOOPBACK_DEV": "1",
+    "RTP_LOOPBACK_SUBDEVICES": "4",
+    "RTP_TARGET_MS": "80",
+    "RTP_STATUS": "/run/draws-rtp/status.json",
+}
+
+
+def read_env(path):
+    vals = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    vals[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return vals
+
+
+def settings():
+    s = dict(DEFAULTS)
+    s.update(read_env(os.environ.get("DRAWS_RTP_ENV", "/etc/draws-station/rtp.env")))
+    return s
+
+
+def log(rec):
+    print(json.dumps(rec, separators=(",", ":")), flush=True)
+
+
+def die(msg, code=1):
+    print(f"draws-rtp: {msg}", file=sys.stderr, flush=True)
+    sys.exit(code)
+
+
+# ---- RTP and RTCP packets ---------------------------------------------------
+
+def rtp_pack(seq, ts, ssrc, payload, marker=False):
+    b0 = RTP_VERSION << 6
+    b1 = (0x80 if marker else 0) | PT
+    return struct.pack("!BBHII", b0, b1, seq & 0xFFFF, ts & 0xFFFFFFFF, ssrc) + payload
+
+
+def rtp_unpack(pkt):
+    """(seq, ts, ssrc, marker, payload) or None for anything that is not our RTP."""
+    if len(pkt) < 12:
+        return None
+    b0, b1, seq, ts, ssrc = struct.unpack_from("!BBHII", pkt)
+    if b0 >> 6 != RTP_VERSION or (b1 & 0x7F) != PT:
+        return None
+    off = 12 + 4 * (b0 & 0x0F)
+    if b0 & 0x10:                                   # header extension
+        if len(pkt) < off + 4:
+            return None
+        off += 4 + 4 * struct.unpack_from("!H", pkt, off + 2)[0]
+    end = len(pkt)
+    if b0 & 0x20:                                   # padding
+        end -= pkt[-1]
+    payload = pkt[off:end]
+    if end < off or len(payload) % 2:
+        return None
+    return seq, ts, ssrc, bool(b1 & 0x80), payload
+
+
+def ntp64(t):
+    sec = int(t)
+    return sec + NTP_UNIX, int((t - sec) * (1 << 32)) & 0xFFFFFFFF
+
+
+def rtcp_sr(ssrc, t, rtp_ts, packets, octets, cname, note):
+    sr = struct.pack("!BBHIIIIII", 0x80, 200, 6, ssrc, *ntp64(t), rtp_ts & 0xFFFFFFFF,
+                     packets & 0xFFFFFFFF, octets & 0xFFFFFFFF)
+    items = b""
+    for kind, text in ((1, cname), (7, note)):
+        v = text.encode("ascii")[:255]
+        items += bytes((kind, len(v))) + v
+    items += b"\0"
+    items += b"\0" * (-(4 + len(items)) % 4)
+    sdes = struct.pack("!BBHI", 0x81, 202, (4 + len(items)) // 4 - 1, ssrc) + items
+    return sr + sdes
+
+
+def rtcp_parse(pkt):
+    """[(kind, ...)] for the SR and SDES in a compound RTCP packet."""
+    out, off = [], 0
+    while off + 4 <= len(pkt):
+        b0, pt, length = struct.unpack_from("!BBH", pkt, off)
+        end = off + 4 * (length + 1)
+        if b0 >> 6 != RTP_VERSION or end > len(pkt):
+            break
+        if pt == 200 and length >= 6:
+            ssrc, sec, frac, rts, pc, oc = struct.unpack_from("!IIIIII", pkt, off + 4)
+            out.append(("sr", ssrc, sec - NTP_UNIX + frac / (1 << 32), rts, pc, oc))
+        elif pt == 202 and length >= 1:
+            ssrc = struct.unpack_from("!I", pkt, off + 4)[0]
+            i, items = off + 8, {}
+            while i + 2 <= end and pkt[i]:
+                kind, n = pkt[i], pkt[i + 1]
+                items[kind] = pkt[i + 2:i + 2 + n].decode("ascii", "replace")
+                i += 2 + n
+            out.append(("sdes", ssrc, items))
+        off = end
+    return out
+
+
+def channel_be(stereo, ch):
+    """One channel of interleaved stereo S16_LE, as L16 (big-endian) mono."""
+    out = bytearray(len(stereo) // 2)
+    base = 2 * (ch - 1)
+    out[0::2] = stereo[base + 1::4]
+    out[1::2] = stereo[base::4]
+    return bytes(out)
+
+
+def swap16(b):
+    out = bytearray(len(b))
+    out[0::2] = b[1::2]
+    out[1::2] = b[0::2]
+    return bytes(out)
+
+
+# ---- ALSA through alsa-lib (no arecord or aplay in the loop) ---------------
+
+class Alsa:
+    lib = None
+
+    class Timespec(ctypes.Structure):
+        _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+    @classmethod
+    def load(cls):
+        if cls.lib is None:
+            name = ctypes.util.find_library("asound") or "libasound.so.2"
+            lib = ctypes.CDLL(name, use_errno=True)
+            lib.snd_pcm_open.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_char_p,
+                                         ctypes.c_int, ctypes.c_int]
+            lib.snd_pcm_set_params.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+                                               ctypes.c_uint, ctypes.c_uint, ctypes.c_int,
+                                               ctypes.c_uint]
+            for f in ("snd_pcm_readi", "snd_pcm_writei"):
+                getattr(lib, f).argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong]
+                getattr(lib, f).restype = ctypes.c_long
+            lib.snd_pcm_avail.argtypes = [ctypes.c_void_p]
+            lib.snd_pcm_avail.restype = ctypes.c_long
+            lib.snd_pcm_delay.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)]
+            lib.snd_pcm_htimestamp.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong),
+                                               ctypes.POINTER(cls.Timespec)]
+            lib.snd_pcm_recover.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib.snd_pcm_prepare.argtypes = [ctypes.c_void_p]
+            lib.snd_pcm_close.argtypes = [ctypes.c_void_p]
+            lib.snd_strerror.argtypes = [ctypes.c_int]
+            lib.snd_strerror.restype = ctypes.c_char_p
+            lib.snd_pcm_sw_params_sizeof.restype = ctypes.c_size_t
+            for f in ("snd_pcm_sw_params_current", "snd_pcm_sw_params"):
+                getattr(lib, f).argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.snd_pcm_sw_params_set_tstamp_mode.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                                              ctypes.c_int]
+            lib.snd_pcm_sw_params_set_start_threshold.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                                                  ctypes.c_ulong]
+            cls.lib = lib
+        return cls.lib
+
+    def __init__(self, name, capture, channels, latency_us):
+        lib = self.load()
+        self.h = ctypes.c_void_p()
+        self.channels = channels
+        self.err("open " + name, lib.snd_pcm_open(ctypes.byref(self.h), name.encode(),
+                                                  1 if capture else 0, 0))
+        # SND_PCM_FORMAT_S16_LE = 2, SND_PCM_ACCESS_RW_INTERLEAVED = 3, no resampling.
+        self.err("set params", lib.snd_pcm_set_params(self.h, 2, 3, channels, RATE, 0, latency_us))
+        sw = ctypes.create_string_buffer(lib.snd_pcm_sw_params_sizeof())
+        self.err("sw params", lib.snd_pcm_sw_params_current(self.h, sw))
+        self.err("tstamp", lib.snd_pcm_sw_params_set_tstamp_mode(self.h, sw, 1))  # ENABLE
+        if not capture:
+            # snd_pcm_set_params starts playback only on a full buffer; the receiver keeps
+            # far less than a buffer queued, so playback starts on the first packet.
+            self.err("start threshold", lib.snd_pcm_sw_params_set_start_threshold(self.h, sw, FRAMES))
+        self.err("sw params", lib.snd_pcm_sw_params(self.h, sw))
+
+    def err(self, what, rc):
+        if rc < 0:
+            raise OSError(-rc, f"ALSA {what}: {self.lib.snd_strerror(rc).decode()}")
+        return rc
+
+    def read(self, frames):
+        buf = ctypes.create_string_buffer(frames * 2 * self.channels)
+        rc = self.lib.snd_pcm_readi(self.h, buf, frames)
+        if rc < 0:
+            return rc, b""
+        return rc, buf.raw[:rc * 2 * self.channels]
+
+    def write(self, data):
+        frames = len(data) // (2 * self.channels)
+        rc = self.lib.snd_pcm_writei(self.h, data, frames)
+        if rc < 0:
+            self.lib.snd_pcm_recover(self.h, rc, 1)
+            rc = self.lib.snd_pcm_writei(self.h, data, frames)
+            return rc, True
+        return rc, False
+
+    def recover(self, rc):
+        return self.lib.snd_pcm_recover(self.h, rc, 1)
+
+    def avail(self):
+        return self.lib.snd_pcm_avail(self.h)
+
+    def delay(self):
+        d = ctypes.c_long()
+        rc = self.lib.snd_pcm_delay(self.h, ctypes.byref(d))
+        return d.value if rc == 0 else None
+
+    def htimestamp(self):
+        """(frames available, CLOCK_REALTIME seconds) of the last pointer update, or None."""
+        av, ts = ctypes.c_ulong(), self.Timespec()
+        if self.lib.snd_pcm_htimestamp(self.h, ctypes.byref(av), ctypes.byref(ts)) < 0:
+            return None
+        t = ts.tv_sec + ts.tv_nsec / 1e9
+        # dsnoop on the Pi (alsa-lib 1.2.14) returns a stale stamp near 0, not wall time:
+        # a stamp more than 1 s from now is not a capture time.
+        if abs(time.time() - t) > 1.0:
+            return None
+        return av.value, t
+
+    def capture_point(self):
+        """(frames still to read, the time they had been captured by): the ALSA stamp when the
+        plugin gives a real one, else now and the frames available now."""
+        h = self.htimestamp()
+        if h is not None:
+            return h
+        av = self.avail()
+        return max(0, av), time.time()
+
+    def close(self):
+        self.lib.snd_pcm_close(self.h)
+
+
+# ---- send -----------------------------------------------------------------
+
+class FileCapture:
+    """Test input: raw 48 kHz stereo S16_LE from a file, at real-time pace."""
+
+    def __init__(self, path):
+        self.f = open(path, "rb")
+        self.t0 = time.time()
+        self.n = 0
+
+    def read(self, frames):
+        data = self.f.read(frames * 4)
+        if len(data) < frames * 4:
+            return 0, b""
+        self.n += frames
+        wait = self.t0 + self.n / RATE - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        return frames, data
+
+    def capture_point(self):
+        return 0, self.t0 + self.n / RATE
+
+    def recover(self, rc):
+        return 0
+
+
+def time_source():
+    """PPS, NTP or none: what chrony has selected now (read-only query)."""
+    try:
+        p = subprocess.run(["chronyc", "-n", "-c", "tracking"], capture_output=True, text=True,
+                           timeout=5)
+        f = p.stdout.strip().split(",")
+        if p.returncode != 0 or len(f) < 14:
+            return "none"
+        if f[1] == "PPS":
+            return "PPS"
+        return "NTP" if f[13].strip() == "Normal" and f[1] not in ("", "0.0.0.0", "127.127.1.1") else "none"
+    except (OSError, subprocess.TimeoutExpired):
+        return "none"
+
+
+class Epoch:
+    """The UTC of frame 0 at the nominal rate, from capture timestamps: the smallest value
+    over a sliding window, so a late read never makes the stream look older than it is."""
+
+    def __init__(self, window_s=10.0):
+        self.window = window_s
+        self.q = collections.deque()       # (t, e), e increasing from the front
+        self.steps = 0
+
+    def add(self, t, e):
+        # No real lateness reaches 0.5 s (the capture buffer is 0.2 s): a jump that large is
+        # the clock stepped (the Pi has no RTC; chrony steps it after boot). Start again.
+        if self.q and abs(e - self.q[0][1]) > STEP_S:
+            self.q.clear()
+            self.steps += 1
+        while self.q and self.q[-1][1] >= e:
+            self.q.pop()
+        self.q.append((t, e))
+        while self.q[0][0] < t - self.window:
+            self.q.popleft()
+
+    def value(self):
+        return self.q[0][1] if self.q else None
+
+    def reset(self):
+        self.q.clear()
+
+
+def cmd_send():
+    s = settings()
+    st = read_env(os.environ.get("DRAWS_ENV", "/etc/draws-station/station.env"))
+    port_name = st.get("DRAWS_PORT", "left")
+    ch = {"left": 1, "right": 2}.get(port_name)
+    if ch is None:
+        die("DRAWS_PORT must be left or right", 2)
+    dest, port = s["RTP_DEST"], int(s["RTP_PORT"])
+    drop_every = int(os.environ.get("DRAWS_RTP_DROP", "0") or 0)
+
+    rtp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    rtcp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    for sk in (rtp, rtcp):
+        sk.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, int(s["RTP_TTL"]))
+        sk.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_LOOP, 1)
+        if s["RTP_IFACE"]:
+            ifname = s["RTP_IFACE"].encode()
+            try:
+                sk.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, ifname)
+                idx = socket.if_nametoindex(s["RTP_IFACE"])
+            except OSError as e:
+                die(f"cannot send on {s['RTP_IFACE']}: {e.strerror or e}")
+            # struct ip_mreqn {multiaddr, address, ifindex}: the multicast interface by index.
+            sk.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF,
+                          struct.pack("=4s4si", b"\0" * 4, b"\0" * 4, idx))
+
+    src = os.environ.get("DRAWS_RTP_INPUT")
+    if src:
+        cap = FileCapture(src)
+    else:
+        try:
+            cap = Alsa(st.get("RX_PCM", "draws_rx"), True, 2, 200000)
+        except OSError as e:
+            die(str(e))
+
+    ssrc = random.getrandbits(32)
+    seq = random.getrandbits(16)
+    ts0 = random.getrandbits(32)
+    frames = 0                     # frames read since the start, the RTP clock
+    gap = 0                        # frames lost to overruns, added to the timestamp
+    epoch = Epoch()
+    packets = octets = xruns = send_errors = dropped = 0
+    marker = True
+    tsrc = time_source()
+    t_tsrc = t_rtcp = t_log = time.time()
+    first_epoch = first_t = None
+    cname = f"draws@{socket.gethostname()}"
+    log({"event": "rtp-send-start", "dest": dest, "port": port, "iface": s["RTP_IFACE"] or None,
+         "draws_port": port_name, "ssrc": ssrc, "time": tsrc})
+
+    while True:
+        n, data = cap.read(FRAMES)
+        if n < 0:
+            # Overrun: recover, then measure the frames lost from the next capture timestamps.
+            xruns += 1
+            before = epoch.value()
+            cap.recover(n)
+            epoch.reset()
+            n, data = cap.read(FRAMES)
+            if n <= 0:
+                continue
+            av, t = cap.capture_point()
+            now = time.time()
+            e_new = t - (frames + n + av) / RATE
+            if before is not None and 0 < e_new - before < STEP_S:
+                gap += int(round((e_new - before) * RATE))
+            epoch.add(now, e_new)
+            marker = True
+        elif n == 0:
+            break
+        if n != FRAMES:
+            continue
+        frames += n
+        av, t = cap.capture_point()
+        now = time.time()
+        epoch.add(now, t - (frames + av) / RATE)
+
+        ts = ts0 + frames - n + gap
+        seq = (seq + 1) & 0xFFFF
+        pkt = rtp_pack(seq, ts, ssrc, channel_be(data, ch), marker)
+        marker = False
+        if drop_every and seq % drop_every == 0:
+            dropped += 1
+        else:
+            try:
+                rtp.sendto(pkt, (dest, port))
+                packets += 1
+                octets += len(pkt) - 12
+            except OSError:
+                send_errors += 1
+
+        if now - t_tsrc >= 60:
+            tsrc, t_tsrc = time_source(), now
+        if now - t_rtcp >= float(s["RTCP_INTERVAL_S"]) and epoch.value() is not None:
+            t_rtcp = now
+            # The frame being captured now: frame k is captured at epoch + k / RATE (the
+            # epoch moves by the gap after an overrun, so k counts frames read), and its
+            # timestamp is ts0 + k + gap.
+            rts = ts0 + gap + int(round((now - epoch.value()) * RATE))
+            try:
+                rtcp.sendto(rtcp_sr(ssrc, now, rts, packets, octets, cname, f"time={tsrc}"),
+                            (dest, port + 1))
+            except OSError:
+                send_errors += 1
+        if first_epoch is None and epoch.value() is not None and now - t_log > 15:
+            first_epoch, first_t = epoch.value(), now
+        if now - t_log >= 60:
+            t_log = now
+            drift = None
+            if first_epoch is not None and now - first_t > 30:
+                # e drifts when the codec's clock is off nominal: frames come slower, e grows.
+                drift = round((epoch.value() - first_epoch) / (now - first_t) * 1e6, 2)
+            log({"event": "rtp-send", "packets": packets, "xruns": xruns, "lost_frames": gap,
+                 "clock_steps": epoch.steps,
+                 "send_errors": send_errors, "dropped_for_test": dropped, "time": tsrc,
+                 "codec_vs_clock_ppm": drift})
+    log({"event": "rtp-send-end", "packets": packets, "xruns": xruns, "send_errors": send_errors})
+    return 0
+
+
+# ---- recv -----------------------------------------------------------------
+
+class SimSink:
+    """Test output: a sink whose clock runs at RATE * (1 + skew + rate shift), writing every
+    frame it plays to a file. delay() and avail() behave as ALSA's do."""
+
+    def __init__(self, path, skew_ppm, buffer_frames):
+        self.f = open(path, "wb")
+        self.skew = skew_ppm * 1e-6
+        self.shift = 0.0
+        self.buffer = buffer_frames
+        self.queued = 0.0
+        self.t = time.monotonic()
+        self.running = False
+        self.underruns = 0
+
+    def _advance(self):
+        now = time.monotonic()
+        if self.running:
+            self.queued -= (now - self.t) * RATE * (1 + self.skew + self.shift)
+            if self.queued < 0:
+                self.queued, self.running = 0.0, False
+                self.underruns += 1
+        self.t = now
+
+    def avail(self):
+        self._advance()
+        return int(self.buffer - self.queued)
+
+    def delay(self):
+        self._advance()
+        return int(self.queued)
+
+    def write(self, data):
+        self._advance()
+        self.f.write(data)
+        self.queued += len(data) // 2
+        self.running = True
+        return len(data) // 2, False
+
+    def set_shift(self, ppm):
+        self.shift = ppm * 1e-6
+
+    def recover(self, rc):
+        self.underruns += 1
+
+    def close(self):
+        self.f.close()
+
+
+class Loopback:
+    """The same audio into N playback subdevices of an snd-aloop card, mono S16_LE."""
+
+    def __init__(self, card, dev, subdevices, latency_us):
+        self.card, self.dev = card, dev
+        self.pcms = []
+        for sub in range(subdevices):
+            self.pcms.append(Alsa(f"hw:CARD={card},DEV={dev},SUBDEV={sub}", False, 1, latency_us))
+        self.underruns = 0
+        self.ppm = None
+        self.shift_failed = False
+        self.mixer = None
+
+    def avail(self):
+        """pcms[0]'s avail; any subdevice in an error state is recovered here, and a negative
+        value from pcms[0] goes back to the caller, which calls recover()."""
+        for p in self.pcms[1:]:
+            a = p.avail()
+            if a < 0:
+                p.recover(a)
+                self.underruns += 1
+        return self.pcms[0].avail()
+
+    def recover(self, rc):
+        self.underruns += 1
+        self.pcms[0].recover(rc)
+
+    def delay(self):
+        d = self.pcms[0].delay()
+        return 0 if d is None else d
+
+    def write(self, data):
+        rc0, xrun0 = 0, False
+        for i, p in enumerate(self.pcms):
+            rc, xrun = p.write(data)
+            if i == 0:
+                rc0, xrun0 = rc, xrun
+            if xrun:
+                self.underruns += 1
+        return rc0, xrun0
+
+    def set_shift(self, ppm):
+        """Run the loopback's clock ppm faster (its rate, never its samples).
+
+        snd-aloop reads a playback substream's shift from the control of the other device of
+        the pair (sound/drivers/aloop.c, get_rate_shift: device ^= 1 for playback), and the
+        value acts inversely: measured on Har, 101000 consumed 47526.7 frames/s and 99000
+        48483.1 against 48001.2 at 100000. The capture side reads the same control, so both
+        ends of the cable move together."""
+        val = int(round(100000 / (1 + ppm / 1e6)))
+        if val == self.ppm:
+            return
+        self.ppm = val
+        # One amixer for the life of the receiver, fed commands on stdin (amixer -s), so a
+        # change costs a pipe write, not a process start inside the receive loop.
+        if self.mixer is None or self.mixer.poll() is not None:
+            self.mixer = subprocess.Popen(["amixer", "-q", "-c", self.card, "-s"], text=True,
+                                          stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                          stderr=subprocess.PIPE)
+        try:
+            for sub in range(len(self.pcms)):
+                self.mixer.stdin.write(f"cset iface=PCM,name='PCM Rate Shift 100000',"
+                                       f"device={self.dev ^ 1},subdevice={sub} {val}\n")
+            self.mixer.stdin.flush()
+        except OSError as e:
+            if not self.shift_failed:
+                self.shift_failed = True
+                log({"event": "rtp-recv-rate-shift-failed", "why": str(e)[:200]})
+            self.mixer = None
+
+    def close(self):
+        if self.mixer is not None:
+            self.mixer.stdin.close()
+        for p in self.pcms:
+            p.close()
+
+
+def unwrap(x, ref, bits):
+    """The value of a bits-wide counter x nearest to the extended counter ref."""
+    m = 1 << bits
+    d = (x - ref) % m
+    if d >= m // 2:
+        d -= m
+    return ref + d
+
+
+class Stats:
+    def __init__(self):
+        self.lat = []
+
+    def take(self):
+        l, self.lat = self.lat, []
+        if not l:
+            return None
+        l.sort()
+        return {"min": round(l[0] * 1e3, 2), "median": round(l[len(l) // 2] * 1e3, 2),
+                "p99": round(l[min(len(l) - 1, int(len(l) * 0.99))] * 1e3, 2),
+                "max": round(l[-1] * 1e3, 2)}
+
+
+class Receiver:
+    def __init__(self, s, sink, now=time.time):
+        self.s = s
+        self.sink = sink
+        self.now = now
+        self.target = int(float(s["RTP_TARGET_MS"]) * RATE / 1000)
+        # Silence is played for a missing packet once the sink is down to half the target:
+        # the other half is the margin for the loop itself (a 2026-11-29 underrun on Har came
+        # when the old quarter-target mark met a blocked loop during a network loss).
+        self.low = max(FRAMES, self.target // 2)
+        self.source = s["RTP_SOURCE"] or None
+        self.reset_stream(None)
+        self.c = collections.Counter()
+        self.time_note = None
+        self.lat_net = Stats()
+        self.lat_e2e = Stats()
+        self.ppm = 0.0
+        self.integ = 0.0
+        self.fill = []
+        self.t_ctl = self.t_status = self.t_log = time.monotonic()
+        self.last_packet = None
+
+    def reset_stream(self, ssrc):
+        self.ssrc = ssrc
+        self.jbuf = {}                      # extended ts -> LE payload
+        self.next_ts = None                 # extended ts of the next frame to play
+        self.hi_ts = None
+        self.ext_seq = None
+        self.base_seq = None
+        self.max_seq = None
+        self.received = 0
+        self.playing = False
+        self.debt = 0                       # silence frames played ahead for a packet not yet in
+        self.sr = None                      # (ssrc, unix time, extended rtp ts) of the last SR
+
+    # -- input
+    def on_rtp(self, pkt, addr, t):
+        if self.source and addr[0] != self.source:
+            self.c["foreign"] += 1
+            return
+        u = rtp_unpack(pkt)
+        if u is None or len(u[4]) == 0:
+            self.c["malformed"] += 1
+            return
+        seq, ts, ssrc, marker, payload = u
+        if ssrc != self.ssrc:
+            if self.ssrc is not None:
+                self.c["new_streams"] += 1
+            self.reset_stream(ssrc)
+        if self.hi_ts is None:
+            ext = ts if self.next_ts is None else unwrap(ts, self.next_ts, 32)
+            self.hi_ts = ext
+            self.ext_seq = self.base_seq = self.max_seq = seq
+        else:
+            ext = unwrap(ts, self.hi_ts, 32)
+            if abs(ext - self.hi_ts) > MAX_EXPECTED_GAP:
+                self.c["resyncs"] += 1
+                self.reset_stream(ssrc)
+                ext = ts
+                self.hi_ts = ext
+                self.ext_seq = self.base_seq = self.max_seq = seq
+        es = unwrap(seq, self.max_seq, 16)
+        if es > self.max_seq:
+            self.max_seq = es
+        elif es < self.max_seq:
+            self.c["reordered"] += 1
+        self.received += 1
+        self.c["packets"] += 1
+        self.last_packet = t
+        n = len(payload) // 2
+        if self.sr and self.sr[0] == ssrc:
+            cap = self.sr[1] + (ext + n - self.sr[2]) / RATE
+            self.lat_net.lat.append(t - cap)
+        if self.next_ts is not None and ext < self.next_ts:
+            self.c["late"] += 1
+            return
+        if ext in self.jbuf:
+            self.c["duplicates"] += 1
+            return
+        self.jbuf[ext] = swap16(payload)
+        self.hi_ts = max(self.hi_ts, ext + n)
+        if self.next_ts is None:
+            self.next_ts = ext
+
+    def on_rtcp(self, pkt, addr):
+        if self.source and addr[0] != self.source:
+            return
+        for item in rtcp_parse(pkt):
+            if item[0] == "sr" and item[1] == self.ssrc:
+                ref = self.hi_ts if self.hi_ts is not None else item[3]
+                self.sr = (item[1], item[2], unwrap(item[3], ref, 32))
+                self.c["sender_reports"] += 1
+            elif item[0] == "sdes" and item[1] == self.ssrc and 7 in item[2]:
+                self.time_note = item[2][7]
+
+    # -- output
+    def queued_frames(self):
+        if self.next_ts is None or self.hi_ts is None:
+            return 0
+        return max(0, self.hi_ts - self.next_ts)
+
+    def pump(self):
+        """Write to the sink until it holds the target, by timestamp; silence for a gap."""
+        while True:
+            avail = self.sink.avail()
+            if avail < 0:
+                # An underrun (or any error state) reads as a negative avail. Recover it now:
+                # left alone, the sink never takes another frame and the stream piles up.
+                self.sink.recover(avail)
+                self.c["sink_xruns"] += 1
+                log({"event": "rtp-recv-sink-recovered", "error": avail})
+                continue
+            if self.queued_frames() > MAX_QUEUED:
+                # Far more in hand than the target: start again from the newest audio.
+                keep = self.hi_ts - self.target
+                self.jbuf = {k: v for k, v in self.jbuf.items() if k >= keep}
+                self.next_ts = min(self.jbuf) if self.jbuf else None
+                self.c["resyncs"] += 1
+                log({"event": "rtp-recv-resync", "why": "queue over the limit"})
+                continue
+            delay = self.sink.delay()
+            if delay >= self.target or avail < FRAMES:
+                return
+            if not self.playing:
+                # Start once what is in the sink and in hand makes the target, so jitter has
+                # room and the fill starts where the clock steering holds it.
+                if delay + self.queued_frames() < self.target:
+                    if delay < self.low:
+                        self._write(b"\0" * (2 * FRAMES), silent=True)
+                        continue
+                    return
+                self.playing = True
+            chunk = self.jbuf.pop(self.next_ts, None) if self.next_ts is not None else None
+            if chunk is not None:
+                n = len(chunk) // 2
+                self._write(chunk, ts=self.next_ts)
+                self.next_ts += n
+                continue
+            if delay >= self.low:
+                return                           # still time for it to arrive
+            # The slot is due and its packet is not here.
+            if self.next_ts is not None:
+                later = [k for k in self.jbuf if k > self.next_ts]
+                if later:
+                    # A later packet is in: this slot is lost. Skip it, against the silence
+                    # already played ahead for it, and play silence only for the rest.
+                    n = min(FRAMES, min(later) - self.next_ts)
+                    self.c["lost_frames"] += n
+                    paid = min(self.debt, n)
+                    self.debt -= paid
+                    if n > paid:
+                        self._write(b"\0" * (2 * (n - paid)), silent=True)
+                    self.next_ts += n
+                    continue
+                # Nothing later yet: the packet may only be late. Play silence to keep the
+                # loopback running, but keep the timeline where it is, so the packet still
+                # plays when it comes (the debt is paid back from a slot proven lost).
+                self._write(b"\0" * (2 * FRAMES), silent=True)
+                self.debt += FRAMES
+                if self.last_packet and self.now() - self.last_packet > 1.0:
+                    # The sender is gone: keep the loopback running on silence, wait for it.
+                    self.playing = False
+                    self.next_ts = None
+                    self.hi_ts = None
+                    self.debt = 0
+                    self.c["outages"] += 1
+                    self.sr = None
+                    self.jbuf.clear()
+            else:
+                self._write(b"\0" * (2 * FRAMES), silent=True)
+
+    def _write(self, data, ts=None, silent=False):
+        delay = self.sink.delay()
+        self.sink.write(data)
+        if silent:
+            self.c["silence_frames"] += len(data) // 2
+        elif self.sr and self.sr[0] == self.ssrc:
+            # When this frame reaches the loopback's capture side, against when it was captured.
+            cap = self.sr[1] + (ts - self.sr[2]) / RATE
+            self.lat_e2e.lat.append(self.now() + delay / RATE - cap)
+
+    def control(self):
+        """Every second: steer the loopback clock so that what is queued stays at the target."""
+        t = time.monotonic()
+        self.fill.append(self.sink.delay() + self.queued_frames())
+        if t - self.t_ctl < 1.0:
+            return
+        dt, self.t_ctl = t - self.t_ctl, t
+        if not self.playing or not self.fill:
+            self.fill = []
+            return
+        err_ms = (sum(self.fill) / len(self.fill) - self.target) * 1000 / RATE
+        self.fill = []
+        if err_ms > TRIM_MS:
+            # A backlog the clock steering would take minutes to drain (at its 1000 ppm limit,
+            # 1 ms a second): drop the oldest queued audio back to the target, once a second
+            # at most, and say so.
+            cut = min(self.queued_frames(), int((err_ms * RATE) // 1000))
+            cut -= cut % FRAMES
+            if cut > 0 and self.next_ts is not None:
+                new = self.next_ts + cut
+                self.jbuf = {k: v for k, v in self.jbuf.items() if k >= new}
+                self.next_ts = new
+                self.c["trimmed_frames"] += cut
+                log({"event": "rtp-recv-trim", "frames": cut})
+            self.integ = 0.0
+            return
+        # The fill integrates the rate error: 1 ppm moves it 1e-3 ms per second. Kp 20 and
+        # Ki 0.2 give a natural period of about 7 minutes at a damping of 0.7.
+        self.integ = max(-5000.0, min(5000.0, self.integ + err_ms * dt))
+        self.ppm = max(-1000.0, min(1000.0, KP * err_ms + KI * self.integ))
+        self.sink.set_shift(self.ppm)
+
+    def status(self):
+        c = self.c
+        expected = (self.max_seq - self.base_seq + 1) if self.base_seq is not None else 0
+        return {"ssrc": self.ssrc, "playing": self.playing, "packets": c["packets"],
+                "expected_this_stream": expected, "received_this_stream": self.received,
+                "lost_this_stream": max(0, expected - self.received),
+                "late": c["late"], "duplicates": c["duplicates"], "reordered": c["reordered"],
+                "lost_frames": c["lost_frames"], "silence_frames": c["silence_frames"],
+                "new_streams": c["new_streams"], "resyncs": c["resyncs"], "outages": c["outages"],
+                "malformed": c["malformed"], "foreign": c["foreign"],
+                "sender_reports": c["sender_reports"], "sender_time": self.time_note,
+                "fill_ms": round((self.sink.delay() + self.queued_frames()) * 1000 / RATE, 1),
+                "rate_shift_ppm": round(self.ppm, 1),
+                "sink_underruns": getattr(self.sink, "underruns", 0),
+                "sink_xruns": c["sink_xruns"], "trimmed_frames": c["trimmed_frames"]}
+
+
+def cmd_recv():
+    s = settings()
+    port = int(s["RTP_PORT"])
+    group = s["RTP_DEST"]
+    socks = []
+    for p in (port, port + 1):
+        sk = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sk.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, RCVBUF)
+        # The kernel's arrival time on each datagram, so a busy loop never shows as latency.
+        sk.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
+        sk.bind(("", p))
+        if socket.inet_aton(group)[0] & 0xF0 == 0xE0:
+            idx = socket.if_nametoindex(s["RTP_IFACE"]) if s["RTP_IFACE"] else 0
+            sk.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                          struct.pack("=4s4si", socket.inet_aton(group), b"\0" * 4, idx))
+        sk.setblocking(False)
+        socks.append(sk)
+    rtp, rtcp = socks
+
+    latency_us = 4 * int(float(s["RTP_TARGET_MS"]) * 1000)
+    out = os.environ.get("DRAWS_RTP_OUTPUT")
+    if out:
+        sink = SimSink(out, float(os.environ.get("DRAWS_RTP_SKEW_PPM", "0")),
+                       latency_us * RATE // 1_000_000)
+    else:
+        try:
+            sink = Loopback(s["RTP_LOOPBACK_CARD"], int(s["RTP_LOOPBACK_DEV"]),
+                            int(s["RTP_LOOPBACK_SUBDEVICES"]), latency_us)
+        except OSError as e:
+            die(f"{e}; is snd-aloop loaded with id={s['RTP_LOOPBACK_CARD']}?")
+        sink.set_shift(0)
+    rx = Receiver(s, sink)
+    rcvbuf = rtp.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    status_path = s["RTP_STATUS"]
+    run_s = float(os.environ.get("DRAWS_RTP_RUN_S", "0") or 0)
+    t_end = time.monotonic() + run_s if run_s else None
+    log({"event": "rtp-recv-start", "group": group, "port": port, "iface": s["RTP_IFACE"] or None,
+         "source": rx.source, "rcvbuf_bytes": rcvbuf, "sink": "file" if out else f"hw:CARD={s['RTP_LOOPBACK_CARD']},DEV={s['RTP_LOOPBACK_DEV']}"})
+    t_status = t_log = t_loop = time.monotonic()
+    loop_max = 0.0
+    while True:
+        m0 = time.monotonic()
+        loop_max = max(loop_max, m0 - t_loop)
+        t_loop = m0
+        r, _, _ = select.select([rtp, rtcp], [], [], 0.005)
+        t = time.time()
+        for sk in r:
+            while True:
+                try:
+                    pkt, anc, _, addr = sk.recvmsg(2048, socket.CMSG_SPACE(16))
+                except BlockingIOError:
+                    break
+                for level, kind, data in anc:
+                    if level == socket.SOL_SOCKET and kind == SO_TIMESTAMPNS and len(data) >= 16:
+                        sec, nsec = struct.unpack("=qq", data[:16])
+                        t = sec + nsec / 1e9
+                if sk is rtp:
+                    rx.on_rtp(pkt, addr, t)
+                else:
+                    rx.on_rtcp(pkt, addr)
+        rx.pump()
+        rx.control()
+        m = time.monotonic()
+        if m - t_status >= 5 or (t_end and m >= t_end):
+            t_status = m
+            st = rx.status()
+            st["utc"] = round(t, 3)
+            write_status(status_path, st)
+        if m - t_log >= 60 or (t_end and m >= t_end):
+            t_log = m
+            st = rx.status()
+            st["event"] = "rtp-recv"
+            st["latency_net_ms"] = rx.lat_net.take()
+            st["latency_to_loopback_ms"] = rx.lat_e2e.take()
+            st["loop_max_ms"] = round(loop_max * 1e3, 1)   # the longest pass of the loop
+            loop_max = 0.0
+            log(st)
+        if t_end and m >= t_end:
+            sink.close()
+            return 0
+
+
+def write_status(path, st):
+    if not path:
+        return
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(st, f, separators=(",", ":"))
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def main(argv):
+    if len(argv) != 2 or argv[1] not in ("send", "recv"):
+        die("usage: draws-rtp send | draws-rtp recv", 2)
+    try:
+        return cmd_send() if argv[1] == "send" else cmd_recv()
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
