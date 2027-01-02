@@ -365,8 +365,6 @@ run   greybeard-ale:apps/gale-web/e2e-roundtrip/payload-modes.spec.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/relay.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/roundtrip.spec.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/roundtrip.ts
-run   greybeard-ale:apps/gale-web/e2e-roundtrip/screenshots.spec.ts
-run   greybeard-ale:apps/gale-web/e2e-roundtrip/screenshots.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/services.spec.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/sheet.ts
 run   greybeard-ale:apps/gale-web/e2e-roundtrip/standin.ts
@@ -409,7 +407,6 @@ job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/pay
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/strip-fit.spec.ts
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/frames-tap.mjs greybeard-ale:apps/gale-web/e2e-roundtrip/frames.mjs greybeard-ale:apps/gale-web/e2e-roundtrip/frames.d.mts
 job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/services.spec.ts
-job system gale-roundtrip.service  greybeard-ale:apps/gale-web/e2e-roundtrip/screenshots.spec.ts greybeard-ale:apps/gale-web/e2e-roundtrip/screenshots.ts
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/harness_preflight.py greybeard-ale:tools/station_read.py greybeard-ale:tools/t1_inputs.py
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/agent_walk.py greybeard-ale:tools/load_guard.py greybeard-ale:tools/frontend_leg.py greybeard-ale:scripts/deploy_station.sh greybeard-ale:tools/deploy_station.py /etc/systemd/system/gale-roundtrip-preflight.service /etc/greybeard-ale/gale-roundtrip.env
 job system gale-roundtrip-preflight.service  greybeard-ale:tools/ale_leg.py greybeard-ale:tools/fresh_station.py greybeard-ale:tools/link_quality.py greybeard-ale:tools/mode_table.py greybeard-ale:tools/test_slot.py

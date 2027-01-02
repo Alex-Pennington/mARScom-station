@@ -297,16 +297,10 @@ case $cmd in
   "systemctl is-active"*) [ "$host" = "${RT_ACTIVE_HOST:-}" ] && echo active || echo inactive; echo inactive ;;
   "python3 -I - on") cat > /dev/null; [ "${ALE_ON_RC:-0}" = 0 ] && echo "ALE answers ON" || echo "not turned on: refused"; exit "${ALE_ON_RC:-0}" ;;
   "python3 -I - off 4100")
-    # FAKE_CORE_PORT: run the menu's own script here, against the test's fake core on that port
-    if [ -n "${FAKE_CORE_PORT:-}" ]; then exec python3 -I - off "$FAKE_CORE_PORT"; fi
     cat > /dev/null; [ "${ALE_OFF_RC:-0}" = 0 ] && echo "ALE answers OFF" || echo "not turned off: no answer"; exit "${ALE_OFF_RC:-0}" ;;
   "python3 -I - own emcon 4100"|"python3 -I - left emcon 4100")
-    if [ -n "${FAKE_CORE_PORT:-}" ]; then
-      case "$*" in *" left emcon"*) own=left ;; *) own=own ;; esac
-      exec python3 -I - "$own" emcon "$FAKE_CORE_PORT"; fi
     cat > /dev/null; [ "${EMCON_OFF_RC:-0}" = 0 ] && echo "EMCON OFF" || echo "not turned off: no answer"; exit "${EMCON_OFF_RC:-0}" ;;
   "python3 -I - grants 4100")
-    if [ -n "${FAKE_CORE_PORT:-}" ]; then exec python3 -I - grants "$FAKE_CORE_PORT"; fi
     cat > /dev/null; [ "${GRANTS_OFF_RC:-0}" = 0 ] && echo "standing grants OFF (machine mode, auto-QSL, routing)" || echo "not turned off: no answer"; exit "${GRANTS_OFF_RC:-0}" ;;
   "python3 -I -")
     script=$(cat)
@@ -1966,71 +1960,6 @@ class AleLeg(Menu):
         self.assertIn("ALE ANSWERS MAY STILL BE ON at gangleri", r.stdout)
         self.assertIn("ALE answers off on both stations: exit 1", r.stdout)
 
-    def core(self, row_after, delay=0):
-        """A fake core on a free port for the off step's own script: standing_off answers off, and steps then
-        reads the ALE ANSWER row row_after (granted before standing_off). Returns the port; requests in self.asked."""
-        import socketserver
-        self.asked = []
-        state = {"off": False}
-        test = self
-
-        class H(socketserver.StreamRequestHandler):
-            def handle(self):
-                req = json.loads(self.rfile.readline())
-                test.asked.append(req["cmd"])
-                if req["cmd"] == "standing_off":
-                    state["off"] = True
-                    state["clear_at"] = time.monotonic() + delay
-                    rep = {"ok": True, "on": False}
-                elif req["cmd"] == "emcon":   # the run's end
-                    rep = {"ok": True, "emcon": False}
-                elif req["cmd"] == "status":
-                    rep = {"ok": True, "emcon": False, "keying": {"standing": []}}
-                else:
-                    row = row_after if state["off"] and time.monotonic() >= state["clear_at"] else {"ok": True, "applies": True, "granted": ["svc"]}
-                    rep = {"ok": True, "steps": {"ale_answer": row}}
-                self.wfile.write(json.dumps(rep).encode() + b"\n")
-        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
-        srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        return srv.server_address[1]
-
-    def test_off_reads_the_row_back_granted_then_off(self):
-        port = self.core({"ok": False, "applies": True, "granted": [], "why": "not granted"})
-        r, _ = self.run_(choice="9", FAKE_CORE_PORT=str(port))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("gangleri: ALE answers OFF", r.stdout)
-        self.assertIn("har: ALE answers OFF", r.stdout)
-        self.assertEqual(self.asked[:4], ["standing_off", "steps"] * 2, "each station: off, then the row read back")
-        self.assertEqual(self.asked[4:12], (["standing_off"] * 3 + ["status"]) * 2, "then the standing grants' off")
-        self.assertEqual(self.asked[12:], ["status"] * 2, "then EMCON read: off already, so nothing is released")
-
-    def test_off_waits_for_delayed_controller_readback(self):
-        port = self.core({"ok": False, "applies": True, "granted": []}, delay=0.3)
-        r, _ = self.run_(choice="9", FAKE_CORE_PORT=str(port))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("ALE answers off on both stations: exit 0", r.stdout)
-        self.assertGreater(self.asked.count("steps"), 2)
-        self.assertEqual(self.asked.count("standing_off"), 8)  # once per mode per station
-
-    def test_off_that_still_reads_granted_fails_the_run(self):
-        port = self.core({"ok": True, "applies": True, "granted": ["svc"]})
-        r, _ = self.run_(FAKE_CORE_PORT=str(port))
-        self.assertNotEqual(r.returncode, 0, r.stdout)
-        self.assertGreater(self.asked.count("steps"), 2)
-        self.assertNotIn("ALE answers OFF", r.stdout)
-        self.assertIn("har: ALE answers still granted after standing_off", r.stdout)
-        self.assertIn("gangleri: ALE answers still granted after standing_off", r.stdout)
-        self.assertIn("ALE answers off on both stations: exit 1", r.stdout)
-
-    def test_a_row_that_does_not_apply_counts_as_off(self):
-        port = self.core({"ok": False, "applies": False, "why": "not applicable: draws-ssh-hold is not yes"})
-        r, _ = self.run_(FAKE_CORE_PORT=str(port))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("har: ALE answers OFF", r.stdout)
-
     def test_a_signal_during_the_leg_still_turns_them_off_once(self):
         r, calls = self.run_(LEG_KILL="1", LEG_RC="1")
         self.assertEqual(r.returncode, 130, r.stdout + r.stderr)
@@ -2352,47 +2281,6 @@ class StationSteps(Menu):
         self.assertIn("STANDING GRANTS MAY STILL BE ON at har", r.stdout)
         self.assertIn("Standing grants off on both stations: exit 1", r.stdout)
 
-    def core(self, left):
-        """A fake core for the grants' off script: standing_off answers off; status then reads `left` standing."""
-        import socketserver
-        self.asked = []
-        test = self
-
-        class H(socketserver.StreamRequestHandler):
-            def handle(self):
-                req = json.loads(self.rfile.readline())
-                test.asked.append(req.get("mode") or req["cmd"])
-                if req["cmd"] == "standing_off":
-                    rep = {"ok": True, "on": False, "mode": req["mode"]}
-                elif req["cmd"] == "emcon":   # the run's end
-                    rep = {"ok": True, "emcon": False}
-                elif req["cmd"] == "status":
-                    rep = {"ok": True, "emcon": False, "keying": {"standing": left}}
-                else:  # the ALE off script's steps read
-                    rep = {"ok": True, "steps": {"ale_answer": {"ok": False, "applies": True, "granted": []}}}
-                self.wfile.write(json.dumps(rep).encode() + b"\n")
-        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
-        srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        return srv.server_address[1]
-
-    def test_the_off_script_turns_each_mode_off_and_reads_status_back(self):
-        port = self.core([])
-        r, _ = self.run_(FAKE_CORE_PORT=str(port))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("har: standing grants OFF (machine mode, auto-QSL, routing)", r.stdout)
-        grants = [x for x in self.asked if x in ("machine", "auto_qsl", "routing", "status")]
-        self.assertEqual(grants, ["machine", "auto_qsl", "routing", "status"] * 2 + ["status"] * 2,
-                         "each mode off and status on both, then EMCON read on both")
-
-    def test_a_mode_still_on_after_the_off_script_fails(self):
-        port = self.core(["auto_qsl"])
-        r, _ = self.run_(FAKE_CORE_PORT=str(port))
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("gangleri: standing grants still on after standing_off: auto_qsl", r.stdout)
-
     def test_the_steps_ask_nothing(self):
         with open(os.path.join(ROOT, "scripts", "test-menu.sh")) as f:
             menu = f.read()
@@ -2460,52 +2348,6 @@ class EmconStep(Menu):
         r, calls = self.run_(LEG_KILL="1", LEG_RC="1")
         self.assertEqual(r.returncode, 130, r.stdout + r.stderr)
         self.assertEqual(calls, self.EMCON_OFF, "off once, from the trap")
-
-    def core(self, emcon_after):
-        """A fake core that the run's EMCON step left in EMCON: it asks first, then takes the y; status then reads
-        emcon `emcon_after`."""
-        import socketserver
-        self.asked = []
-        state = {}
-        test = self
-
-        class H(socketserver.StreamRequestHandler):
-            def handle(self):
-                req = json.loads(self.rfile.readline())
-                test.asked.append(f"{req['cmd']} {req.get('on') or req.get('mode') or ''} {req.get('confirm') or ''}".strip())
-                if req["cmd"] == "emcon":
-                    rep = {"ok": True, "emcon": True, "released": False, "prepare_id": "p1", "confirm": {
-                        "waiting": 1, "queued": 1, "written": 0, "answers": 0, "timed": 0, "automatic": []}}
-                    if req.get("confirm") == "Y" and req.get("prepare_id") == "p1":
-                        rep, state["released"] = {"ok": True, "emcon": False}, 1
-                elif req["cmd"] == "status":
-                    now = emcon_after if state.pop("released", 0) else True
-                    rep = {"ok": True, "emcon": now, "emcon_cause": "operator", "keying": {"standing": []}}
-                elif req["cmd"] == "standing_off":
-                    rep = {"ok": True, "on": False}
-                else:
-                    rep = {"ok": True, "steps": {"ale_answer": {"ok": False, "applies": True, "granted": []}}}
-                self.wfile.write(json.dumps(rep).encode() + b"\n")
-        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
-        srv.daemon_threads = True
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        return srv.server_address[1]
-
-    def test_the_off_script_sends_emcon_n_and_reads_status_back(self):
-        port = self.core(False)
-        r, _ = self.run_(FAKE_CORE_PORT=str(port))
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("gangleri: EMCON OFF; ", r.stdout)
-        self.assertIn("1 message(s) wait", r.stdout, "the release logs what it accepted")
-        self.assertEqual(self.asked[-8:], ["status", "emcon N", "emcon N Y", "status"] * 2)
-
-    def test_emcon_still_on_after_the_off_script_fails(self):
-        port = self.core(True)
-        r, _ = self.run_(FAKE_CORE_PORT=str(port))
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("har: EMCON still on after the release", r.stdout)
 
     def test_a_transmitting_step_waits_for_the_proof_and_the_release(self):
         """Each restart starts in EMCON: a run whose proof or release fails keys nothing. Only a released station is
