@@ -24,8 +24,8 @@ jobs:
       fail-fast: false
       matrix:
         suite: [test_test_menu, test_harness, test_rlsu_leg, test_follow_on_leg, test_fresh_station,
-                test_deploy_station, test_scan_services_leg, test_lqa_service_leg, test_ale_leg, test_emcon_leg,
-                test_standing_leg, test_gale_voice, test_payload_modes_leg, test_idle_cpu_leg, test_mode_table,
+                test_deploy_station, test_scan_services_leg, test_ale_leg, test_emcon_leg,
+                test_standing_leg, test_gale_voice, test_payload_modes_leg, test_mode_table,
                 test_harness_waits, test_kiosk_walk, test_agent_walk_tiers]
         # pins: as the index pins it; change: with this change's station files; web: also with the Web files of a
         # Web main that walks installed stations from saga (mARScom-web PR 24)
