@@ -58,6 +58,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -82,6 +83,33 @@ class CannotRun(Exception):
 
 def say(text):
     print(f"test_gale_key_late_controller_qemu: {text}", flush=True)
+
+
+class Interrupted(CannotRun):
+    pass
+
+
+_signalled = []
+
+
+def _on_signal(signum, _frame):
+    """SIGTERM and SIGHUP end the run like a condition not met: raised once, so every finally cleanup runs
+    (hosts.addr removed, qemu stopped, the nbd device released); a later signal is ignored."""
+    if _signalled:
+        return
+    _signalled.append(signum)
+    raise Interrupted(f"the run was ended by signal {signal.Signals(signum).name}")
+
+
+SIGNALS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def hold_signals():
+    return signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+
+
+def release_signals(old):
+    signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 def sh(cmd, check=True, timeout=120, **kw):
@@ -140,6 +168,24 @@ def nbd_is_ours(dev, overlay):
             return True
         time.sleep(0.5)
     return False
+
+
+def nbd_pid_is_ours(dev, overlay, since):
+    """True only when the device's server pid is the qemu-nbd this run started: its command line is exactly ours
+    (name, --connect=dev, --format=qcow2, and this run's own overlay, a path no other job has) and it started at or
+    after `since` (time.time() taken before our connect). Anything else, or anything unreadable, is not ours."""
+    name = nbd_name(dev)
+    try:
+        pid = int(open(f"/sys/block/{name}/pid").read())
+        argv = [a.decode(errors="replace") for a in open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0") if a]
+        stat_f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()
+        started = (float(stat_f[19]) / os.sysconf("SC_CLK_TCK")
+                   + next(float(ln.split()[1]) for ln in open("/proc/stat") if ln.startswith("btime ")))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return False
+    return (len(argv) == 4 and os.path.basename(argv[0]) == "qemu-nbd"
+            and argv[1:] == [f"--connect={dev}", "--format=qcow2", os.path.realpath(overlay)]
+            and started >= since - 2.0)  # 2 s: the tick and btime round to whole seconds
 
 
 def nbd_release(dev):
@@ -215,9 +261,13 @@ def fixture(overlay, dev, work):
     os.makedirs(mnt)
     connected = mounted = False
     try:
-        sh(["sudo", "-n", "qemu-nbd", f"--connect={dev}", "--format=qcow2", overlay])
+        since = time.time()
+        sh(["sudo", "-n", "qemu-nbd", f"--connect={dev}", "--format=qcow2", os.path.realpath(overlay)])
         if not nbd_is_ours(dev, overlay):
-            # Not ours (or never came up): never disconnect it, it may be another job's.
+            # Not confirmed ours. If the pid is our own qemu-nbd (exact command line, started after our connect),
+            # it is ours to release: a hung or slow connect must not leave our overlay attached. Otherwise never
+            # disconnect it, it may be another job's.
+            connected = nbd_pid_is_ours(dev, overlay, since)
             raise CannotRun(f"{dev} is not served by our qemu-nbd on {overlay} after connect (another job took it?)")
         connected = True
         t = time.monotonic()
@@ -228,7 +278,7 @@ def fixture(overlay, dev, work):
             fstype = sh(["sudo", "-n", "blkid", "-o", "value", "-s", "TYPE", part], check=False).stdout.decode().strip()
             if fstype not in ("ext4", "btrfs", "xfs"):
                 continue
-            sh(["sudo", "-n", "mount", part, mnt])
+            sh(["sudo", "-n", "mount", "-o", "nosuid,nodev,noexec", part, mnt])
             mounted = True
             if sh(["findmnt", "-n", "-o", "SOURCE", "--mountpoint", mnt], check=False).stdout.decode().split("[")[0].strip() != part:
                 raise CannotRun(f"{mnt} is not a mount of {part}")
@@ -258,16 +308,20 @@ def fixture(overlay, dev, work):
             mounted = False
         raise CannotRun(f"no root file system found on the overlay's partitions ({', '.join(parts) or 'none'})")
     finally:
-        if mounted:
-            sh(["sudo", "-n", "umount", mnt], check=False)
-        if connected:
-            nbd_release(dev)
+        held = hold_signals()  # a TERM or HUP while unmounting waits until the cleanup is done
+        try:
+            if mounted:
+                sh(["sudo", "-n", "umount", mnt], check=False)
+            if connected:
+                nbd_release(dev)
+        finally:
+            release_signals(held)
 
 
 # ---- 2. the VM ---------------------------------------------------------------------------------------
 
 def qemu_cmd(o, overlay, share, work):
-    return ["qemu-system-x86_64", "-nodefaults", "-machine", "q35,accel=kvm", "-cpu", "host",
+    return ["qemu-system-x86_64", "-nodefaults", "-no-user-config", "-machine", "q35,accel=kvm", "-cpu", "host",
             "-smp", str(o.smp), "-m", str(o.mem), "-display", "none", "-vga", "std",
             "-drive", f"file={overlay},if=virtio,format=qcow2",
             "-virtfs", f"local,path={share},mount_tag=hostshare,security_model=none",
@@ -293,7 +347,7 @@ def check_cmd(cmd, overlay, base, share, work):
     seen, i = {}, 1
     while i < len(cmd):
         a = cmd[i]
-        if a in ("-nodefaults", "-daemonize"):
+        if a in ("-nodefaults", "-no-user-config", "-daemonize"):
             seen[a] = seen.get(a, 0) + 1
             i += 1
             continue
@@ -309,7 +363,7 @@ def check_cmd(cmd, overlay, base, share, work):
             bad.append(f"{a} has a value the test does not use")
         seen[a] = seen.get(a, 0) + 1
         i += 2
-    for a in list(expect) + ["-nodefaults", "-smp", "-m", "-daemonize"]:
+    for a in list(expect) + ["-nodefaults", "-no-user-config", "-smp", "-m", "-daemonize"]:
         if seen.get(a, 0) != 1:
             bad.append(f"{a} appears {seen.get(a, 0)} times, not once")
     if re.search(r"guestfwd|hostfwd|netdev|audiodev|sound|usb|hda|ac97|sb16|virtio-net", " ".join(cmd), re.I):
@@ -479,16 +533,20 @@ def prepare(o, work, share):
             "gale_key_sha256": hashlib.sha256(key).hexdigest(), "controller": o.controller,
             "hosts": [h["name"] for h in hosts],  # names only: the addresses are in HOSTS_FILE, for the guest
             "base_image": {"size_bytes": size, "sha256": base_sha, "qemu_img_info_backing_chain": info_base}}
-    with open(os.path.join(share, HOSTS_FILE), "w", encoding="ascii") as f:
-        json.dump({h["name"]: h["addr"] for h in hosts}, f)
-    os.chmod(os.path.join(share, HOSTS_FILE), 0o644)
     write_conf(share, conf)
-    os.chmod(share, 0o777)
     say(f"base image sha256 {base_sha}")
     say(f"mode {conf['mode']}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']}, controller {o.controller}"
         + (f", uncommitted changes under tools, plans or scripts not shipped: {len([d for d in dirty if d])}"
            if any(dirty) else ""))
-    return conf
+    return conf, hosts
+
+
+def write_hosts(share, hosts):
+    """hosts.addr, made 0600 (never wider, not even for an instant) and written as late as possible: after the
+    fixture and the command line check, just before the VM boots. Removed in main's finally in every case."""
+    fd = os.open(os.path.join(share, HOSTS_FILE), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        json.dump({h["name"]: h["addr"] for h in hosts}, f)
 
 
 # The checks a PASS needs to have seen, by name: a guest that stopped early with exit 0 is never a pass.
@@ -498,11 +556,14 @@ REQUIRED_CHECKS = ("no network device: the guest's links are lo only",
                    "controller started: its next order is accepted",
                    "gale-key was not restarted (MainPID, InvocationID, NRestarts)",
                    "an order from a plain process is refused",
+                   "controller started: gale-key logged controller-found after gale-rx started, before the accepted order's reply",
                    "nothing keyed")
+GREEN_ONLY = ("controller started: gale-key logged controller-found after gale-rx started, before the accepted order's reply",)
+# ^ the red file (d90913f^) has no controller-found event (tools/gale_key.py logs it from d90913f): not required in red
 RED_LINE = "RED: controller started, order still refused"
 
 
-def report(share):
+def report(share, red_mode=False):
     checks = failed = 0
     cannot = None
     red = False
@@ -523,7 +584,7 @@ def report(share):
             say(RED_LINE)
         elif r.get("note") == "cannot run":
             cannot = cannot or r.get("reason")
-    return checks, failed, cannot, red, [n for n in REQUIRED_CHECKS if n not in names]
+    return checks, failed, cannot, red, [n for n in REQUIRED_CHECKS if n not in names and not (red_mode and n in GREEN_ONLY)]
 
 
 def main(argv=None):
@@ -549,10 +610,19 @@ def main(argv=None):
         say("CANNOT RUN: --work is inside the image's directory: keep the run apart from it")
         return EXIT_CANNOT
     share, overlay = os.path.join(work, "share"), os.path.join(work, "overlay.qcow2")
-    os.makedirs(share)
+    # The share is 0700: only this host user (qemu's user, the owner of every file in it) can enter it. 9p
+    # with security_model=none has the guest's operations done by qemu as that user, with the modes and owner the
+    # host shows, so 0700 is the tightest mode the share can have and still serve the guest (which writes
+    # result.jsonl there): the guest is asked only for what this user is. NOT DETERMINABLE without a boot: if the
+    # guest's station user is not uid-equal to this host user and the mount checks modes on the guest side, the
+    # guest cannot read the share and the run ends CANNOT RUN (never a pass); then the mode must be widened.
+    os.makedirs(share, mode=0o700)
+    os.chmod(share, 0o700)
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGHUP, _on_signal)
     con, code, t0 = None, EXIT_CANNOT, time.monotonic()
     try:
-        conf = prepare(o, work, share)
+        conf, hosts = prepare(o, work, share)
         sh(["qemu-img", "create", "-q", "-f", "qcow2", "-b", o.base, "-F", "qcow2", overlay])
         conf["overlay_qemu_img_info"] = sh(["qemu-img", "info", "-U", "--backing-chain", overlay]).stdout.decode(errors="replace")
         write_conf(share, conf)
@@ -560,6 +630,7 @@ def main(argv=None):
         say(f"fixture: sudoers drop-in for {user} on the overlay's {part} (throwaway overlay only)")
         cmd = qemu_cmd(o, overlay, share, work)
         check_cmd(cmd, overlay, o.base, share, work)
+        write_hosts(share, hosts)  # last thing before the boot
         sh(cmd)
         say(f"VM started ({o.mem} MB, {o.smp} CPUs); waiting for the console shell")
         con = Console(work)
@@ -576,6 +647,7 @@ def main(argv=None):
         say(f"CANNOT RUN: {e}")
         code = EXIT_CANNOT
     finally:
+        hold_signals()  # the cleanup below runs whole; a signal that came meanwhile is never delivered
         try:
             os.remove(os.path.join(share, HOSTS_FILE))  # the guest deleted it after reading; never left behind
         except OSError:
@@ -586,7 +658,7 @@ def main(argv=None):
             code = EXIT_CANNOT
         if os.path.exists(overlay) and not o.keep_overlay and state != "still running":
             os.remove(overlay)
-    checks, failed, cannot, red, missing = report(share)
+    checks, failed, cannot, red, missing = report(share, o.red)
     if cannot:
         say(f"CANNOT RUN: {cannot}")
         code = EXIT_CANNOT

@@ -193,17 +193,31 @@ def gale_key_events():
     return out
 
 
-def refusals():
-    return [f for e, f in gale_key_events() if e == "order-refused"]
+ORDER_CMD = ORDER["cmd"]                # the cmd every order of this test sends: only its refusals are counted
 
 
-def new_refusals(before, limit):
-    """The refusals gale-key logged after the first `before`: waits up to `limit` s for one to reach the journal."""
+def refusals(cmd=ORDER_CMD):
+    """gale-key's ORDER-REFUSED events for one cmd (the one the check sent): a refusal of another cmd is not counted."""
+    return [f for e, f in gale_key_events() if e == "order-refused" and f.get("cmd") == cmd]
+
+
+def reply_reason(rep):
+    """The reason in a reply, or None when the reply has none (then no refusal is matched on its reason)."""
+    r = rep.get("reason") if isinstance(rep, dict) else None
+    return r if isinstance(r, str) and r else None
+
+
+def new_refusals(before, limit, reason=None, contains=None, cmd=ORDER_CMD):
+    """The refusals of `cmd` gale-key logged after the first `before` (a count taken from refusals(cmd)), with
+    exactly `reason` when given (the reply's) and with `contains` in the reason when given: waits up to `limit` s
+    for one to reach the journal."""
     t = time.monotonic()
     while True:
-        got = refusals()
-        if len(got) > before or time.monotonic() - t >= limit:
-            return got[before:]
+        got = [x for x in refusals(cmd)[before:]
+               if (reason is None or x.get("reason") == reason)
+               and (contains is None or contains in str(x.get("reason")))]
+        if got or time.monotonic() - t >= limit:
+            return got
         time.sleep(1.0)
 
 
@@ -443,7 +457,7 @@ def body(c, share, conf):
     rep, _cg, _r = send_order([sys.executable, "-I", "-c", order_code()])
     c.check("controller stopped: an order is refused with the status's reason",
             refused(rep) and bool(why) and why[0] in str(rep.get("reason")), reply=rep)
-    logged = new_refusals(n0, 10)
+    logged = new_refusals(n0, 10, reason=reply_reason(rep))
     c.check("controller stopped: gale-key's journal records that refusal (ORDER-REFUSED) with the same reason",
             len(logged) == 1 and isinstance(rep, dict) and logged[0].get("reason") == rep.get("reason"),
             journal_reasons=[x.get("reason") for x in logged])
@@ -461,7 +475,7 @@ def body(c, share, conf):
         if rep is None or not looks_like_user_unit(cg):
             c.cannot(f"{name}: the transient user unit did not run the order (sender cgroup {cg!r}): {r.stdout[-300:]}")
         else:
-            logged = new_refusals(n1, 10)
+            logged = new_refusals(n1, 10, reason=reply_reason(rep))
             after = ask_unix(KEY_SOCK, {"cmd": "status"})
             c.check(name, refused(rep) and bool(why) and why[0] in str(rep.get("reason")) and len(logged) == 1
                     and after.get("controller_cgroup") == "unresolved",
@@ -469,6 +483,7 @@ def body(c, share, conf):
                     controller_cgroup=after.get("controller_cgroup"))
 
     # -- 4. the controller started with systemctl: its next order is accepted, gale-key not restarted --
+    events0 = len(gale_key_events())  # every event before this line was logged before gale-rx started
     sudo("systemctl", "start", CONTROLLER_UNIT)
 
     def controller_ready():
@@ -492,7 +507,17 @@ def body(c, share, conf):
         core_err = type(e).__name__  # the core answered an error or closed: what gale-key's journal shows decides
     accepted = (isinstance(rep, dict) and rep.get("ok") is True and bool(rep.get("prepare_id"))
                 and bool(((rep.get("confirm") or {}).get("phrase"))))
-    gk_refused = new_refusals(n2, 0 if accepted else 10)
+    events1 = gale_key_events()  # read at once after the reply: what it holds was logged before the reply
+    red = conf["mode"] == "red"
+    stopped = why[0] if why else None  # the stopped-controller reason of step 3 (gale-key's status and refusal)
+    if accepted:
+        gk_refused = new_refusals(n2, 0)
+    elif red:
+        # Red: a refusal counts only when it is a prepare refusal logged after the controller started (n2) and
+        # carries the stopped/unresolved-controller reason. Any other stays CANNOT RUN.
+        gk_refused = new_refusals(n2, 10, contains=stopped) if stopped else []
+    else:
+        gk_refused = new_refusals(n2, 10)
     if not accepted and not gk_refused:
         # No acceptance and no refusal by gale-key: the core or the controller stopped the order before gale-key.
         # The route this test needs is missing; that is reported, never passed and never worked around.
@@ -504,7 +529,14 @@ def body(c, share, conf):
             gale_key_refused=[r_.get("reason") for r_ in gk_refused])
     c.check("controller started: gale-key refused no order from it", not gk_refused,
             refused=[r_.get("reason") for r_ in gk_refused])
-    if conf["mode"] == "red" and not accepted and gk_refused:
+    if not red:
+        # Green only (the red file, d90913f^, has no such event): gale-key found the controller late, logged
+        # after gale-rx started and before the reply to the accepted order. Once only, before the reply.
+        found = [i for i, (e, _f) in enumerate(events1) if e == "controller-found"]
+        c.check("controller started: gale-key logged controller-found after gale-rx started, before the accepted order's reply",
+                accepted and len(found) == 1 and found[0] >= events0,
+                accepted=accepted, events_before_start=events0, found_at=found, events_at_reply=len(events1))
+    if red and not accepted and gk_refused:
         c.result(RED_LINE, reasons=[r_.get("reason") for r_ in gk_refused], core_reply_ok=(rep or {}).get("ok"),
                  core_error=core_err)
     c.note("gale-key's events after the controller started", events=[e for e, _f in gale_key_events()][-20:])
@@ -541,7 +573,7 @@ def body(c, share, conf):
             c.cannot(f"an order from {who} is refused: the transient user unit did not run the order "
                      f"(sender cgroup {cg!r}): {r.stdout[-300:]}")
             continue
-        logged = new_refusals(n3, 10)
+        logged = new_refusals(n3, 10, reason=reply_reason(rep))
         c.check(f"an order from {who} is refused", refused(rep) and bool(unit) and unit in str(rep.get("reason"))
                 and not (why and why[0] in str(rep.get("reason"))) and len(logged) == 1,
                 reply=rep, exit=r.returncode, sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
