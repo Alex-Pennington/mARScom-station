@@ -108,7 +108,7 @@ class StationSide(tgk.InProcess):
         self.srv.bind(self.path)
         self.srv.listen(4)
         self.stop = False
-        self.served = []
+        self.served, self.replies = [], []
         t = threading.Thread(target=self.serve, daemon=True)
         t.start()
         self.addCleanup(self.close)
@@ -133,6 +133,7 @@ class StationSide(tgk.InProcess):
                 req = json.loads(buf.split(b"\n", 1)[0])
                 self.served.append(req.get("cmd"))
                 rep = self.s.handle(req, os.getuid() + 1, os.getpid())
+                self.replies.append((req.get("cmd"), rep))
                 conn.sendall((json.dumps(rep) + "\n").encode())
 
     def ssh(self, argv, input=None, **kw):
@@ -153,6 +154,11 @@ class StationSide(tgk.InProcess):
         self.assertIn("PASS gangleri: a prepare order from a process outside the controller's unit: refused", out)
         self.assertIn("PASS gangleri: after: nothing keyed", out)
         self.assertNotIn("key-up", self.events())
+        # the refusal is the source check's, not a gate after it: gale-key names the controller and not the core
+        for cmd, rep in self.replies:
+            if cmd in ("key", "prepare"):
+                self.assertIn("orders come from the station controller only", rep.get("reason", ""), (cmd, rep))
+                self.assertNotIn("the core does not answer", rep.get("reason", ""), (cmd, rep))
 
     def test_the_same_order_from_the_controller_s_unit_is_not_refused_as_outside_it(self):
         """The check tells the two apart: with the peer in the controller's unit the orders pass the source check
@@ -162,6 +168,12 @@ class StationSide(tgk.InProcess):
         self.assertEqual(rc, 1, out)
         self.assertIn("refused by a later gate", out)
         self.assertNotIn("key-up", self.events())
+        # the source check let the order by: the refusal is a later gate's (here the core's status, which nothing
+        # answers in this fixture), and it does not name the controller
+        for cmd, rep in self.replies:
+            if cmd in ("key", "prepare"):
+                self.assertNotIn("orders come from the station controller only", rep.get("reason", ""), (cmd, rep))
+                self.assertFalse(rep.get("ok"), (cmd, rep))
 
 
 class Ssh(unittest.TestCase):

@@ -38,7 +38,7 @@ c2enc, c2dec or gale-tx is missing or fails. On failure nothing is left at the o
 Where the coders are: GALE_C2ENC and GALE_C2DEC, else GALE_CODEC2_ROOT/usr/bin (a root
 that Ubuntu's codec2 and libcodec2-1.2 packages were unpacked into; its library directory
 then goes on LD_LIBRARY_PATH), else c2enc and c2dec on PATH (Ubuntu noble: apt install
-codec2). The module's top level is standard library only, so gale-term imports it.
+codec2). The module's top level is standard library only.
 """
 import argparse
 import json

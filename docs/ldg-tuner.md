@@ -7,7 +7,7 @@ simulator of the tuner, and `tests/test_ldg_tuner.py` tests the one against the 
 
 Section 5 is the **socket contract**. It is written so that a separate team can implement the
 client side without asking: the owner of appliance-core (phoenix_nest_mars, `src/appliance-core`,
-the core on port 4100) forwards its tuner commands to this socket. gale-term's screen is built
+the core on port 4100) forwards its tuner commands to this socket. gale-web's tuner screen is built
 against the simulator behind the same socket.
 
 Every point the manual leaves open is marked **UNVERIFIED** here and in the code, and is
@@ -23,7 +23,7 @@ port is opened on any host.
      │                  │ DB-9 (TX, RX, RTS, CTS)
   SCU-17 (CAT)       USB-serial adapter
      │                  │
-  gale-rx / gale-key  ldg-tuner daemon ── control socket ── appliance-core (forwards) ── gale-term
+  gale-rx / gale-key  ldg-tuner daemon ── control socket ── appliance-core (forwards) ── gale-web
 ```
 
 The tuner's port and the radio's CAT port are separate devices. The daemon never opens the
@@ -378,7 +378,7 @@ Timeouts and retries (`Timing`):
    radio unkeyed and no carrier, the tuner read 0.09 W forward once and 0.00 W later, and
    0.12 W reflected. At 0.1 W, that sensor noise failed the walk's step 4 idle check.
    `RF_ON_CW` is the one limit. It serves this forward check and the walk's step 4 idle check,
-   which tests forward and reflected power. gale-term's `TUNER_RF_ON_W` is held equal to it.
+   which tests forward and reflected power.
    gale-key's unkeyed check (the keyed probe) stays the primary guard. 1 W is far below any
    real carrier.
 
@@ -395,15 +395,14 @@ Timeouts and retries (`Timing`):
    - **The daemon on a real port** builds `TxGate(False)`, whatever the configuration says.
      `tuner_tune` there always answers `refused-tx-locked`. A real-port configuration with
      `tx-unlocked = yes` is refused at start as `bad-config`, so a stale `yes` fails closed.
-   - **The daemon under `serve --simulate`** still reads `tx-unlocked`. That serves gale-term's
-     and gale-web's tuner screens against the simulator. No port is opened there and nothing can
+   - **The daemon under `serve --simulate`** still reads `tx-unlocked`. That serves
+     gale-web's tuner screen against the simulator. No port is opened there and nothing can
      key.
 
    No socket command opens the gate, and nothing in this tool writes the configuration.
    `tests/test_ldg_tuner.py` (`test_no_socket_command_opens_the_gate`) and
    `tests/test_ldg_tune_walk.py` (class `Gate`) pin all of this. Even with the gate open:
-   - `tuner_tune` needs `confirm` to be exactly the string `"Y"`, which the operator's keyboard
-     y produces in gale-term.
+   - `tuner_tune` needs `confirm` to be exactly the string `"Y"`.
    - The opcodes 5 and 6 leave `_send` only from `Tuner.tune`.
 
    - Immediately before the 5 or 6 frame, `Tuner.tune` reads forward power (60). Above 25 W

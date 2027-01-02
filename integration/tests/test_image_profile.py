@@ -124,7 +124,7 @@ class FactoryProfile(unittest.TestCase):
         for name in files(source):
             self.assertTrue(filecmp.cmp(source / name, image / name, shallow=False), name)
         self.assertEqual((plan / "targets").read_text().split(), ["ale-scan", "ale-engine"])
-        tools = ("gale_term.py gale_ctl.py gale_msg.py lqa_db.py repair_captures.py daylog.py "
+        tools = ("gale_ctl.py gale_msg.py lqa_db.py repair_captures.py daylog.py "
                  "ale_health.py gps_pps.py gale_key.py cat_guard.py radio_mode.py services.py "
                  "gale_voice.py sdr_input.py").split()
         self.assertEqual((plan / "install.list").read_text().splitlines(), [

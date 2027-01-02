@@ -729,7 +729,7 @@ class Enable(Base):
 
 
 class RestartOrder(Base):
-    """Review M3: gale-key asks systemd for the controller's control group once, when it starts
+    """Review M3: gale-key asks systemd for the controller's control group when it starts
     (docs/gale-tx.md), so the controller is restarted first and is active before gale-key's
     restart is asked; then the core. Each is checked, and a run that leaves one down fails."""
 

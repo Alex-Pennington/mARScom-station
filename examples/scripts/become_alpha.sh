@@ -59,8 +59,8 @@
 #   radio      SDRplay API 3.15 (/opt/sdrplay_api, /usr/local/lib, /usr/local/include),
 #              the SoapySDRPlay3 module, sdrplay.service left disabled (the scanner
 #              starts it on demand), 66-sdrplay.rules, the two RSP2 kernel settings
-#   units      appliance-core (127.0.0.1:4100), gale-term on tty1 (not when the gale-web
-#              kiosk owns tty1: then getty@tty1 is left alone), multi-user default
+#   units      appliance-core (127.0.0.1:4100), getty@tty1 left alone (the gale-web
+#              kiosk owns tty1 where it is installed), multi-user default
 #              target, persistent journal, smartd, alpha-prune-runs timer,
 #              alpha-wwv-live and the wwv-live user unit (not enabled, as on Alpha)
 #
@@ -94,7 +94,7 @@
 #                        --dry-run prints it
 #
 # A one-time bootstrap. Once the station exists, its files belong to the lanes that run them
-# (the scanner, gale-term and the core, the kiosk...), and this script must not put Alpha's
+# (the scanner, the core, the kiosk...), and this script must not put Alpha's
 # copies back over theirs. So it refuses, and changes nothing, with "this station is already
 # set up; its files now belong to their lanes", when either holds (on ROOT, / or the
 # --target-root):
@@ -104,15 +104,15 @@
 # --check-host and --packages do not change the station's files and are not refused.
 #   --force-rebootstrap  run anyway. DESTRUCTIVE to the lanes' changes: every file this script
 #                        installs is put back to Alpha's copy where it differs (the core's
-#                        launcher and unit, the tty1 drop-in, the units, the firewall...)
+#                        launcher and unit, the units, the firewall...)
 set -euo pipefail
 umask 022
 
 usage() { sed -n '3,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p}' "${BASH_SOURCE[0]}"; }
 
 # kiosk_present ROOT: 0 when the gale-web kiosk owns tty1 on the system at ROOT ("" or / for
-# this one): gale-kiosk.service in any systemd unit path, or a user gale-kiosk. Then this
-# script neither installs gale-term's getty@tty1 drop-in nor touches getty@tty1.
+# this one): gale-kiosk.service in any systemd unit path, or a user gale-kiosk. This script
+# never touches getty@tty1 and installs no drop-in for it; it only says which holds.
 # scripts/station_setup.sh asks the same question through this function.
 KIOSK_UNIT=gale-kiosk.service KIOSK_USER=gale-kiosk
 kiosk_present() {
@@ -812,7 +812,8 @@ RS=(rsync -a -O --no-devices --no-specials --ignore-existing --numeric-ids
     --exclude=/.local/share/ice/ --exclude=/.local/share/applications/ --exclude=/.local/state/
     --exclude='/.ssh/*.bak-*' --exclude=/.ssh/known_hosts.old
     --exclude=/.local/lib/greybeard-ale/m110a_tx_file
-    --exclude=/.local/lib/greybeard-ale/appliance-core-launch)
+    --exclude=/.local/lib/greybeard-ale/appliance-core-launch
+    --exclude=/gale-term/)
 [ "$DRY" = 1 ] && RS+=(--dry-run)
 if [ "$DRY" = 1 ] && [ ! -d "$T/home/operatora" ]; then
   N=$(cd "$UPPER/home/operatora" && find . -mindepth 1 | wc -l)
@@ -878,9 +879,8 @@ if kiosk_present "$T"; then
   say "tty1 belongs to the gale-web kiosk; left alone"
   TTY1="the gale-web kiosk on tty1 (left alone)"
 else
-  sed "s#/run/user/1000/#/run/user/$OPERATORA_UID/#g" "$(src etc/systemd/system/getty@tty1.service.d/gale-term.conf)" \
-    | put_text /etc/systemd/system/getty@tty1.service.d/gale-term.conf 644 0 0
-  TTY1="gale-term on tty1"
+  say "no gale-web kiosk; tty1 left alone"
+  TTY1="tty1 left alone (no gale-web kiosk)"
 fi
 copy_up etc/systemd/journald.conf.d/60-alpha.conf 644 0 0
 copy_up etc/systemd/system/alpha-prune-runs.service 644 0 0
@@ -920,10 +920,10 @@ if [ "$HOSTCMDS" -gt 0 ]; then
 else
   say "changes: $CHANGES"
 fi
-say "operatora: uid $OPERATORA_UID, groups ${OPERATORA_GROUPS[*]}, password locked; login by ssh key on wg0 or from saga on the LAN, $TTY1"
+say "operatora: uid $OPERATORA_UID, groups ${OPERATORA_GROUPS[*]}, password locked; login by ssh key on wg0 or from saga on the LAN; $TTY1"
 cat <<EOF
 [become-alpha] still left:
-[become-alpha]   - REBOOT. The hostname alpha, $TTY1, the console-only boot
+[become-alpha]   - REBOOT. The hostname alpha, the console-only boot
 [become-alpha]     (multi-user.target), operatora's user units (linger) and the persistent journal
 [become-alpha]     take effect at the next boot. wg0 comes up with NetworkManager once a
 [become-alpha]     network is there ($LAN_CONN on eno1, or ZULU with a Wi-Fi adapter).
@@ -938,13 +938,14 @@ cat <<EOF
 [become-alpha]   - The RSP2 and the GPS PPS board move from Alpha to voror.
 [become-alpha]   - Alpha stays off for good: two machines with one WireGuard key fight.
 [become-alpha] notes:
-[become-alpha]   - The builds (~/greybeard-ale/build, ~/wwv-live, gale-term, the core) came over as
+[become-alpha]   - The builds (~/greybeard-ale/build, ~/wwv-live, the core) came over as
 [become-alpha]     Alpha built them, -march=native on a Celeron N2930 (Silvermont). Coffee Lake
 [become-alpha]     runs every instruction Silvermont has. They were not rebuilt.
 [become-alpha]   - Receive only: m110a_tx_file was left out; gale-tx is there as Alpha had it
 [become-alpha]     (it writes WAV files and keys nothing). Nothing that keys is enabled.
-[become-alpha]   - operatora's uid here is $OPERATORA_UID, not Alpha's 1000: gale-term.conf and
-[become-alpha]     appliance-core-launch were rewritten to /run/user/$OPERATORA_UID/ale-scan.sock.
+[become-alpha]   - gale-term (~/gale-term) was left out: it has been removed.
+[become-alpha]   - operatora's uid here is $OPERATORA_UID, not Alpha's 1000:
+[become-alpha]     appliance-core-launch was rewritten to /run/user/$OPERATORA_UID/ale-scan.sock.
 EOF
 for l in "${LEFT[@]}"; do say "  ! $l"; done
 if [ "$REAL" = 1 ]; then

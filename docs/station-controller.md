@@ -943,6 +943,14 @@ above).
   A net call-up can also bind `required_channel` to its non-ARQ submission.
   The controller selects its channel as usual and refuses the submission if the
   selected label differs from that requirement.
+  The core names the message's recipient in `recipient` with every submission, and the reply repeats it.
+  While a 5066 link is up, an operator's message goes on that link with ARQ. The link reaches one
+  station, so a message for another station, for all stations or with no recipient is refused
+  before anything is keyed. The controller knows the linked station only by its addresses in the
+  service's 5066 peer map. A message for the linked station under a call that is not in that map is
+  refused too, and the reason says that the station does not know the call as an address of the
+  linked station. The controller does not guess a match. The operator ends the link, then sends the
+  message again.
   For SAP 14 the request also carries `standing` (`machine`, `routing` or
   `auto_qsl`). The binding is to the submitting process, service, SAP,
   connection and U_PDU digest. SAP 13 does not carry a standing mode.
@@ -1144,7 +1152,7 @@ recording, never wait on it.
 These are not offered to the networking controller.
 
 - `{"cmd":"tune","claim":"C-1a2b","service":"S","channel":"<LABEL>"}` moves the radio under a
-  claim, for station tools and bench steps (gale-term, the installer's bench check). It is
+  claim, for station tools and bench steps (the installer's bench check). It is
   Data link (channel selection), set in Physical: frequency, then mode DIG, then frequency
   again, and both read back (`tools/gale_rx.py`, `Runner.tune`). The controller then tells the
   tuner daemon the channel. Refusals: "tune needs a claim", "claim C is a T claim, not S",
@@ -1308,7 +1316,7 @@ is.
   the controller makes the step and holds the grant ("The called station's answer on a radio head"). `--fresh` walks it after DUMMY LOAD on the station
   where it applies, T2 reads the row, and the test menu turns `ale` off (`standing_off`) when its run
   ends, pass or fail. The core takes it as its sixth step.
-- **No other caller.** gale-term, the installers and station tools have no step request of their
+- **No other caller.** The installers and station tools have no step request of their
   own. No program asks for a step on a schedule, for an automatic mode or under a standing grant.
 
 ## ALE link control (Data link: the ALE sublayer)
@@ -1724,7 +1732,8 @@ EMCON checks apply. The controller's record port and the core's per-service Unix
 Leave the appliance-core launcher settings alone.
 
 **EMCON (#160, #168).** EMCON ends this station's 5066 link with nothing on the air, on a station with `gale-key` and
-on a radio head. A radio head's grants and gates are in "The called station's answer on a radio head".
+on a radio head. A radio head's grants and gates are in "The called station's answer on a radio head". A frame that
+is on its way on a radio head is stopped and cut ("EMCON on a radio head").
 
 - The controller asks the core for EMCON before it orders each transmission. Under EMCON it orders none. `gale-key`
   refuses one too.
@@ -2411,6 +2420,7 @@ head the controller does them, with gale-key's own rules:
 - **EMCON is checked again at the moment of the send**, just before draws-send: the core's
   `status` on its local API (gale-key's host file's `core-api`, default 127.0.0.1:4100), within
   0.5 s. EMCON on, or a core that does not answer, rejects the send as not keyed.
+- **EMCON while a frame is on its way** stops it and cuts it ("EMCON on a radio head", below).
 - **Each send's times** go on its `status.last` entry, as `unit_times`, for T3's order-to-air
   measurement (docs/test-procedure.md, section 4). Har's clock gives `order` (`unit_order` begins),
   `gate_end` (the DUMMY LOAD attestation read back), `send_start` and `send_end` (draws-send started and
@@ -2436,6 +2446,151 @@ sounding from Har on 2026-11-29 was a burst file made with `tests/make_ale_wav.c
 sent with the unit's own draws-send, not through the controller.
 
 The unit is tested on the dummy load only (Alex, 2026-11-28).
+
+### EMCON on a radio head (mARScom-station#178)
+
+This applies to each frame that the controller gives to `draws-send`: a message, an ALE call, an acknowledgment, an
+answer, a TWAS and a 5066 frame. gale-key does this itself on its own stations. A dry run keys nothing and has none
+of it. The release key cuts nothing. The engineering tools that key the unit are not part of it.
+
+**When.** While a frame is on its way, the controller asks the core for EMCON (`{"cmd":"emcon"}`) at once and then
+each second, from a thread of that frame. The core's `revoke` of all grants makes it ask at once. As gale-key does, it
+cuts when EMCON is on, and also when the core does not answer within 0.5 s. After F11, a frame can still start in
+the time until the next question (1 s at most). It is then cut.
+
+**The links.** When this question reads "EMCON is on", the controller also ends the links, as the loop does. This
+holds when F11 is pressed on and off again at once: the 5066 node does not send the cut frame again. A core that does
+not answer ends no link, as with gale-key. The node can repeat the data when the core says again that EMCON is off.
+
+**No start.** Each frame has a go file beside its WAV (`WAV.go`, `DRAWS_SEND_GO`). The Pi asks `go?` as its last act before PTT on. The go file is a FIFO, and `draws-send` reads it in
+its timed go (`DRAWS_SEND_GO_WAIT=1`) only when the Pi asks. So the controller sees the question at that moment, asks
+the core for EMCON, and writes `go` or `stop`. No frame that asks `go?` starts after F11.
+
+- `go` only when the core says now that EMCON is off, the frame has no cut, its go file is not removed (EMCON, or the
+  end of its link) and its watch runs. A core that does not answer means `stop`.
+- A reader that already waits when the file is removed still gets `stop`.
+- A prepared RLSU reply keeps its timed go, a plain file. EMCON is asked just before its `go` is written.
+- F11 between `go` and PTT on ends in a cut.
+
+**An answer, an acknowledgment and a channel reply** have a short reply window (mARScom-station#25). They ask `go?`
+as each other frame does, and the core has 50 ms to say that EMCON is off: else `stop`. Their watch of the connection
+is started only once `go` is written, and is not waited for. It begins about 0.1 s after `go` over a held connection,
+and up to some seconds after it without one or over a slow network. In that time, or when the watch never starts,
+nothing but F11 and the Pi's limit ends the frame.
+**Is the connection held?** `status.unit_ssh` reads `"held": false`, with `why`, when no master ran at the check
+after the last send. (`"ssh": "held"` in a send's `unit_times` says only that the setting is in use.)
+`ANSWER_ASKS_GO` in `tools/gale_rx.py` is the one switch: off, they ask no `go?`, and one that is on its way to the Pi
+at F11 can start and is then cut after a short time on the air.
+
+**The cut.** One order to the Pi, over the same ssh as the tune. The controller sends the script, so nothing is
+installed on the Pi.
+
+1. PTT off (`draws-ptt off`). It waits for nothing.
+2. Stop the frame's own send program and its player. The controller gives `draws-send` the WAV under a name with a
+   token that is used once (`tx-TOKEN.wav`, a link beside the WAV). The send program is the process of the ssh user
+   that has this name and `PI_TXWAV` in its arguments. Its player is its child, in the same ssh session. TERM, then
+   KILL after 1 s. Nothing is stopped by program name alone. A `draws-ptt off` and the held player's service
+   (`draws-txplay`) are never signalled. A send program that needed KILL leaves its watchdog (sleep, then PTT off),
+   which could cut a later frame short. It is ended only after the proof: our processes gone and the pin low. Without
+   the proof it stays, as a guard. The script says which watchdogs it noted before its first signal, and the
+   controller gives them to its next script, which can no longer find them by the send program.
+   **Known limit:** when no order gives the proof, the watchdog stays. It can then take PTT from a frame that starts
+   within 2 minutes after a new start of gale-rx. The watch's own cut gives no watchdogs to the controller.
+   A send program that is gone when the cut starts leaves its watchdog with no sure sign, and no order ends it.
+3. PTT off again after each step, also when the step fails or hangs.
+4. Wait at most 1 s for the transmit lock to be free. Then PTT off again, and read the pin.
+
+The cut uses the `draws-ptt` beside `PI_TXWAV`, not `DRAWS_PTT` of `station.env`.
+
+**Proof.** A frame is `cut` only when an order found its send program, its processes are gone, the transmit lock is
+free and the pin reads low. Finding nothing shows nothing: the frame can have gone to its end, or not have started.
+So F11 in a frame's last moment can read "not known" and stop the sends until gale-rx starts again; this is the safe
+side. Without a proof, the controller orders the cut again, each second, for at most 130 s, and stops early when
+`draws-send` has ended and nothing is left on the Pi. The Pi's own limit (`TX_MAX_SECONDS`, 120 s) has ended the
+frame before that. When the first order has no answer after 1 s, a second one runs beside it over a connection of its
+own. An order that was not heard to its end can still run on the Pi. With a proof from another order, or when nothing
+was keyed, the controller waits until that script cannot run any more (14 s), and then gives the result. Without one,
+the result is "not known". "run to its end" needs the program's PTT off before the earliest PTT off that any order can
+have given, and an answer from each order. If a result of
+`draws-send` is not known, the controller continues to ask for EMCON for those 130 s and can still cut the frame. A
+`draws-send` that does not end 2 s after the last cut order is ended on this host.
+
+**The watch of the connection.** One more script of the controller's own runs on the Pi beside each frame, over the
+same ssh. Nothing is installed. The controller sends it a line each 0.5 s, from a thread of that frame, so a slow
+main loop, core or log does not stop the lines.
+
+- No line for 5 s is silence. The end of its input (gale-rx ended, ssh closed) is silence too. The watch then stops
+  the frame with the cut above. In frames of 118 s with real packet loss, gaps of 1, 2 and 2.5 s never cut (2.5 s:
+  27 of 27). From a gap of 3 s a cut is possible (3 s in one of three series, 3.5 s in two of three): after a loss
+  TCP waits longer before each repeat, so the silence is longer than the gap. With the connection lost for good, PTT
+  is off 4.6 to 4.8 s after the loss.
+- It touches nothing while no process has the frame's token, so it never reaches the next frame. It ends after the
+  line "end", after its cut, or when no line came for 135 s.
+- A frame that asks `go?` gets its go only when the watch says that it runs (waited for at most 1 s at `go?`). A
+  watch that does not start means: not keyed.
+- An answer, an acknowledgment and a prepared RLSU reply do not wait for it. The log (`unit-watch`,
+  `why_code=not-there`) says when it did not run.
+- A frame that the watch cut reads "not known". So does a frame for which a watch that ran does not say what it did.
+  After the line "end" the controller waits 7 s for that answer from a watch that was ready, so a gap at a frame's
+  end does no harm. A frame does not wait for a watch that is not ready at its end.
+- After a lost connection the controller sends no "end", and the watch cuts what is left of the frame.
+- **A network gap of 3 s or more can cut a good frame without F11.** The screen says "not known", and no send goes
+  to the unit until gale-rx starts again. When the watch ran and did not answer, the text says that the connection to
+  the Pi was lost and that the watch stops the frame about 5 s after that; it does not say that it did.
+
+**Start again after a halt.** The screen tells the operator to check that the radio does not transmit and then to turn
+the station computer off and on: the service starts with the computer. No button and no command is on the screen. At
+a terminal, `sudo systemctl restart gale-rx.service` does the same for gale-rx alone.
+Each new start of gale-rx clears the stop, without the operator's check. This is also so after a crash (systemd
+starts it again after 30 s, `Restart=on-failure`) and after a deploy.
+
+**The next frame.** PTT off works on the pin, not on a frame. A frame has no result, and no next frame is ordered to
+the unit, before its cut orders have stopped.
+
+**What the operator reads.** The `why` of the send (`status.last`, the ALE outcomes, the node's frame) and the log
+(`unit-send` with `why_code`, and `unit-cut` for each cut order):
+
+| `why_code` | Meaning | Effect |
+|---|---|---|
+| `not-keyed` | The Pi or `draws-send` says that nothing was keyed, or nothing was ordered | As not keyed |
+| `cut` | The proof above. Part or all of the frame can have gone out. The reason begins "cut on the air:", as the core puts "not keyed by the station controller:" before it | The send is rejected. Nothing stops later sends |
+| `run-to-end` | The Pi's transmit line shows PTT off before the time of the first cut order | As sent |
+| `not-known` | All other cases | As "may have gone out": no send to the unit until gale-rx is restarted |
+
+An exit code of `draws-send` alone is not proof of "not keyed" either: a program that is ended by TERM after PTT off
+can end with 2. Once "go" can have reached the Pi, exit 2 is "may have gone out". After a cut, by EMCON or by the
+watch, exit 2 and 3 prove nothing. A result with a transmit line is never "not keyed". Exit 2 with no confirmed
+copy is draws-send's own, from before any key, when no "go" can have been written.
+
+**Not keyed, and no halt**, when no "go" can have reached the Pi: the frame's go file is a FIFO, there is no
+transmit line, and either the controller wrote no "go" (the Pi asked, or the program ended by itself), or
+`draws-send` ended by SIGPIPE at its write of the answer, as after a network gap at `go?`. The controller writes
+"go" only within 1.2 s of `draws-send`'s read; later it writes "stop". The core has 0.5 s for the whole question
+(50 ms for a short frame). A prepared RLSU reply's plain go file counts as written.
+**Limit:** so exit 2 of such a reply stops the sends: a real one after a confirmed copy, and also one from settings
+that `draws-send` finds missing before any copy.
+The same holds after a cut that has the proof ("Proof", above): with no "go" written, no transmit line and no
+"may have gone out" from `draws-txwav`, the frame is `not-keyed`, not `cut`, and nothing stops later sends.
+That holds only when the Pi has asked `go?` for this frame, or for an earlier one since gale-rx started. A frame
+that ends with exit 0 and was never asked takes that mark away and logs `pi-does-not-ask-go`.
+**Limit:** a connection lost during the copy reads "may have gone out" and stops the sends.
+**The Pi must ask `go?`** for this to hold: its `station.env` has no `DRAWS_TXWAV_GO=0` line, and its `draws-txwav`
+is the current one. A Pi that keys without asking can fail after PTT on with no transmit line. Until the Pi has asked once since gale-rx started,
+exit 2 after a confirmed copy, of a frame that was not asked, reads "may have gone out"; so does exit 3 after a cut
+that has no proof. Exit 3 with no cut stays "nothing was keyed": the Pi's keying is off. Once a frame has run to exit 0 with no question (or left a transmit line, or `draws-txwav` said "may have
+gone out"), every such end reads "may have gone out" and stops the sends. **Limit:** until then, on such a Pi, EACH
+frame that fails with another code (the player fails) can read "nothing was keyed", not only the first one.
+
+**A frame longer than 119.75 s** (the Pi's `TX_MAX_SECONDS` less the PTT lead and tail) is refused before its
+order. On a radio head the 5066 node's longest transmission (`s5066-max-tx-ms`) is 100000 ms at most.
+**Limit:** the 100000 ms is not measured: no WAV of the largest frame was made.
+
+After a cut order, exit 0 of `draws-send` alone does not mean "sent". PTT off by itself does not stop the send
+program, which then ends with exit 0.
+
+**Limits.** The pin is the Pi's PTT output. It does not show what the radio does. The real unit has not been tested.
+- After a proven cut no "end" goes to the watch: it stays on the Pi until its limit.
+- When a long frame's watch was never ready, the result can wait 7 s for the answer to "end".
 
 ## What gale-key keeps (Physical)
 
@@ -2502,9 +2657,8 @@ names every running file that differs from that record or from the checkout
 - **The WWV clock block.** While the scanner is in its WWV block (25 min every 240 min in the amateur plans)
   it hears no ALE outside the WWV window, so a call then is not cued.
 
-- gale-term's `k` keys through gale-key directly, so it stops working at stage 1, item 4. This
-  is accepted, because gale-term is not installed on Gangleri. Stage 4 removes `k` or puts it
-  through the controller.
+- gale-term's `k` keyed through gale-key directly. gale-term is removed, so no `k` is left for
+  stage 4 to remove or to put through the controller.
 - This document supersedes the gale-key interface in `docs/gale-tx.md`. That section is
   rewritten at stage 1, item 4.
 - The installer ships `tools/services.py`, the service tables and the radio table beside
@@ -2516,8 +2670,7 @@ names every running file that differs from that record or from the checkout
   no `--tx-cmd` and no gale-key socket (stage 1, item 7). The core's unit is the system unit
   `appliance-core.service`, and the core runs in that unit's own control group. A
   `gale-key-socket` or `controller-socket` line in the core's `appliance.conf` stops the install
-  and the launcher. `scripts/install_gale_term.sh --core` takes the same route from the same
-  function, so the two installers cannot disagree.
+  and the launcher.
 - **`core-unit`.** When the controller's `gale-rx.conf` names no `core-unit`, the core's
   installer adds `core-unit = appliance-core.service`. It adds the line only once the new core
   is active, and a switch that rolls back takes the line out again. `--remove`, which takes the
@@ -2545,7 +2698,7 @@ names every running file that differs from that record or from the checkout
 - **The restart order.** `scripts/install_rx_root_gangleri.sh` writes the tables (its step 9)
   and restarts the programs that read them (its step 10): gale-rx, then gale-key, then the
   core, each only when it is running, one at a time by `systemctl try-restart`. gale-key asks
-  systemd for the controller's control group once, when it starts, so gale-rx must be active,
+  systemd for the controller's control group when it starts, so gale-rx must be active,
   within 30 s, before gale-key's restart is asked. After a failure the units not yet reached
   are left running. At the end each unit is checked again and gale-key is asked for its status.
   The run exits non-zero and names the unit when a restart fails, a unit is not active, or

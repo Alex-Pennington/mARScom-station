@@ -64,7 +64,7 @@ def t0(only=None):
             ref = coreref.default_ref(ROOT / 'docs/ui-review' / (name + '.json'))
             require_ref('T0', coreref.DEFAULT_REPO, ref)
     if not only or not set(only) <= NO_WEB:
-        web('T0', not only or 'stub-e2e' in only)
+        web('T0', not only or 'replay-e2e' in only)
 
 
 def t1(case=None, core=None, services=None, modem=None, running=False, build=True):
@@ -105,6 +105,8 @@ def t1(case=None, core=None, services=None, modem=None, running=False, build=Tru
         web('T1')
 
 
+CHAIN_WEB = 'apps/gale-web/dist'  # what t0:build makes
+
 def unit(tier, files):
     """Check unit inputs and return (tier, path, builder) for the plan's build and final check."""
     if tier.startswith('unit:m110-modem-'):
@@ -137,7 +139,11 @@ def unit(tier, files):
         'test_s5066_6a.py': [program('ale-rx', override='ALE_RX'), program('m110a_rx', modem, 'M110A_RX', 'modem')],
         'test_rehearse_sis.py': service_bins,
         'test_harness_services.py': service_bins,
-        'test_gale_term.py': [program('ale-scan', gale), program('ale-engine', gale)],
+        # Each of these starts the real core.
+        'test_core_channels.py': service_bins[:1],
+        'test_gale_msg.py': service_bins[:1],
+        'test_setup_never_keys.py': service_bins[:1],  # the practice case runs the core
+        'test_gale_ctl.py': [program('ale-scan', gale), program('ale-engine', gale)],  # its EndToEnd case; no core
         'test_m110d_stream.py': [program(n, modem, builder='modem') for n in ('m110d_rx', 'm110d_tx')],
         'test_reencode_serial.py': [*(program(n, test_build) for n in ('appc_rx', 'appc_tx')),
                                     *(program(n, modem, builder='modem') for n in ('m110d_rx', 'm110d_tx'))],
@@ -155,6 +161,13 @@ def unit(tier, files):
     }
     for name in ('test_ale_link.py', 'test_s5066_ale.py'):
         required[name] = [program('ale-link', override='ALE_LINK')]
+    if tier == 'unit:keying-chain':
+        # The chain's case skips without these, so a missing one refuses the run here.
+        if not (ROOT / CHAIN_WEB / 'index.html').is_file():
+            raise Refusal(tier, f'{CHAIN_WEB}/index.html missing', 'python3 -I tools/harness.py run t0:build')
+        required['test_setup_never_keys.py'] = [*service_bins,
+                                                *(program(n) for n in ('ale-link', 's5066-node', 's5066-channel')),
+                                                program('m110_lan', modem, builder='modem')]
     programs = []
     # Check the ARQ pair first so a skipped remote SIS test cannot be hidden by another missing build.
     for path in sorted(files, key=lambda p: not p.endswith('/test_arq_ctl.py')):

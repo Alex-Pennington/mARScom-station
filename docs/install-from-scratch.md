@@ -63,6 +63,8 @@ A reference is `repository:file:line`.
 
 `B:image/mkosi.conf` builds an Ubuntu 24.04 factory image. It is not a Mint install.
 
+The default image still names gale-term, which was removed: it enables `gale-term.service`, which cannot start without `tools/gale_term.py`, so the image's boot check (`gale-boot-check`) fails. It stays so until the image work starts again. The kiosk profile's boot check is `B:scripts/profile_boot_check.py`. `B:docs/factory-image.md` still points to `docs/gale-term.md`, which is no longer in the tree.
+
 ### Run order that the code implies
 
 1. Assemble the source tree (`I:prepare-suite.sh`).
@@ -182,7 +184,7 @@ current source file uses it.
 | 31 | Channel tables in `/etc/greybeard-ale/channels`, root-owned | A | `S:scripts/install.sh` installs the public `amateur` table. The operator must still check the channels against the licence. | gale-rx start log | R, SDR |
 | 32 | Channel plan and address book in the core | M | Operator forms on the screen (`A:appliance/forms/`). `--fresh` loads them from private files. | `channels_list`, `book_list` | none |
 | 33 | Identity file for each service (own address) | M | `keying.identity_file` in the service table. Operator value. | gale-key accepts the service | R |
-| 34 | STANAG 5066 node address and peer list | M | Operator values. `--fresh` builds the peer list from private files. | Node start log | R |
+| 34 | STANAG 5066 node address and peer list | M | The values are the operator's. `mARScom Station Setup` asks for both and installs them (`S:scripts/guided_setup.py`, `node` and `peers`). With `--station-files`, `S:scripts/install.sh` installs them, and `--peer-station-files` builds the peer list. The node's settings in `gale-rx.conf` and the transmitter unit are not manual: stage 9 writes them for a station that transmits (`S:scripts/install_modems.sh`, `rx_wanted` and `work_appa`), and `Make the station ready to transmit` starts the unit by USB (section 7). | Node start log | R |
 | 35 | Kiosk user, `cage chromium libpam-systemd`, kiosk units | A | `S:scripts/install.sh --screen monitor` does it on the station, without SSH (section 7). The old installer is `B:scripts/install_gale_kiosk.sh`. | The screen shows on tty1 | none |
 
 ### 2.7 Radio side
@@ -433,6 +435,10 @@ receiver when it is asked to (below).
 | 9 Receiver, first part | 11, 12, 23, 24, 45, 46, 48, 51, 52, the modem programs and the station health. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
+Before its first change, stage 0 also stops when a program holds the package system, and names it.
+An update program that only runs does not stop it: a notice says to close it, because its window
+can take the keyboard and a typed password would go into it.
+
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
 with the operator. Without the own address every send is refused. With `--station-files`, stage 8
 also does steps 29 to 34 from your values (section 8), and steps 37 to 41 for a transmitter on this
@@ -570,10 +576,17 @@ is absent, and restarts `gale-rx` once:
   The units wait for the network and `draws-rtprecv`.
 - An `audio-source` or `ale-audio-source` that you set is kept. Then the sender and the live decoders
   are not installed. Units of the same programs that were installed another way are not changed.
+- For a transmitter on this computer by USB or on a Raspberry Pi also the settings of the STANAG 5066
+  node (`s5066-node`, `s5066-air = radio`, `appa-tx-spool`) and the unit `gale-appa-tx`, the Appendix A
+  transmitter. It makes audio only and keys nothing. Stage 9 installs the unit and does not enable or start
+  it. For a transmitter by USB, `Make the station ready to transmit` in the guided setup starts it, now and at
+  each start of the computer (`docs/guided-setup.md`). For a transmitter on a Raspberry Pi the guided setup
+  refuses that choice, so neither the installer nor the guided setup starts the unit. If a transmitter unit
+  was installed another way, it is not changed and these settings are not added.
+- With the SDR receiver also `defer-lag-s = 30` and `scanner-lag-file`: a decode waits while the scanner is
+  more than 30 s behind its radio.
 
-Still manual: the 5066 node's settings (`s5066-node`, `s5066-air`) and the Appendix A transmitter
-(`gale-appa-tx`), 3G ALE (`ale-rlsu-*`), the link-quality database, the decode deferral settings
-(`defer-lag-s`, `scanner-lag-file`).
+Still manual: 3G ALE (`ale-rlsu-*`).
 
 Stage 9, records folder:
 
@@ -590,8 +603,9 @@ Stage 9, records folder:
 Stage 9, station health and time:
 
 - `marscom-health.timer` runs `tools/station_health.py` every 5 minutes. It is the station health of
-  `tools/ale_health.py`, plus a warning when the records store has less than 30 GB free. gale-rx
-  pauses recording below 10 GB. Nothing deletes a recording. The core shows the file
+  `tools/ale_health.py`, plus a warning when the records store has less than 30 GB free. Below 10 GB
+  free on the store no recording moves to it. gale-rx pauses recording when the computer's own disk has less
+  than 10 GB free. Nothing deletes a recording. The core shows the file
   (`health-file`). With no WWV program (`wwv_live`) there is no WWV clock fix, so the health judges
   the host's clock: it warns only when chrony does not answer, is not synchronised, or has an error
   bound over 0.5 s. No standard governs that limit.

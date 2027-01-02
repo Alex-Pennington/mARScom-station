@@ -22,6 +22,7 @@ REPO = os.path.dirname(HERE)
 SCRATCH = os.path.join(REPO, ".t", "tmp")
 
 STUBS = r'''
+wrap() { printf '%s\n' "$1"; }  # each text whole; test_install_gaps.py (Columns) judges the wrapping
 mkdir -p "$STATE"
 LOG=$STATE/run-test.log
 : >>"$LOG"
@@ -296,12 +297,31 @@ class Stopped(unittest.TestCase):
         _, out = self.run_setup(FAIL="4")
         self.assertNotIn("MARSCOM_INDEX_REF", out)
 
+    def test_the_texts_of_the_end_need_no_program_words(self):
+        """mARScom#111: a stopped run of the setup names no option of the program; a station call that is not set is
+        "not set". The radio side and the channel plan read "manual": this run did not set them, but a person can have."""
+        script = os.path.join(self.t, "checkout/scripts/run.sh")
+        with open(script, encoding="utf-8") as f:
+            plain = f.read()
+        self.assertEqual(plain.count("\ntrap finish EXIT"), 1)
+        self.put(script, plain.replace("\ntrap finish EXIT", "\nREVIEW=1 ARGS=(--review-values)\ntrap finish EXIT"))
+        code, out = self.run_setup(FAIL="4")
+        self.assertNotIn("--review-values", out)
+        self.assertIn("start the setup again", out)
+        self.assertNotIn("browser", out)  # no advice for a finished station after a failed stage
+        self.put(script, plain)
+        _, out = self.run_setup()
+        lines = [" ".join(line.split()) for line in out.splitlines()]
+        self.assertIn("Station call not set", lines)
+        self.assertEqual([line for line in lines if "manual" in line],
+                         ["Radio and receiver manual", "Channels and licence manual"])
+
     def test_a_repeated_run_reports_an_own_address_that_is_set(self):
         script = os.path.join(self.t, "checkout/scripts/run.sh")
         with open(script, encoding="utf-8") as f:
             self.put(script, f.read().replace("all_services() { :; }", "all_services() { echo invented; }"))
         _, out = self.run_setup()
-        self.assertIn("own address manual (sends are refused without it)", " ".join(out.split()).replace("invented ", ""))
+        self.assertIn("own address not set (sends are refused without it)", " ".join(out.split()).replace("invented ", ""))
         self.put("home/greybeard-ale/local/invented/own_address.txt", "TESTA\n")
         _, out = self.run_setup()
         self.assertIn("own address already set", " ".join(out.split()))

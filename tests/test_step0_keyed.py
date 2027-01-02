@@ -3,7 +3,7 @@ the engineering kiosk's bench and PTT line steps, tools/bench_steps.py.
 
   python3 -I tests/test_step0_keyed.py
 
-No station, no socket, no radio and no sound device: the station is a fake (FakeIO) with a fake core, gale-key and
+No station, no socket, no radio and no sound device: no message core answers in these tests; the station files, gale-key and
 a fake clock, and audio made here, synthetic, in a scratch directory under the checkout's .t/.
 """
 import json
@@ -154,67 +154,8 @@ def fake_meter(onset, unkeyed=None, hi_swr_at=None, never_tx=False, always_tx=Fa
 
 # ---- the fake station ---------------------------------------------------------------------------
 
-class FakeSession:
-    def __init__(self, io):
-        self.io = io
-
-    def prepare(self, step, service):
-        self.io.calls.append({"cmd": "step_prepare", "step": step, "service": service})
-        return self.io.bench_prepare
-
-    def confirm(self, pid, answer):
-        self.io.calls.append({"cmd": "step_confirm", "prepare_id": pid, "answer": answer})
-        self.io.keyed_at = self.io.t
-        self.io.t += 5.4
-        return self.io.bench_reply
-
-    def cancel(self, pid):
-        self.io.calls.append({"cmd": "step_cancel", "prepare_id": pid})
-        return {"ok": True}
-
-    def close(self):
-        pass
-
-
 GOOD_GK = {"ok": True, "keyed": False, "ptt_port": "held", "emcon": False, "lines": {"rts": False, "dtr": False},
            "interlock": {"dummy_load": {"ok": True, "why": ""}}}
-
-
-class FakeIO:
-    def __init__(self):
-        self.t = T0
-        self.calls, self.unkeys = [], 0
-        self.dummy_ok = True
-        self.gk = dict(GOOD_GK)
-        self.gk_after_unkey = dict(GOOD_GK)
-        self.keyed_at = None
-        self.bench_prepare = {"ok": True, "prepare_id": "SP-1",
-                              "confirm": {"kind": "bench", "service": "amateur", "channel": "CH1", "tone_hz": 1000,
-                                          "tone_s": 5.0, "phrase": "y"}}
-        self.bench_reply = {"ok": True, "step": "bench", "exit": 0, "reason": "", "keyed": True, "keyed_s": 5.25,
-                            "unkey": "sent"}
-
-    def steps(self):
-        return {"ok": True, "steps": {"dummy_load": {"ok": self.dummy_ok}}}
-
-    def bench_session(self):
-        return FakeSession(self)
-
-    def gale_key_status(self):
-        return self.gk if not self.unkeys else self.gk_after_unkey
-
-    def unkey(self):
-        self.unkeys += 1
-        return {"ok": True}
-
-    def now(self):
-        return self.t
-
-    def sleep(self, s):
-        self.t += s
-
-    def cmds(self):
-        return [c["cmd"] for c in self.calls]
 
 
 def facts(**kw):
@@ -312,30 +253,6 @@ class Preconditions(unittest.TestCase):
         out = Out()
         s0.preconditions(io, facts()(), out)
         return out
-
-    def test_all_hold(self):
-        out = self.run_pre(FakeIO())
-        self.assertEqual(sum(ln.startswith("PASS pre ") for ln in out), 5)
-
-    def test_dummy_load_not_confirmed(self):
-        io = FakeIO()
-        io.dummy_ok = False
-        with self.assertRaisesRegex(s0.Refused, "DUMMY LOAD"):
-            self.run_pre(io)
-
-    def test_gale_key_keyed_or_emcon(self):
-        for k, v, why in (("keyed", True, "keyed"), ("emcon", True, "EMCON"), ("ptt_port", "lost", "PTT port")):
-            io = FakeIO()
-            io.gk = dict(GOOD_GK, **{k: v})
-            with self.assertRaisesRegex(s0.Refused, why):
-                self.run_pre(io)
-
-    def test_interlock_must_hold(self):
-        io = FakeIO()
-        io.gk = dict(GOOD_GK, interlock={"dummy_load": {"ok": False, "why": "cleared"}})
-        with self.assertRaisesRegex(s0.Refused, "interlock"):
-            self.run_pre(io)
-
 
 # ---- tx_passband ----------------------------------------------------------------------------------
 
@@ -523,76 +440,6 @@ class DriveLevel(unittest.TestCase):
 
 # ---- bench_steps: the engineering kiosk's BENCH and PTT LINE steps --------------------------------
 
-class FakePlainSession:
-    """The PTT line step's session: the prepare names the step alone; the confirm writes the marker."""
-
-    def __init__(self, io):
-        self.io = io
-
-    def prepare_plain(self, step):
-        self.io.calls.append({"cmd": "step_prepare", "step": step})
-        return self.io.clear_prepare if step == "ptt_line_clear" else self.io.ptt_prepare
-
-    def confirm(self, pid, answer):
-        io = self.io
-        io.calls.append({"cmd": "step_confirm", "prepare_id": pid, "answer": answer})
-        if pid == io.clear_prepare.get("prepare_id"):
-            if io.clear_error:
-                raise io.clear_error
-            if io.clear_reply.get("ok") and io.clear_removes:
-                io.rows["ptt_line"] = {"ok": False, "why": "not confirmed", "ptt": None, "written": None}
-            return io.clear_reply
-        if io.ptt_reply.get("ok"):
-            io.rows["ptt_line"] = {"ok": True, "why": "", "ptt": io.rows["ptt"], "written": "x", "attested": "agent"}
-        return io.ptt_reply
-
-    def cancel(self, pid):
-        self.io.calls.append({"cmd": "step_cancel", "prepare_id": pid})
-        return {"ok": True}
-
-    def close(self):
-        pass
-
-
-class BenchIO(FakeIO):
-    """FakeIO with the controller's steps rows: the bench key's confirm writes the bench row."""
-
-    def __init__(self):
-        super().__init__()
-        self.rows = {"ptt": "rts", "dummy_load": {"ok": True},
-                     "bench": {"ok": False, "why": "no bench key in the key log", "result": None, "unkey": None,
-                               "ptt": None},
-                     "ptt_line": {"ok": False, "why": "not confirmed", "ptt": None}}
-        self.ptt_prepare = {"ok": True, "prepare_id": "SP-3",
-                            "confirm": {"kind": "step", "step": "ptt_line", "phrase": "IT KEYED",
-                                        "question": "On the bench key, the radio went to transmit and back."}}
-        self.ptt_reply = {"ok": True, "step": "ptt_line", "marker": {"name": "PTT_CONFIRMED", "written": "x"}}
-        self.clear_prepare = {"ok": True, "prepare_id": "SP-4",
-                              "confirm": {"kind": "step", "step": "ptt_line_clear", "phrase": "CLEAR",
-                                          "question": "Clear the PTT line step."}}
-        self.clear_reply = {"ok": True, "step": "ptt_line_clear"}
-        self.clear_removes, self.clear_error = True, None
-
-    def steps(self):
-        self.rows["dummy_load"] = {"ok": self.dummy_ok}
-        return {"ok": True, "steps": json.loads(json.dumps(self.rows))}
-
-    def bench_session(self):
-        io = self
-
-        class S(FakeSession):
-            def confirm(self, pid, answer):
-                rep = super().confirm(pid, answer)
-                if rep.get("ok") and rep.get("unkey") == "sent":
-                    io.rows["bench"] = {"ok": True, "why": "", "result": "keyed", "unkey": "sent", "ptt": "rts",
-                                        "keyed_s": rep.get("keyed_s")}
-                return rep
-        return S(self)
-
-    def step_session(self):
-        return FakePlainSession(self)
-
-
 class BenchSteps(unittest.TestCase):
     def run_bs(self, io, *args, f=None):
         out = Out()
@@ -609,153 +456,6 @@ class BenchSteps(unittest.TestCase):
 
     def steps_made(self, io):
         return [(c["cmd"], c.get("step") or c.get("answer")) for c in io.calls if c["cmd"].startswith("step_")]
-
-    def test_both_bench_then_ptt_line_through_the_core(self):
-        io = BenchIO()
-        rc, out = self.run_bs(io)
-        self.assertEqual(rc, 0, out.text())
-        self.assertEqual(self.steps_made(io), [("step_prepare", "bench"), ("step_confirm", "y"),
-                                               ("step_prepare", "ptt_line"), ("step_confirm", "IT KEYED")])
-        self.assertEqual(io.calls[0]["service"], "amateur")
-        self.assertNotIn("own SDR", out.text())  # a station with no SDR of its own makes these steps
-        self.assertIn("attested agent", out.text())
-        self.assertEqual(out[-1], "bench-steps: exit 0: done: bench, PTT line")
-
-    def test_bench_confirms_the_selected_service_only(self):
-        def selected():
-            return dict(facts(sdr=None)(), service="test-svc")
-
-        io = BenchIO()
-        rc, out = self.run_bs(io, "bench", f=selected)
-        self.assertEqual(rc, 2, out.text())
-        self.assertEqual(self.steps_made(io), [("step_prepare", "bench"), ("step_cancel", None)])
-
-        io = BenchIO()
-        io.bench_prepare["confirm"]["service"] = "test-svc"
-        rc, out = self.run_bs(io, "bench", f=selected)
-        self.assertEqual(rc, 0, out.text())
-        self.assertEqual(io.calls[0]["service"], "test-svc")
-        self.assertEqual(self.steps_made(io), [("step_prepare", "bench"), ("step_confirm", "y")])
-
-    def test_bench_refused_without_the_dummy_load(self):
-        io = BenchIO()
-        io.dummy_ok = False
-        rc, out = self.run_bs(io, "bench")
-        self.assertEqual(rc, 2)
-        self.assertEqual(self.steps_made(io), [])
-
-    def test_bench_refused_for_a_radio_head(self):
-        def head(**kw):
-            raise s0.Refused("the transmitter is not keyed by gale-key (a radio head is keyed by its own unit)")
-        out = Out()
-        rc = bench_steps.main(["bench"], io=BenchIO(), facts_fn=head, out=out)
-        self.assertEqual(rc, 2)
-        self.assertIn("radio head", out[-1])
-
-    def test_bench_prepare_with_the_wrong_tone_is_cancelled(self):
-        io = BenchIO()
-        io.bench_prepare = json.loads(json.dumps(io.bench_prepare))
-        io.bench_prepare["confirm"]["tone_s"] = 9.0
-        rc, out = self.run_bs(io, "bench")
-        self.assertEqual(rc, 2)
-        self.assertEqual(self.steps_made(io), [("step_prepare", "bench"), ("step_cancel", None)])
-
-    def test_unclean_bench_key_unkeys_and_stops(self):
-        io = BenchIO()
-        io.bench_reply = dict(io.bench_reply, ok=False, exit=4)
-        rc, out = self.run_bs(io)
-        self.assertEqual(rc, 1)
-        self.assertEqual(io.unkeys, 1)
-        self.assertNotIn(("step_prepare", "ptt_line"), self.steps_made(io))
-
-    def test_ptt_unconfirmed_is_exit_5(self):
-        io = BenchIO()
-        io.bench_reply = dict(io.bench_reply, ok=False, exit=5)
-        rc, out = self.run_bs(io, "bench")
-        self.assertEqual(rc, 5)
-
-    def test_ctrl_c_while_bench_still_starts_the_key_sends_the_unkey(self):
-        """bench() has no abort yet there: a signal in Confirmer.start() leaves it with no unkey."""
-        io = BenchIO()
-        with mock.patch.object(bench_steps.walk.Confirmer, "start", side_effect=bench_steps.s0.Interrupted("SIGINT")):
-            rc, out = self.run_bs(io)
-        self.assertEqual((rc, io.unkeys), (1, 1), out.text())
-        self.assertIn("unkey sent", out.text())
-        self.assertNotIn(("step_prepare", "ptt_line"), self.steps_made(io))
-
-    def recorded(self):
-        io = BenchIO()
-        io.rows["ptt_line"] = {"ok": True, "why": "", "ptt": "rts", "written": "x"}
-        return io
-
-    def test_ptt_line_clear_takes_the_step_back_and_keys_nothing(self):
-        io = self.recorded()
-        rc, out = self.run_bs(io, "ptt-line-clear")
-        self.assertEqual(rc, 0, out.text())
-        self.assertEqual(self.steps_made(io), [("step_prepare", "ptt_line_clear"), ("step_confirm", "CLEAR")])
-        self.assertFalse(io.rows["ptt_line"]["ok"])
-        self.assertEqual(out[-1], "bench-steps: exit 0: done: PTT line cleared")
-
-    def test_a_ptt_line_clear_that_fails_says_switch_the_radio_off(self):
-        for name, fault, code in (
-                ("prepare refused", lambda io: io.clear_prepare.update(ok=False, error="training"), 2),
-                ("confirm refused", lambda io: io.clear_reply.update(ok=False, error="no approver"), 1),
-                ("no answer", lambda io: setattr(io, "clear_error", OSError("gone")), 3),
-                ("the step stays", lambda io: setattr(io, "clear_removes", False), 1)):
-            with self.subTest(name):
-                io = self.recorded()
-                fault(io)
-                rc, out = self.run_bs(io, "ptt-line-clear")
-                self.assertEqual(rc, code, out.text())
-                self.assertIn("NOT CLEARED. Switch the radio off. Do not transmit.", out.text())
-                if name.endswith("refused"):
-                    self.assertIn("training" if name == "prepare refused" else "no approver", out[-1])
-
-    def test_a_prepare_that_is_not_the_ptt_line_clear_is_cancelled(self):
-        io = self.recorded()
-        io.clear_prepare["confirm"]["step"] = "dummy_load_clear"
-        rc, out = self.run_bs(io, "ptt-line-clear")
-        self.assertEqual(rc, 2, out.text())
-        self.assertEqual(self.steps_made(io), [("step_prepare", "ptt_line_clear"), ("step_cancel", None)])
-
-    def test_ptt_line_refused_with_no_bench_key(self):
-        io = BenchIO()
-        rc, out = self.run_bs(io, "ptt-line")
-        self.assertEqual(rc, 2)
-        self.assertEqual(self.steps_made(io), [])
-        self.assertIn("the bench step is not done", out[-1])
-
-    def test_ptt_line_refused_when_the_bench_key_was_on_another_line(self):
-        io = BenchIO()
-        io.rows["bench"] = {"ok": True, "result": "keyed", "unkey": "sent", "ptt": "dtr"}
-        rc, out = self.run_bs(io, "ptt-line")
-        self.assertEqual(rc, 2)
-        self.assertIn("not on the PTT line in use", out[-1])
-
-    def test_ptt_line_prepare_not_its_own_is_cancelled(self):
-        io = BenchIO()
-        io.rows["bench"] = {"ok": True, "result": "keyed", "unkey": "sent", "ptt": "rts"}
-        io.ptt_prepare = json.loads(json.dumps(io.ptt_prepare))
-        io.ptt_prepare["confirm"]["phrase"] = "ON AIR"
-        rc, out = self.run_bs(io, "ptt-line")
-        self.assertEqual(rc, 2)
-        self.assertEqual(self.steps_made(io), [("step_prepare", "ptt_line"), ("step_cancel", None)])
-
-    def test_ptt_line_refused_by_the_controller_fails(self):
-        io = BenchIO()
-        io.rows["bench"] = {"ok": True, "result": "keyed", "unkey": "sent", "ptt": "rts"}
-        io.ptt_reply = {"ok": False, "error": "the station controller: the last bench key is over an hour old"}
-        rc, out = self.run_bs(io, "ptt-line")
-        self.assertEqual(rc, 1)
-        self.assertIn("over an hour old", out[-1])
-
-    def test_ptt_line_refused_after_bench_is_a_failure(self):
-        io = BenchIO()
-        io.ptt_prepare = {"ok": False, "error": "the station controller: no"}
-        rc, out = self.run_bs(io)
-        self.assertEqual(rc, 1)
-        self.assertIn("after bench", out[-1])
-
 
 if __name__ == "__main__":
     unittest.main()

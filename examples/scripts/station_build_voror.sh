@@ -33,8 +33,8 @@
 #              saga's known_hosts; prints the line compute's authorized_keys needs and checks
 #              whether compute takes the key
 #   scan       scripts/install_scan_unit.sh PLAN --host HOST (needs --plan, a path on HOST)
-#   galeterm   prints the compute command that installs gale-term and the message core
-#              (scripts/install_gale_term.sh runs on compute, not here)
+#   core       prints the compute commands that install the message core and the gale-web kiosk
+#              (scripts/install_core.sh and scripts/install_gale_kiosk.sh run on compute, not here)
 #
 # Idempotent: a file is replaced only when it differs, a package is installed only when
 # missing, a build is skipped when its commit is already built.
@@ -316,14 +316,13 @@ if want scan; then
   fi
 fi
 
-# ---- galeterm ------------------------------------------------------------------------
-if want galeterm; then
+# ---- core ----------------------------------------------------------------------------
+if want core; then
   cat <<EOF
 [station_build] the message core and the gale-web kiosk are installed from compute, not from here
-(scripts/install_core.sh and scripts/install_gale_kiosk.sh; docs/gale-kiosk.md). gale-term is
-frozen: scripts/install_gale_term.sh refuses a kiosk host. compute must reach $RUSER on the
-terminal by ssh with sudo -n. The store must be ready first (stage 2): the core keeps its data
-on /srv/greybeard-store. On compute, from a greybeard-ale checkout:
+(scripts/install_core.sh and scripts/install_gale_kiosk.sh; docs/gale-kiosk.md). compute must
+reach $RUSER on the terminal by ssh with sudo -n. The store must be ready first (stage 2): the
+core keeps its data on /srv/greybeard-store. On compute, from a greybeard-ale checkout:
 
   scripts/install_core.sh <terminal> --core <core checkout> --core-ref <ref> \\
       --own-address <station ALE address>

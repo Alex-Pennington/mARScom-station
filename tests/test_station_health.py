@@ -4,10 +4,13 @@
 
   python3 -I tests/test_station_health.py
 """
+import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"))
 import station_health as sh  # noqa: E402
@@ -46,6 +49,31 @@ class HostClock(unittest.TestCase):
         def never(*a, **k):
             raise AssertionError("chronyc was asked")
         self.assertEqual(sh.host_clock(["other"], never, ABSENT), ["other"])
+
+
+@unittest.skipUnless(importlib.util.find_spec("content_check"), "needs the assembled tree: gale_rx.py imports it")
+class StoreWarning(unittest.TestCase):
+    """The disk warning names its own level and the level at which gale-rx pauses, from gale-rx.conf."""
+
+    def warning(self, conf):
+        import gale_rx
+        disk = os.statvfs_result((4096, 4096, 10**7, 10**6, 4_000_000, 0, 0, 0, 0, 255))  # 16.4 GB free
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(__file__))) as d:
+            with open(os.path.join(d, "gale-rx.conf"), "w", encoding="utf-8") as f:
+                f.write(conf)
+            with mock.patch.object(gale_rx, "private_dir", lambda *a: d), mock.patch.object(os.path, "ismount",
+                    lambda p: True), mock.patch.object(os, "statvfs", lambda p: disk):
+                return sh.store_problems("/invented", 25)[1][0]
+
+    def test_it_names_both_levels(self):
+        for conf, pause in (("", "10"), ("min-free-gb = 12.5\n", "12.5")):
+            text = self.warning(conf)
+            self.assertTrue(text.startswith("records store: 16.4 GB free"), text)
+            self.assertIn("warning level of 25 GB", text)
+            self.assertIn(f"Below {pause} GB no recording moves to it.", text)
+            self.assertIn(f"Recording pauses when this computer's disk is below {pause} GB.", text)
+        text = self.warning("not a setting\n")
+        self.assertIn("which cannot be read now, no recording moves to it.", text)
 
 
 if __name__ == "__main__":

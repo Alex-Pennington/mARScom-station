@@ -207,6 +207,8 @@ exec "$@"
 # draws-send on the radio head's host, as the controller runs it ("draws-send [--ale-answer] WAV"): the Pi raises
 # PTT, starts the audio PTT_LEAD_MS later, plays the burst into the air (with the dial the unit is on), and prints
 # draws-txwav's tx line (ptt_order before PTT is asked on, ptt_on once it is up, lead_ms the setting). It keeps an aplay record of its own, as the stand's aplay does, for the walks' timing.
+# The controller gives it the WAV under a one-use name, a link beside it (tools/radio_head.py); "of" is the name of the
+# file linked to, which says what the frame is (tools/agent_walk.py ale_frames).
 FAKE_DRAWS_SEND = r'''#!/usr/bin/env python3
 import datetime, json, os, shutil, sys, time, wave
 def utc(t):
@@ -222,7 +224,7 @@ time.sleep(0.014)  # draws-ptt on, from its order to PTT up
 ptt_on = time.time()
 time.sleep(0.1)  # PTT_LEAD_MS on the Pi
 play = time.time()
-log({"start": play, "args": [wav]})
+log({"start": play, "args": [wav], "of": os.path.basename(os.path.realpath(wav))})
 try:
     dial = "-" + open(os.environ["RT_PI_DIAL"]).read().strip()
 except OSError:

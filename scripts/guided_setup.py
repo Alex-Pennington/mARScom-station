@@ -59,7 +59,7 @@ LOAD, OFF = "load", "off"
 STATE = os.path.expanduser("~/.local/state/marscom-install")  # STATE in install.sh
 NODE_FORM = "type 0x and 1 to 7 of 0-9 and A-F, from 0x1 to 0xFFFFFFE, for example "
 # What a station with a USB radio needs to transmit, in the order of the units. A new installation enables none. gale-key
-# starts after gale-rx: it asks systemd for the controller's control group once, at its own start (docs/gale-tx.md).
+# starts after gale-rx: it takes no order until systemd names the controller's control group (docs/gale-tx.md).
 CONTROLLER, KEYER, APPA = "gale-rx.service", "gale-key.service", "gale-appa-tx.service"
 KEYING = {KEYER: "controls the transmit line of the radio",
           "gale-key-approver.service": "records the transmit steps that you do on the station screen",
@@ -784,14 +784,18 @@ class Setup:
             if not self.screen.confirm("Replace it with new values?"):
                 self.screen.say("Nothing was changed.")
                 return True
-        call = self.screen.ask("Type its address in the service, for example TESTB.").upper()
+        services = self.chosen() or sorted(self.tables())
+        rule = f"Type its address in the service: {sv.MESSAGE_CALL}."
+        arq = [self.title(s) for s in services if s in self.arq()]
+        if arq and not sv.ADDRESS.fullmatch("A-B"):  # can_have_node refuses what the node address file does not take
+            rule += f" In {' and '.join(arq)}, use no '-'."
+        call = self.screen.ask(f"{rule} For example TESTB.").upper()
         before = rows[same[0]] if same else {}
         if re.fullmatch(r"[A-Z0-9-]{2,12}", call) and sv.no_message_call(
                 {"call": call, "ale": before.get("ale")}, before.get("call")):
             self.screen.say(f"Nothing was saved. Messages go only to an address of {sv.MESSAGE_CALL}.",
                             "For ALE calls only, add the station on the BOOK screen, with its ALE address.")
             return True
-        services = self.chosen() or sorted(self.tables())
         n = 0 if len(services) == 1 else self.screen.choose("Select the service.", [self.title(s) for s in services])
         svc = services[n]
         # An address that the book itself refuses is left to save_book, which says what the book takes.
@@ -1494,6 +1498,8 @@ class Setup:
         a radio one time only, and ends without an error when the USB devices are not there."""
         if sv.head_row(self.files.get("radios.json", "{}")) or sv.head_row(self.installed()):
             return None
+        if sv.open_card_change(self.state) is not None:
+            return sv.CARD_OPEN
         mine, change = self.table()[1], "This version of the installation cannot change or remove an installed radio."
         ask = "ask the person who supports your station. Until then, do not transmit with this station."
         if mine is None:

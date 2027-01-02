@@ -86,6 +86,7 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 sys.path.insert(0, HERE)
 
 import channels  # noqa: E402
+import emcon_start  # noqa: E402
 import gale_key  # noqa: E402
 import gale_rx  # noqa: E402
 import merge_plan  # noqa: E402
@@ -550,7 +551,15 @@ class Harness(unittest.TestCase):
         self.note(f"1 controller status.sis: {json.dumps(self.ctl({'cmd': 'status'})['sis'])}")
         self.note(f"1 controller scan_status.services: {json.dumps(st['services'], sort_keys=True)}")
 
+    def release_emcon(self):
+        """Each start of the core is in EMCON (the core's docs/api.md, "emcon"): prove it, then release with the two
+        steps, as tests/rt_stand.py does, directly before the first send. release() raises when EMCON stays on."""
+        st = self.api(cmd="status")
+        self.assertEqual((st.get("emcon"), st.get("emcon_cause")), (True, "restart"), st)
+        emcon_start.release(lambda req: self.api(**req), self.note, CALL)
+
     def test_2_a_send_in_every_service(self):
+        self.release_emcon()
         for name in (gale_key.PTT_CONFIRMED_NAME, gale_key.ON_AIR_NAME):
             gale_key.write_marker(self.p("gk/state", name), {"marker": name, "host": gale_key.host_name(),
                                                              "written": "harness", "ptt": "rts"})

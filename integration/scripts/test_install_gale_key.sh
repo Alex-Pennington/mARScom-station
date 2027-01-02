@@ -135,8 +135,8 @@ for l in "User=root" "Group=gale-ptt" "RuntimeDirectory=gale-key-approver" "Runt
          "WantedBy=multi-user.target"; do
   check "approver unit: $l" grep -qxF "$l" "$A"
 done
-# Start order (item 8): gale-key resolves the controller's control group once, at its own start, so
-# it must start after gale-rx and be restarted whenever gale-rx is.
+# Start order (item 8): gale-key starts after gale-rx, so it finds the controller's control group at
+# its own start.
 unit_head() { sed -n '/^\[Service\]/q;p' "$U"; }
 check "unit: After= names gale-rx.service" grep -Eq '^After=(.* )?gale-rx\.service( .*)?$' <(unit_head)
 check "unit: After= keeps local-fs.target" grep -Eq '^After=(.* )?local-fs\.target( .*)?$' <(unit_head)
@@ -175,14 +175,14 @@ assert gale_key.Service.outbox_burst(svc, '/home/gkuser/outbox/x.wav') is None
 "
 
 # ---- 2. a second install backs up what it replaces ----------------------------------------------
-out=$("$I" --ptt-line dtr --cat-ptt on --cat-port "$CATP" --audio-card FAKECARD --audio-group scu17-audio --user gkuser \
+out=$("$I" --ptt-line dtr --cat-port "$CATP" --audio-card FAKECARD --audio-group scu17-audio --user gkuser \
   --scu17-serial FAKE1234 --channel-plan /home/gkuser/db/TEST.channels --outbox /home/gkuser/outbox \
   --hfn-plan /home/gkuser/greybeard-ale/plans/x/hfn --root "$R" --no-systemctl --home /home/gkuser 2>&1) \
   || bad "second run: $out"
-check "second run: dtr and CAT PTT on" grep -qxF "ptt-line = dtr" "$C"
+check "second run: dtr" grep -qxF "ptt-line = dtr" "$C"
 check "second run: the outbox's change is named, from and to" \
   grep -q "NOTE the outbox CHANGES: it was /var/lib/gale-rx/outbox and is now /home/gkuser/outbox" <<<"$out"
-check "second run: cat-ptt on" grep -qxF "cat-ptt = on" "$C"
+check "second run: cat-ptt stays off" grep -qxF "cat-ptt = off" "$C"
 check "second run: by-id CAT port" grep -qxF "cat-port = $CATP" "$C"
 check "second run: outbox = /home/gkuser/outbox" grep -qxF "outbox = /home/gkuser/outbox" "$C"
 # --channel-plan and any other --*-plan are retired: taken, named in a NOTE, never written.
@@ -308,7 +308,8 @@ out=$("$I" --ptt-line rts --audio-card FAKECARD --scu17-serial TEST0000 --user g
 check "no --audio-group: refused, there is no default" grep -q "audio-group is required" <<<"$out"
 check "--outbox with a space" fails "$I" "${ARGS[@]}" --outbox '/home/a b' "${T[@]}"
 check "--ptt-line cts" fails "$I" --ptt-line cts --cat-port "$CATP" --audio-card FAKECARD --audio-group scu17-audio --scu17-serial TEST0000 --user gkuser "${T[@]}"
-check "--cat-ptt maybe" fails "$I" "${ARGS[@]}" --cat-ptt maybe "${T[@]}"
+check "--cat-ptt is gone: refused" fails "$I" "${ARGS[@]}" --cat-ptt off "${T[@]}"
+check "--help names no CAT PTT" fails grep -qiE "cat[- ]ptt" <("$I" --help)
 check "--cat-port of interface 01" fails "$I" --ptt-line rts --cat-port /dev/serial/by-id/usb-Fake-if01-port0 --audio-card FAKECARD --audio-group scu17-audio --scu17-serial TEST0000 --user gkuser "${T[@]}"
 check "--cat-port the PTT port" fails "$I" --ptt-line rts --cat-port /dev/scu17-ptt --audio-card FAKECARD --audio-group scu17-audio --scu17-serial TEST0000 --user gkuser "${T[@]}"
 check "--user with a space" fails "$I" --ptt-line rts --audio-card FAKECARD --audio-group scu17-audio --scu17-serial TEST0000 --user 'a b' "${T[@]}"

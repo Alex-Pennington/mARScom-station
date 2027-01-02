@@ -32,8 +32,8 @@ A send carries its own service. The station-wide transmit world retires (#18 sec
 value for one release. gale-tx is installed alone and reads no table. Whether a service may key,
 and where, is the station controller's decision from the service's table, made before the key
 (`docs/station-controller.md`). Without `--service`, gale-tx writes the WAV untagged, as
-before. gale-voice passes it through (`gale-voice send --service S`), and gale-term's Voice
-view sets it. `tests/test_gale_tx.py` tests it, with a stand-in backend; `tests/run_all.py`
+before. gale-voice passes it through (`gale-voice send --service S`).
+`tests/test_gale_tx.py` tests it, with a stand-in backend; `tests/run_all.py`
 runs it as `gale_tx_world.tests_ok`.
 
 ## Output
@@ -200,20 +200,24 @@ messages", "The send sequence" step 6 and "What gale-key keeps".
   the peer on the socket (`SO_PEERCRED`) runs in the controller's systemd unit, which is
   `controller-unit` in the host file (default `gale-rx.service`). gale-key compares the whole
   path: the one `0::` line of `/proc/<pid>/cgroup` must equal the unit's control group. It asks
-  systemd for that once, when it starts (`systemctl show -p ControlGroup --value UNIT`, the
-  system manager first, then `--user`). A unit of the same name anywhere else, such as a user
-  unit made with `systemd-run --user --unit=gale-rx`, is not the controller. Anything else is
-  refused with "orders come from the station controller only: the peer does not run in
-  gale-rx.service". `status`, `revoke` and `unkey` stay open to the station user.
-- **The controller must be running when gale-key starts.** If systemd names no control group for
-  the unit then, gale-key refuses every order from the controller until it is restarted, and
-  `status` says so (`controller_cgroup: unresolved`, and why in `why_not`). The steps on the
-  screen are refused too: they come from the controller.
-  The installed unit is ordered `After=gale-rx.service`, so at boot gale-key finds the control group. It has no
-  `Wants=`, `PartOf=`, `Requires=` or `BindsTo=` on gale-rx: gale-key keeps holding the PTT port low whatever
-  gale-rx does, and never starts a controller that was stopped. Known limit: if gale-rx is not running when
-  gale-key starts (it failed at boot and was started by hand later, or the udev rule started gale-key alone),
-  gale-key refuses orders until it is restarted. That fails closed.
+  systemd for that (`systemctl show -p LoadState -p ControlGroup UNIT`) when it starts and,
+  until it has an answer, again. It asks the system manager. It asks the user's manager
+  (`--user`) only when the system manager has no unit of that name (`LoadState=not-found`).
+  So on a station with a system unit, a unit of the same name anywhere else, such as a user
+  unit made with `systemd-run --user --unit=gale-rx`, is not the controller, also while the
+  system unit is stopped or systemd does not answer. Where the controller is a user unit (no
+  system unit of that name), any process of the station user can start a unit of its name.
+  Anything else is refused with "orders come from the station controller only: the peer does not
+  run in gale-rx.service". `status`, `revoke` and `unkey` stay open to the station user.
+- **The controller may start after gale-key.** While systemd names no control group for the
+  unit, gale-key refuses every order from the controller, and `status` says so
+  (`controller_cgroup: unresolved`, and why in `why_not`). The steps on the screen are refused
+  too: they come from the controller. gale-key then asks again, about each 2 s and once for each
+  order that arrives, never while keyed. No restart of gale-key is necessary. A group that it
+  found is kept until gale-key stops; a restart of the controller gives the unit the same group.
+  The installed unit is ordered `After=gale-rx.service`. It has no `Wants=`, `PartOf=`,
+  `Requires=` or `BindsTo=` on gale-rx: gale-key keeps holding the PTT port low whatever gale-rx
+  does, and never starts a controller that was stopped.
 - During [UPS shutdown](gale-power.md), gale-key refuses new orders and ends any key
   on its next recheck.
 - **No exception for root.** The confirm-dummy-load and first on-air steps are on the operator
@@ -350,8 +354,8 @@ station user is trusted. The approvals and the operator's y guard against mistak
 software on the box. So any process running as the station user:
 
 - can write CAT PTT (`08`) to `/dev/scu17-cat` (the station user's ACL on the CAT port);
-- can run itself under a unit named like the controller's (a user unit called `gale-rx.service`)
-  and so pass the order check, which guards against mistakes, not against the station user;
+- where the system manager has no unit of the controller's name, can run itself under a user
+  unit of that name (`gale-rx.service`) and so pass the order check, which guards against mistakes, not against the station user;
 - can SIGSTOP the service while it is keyed;
 - names the standing mode a key goes under (the caller names it; gale-key cannot tell machine
   mode from routing);
@@ -905,11 +909,10 @@ The dummy-load bench is the step that confirms the PTT line before the radio goe
    supplementary groups, from its unit; the station user is in none of them because of gale-key,
    and the installer refuses when anyone is in `gale-ptt`, as a member or by primary group. The
    command:
-   `scripts/install_gale_key.sh --ptt-line rts|dtr --audio-card CODEC --audio-group scu17-audio --scu17-serial SERIAL [--outbox DIR] [--cat-ptt on]`.
+   `scripts/install_gale_key.sh --ptt-line rts|dtr --audio-card CODEC --audio-group scu17-audio --scu17-serial SERIAL [--outbox DIR]`.
    `--scu17-serial` is required: `SERIAL` is the SCU-17's CP2105 serial (`ID_SERIAL_SHORT`). It is
    the station's own and is written nowhere in this repo.
-   `--channel-plan` and the other `--*-plan` options are retired (ignored, with a NOTE), and with
-   `--cat-ptt on` the service refuses to start.
+   `--channel-plan` and the other `--*-plan` options are retired (ignored, with a NOTE).
    It installs gale-key with `cat_guard.py`, `radio_mode.py`, `gale_msg.py` and `services.py` (the
    service tables' loader) beside it. The host file's `outbox` is the station controller's spool,
    `/var/lib/gale-rx/outbox` (`docs/station-controller.md`, "The burst"), unless `--outbox` names

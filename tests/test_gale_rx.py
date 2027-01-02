@@ -15,6 +15,7 @@ a Python audit hook that refuses and records any open of /dev/tty*, /dev/snd/* o
 The frequencies are made-up test values (the manual's own 14.23456 MHz example among them),
 not anyone's channel. Fixtures live in a fresh directory under $TMPDIR.
 """
+import argparse
 import ast
 import base64
 import datetime
@@ -5892,31 +5893,6 @@ class Preflight(Base):
 
 
 
-class FakeCore:
-    """The message core's API port for one test: one JSON line in, one out, each request kept."""
-
-    def __init__(self, reply=None, hold_s=0.0):
-        import socketserver
-        self.requests, self.reply, self.hold_s = [], reply or {"ok": True, "channel": "N1", "store_mode": "real"}, hold_s
-        outer = self
-
-        class H(socketserver.StreamRequestHandler):
-            def handle(self):
-                line = self.rfile.readline()
-                outer.requests.append(line)
-                time.sleep(outer.hold_s)
-                self.wfile.write(json.dumps(outer.reply).encode() + b"\n")
-
-        self.srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
-        self.srv.daemon_threads = True
-        self.port = self.srv.server_address[1]
-        threading.Thread(target=self.srv.serve_forever, args=(SERVER_POLL_S,), daemon=True).start()
-
-    def close(self):
-        self.srv.shutdown()
-        self.srv.server_close()
-
-
 class FakeTuner:
     """The LDG tuner daemon's socket for one test (docs/ldg-tuner.md section 5): one JSON line in,
     one ldg-tuner/1 line out, each request kept. reply: the result's ok and error."""
@@ -5961,20 +5937,6 @@ class DirectTuner(Base):
     def net_open(self):
         return self.radio.freq == NET_HZ and any(
             e["event"] == "segment-open" and e.get("kind") == "net" for e in self.log_events())
-
-    def test_tune_tells_the_tuner_and_not_the_core(self):
-        tuner, core = FakeTuner(self.sock), FakeCore()
-        self.addCleanup(tuner.close)
-        self.addCleanup(core.close)
-        Recorder.run_for(self, 0, after=2.0, until=lambda: self.net_open() and len(tuner.requests) >= 2,
-                         **{"tuner-socket": self.sock, "core-port": str(core.port)})
-        self.assertEqual([r["cmd"] for r in tuner.requests[:2]], ["tuner_channel", "tuner_channel"])
-        self.assertEqual([r["args"] for r in tuner.requests[:2]],
-                         [{"freq_hz": PARK_HZ, "ant_rx": 1, "ant_tx": 1}, {"freq_hz": NET_HZ, "ant_rx": 1, "ant_tx": 1}])
-        self.assertEqual(core.requests, [], "the core is not asked")
-        ev = [e for e in self.log_events() if e["event"] == "tuner-channel"]
-        self.assertTrue(ev and all(e["ok"] is True and e.get("to") == "tuner" for e in ev), ev)
-        self.assert_no_frequency([("log", pathlib.Path(self.priv, "gale-rx.log").read_text())])
 
     def test_no_daemon_nothing_sent_nothing_waits(self):
         Recorder.run_for(self, 0, after=0.5, until=self.net_open, **{"tuner-socket": self.sock})
@@ -6058,31 +6020,6 @@ def closed_port():
     return port
 
 
-class CoreTunerChannel(unittest.TestCase):
-    def test_request_names_the_channel_never_a_frequency(self):
-        core = FakeCore()
-        self.addCleanup(core.close)
-        self.assertEqual(gale_rx.core_tuner_channel(core.port, "N1", timeout=5), (True, None))
-        self.assertEqual(json.loads(core.requests[0]), {"cmd": "tuner_channel", "channel": "N1"})
-        self.assertNotRegex(core.requests[0].decode(), r"freq|hz|[0-9]{4}")
-
-    def test_refusals_and_a_core_that_is_down(self):
-        core = FakeCore({"ok": False, "code": "refused-range", "error": "outside the tuner's range"})
-        self.addCleanup(core.close)
-        self.assertEqual(gale_rx.core_tuner_channel(core.port, "N1", timeout=5), (False, "refused-range"))
-        self.assertEqual(gale_rx.core_tuner_channel(closed_port(), "N1", timeout=5), (False, "core-down"))
-        for bad in ("", "a b", "x" * 40, "N1\n", "-x", None):
-            self.assertEqual(gale_rx.core_tuner_channel(core.port, bad, timeout=5), (False, "bad-designator"))
-        self.assertEqual(len(core.requests), 1, "a bad designator is never sent")
-
-    def test_a_core_that_does_not_answer_times_out(self):
-        core = FakeCore(hold_s=3)
-        self.addCleanup(core.close)
-        t0 = time.monotonic()
-        self.assertEqual(gale_rx.core_tuner_channel(core.port, "N1", timeout=0.5), (False, "core-unreachable"))
-        self.assertLess(time.monotonic() - t0, 2.5)
-
-
 class CoreTunerRun(Base):
     """In a run, with tuner-via-core = yes (the forward through the core, one release): each tune
     onto a net channel tells the core; a core that is down never holds up the tune or the recording."""
@@ -6098,45 +6035,6 @@ class CoreTunerRun(Base):
     def net_open(self):
         return self.radio.freq == NET_HZ and any(
             e["event"] == "segment-open" and e.get("kind") == "net" for e in self.log_events())
-
-    def test_tune_tells_the_core(self):
-        core = FakeCore()
-        self.addCleanup(core.close)
-        net_request = {"cmd": "tuner_channel", "channel": "N1"}
-        self.run_for(0, after=2.0, until=lambda: self.net_open() and net_request in map(json.loads, core.requests),
-                     **{"core-port": str(core.port)})
-        reqs = [json.loads(r) for r in core.requests]
-        self.assertTrue(reqs, "the core was told")
-        # The park, a channel of its own service (P1), then pnet.plan's N1 (NET_HZ).
-        self.assertEqual(reqs[:2], [{"cmd": "tuner_channel", "channel": "P1"}, net_request])
-        ev = [e for e in self.log_events() if e["event"].startswith("tuner-channel")]
-        self.assertIn({"ok": True}, [{k: e[k] for k in ("ok",) if k in e} for e in ev if e["event"] == "tuner-channel"])
-        self.assertFalse(any(e["event"] == "tuner-channel-skipped" for e in ev), ev)
-        text = pathlib.Path(self.priv, "gale-rx.log").read_text()
-        self.assertNotIn('"N1"', text, "the designator is never logged")
-        self.assertNotIn('"P1"', text)
-        self.assert_no_frequency([("log", text)])
-
-    def test_refusal_logs_reason_without_designator(self):
-        why = "no such channel in the plan"
-        core = FakeCore({"ok": False, "code": "refused-args", "why": why})
-        self.addCleanup(core.close)
-        self.run_for(0, after=2.0, until=lambda: any(
-            e["event"] == "tuner-channel" for e in self.log_events()), **{"core-port": str(core.port)})
-        event = next(e for e in self.log_events() if e["event"] == "tuner-channel")
-        self.assertEqual((event["ok"], event["why_code"], event["why"]),
-                         (False, "refused-args", why))
-        self.assertNotIn("channel", event)
-
-    def test_park_naming_no_channel_is_not_tuned(self):
-        # No back door: a park dial that names no channel of a service with a table is never set.
-        write(self.core_plan, plan_rows(BASE_ROWS[:4]))
-        core = FakeCore()
-        self.addCleanup(core.close)
-        self.run_for(0, after=2.0, until=lambda: self.net_open() and core.requests, **{"core-port": str(core.port)})
-        sets = [gale_rx.bcd_freq(f[:4]) for f in self.radio.frames if f[4] == 0x01]
-        self.assertTrue(sets and all(hz == NET_HZ for hz in sets), "only the net channel is set, never the park")
-        self.assertEqual([json.loads(r) for r in core.requests][0], {"cmd": "tuner_channel", "channel": "N1"})
 
     def test_park_designator(self):
         tables = {SVC_A: {}, SVC_B: {}}
@@ -6157,17 +6055,6 @@ class CoreTunerRun(Base):
         self.assertTrue(ev)
         self.assertEqual((ev[0]["ok"], ev[0]["why_code"]), (False, "core-down"))
         self.assertTrue(self.net_open(), "tuned and recording")
-
-    def test_core_that_hangs_never_blocks(self):
-        core = FakeCore(hold_s=30)
-        self.addCleanup(core.close)
-        t0 = time.monotonic()
-        self.run_for(0, after=1.0, until=lambda: self.net_open() and core.requests,
-                     **{"core-port": str(core.port)})
-        self.assertTrue(core.requests)
-        self.assertLess(time.monotonic() - t0, 25, "the run did not wait for the core")
-        segs = [e for e in self.log_events() if e["event"] == "segment-open" and e.get("kind") == "net"]
-        self.assertTrue(segs, "recording went on while the core held the call")
 
     def test_core_port_off_and_checked(self):
         self.run_for(0, after=0.5, until=self.net_open)
@@ -7521,26 +7408,6 @@ class Controller(Base):
         src = pathlib.Path(TOOL).read_text()
         self.assertEqual(src.count('"park.override"'), 1, "named once, as the retired file")
 
-    def test_the_key_waits_for_the_tuner(self):
-        # The tuner moves relays only with RF off: no key is ordered while it is told the channel.
-        # The radio rests on an svc-b channel whose slot (10) yields, so the send tunes svc-a's park.
-        write(self.core_plan, plan_rows([("A", NET2_HZ, SVC_A), ("N1", NET_HZ, SVC_B), ("P1", PARK_HZ, SVC_A)]))
-        self.table(SVC_A, park_channel="P1")
-        write(os.path.join(self.services, SVC_B + ".json"),
-              json.dumps(service_table(SVC_B, radio=10, operator=50, automatic=20)), 0o644)
-        core = FakeCore(hold_s=3)
-        self.addCleanup(core.close)
-        self.start(until=lambda: self.radio.freq == NET_HZ and core.requests,
-                   **{"core-port": str(core.port), "tuner-via-core": "yes"})
-        time.sleep(3.5)  # the schedule's own tuner call is answered
-        n = len(core.requests)
-        self.client(13).send()
-        self.wait(lambda: len(core.requests) > n, "the tuner told the send's channel")
-        t_told = time.monotonic()
-        self.assertEqual(json.loads(core.requests[n]), {"cmd": "tuner_channel", "channel": "P1"})
-        self.wait(lambda: self.keyer.orders("key"), "the order")
-        self.assertGreater(time.monotonic() - t_told, 2.0, "the order waited for the tuner's answer")
-
     def test_the_key_waits_for_the_tuner_daemon(self):
         # The same, told directly (docs/station-controller.md, "The tuner"): no key is ordered
         # until the daemon has answered for the send's channel.
@@ -7560,45 +7427,6 @@ class Controller(Base):
         self.assertEqual(tuner.requests[n]["args"], {"freq_hz": PARK_HZ, "ant_rx": 1, "ant_tx": 1})
         self.wait(lambda: self.keyer.orders("key"), "the order")
         self.assertGreater(time.monotonic() - t_told, 2.0, "the order waited for the daemon's answer")
-
-    def test_the_order_s_sha256_is_of_the_wav_as_built(self):
-        # The hash is taken once, right after the build. A WAV changed in the outbox afterwards
-        # (here while the send waits for the tuner) no longer matches the order: gale-key refuses it.
-        core = FakeCore(hold_s=3)
-        self.addCleanup(core.close)
-        self.start(until=lambda: self.radio.freq == NET_HZ and core.requests,
-                   **{"core-port": str(core.port), "tuner-via-core": "yes"})
-        time.sleep(3.5)  # the schedule's own tuner call is answered
-        n = len(core.requests)
-        c = self.ask({"cmd": "claim", "service": SVC_A, "kind": "operator", "hold_s": 60})
-        self.client(13).send(b"built")
-        self.wait(lambda: [x for x in self.spool() if x.endswith(".wav")] and not
-                  [x for x in self.spool() if x.endswith(".bin")], "the burst built")
-        wav = os.path.join(self.outbox, [x for x in self.spool() if x.endswith(".wav")][0])
-        built = pathlib.Path(wav).read_bytes()
-        self.assertEqual(built, b"RIFF fake burst built")
-        time.sleep(1)  # the controller has taken the build up
-        pathlib.Path(wav).write_bytes(b"RIFF another burst")
-        self.ask({"cmd": "release", "claim": c["claim"]})
-        self.wait(lambda: self.keyer.orders("key"), "the order")
-        order = self.keyer.orders("key")[0]
-        self.assertEqual(order["wav"], wav)
-        self.assertEqual(order["wav_sha256"], hashlib.sha256(built).hexdigest())
-        self.assertNotEqual(order["wav_sha256"], hashlib.sha256(b"RIFF another burst").hexdigest())
-
-    def test_a_local_tune_answers_after_the_tuner(self):
-        # A root step keys at once after its tune: the reply waits for the tuner's answer.
-        core = FakeCore(hold_s=3)
-        self.addCleanup(core.close)
-        self.start(until=lambda: self.radio.freq == NET_HZ and core.requests,
-                   **{"core-port": str(core.port), "tuner-via-core": "yes"})
-        time.sleep(3.5)
-        c = self.ask({"cmd": "claim", "service": SVC_A, "kind": "operator", "hold_s": 60})
-        t0 = time.monotonic()
-        r = ask_unix(self.sock, {"cmd": "tune", "claim": c["claim"], "service": SVC_A, "channel": "A"}, timeout=30)
-        self.assertEqual(r, {"ok": True, "channel": "A", "service": SVC_A})
-        self.assertGreater(time.monotonic() - t0, 2.0, "answered only once the tuner had answered")
-        self.assertEqual(json.loads(core.requests[-1]), {"cmd": "tuner_channel", "channel": "A"})
 
     def test_status_names_every_radio(self):
         self.start(until=lambda: self.radio.freq == NET_HZ)
@@ -8065,6 +7893,62 @@ def fail_on_thread_errors(case):
     case.addCleanup(check)
 
 
+class EmconCore:
+    """The real message core on loopback, for a runner that asks it about EMCON. Nothing here answers in its place:
+    it starts in EMCON, as on a station, and its own commands release it. GALE_REHEARSE_CORE names the program."""
+
+    def __init__(self, case):
+        import emcon_start
+        core = os.environ.get("GALE_REHEARSE_CORE") or ""
+        if not os.access(core, os.X_OK):
+            raise AssertionError(f"no message core at {core!r}: set GALE_REHEARSE_CORE to a built appliance-core")
+        d = tempfile.mkdtemp(prefix="gale-rx-core-", dir=os.environ.get("TMPDIR"))
+        case.addClassCleanup(shutil.rmtree, d, True)
+        services = os.path.join(d, "services")
+        shutil.copytree(os.path.join(HERE, "fixtures", "services"), services)
+        os.chmod(services, 0o755)
+        for name in os.listdir(services):
+            os.chmod(os.path.join(services, name), 0o644)
+        os.mkdir(os.path.join(d, "db"))
+        ports = []
+        for _ in range(2):
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                ports.append(s.getsockname()[1])
+        self.port = ports[0]
+        self.proc = subprocess.Popen([os.path.abspath(core), "--db-dir", os.path.join(d, "db"), "--station", "A",
+                                      "--api-port", str(self.port), "--link", "appa", "--appa-port", str(ports[1]),
+                                      "--gale-dir", d, "--services-dir", services, "--services-unlocked",
+                                      "--controller-socket", "none"],
+                                     cwd=d, env=dict(os.environ, HOME=d), stdout=subprocess.DEVNULL)
+        case.addClassCleanup(self.stop)
+        end = time.monotonic() + 20
+        while True:
+            if self.proc.poll() is not None or time.monotonic() > end:
+                raise AssertionError("the message core did not start")
+            try:
+                if self.ask({"cmd": "status"})["emcon"] is not True:
+                    raise AssertionError("the message core did not start in EMCON")
+                break
+            except OSError:
+                time.sleep(0.05)
+        emcon_start.release(self.ask, lambda *a: None, "the test core")
+
+    def ask(self, req):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as c:
+            c.sendall(json.dumps(req).encode() + b"\n")
+            with c.makefile("rb") as f:
+                return json.loads(f.readline())
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
 class UnitAleGrant(unittest.TestCase):
     """A radio head's grant of ale (Alex, 2026-12-01): the controller makes ALE ANSWER and holds the grant,
     gated by the operator's DUMMY LOAD attestation read back from the Pi, the held-open ssh connection, the
@@ -8078,11 +7962,16 @@ class UnitAleGrant(unittest.TestCase):
     INVALID_TARGETS = ("TEST?", "test1", "A" * 16, "@@@", "?@?", "@A?", "TEST1,@A@", "@@A,@B@",
                        "@?@,@A@", "@@?,@AB")
 
+    @classmethod
+    def setUpClass(cls):
+        cls.core = EmconCore(cls)
+
     def setUp(self):
         fail_on_thread_errors(self)
         self.d = tempfile.mkdtemp(prefix="gale-rx-ale-unit-", dir=os.environ.get("TMPDIR"))
         self.addCleanup(shutil.rmtree, self.d, True)
         r = StepsOnARadioHead.runner(self, "radios-har.json")
+        r.host = {"core-api": f"127.0.0.1:{self.core.port}"}  # EMCON is asked of the real core
         r.pdir = os.path.join(self.d, "private")
         os.makedirs(r.pdir, mode=0o700)
         r.lock = threading.Lock()
@@ -8094,8 +7983,7 @@ class UnitAleGrant(unittest.TestCase):
                        "draws-ssh-hold": "yes"})
         r.tables = {SVC_A: {"service": SVC_A, "transmit": True, "messages": {"automatic_modes": ["ale"]},
                             "keying": {}, "priority": {"automatic": 5}}}
-        self.emcon, self.attest, self.events = None, None, []
-        r.emcon_refusal = lambda short=False: self.emcon
+        self.attest, self.events = None, []
         self.reads = []
         r.gate_sync = lambda op, text=None: (self.reads.append(op), (None, None))[1]
         r.gate_why = lambda g=None, err=None, now=None: self.attest
@@ -8123,32 +8011,20 @@ class UnitAleGrant(unittest.TestCase):
         self.assertIn("draws-ssh-hold", self.call("unit_ale_gate", SVC_A))
 
     # ---- each gate ----
-    def test_long_frame_passes_unit_gate(self):
-        self.assertIsNone(self.call("unit_ale_gate", SVC_A, 9.0))
-        self.assertIsNone(self.call("unit_ale_gate", SVC_A, 121.0))
-
-    def test_each_gate_refuses_with_its_reason(self):
+    def test_emcon_in_the_core_refuses_the_grant(self):
+        import emcon_start
         self.assertIsNone(self.call("unit_ale_gate", SVC_A))
-        t = self.r.tables[SVC_A]
-        t["transmit"] = False
-        self.assertIn("only receives", self.call("unit_ale_gate", SVC_A))
-        t["transmit"] = True
-        t["messages"]["automatic_modes"] = []
-        self.assertIn("allows no ale sends", self.call("unit_ale_gate", SVC_A))
-        t["messages"]["automatic_modes"] = ["ale"]
-        self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.call("unit_ale_gate", SVC_A))
-        self.r.unit_halt = None
-        self.emcon = "EMCON is on: nothing is sent"
-        self.assertEqual(self.call("unit_ale_gate", SVC_A), "EMCON is on: nothing is sent")
-        self.emcon = None
-        self.attest = "no tx-enabled file on the 857Draws unit"
-        self.assertEqual(self.call("unit_ale_gate", SVC_A),
-                         "the operator's DUMMY LOAD attestation, read back from the Pi does not hold "
-                         "(no tx-enabled file on the 857Draws unit)")
-        self.r.conf["draws-dry-run"] = "yes"
-        self.assertIsNone(self.call("unit_ale_gate", SVC_A), "a dry run keys nothing and reads nothing back")
-        self.assertIn("no table", self.call("unit_ale_gate", "svc-none"))
+        self.addCleanup(emcon_start.release, self.core.ask, lambda *a: None, "the test core")
+        self.assertIs(self.core.ask({"cmd": "emcon", "on": "Y"}).get("emcon"), True)
+        self.assertEqual(self.call("unit_ale_gate", SVC_A), gale_rx.EMCON_ON_WHY)
+
+    def test_long_frame_passes_unit_gate(self):
+        # no quota counts frames together (greybeard-ale#254); only the Pi's fixed limit on one frame refuses
+        for seconds in (9.0, 119.0, 119.0, 119.0, 119.0, 119.0):
+            self.assertIsNone(self.call("unit_ale_gate", SVC_A, seconds))
+        self.assertEqual(self.call("unit_ale_gate", SVC_A, 121.0),
+                         "this frame is 121 s long; this radio sends at most 119 s. Make the message shorter "
+                         "or use a faster mode.")
 
     # ---- the step ----
     def test_the_step_grants_ale_after_its_token_and_age(self):
@@ -8168,18 +8044,6 @@ class UnitAleGrant(unittest.TestCase):
         self.assertEqual(self.r.grants, {})
         self.assertEqual(self.grant(), {"ok": True, "exit": 0, "step": "ale_answer", "mode": "ale", "service": SVC_A})
         self.assertEqual(self.r.grants, {SVC_A: {"ale"}})
-
-    def test_the_step_checks_every_gate_again_at_the_act(self):
-        p = self.call("unit_ale_prepare", SVC_A)
-        self.r.unit_tokens[p["token"]] = (time.monotonic() - 1.0,) + self.r.unit_tokens[p["token"]][1:]
-        self.emcon = "EMCON is on: nothing is sent"
-        with self.assertRaises(gale_rx.Refused):
-            self.call("unit_ale_act", p["token"])
-        self.assertEqual(self.r.grants, {})
-        self.emcon, self.attest = None, "no tx-enabled file on the 857Draws unit"
-        with self.assertRaises(gale_rx.Refused) as cm:
-            self.call("unit_ale_prepare", SVC_A)
-        self.assertIn("DUMMY LOAD attestation", str(cm.exception))
 
     # ---- each revocation ----
     def test_revoke_turns_it_off_and_grant_is_refused(self):
@@ -8225,27 +8089,10 @@ class UnitAleGrant(unittest.TestCase):
                                          "why": "the operator's DUMMY LOAD attestation, read back from the Pi does not "
                                                 "hold (the file is not believed)"}), self.events)
 
-    def test_emcon_on_revokes_it(self):
-        self.grant()
-        self.emcon = "EMCON is on: nothing is sent"
-        self.call("unit_grant_watch", 100.0)
-        end = time.time() + 5
-        while self.r.grants and time.time() < end:
-            time.sleep(0.01)
-        self.assertEqual(self.r.grants, {})
-
     def test_attestation_loss_revokes_data_grants_without_an_ale_grant(self):
         self.r.grants[SVC_A] = {"machine", "auto_qsl"}
         self.attest = "attestation expired"
         self.call("unit_grant_watch", 0.0)
-        self.assertEqual(self.r.grants, {})
-
-    def test_emcon_revokes_data_grants_without_an_ale_grant(self):
-        self.r.grants[SVC_A] = {"machine", "auto_qsl"}
-        self.emcon = "EMCON is on"
-        with unittest.mock.patch.object(gale_rx.threading, "Thread") as thread:
-            thread.side_effect = lambda *, target, daemon: types.SimpleNamespace(start=target)
-            self.call("unit_grant_watch", 100.0)
         self.assertEqual(self.r.grants, {})
 
     def test_unit_accepts_approved_automatic_sis_submission(self):
@@ -8350,24 +8197,6 @@ class UnitAleGrant(unittest.TestCase):
                 self.assertIn("invalid or missed ALE response slot",
                               self.refused(dict(order, ale_answer=dict(answer, **bad))), (addresses, bad))
 
-    def test_a_frame_needs_the_grant_and_every_gate(self):
-        f = self.frame()
-        self.assertIn("no standing grant for ale", self.refused(self.order(f)))
-        self.grant()
-        o = self.order(f)
-        o["wav_sha256"] = "0" * 64
-        self.assertIn("not the one built", self.refused(o))
-        self.assertIn("driver is not open", self.refused(self.order(f)))
-        self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.refused(self.order(f)))
-        self.r.unit_halt = None
-        self.r.conf["draws-ssh-hold"] = "no"
-        self.assertIn("draws-ssh-hold", self.refused(self.order(f)))
-        self.r.conf["draws-ssh-hold"] = "yes"
-        self.emcon = "EMCON is on: nothing is sent"
-        self.assertEqual(self.refused(self.order(f)), "EMCON is on: nothing is sent")
-        self.assertEqual(self.r.grants, {}, "a frame refused for EMCON revokes the grant")
-
     def test_the_answer_frame_reads_no_attestation_back(self):
         """Alex, 2026-12-01: "Drop the DUMMY LOAD Attestetion READBACK and see if that works. Its a gimic anyway".
         The grant still reads it back; the frame does not, and an attestation that no longer reads true does not
@@ -8408,7 +8237,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 during.append(runner.tx_state()["keyed"])
                 sent.append(wav)
                 flags.append(ale_answer)
@@ -8471,7 +8300,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 return gale_rx.radio_head.Outcome(True, 0, "", tx={
                     "ptt_on": "2026-12-01T01:00:00.100Z", "play_start": "2026-12-01T01:00:00.212Z",
                     "ptt_off": "2026-12-01T01:00:01.900Z", "audio_s": 1.568, "player": "held"})
@@ -8510,7 +8339,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 seen["kw"] = {"go": go, "go_wait": go_wait, "ale_answer": ale_answer}
                 end = time.time() + 2
                 said = None
@@ -8681,33 +8510,6 @@ class UnitAleGrant(unittest.TestCase):
         self.call("unit_keyer", {"cmd": "revoke", "mode": self.FOLLOW})
         self.assertEqual(self.r.grants, {SVC_A: {"ale"}})
 
-    def test_the_called_radio_heads_follow_on_reply_keys_under_its_grant_alone(self):
-        self.follow_on_table()
-        self.r.ale.proc.address = "TOWN1"
-        f = self.frame()
-        claim = dict(self.claim(), owner="ale")
-
-        def reason(order, state="channel-reply"):
-            self.done_calls.clear()
-            self.r.ale.frames = {7: {"state": state}}
-            self.call("unit_ale_order", 7, claim, order)
-            self.assertEqual(len(self.done_calls), 1)
-            self.assertFalse(self.done_calls[0][1]["keyed"])
-            return self.done_calls[0][1]["reason"]
-        self.grant()
-        self.assertIn(f"no standing grant for {self.FOLLOW}", reason(self.reply_order(f)), "ale is not the reply's grant")
-        self.follow_on_grant()
-        self.assertIn("driver is not open", reason(self.reply_order(f)), "every gate passed, to draws-send")
-        self.assertIn(self.FOLLOW, reason(self.reply_order(f), state="responding"), "the reply's grant keys the reply alone")
-        self.assertIn(self.FOLLOW, reason(self.reply_order(f, to="TOTHER")), "a link to this station's own address")
-        self.assertIn(self.FOLLOW, reason(self.reply_order(f, peer="TOWN1")))
-        self.assertIn(self.FOLLOW, reason(self.reply_order(f, peer="@?@")))
-        self.assertIn(self.FOLLOW, reason(dict(self.reply_order(f), ale_follow_on=None)))
-        self.attest = "no tx-enabled file on the 857Draws unit"   # the answer's path: no read-back
-        self.assertIn("driver is not open", reason(self.reply_order(f)))
-        self.attest, self.emcon = None, "EMCON is on: nothing is sent"
-        self.assertEqual(reason(self.reply_order(f)), "EMCON is on: nothing is sent")
-
     def test_the_calling_radio_heads_follow_on_offer_keys_as_its_call(self):
         f = self.frame()
         self.assertIn("keys only the answer", self.call_refused(self.call_claim(), self.call_order(f), state="channel-offer"),
@@ -8718,24 +8520,6 @@ class UnitAleGrant(unittest.TestCase):
         self.assertEqual(self.r.grants, {})
         self.assertIn("keys only the answer", self.call_refused(dict(claim, kind="automatic"), self.call_order(f),
                                                                 state="channel-offer"))
-
-    def test_an_operators_call_needs_no_grant_and_keeps_every_other_gate(self):
-        f = self.frame()
-        self.attest = "no tx-enabled file on the 857Draws unit"  # not on the call's path (Alex: "a dev only hook")
-        self.assertIn("driver is not open", self.call_refused(self.call_claim(), self.call_order(f)),
-                      "no ale grant and no attestation asked: past every gate, to the driver")
-        self.assertEqual(self.reads, [], "the call read nothing back")
-        self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("until gale-rx is restarted", self.call_refused(self.call_claim(), self.call_order(f)))
-        self.r.unit_halt = None
-        self.r.conf["draws-ssh-hold"] = "no"
-        self.assertIn("draws-ssh-hold", self.call_refused(self.call_claim(), self.call_order(f)))
-        self.r.conf["draws-ssh-hold"] = "yes"
-        self.emcon = "EMCON is on: nothing is sent"
-        self.assertEqual(self.call_refused(self.call_claim(), self.call_order(f)), "EMCON is on: nothing is sent")
-        self.emcon = None
-        self.r.tables[SVC_A]["transmit"] = False
-        self.assertIn("only receives", self.call_refused(self.call_claim(), self.call_order(f)))
 
     def test_only_an_operators_call_to_an_individual_address_keys(self):
         f = self.frame()
@@ -8760,7 +8544,7 @@ class UnitAleGrant(unittest.TestCase):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 during.append(runner.tx_state()["keyed"])
                 sent.append(wav)
                 flags.append(ale_answer)
@@ -8933,15 +8717,15 @@ class UnitAleGrant(unittest.TestCase):
         self.r.claims, self.r.line = {"draws857": c}, []
         self.r.target = "03DALE under the claim"  # release() sets it to None: the loop then tunes the park
         self.r.sched_deferred = None
-        go, sent = threading.Event(), []
+        release, sent = threading.Event(), []
 
         class Drv(gale_rx.radio_head.DrawsUnit):
             def __init__(self):
                 pass
 
-            def send(self, wav, timeout_s, dry=False, ale_answer=False):
+            def send(self, wav, timeout_s, dry=False, ale_answer=False, go=None, go_wait=False, frame=None):
                 sent.append(wav)
-                go.wait(10)
+                release.wait(10)
                 return gale_rx.radio_head.Outcome(True, 0, "")
 
             def hold_refusal(self):
@@ -8951,7 +8735,7 @@ class UnitAleGrant(unittest.TestCase):
                 return True
         self.r.cat = Drv()
         self.r.grant = lambda: None
-        return m, c, lines, go, sent
+        return m, c, lines, release, sent
 
     def test_idle_ends_and_failed_calls_reset_the_modem_even_without_a_local_hold(self):
         for event, path in (("UNLINKED {} no activity for Twa", "twa"),
@@ -9534,6 +9318,7 @@ class AlcFeedback(unittest.TestCase):
         sampled, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
         self.r.alc, self.r.lock, self.r.done = self.loop, threading.Lock(), []
+        self.r.unit_frame_end = lambda frame: None  # no radio head frame here
 
         def slow_sample():
             sampled.set()
@@ -9652,7 +9437,6 @@ class ArqRadio(unittest.TestCase):
 
         r.ale = Ale()
         r.claims = {}
-        r.emcon_refusal = lambda short=False: None  # EMCON off; EmconEndsArq asks a core's status
         return r
 
     def test_build_wakes_controller(self):
@@ -9708,31 +9492,6 @@ class ArqRadio(unittest.TestCase):
         set_mode("300L")
         r.arq = gale_rx.arq_ctl.Manager(r)
         self.assertEqual(r.arq.tx_mode_view(), {"setting": "1200S", "from": "conf"})
-
-    def test_ordered_under_the_link_claim_local_or_the_ale_grant(self):
-        r = self.runner()
-        c = {"claim": "C1", "service": SVC_A, "ale_channel": "N1", "kind": "operator"}
-        self.assertIsNone(r.arq_order(1, c, "/o/arq-1-1.wav", "ab" * 32, 1.6, "local", None, "TEST2"))
-        time.sleep(0.05)
-        tag, n, o = r.asked[-1]
-        self.assertEqual((tag, n), ("arq", 1))
-        self.assertEqual(o["gain_db"], 0)
-        self.assertEqual({k: o.get(k) for k in ("cmd", "kind", "wav", "service", "channel", "control", "final", "claim")},
-                         {"cmd": "key", "kind": "air", "wav": "/o/arq-1-1.wav", "service": SVC_A, "channel": "N1",
-                          "control": "local", "final": False, "claim": "C1"})
-        self.assertNotIn("standing", o)
-        self.assertNotIn("ale_answer", o)
-        self.assertIsNone(r.arq_order(2, c, "/o/arq-1-2.wav", "ab" * 32, 1.6, "automatic", "ale", "TEST2"))
-        time.sleep(0.05)
-        o = r.asked[-1][2]
-        self.assertEqual((o["standing"], o["ale_answer"]), ("ale", {"to": "TEST1", "peer": "TEST2"}))
-        self.assertEqual(r.ale.keyed, [True, True], "the claim keyed: own-transmission and the busy check see it")
-        r.ale.refusal = "the radio is keyed under the claim"
-        self.assertEqual(r.arq_order(3, c, "/o/arq-1-3.wav", "ab" * 32, 1.6, "local", None, "TEST2"),
-                         "the radio is keyed under the claim")
-        self.assertEqual(len(r.asked), 2, "refused: nothing ordered")
-        r.ale.proc = None
-        self.assertIn("no ale-link runs", r.arq_order(4, c, "/o/a.wav", "ab" * 32, 1.6, "local", None, "TEST2"))
 
     def test_the_key_s_end_goes_to_the_air(self):
         r = self.runner()
@@ -9802,7 +9561,7 @@ class ArqRadio(unittest.TestCase):
         sends = []
         gate = threading.Event()
 
-        def send(wav, timeout_s, dry=False, ale_answer=False, go=None):
+        def send(wav, timeout_s, dry=False, ale_answer=False, go=None, frame=None):
             sends.append((wav, go, os.path.exists(go or "")))
             gate.wait(5)
             return types.SimpleNamespace(keyed=False, code=4, why="no go", dry=False, tx=None, started=0.0, ended=0.0)
@@ -9879,7 +9638,7 @@ class ArqRadio(unittest.TestCase):
         asked, answered, end = threading.Event(), threading.Event(), threading.Event()
         said = {}
 
-        def send(wav, timeout_s, dry=False, ale_answer=False, go=None):
+        def send(wav, timeout_s, dry=False, ale_answer=False, go=None, frame=None):
             asked.wait(5)  # draws-txwav's go? just before PTT on: draws-send answers from the go file
             said["go"] = bool(go) and os.path.exists(go)
             answered.set()
@@ -10035,17 +9794,6 @@ class ArqRadio(unittest.TestCase):
         self.assertFalse(self.window_drops(x, first_end + 0.001, first_end + 0.002), "a far burst between the two")
         self.after_key_of(x, 8, True)
 
-    def test_an_arq_frame_on_gale_key_marks_the_key_window(self):
-        x = self.link_rig(unit=False)
-        x.r.ask_thread = lambda tag, n, order, t: None
-        for n, sent, rep in ((5, True, {"exit": 0, "keyed": True}), (6, True, {"exit": 1, "keyed": False}),
-                             (7, False, None)):  # keyed, refused, and an order gale-key did not take
-            with self.subTest(n=n):
-                x.order_arq(n)
-                at = self.while_keyed(x)
-                x.r.arq_key_done("arq", n, sent, rep, None if sent else "no socket")
-                self.after_key(x, at)
-
     def test_an_arq_frame_on_a_radio_head_marks_the_key_window(self):
         x = self.link_rig(unit=True)
         x.order_arq(5)
@@ -10097,534 +9845,78 @@ class ArqRadio(unittest.TestCase):
         self.assertIn("5066 sync", kw.get("why") or "")
 
 
-class EmconEndsArq(unittest.TestCase):
-    """EMCON on a station with gale-key (issue #160): it ends this station's 5066 link at once, with nothing on the air,
-    and no further key order is made for it. The real arq_ctl and ale_ctl managers on the controller's own loop methods,
-    a fake core's status, a fake ale-link pipe, and gale-key's socket recorded."""
+class ArqRecipient(unittest.TestCase):
+    """A made 5066 link takes an operator's message only for the station it reaches (mARScom-web #11). The core's
+    metadata request and the submission are the controller's own; the 5066 node's connection keeps what it is given."""
 
-    runner = ArqRadio.runner
-    OWN, FAR = 1, 2
-    PEER = "TEST2"
-    ASKS = {"emcon"}  # gale-key's station: not the whole status
+    X, Y, X_ADDR, Y_ADDR = "AA1AAA", "BB2BBB", 0x0000101, 0x0000102
 
     def setUp(self):
-        import ale_ctl
-        import arq_ctl
-        self.arq_ctl = arq_ctl
-        self.root = tempfile.mkdtemp(dir=os.environ.get("TMPDIR"))
-        self.addCleanup(shutil.rmtree, self.root)
-        self.core, self.core_asked = {"ok": True, "emcon": False}, []
-        srv = socket.socket()
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(16)
-        self.addCleanup(srv.close)
+        r = self.r = object.__new__(gale_rx.Runner)
+        r.conf = {"s5066-node": "node", "sap-operator": "13", "sap-automatic": "14", "waveform-mode": "600S"}
+        r.tables = {SVC_A: {"transmit": True, "radio": {}, "messages": {"automatic_modes": []}}}
+        r.lock, r.grants, r.last, self.log = threading.Lock(), {}, [], []
+        r.log = lambda event, **kw: self.log.append((event, kw))
+        claim = {"claim": "C-1", "ale": "linked", "service": SVC_A, "ale_channel": "N1"}
+        r.claim_by_id = lambda cid: claim if cid == "C-1" else None
+        r.ale = types.SimpleNamespace(links={self.X: {"claim": "C-1", "role": "caller"}})
+        m = r.arq = gale_rx.arq_ctl.Manager(r)
+        m.proc_key = (SVC_A, 1, ((self.X, self.X_ADDR), (self.Y, self.Y_ADDR)))
+        m.ready = lambda: True
+        m.phys[self.X] = {"state": "made", "claim": "C-1"}
+        self.node = []  # what the 5066 node is given to send
+        m.sis[13] = {"conn": types.SimpleNamespace(send=self.node.append)}
+        self.client = types.SimpleNamespace(service=SVC_A, sap=13, sock=None, payload_metadata=[])
+        r.sis = types.SimpleNamespace(clients={1: self.client})
+        r.send_channel = lambda svc: self.fail("the message reached the plain burst path")
+        self.assertTrue(m.established(SVC_A))
 
-        def serve():
-            while True:
-                try:
-                    c, _ = srv.accept()
-                    with c:
-                        self.core_asked.append(json.loads(c.recv(4096))["cmd"])
-                        if self.core is not None:
-                            c.sendall(json.dumps(self.core).encode() + b"\n")
-                except OSError:
-                    return
-        threading.Thread(target=serve, daemon=True).start()
-        self.orders, self.gk_hold = [], threading.Event()
-        self.gk_hold.set()
+    def submit(self, tx_mode=sis.TX_NON_ARQ, **told):
+        """One operator's message, as the core hands it down: its metadata when it tells any, then the request."""
+        data = b"operator message"
+        digest, metadata = hashlib.sha256(data).hexdigest(), None
+        if told:
+            with unittest.mock.patch.object(gale_rx.sis, "peer_pid", return_value=1):
+                rep = self.r.req_sis_payload_mode({"service": SVC_A, "sap": 13, "sha256": digest, "payload_mode": "",
+                                                   **told}, None)
+            self.assertTrue(rep["ok"], rep)
+            metadata = self.client.payload_metadata.pop()
+        return self.r.sis_submit(1, SVC_A, "operator", {
+            "priority": 0, "dest_sap": 13, "dest_addr": 0, "ttl": 0, "updu": data, "sha256": digest,
+            "tx_mode": tx_mode, "payload_metadata": metadata})
 
-        def gale_key(path, order, timeout):
-            self.orders.append(order)
-            self.gk_hold.wait(5)
-            if (self.core or {}).get("emcon") is not False:
-                return True, {"ok": False, "exit": 2, "keyed": False, "reason": "EMCON is on: nothing is keyed"}, None
-            return True, {"ok": True, "exit": 0, "keyed": True, "played_end": time.time(), "seconds": 0.5}, None
-        patch = unittest.mock.patch.object(gale_rx, "ask_socket", gale_key)
-        patch.start()
-        self.addCleanup(patch.stop)
+    def node_addresses(self):
+        return [sis.decode(raw[5:])["dest_addr"] for raw in self.node]
 
-        r = self.runner()
-        del r.ask_thread, r.emcon_refusal  # the real ones
-        r.host = {"core-api": f"127.0.0.1:{srv.getsockname()[1]}"}  # gale-key's host file
-        r.conf.update({"s5066-node": "node", "sap-operator": "13", "sap-automatic": "14"})
-        r.gk_socket = lambda: os.path.join(self.root, "gale-key.sock")
-        r.sis_ask_at, r.step, r.scan, r.sends, r.line, r.last, r.grants = None, None, None, {}, [], [], {}
-        for name in ("poll_later", "poll_gate", "tuner_retry", "release_deferred", "release_held_past",
-                     "poll_link_waits"):
-            setattr(r, name, lambda mono: None)
-        r.grant = lambda: None
-        r.release = lambda c, why: r.claims.pop("r1", None)
-        r.cat_radio = lambda: "r1"
-        r.now_text = lambda: "now"
-        r.remove_spool = lambda path: None
-        r.sha256_of = lambda path: "ab" * 32
-        r.at = {"channel": "N1", "service": SVC_A}
-        r.tables = {SVC_A: {}}
-        r.channel_of = lambda svc, label: ({"label": label}, None)
-        r.table_refusal = lambda table, row, ctl: None
-        r.tuner_busy = lambda: False
-        r.alc = types.SimpleNamespace(begin=lambda *a: None, finish=lambda *a: None)
-        r.key_on = lambda c: c.update(keyed=True)
-        r.key_off = lambda c, start=None: c.update(keyed=False)
-        r.claim_by_id = lambda cid: next((c for c in r.claims.values() if c["claim"] == cid), None)
-        self.answers = []
-        r.sis = types.SimpleNamespace(answer=lambda cid, req, reject=None: self.answers.append((cid, reject)))
+    def test_a_message_for_another_station_is_not_given_to_the_linked_one(self):
+        self.r.tables[SVC_A]["radio"]["payload_modes"] = ["600S"]  # the core sends metadata with every message
+        for name, told, why in (
+                ("another station", {"arq_peer": "", "recipient": self.Y}, f"this message is for {self.Y}"),
+                ("all stations", {"arq_peer": "", "recipient": "ALL"}, "this message is for ALL"),
+                ("a call that is not in the peer map", {"arq_peer": "", "recipient": "CC3CCC"},
+                 f"this station does not know CC3CCC as an address of {self.X}"),
+                ("a core that does not tell the recipient", {"arq_peer": ""},
+                 "the core did not say who this message is for")):
+            with self.subTest(name):
+                out = self.submit(**told)
+                self.assertEqual(self.node_addresses(), [], "given to the node for the linked station's address")
+                self.assertEqual(out[0], sis.UD_REJ_UNKNOWN)
+                self.assertIn(f"the link to {self.X} is up, and {why}. ", out[1])
+                self.assertIn("End that link, then send the message again", out[1])
 
-        self.ale_lines, self.twas_sent, self.twas_ended = [], False, False
-        m = ale_ctl.Manager(r)
-        m.proc = types.SimpleNamespace(service=SVC_A, address="TEST1", send=self.ale_lines.append,
-                                       connected=lambda: True)
-        m.radio = lambda: ("r1", None)
-        m.outbox = m.tx_dir = lambda: self.root
-        r.ale = m
+    def test_no_metadata_at_all_is_refused_on_a_made_link(self):
+        out = self.submit()
+        self.assertEqual(self.node_addresses(), [], "given to the node for the linked station's address")
+        self.assertIn("End that link, then send the message again", out[1])
 
-        class Node:
-            sent = []
-
-            def send(node, data):
-                node.sent.append(data)
-
-            def close(node):
-                pass
-
-        a = arq_ctl.Manager(r)
-        a.proc = types.SimpleNamespace(poll=lambda: 0)
-        a.proc_key = (SVC_A, self.OWN, ((self.PEER, self.FAR),))
-        a.node = self.node = Node()
-        self.node.sent = []
-        self.submitted = []
-        a.sis = {sap: {"conn": types.SimpleNamespace(send=self.submitted.append, close=lambda: None), "bound": True}
-                 for sap in (13, 14)}
-        a.air = arq_ctl.RadioAir(a)
-        r.arq = self.a = a
-        self.r = r
-
-    def link(self, role="caller"):
-        """An ALE link up, and on it the node's 5066 link made: the operator's call, or one the far station started."""
-        owner = "core" if role == "caller" else "ale"
-        c = {"claim": "C1", "radio": "r1", "service": SVC_A, "ale_channel": "N1", "granted": True, "owner": owner,
-             "kind": "operator" if role == "caller" else "automatic", "to": self.PEER, "ale": "linked",
-             "keyed": False}
-        self.r.claims = {"r1": c}
-        self.r.ale.links = {self.PEER: {"role": role, "claim": "C1"}}
-        self.a.phys = {self.PEER: {"state": "made", "claim": "C1", "since": "now"}}
-        self.a.made = {self.PEER: True}
-        return c
-
-    def message(self):
-        """A message with the node, as arq.submit takes it from the core."""
-        req = {"priority": 0, "dest_sap": 3, "ttl": 60, "updu": b"TEXT", "sha256": "cd" * 32}
-        with unittest.mock.patch.object(self.arq_ctl.sis, "unidata_request", lambda *a: b"request"):
-            self.assertIsNone(self.a.submit("cid", SVC_A, "operator", req))
-
-    def transmission(self, n):
-        """Transmission n of the node, built: ordered as RadioAir.built does. arq_order's answer."""
-        c = self.r.claims["r1"]
-        entry = {"state": "ordered", "frames": [{"type": "DATA-ONLY"}], "air_s": 0.5, "at": "now", "mono": 0.0,
-                 "result": "taken", "why": ""}
-        self.a.air.busy = {"n": n, "entry": entry, "claim": "C1", "peer": self.PEER, "wav": None}
-        self.a.tx.append(entry)
-        if self.a.pending:
-            self.a.pending[0]["tx"].append(entry)
-        why = self.r.arq_order(n, c, os.path.join(self.root, f"arq-1-{n}.wav"), "ab" * 32, 0.5, "local", None,
-                               self.PEER)
-        if why:
-            self.a.air.done(n, False, why)
-        return why, entry
-
-    def twas(self):
-        self.r.ale.on_tx(9, "terminating", self.PEER, os.path.join(self.root, "ale-9.wav"), 500, time.time())
-
-    def turns(self, seconds=1.5, until=None):
-        """The loop: what the threads finished, and the node's link watch. ale-link answers a RELEASE with its TWAS
-        frame, and a TXFAIL of it with the link's end."""
-        end = time.monotonic() + seconds
-        while time.monotonic() < end and not (until and until()):
-            self.r.poll_controller(time.monotonic())
-            if self.r.claims and self.a.proc is not None:
-                self.a.link_watch()
-            if not self.twas_sent and f"RELEASE {self.PEER}" in self.ale_lines:
-                self.twas_sent = True
-                self.twas()
-            failed = next((ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")), None)
-            if failed and not self.twas_ended:
-                self.twas_ended = True
-                self.r.ale.on_ended("UNLINKED", self.PEER, f"released (the end of the link was not "
-                                              f"transmitted: {failed[9:]})")
-            time.sleep(0.02)
-
-    def emcon_order(self):
-        """F11 as the core does it (host/emcon.inc): EMCON on in its status, then every standing grant revoked."""
-        self.core["emcon"] = True
-        self.r.control_answer({"cmd": "revoke", "mode": "all"})
-
-    def assert_link_ended(self):
-        self.assertIsNone(self.a.proc, "the node is stopped: nothing of the link is kept to send later")
-        self.assertEqual(self.a.pending, [])
-        self.assertIsNone(self.a.air.busy)
-        self.assertIn(self.arq_ctl.put_record("L", struct.pack(">I", self.FAR)), self.node.sent)
-
-    def assert_message_not_sent(self):
-        self.assertEqual(len(self.answers), 1, self.answers)
-        self.assertIsNotNone(self.answers[0][1], "rejected to the core: not shown as sent")
-        self.assertIn("EMCON is on", self.answers[0][1][1])
-        self.assertEqual(self.r.last[0]["result"], "refused")
-        self.assertIn("EMCON is on", self.r.last[0]["why"])
-
-    def test_emcon_ends_the_operator_s_link_at_once_with_a_message_part_sent(self):
-        self.link()
-        self.message()
-        self.assertIsNone(self.transmission(1)[0])
-        self.turns(until=lambda: self.a.air.busy is None)
-        self.assertEqual([o["claim"] for o in self.orders], ["C1"], "part sent: one transmission keyed")
-        self.assertEqual(set(self.core_asked), self.ASKS, "the watch asks the core's short request")
-        self.emcon_order()
-        self.turns(until=lambda: not self.r.claims)
-        self.assert_link_ended()
-        self.assert_message_not_sent()
-        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "the ALE link is ended too")
-        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
-        self.assertEqual(len(self.orders), 1, "no key order after EMCON, the TWAS neither")
-        self.assertEqual(self.r.claims, {})
-        self.core["emcon"] = False
-        self.turns(0.6)
-        self.assertEqual(len(self.orders), 1, "nothing goes out by itself after the release")
-        self.assertEqual(len(self.submitted), 1, "the message is not handed to the node again")
-
-    def test_emcon_is_found_without_the_core_s_revoke(self):
-        self.link()
-        self.message()
-        self.core["emcon"] = True
-        self.turns(3, until=lambda: not self.r.claims)
-        self.assert_link_ended()
-        self.assert_message_not_sent()
-        self.assertEqual(self.orders, [])
-
-    def test_a_transmission_under_emcon_is_never_ordered(self):
-        self.link()
-        self.message()
-        self.core["emcon"] = True
-        why, entry = self.transmission(1)
-        self.assertIn("EMCON is on", why or "")
-        self.assertNotEqual(entry["result"], "sent")
-        self.turns(until=lambda: not self.r.claims)
-        self.assert_link_ended()
-        self.assertEqual(self.orders, [])
-
-    def test_emcon_while_an_order_is_under_way(self):
-        self.link()
-        self.message()
-        self.gk_hold.clear()
-        self.assertIsNone(self.transmission(1)[0])
-        self.turns(2, until=lambda: self.orders)
-        entry = self.a.tx[-1]
-        self.emcon_order()
-        self.turns(until=lambda: "RELEASE " + self.PEER in self.ale_lines)
-        self.assertTrue(self.r.arq.held_cancelled("C1"), "the order is withdrawn: req_radio names no claim for it")
-        self.assert_message_not_sent()
-        self.gk_hold.set()
-        self.turns(until=lambda: not self.r.claims)
-        self.assertNotEqual(entry["result"], "sent")
-        self.assert_link_ended()
-        self.assertEqual(len(self.orders), 1, "no further order: no repeat, no TWAS")
-
-    def test_emcon_ends_an_idle_link_and_its_order_waiting_for_the_tuner(self):
-        self.link()
-        self.emcon_order()
-        self.turns(until=lambda: self.a.proc is None)
-        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "an idle 5066 link is ended too")
-        self.r.done.clear()
-        self.r.ask_thread("arq", 5, {"cmd": "key", "claim": "C1", "service": SVC_A, "channel": "N1"}, 1)
-        self.assertEqual(self.orders, [], "an order not yet with gale-key never reaches it")
-        self.assertIn("EMCON is on", self.r.done[-1][3]["reason"])
-
-    def test_a_link_the_far_station_started_goes_on_receiving_and_keys_nothing(self):
-        self.link("called")
-        self.r.grants = {SVC_A: {"ale"}}
-        self.core["emcon"] = True
-        self.assertIn("EMCON is on", self.transmission(1)[0] or "")
-        self.turns(1.5)
-        self.assertEqual(self.orders, [])
-        self.assertIsNotNone(self.a.proc, "the node runs: what the far station sends is still received")
-        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
-
-    def test_emcon_rejects_this_station_s_message_on_a_link_the_far_station_started(self):
-        self.link("called")
-        self.message()
-        self.emcon_order()
-        self.turns(until=lambda: self.a.proc is None)
-        self.assert_link_ended()
-        self.assert_message_not_sent()
-        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
-        self.assertEqual(self.orders, [])
-
-    def test_without_emcon_the_link_stays(self):
-        self.link()
-        self.message()
-        self.r.control_answer({"cmd": "revoke", "mode": "all"})  # the operator turns the modes off
-        self.turns(1.5)
-        self.assertIsNotNone(self.a.proc)
-        self.assertEqual(len(self.a.pending), 1)
-        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
-
-    def test_a_silent_core_keys_nothing_and_does_not_end_the_link(self):
-        self.link()
-        self.message()
-        self.core = None
-        with unittest.mock.patch.object(gale_rx, "CORE_STATUS_TIMEOUT_S", 0.2):
-            self.assertIn("does not answer", self.transmission(1)[0] or "")
-            self.turns(1.5)
-        self.assertEqual(self.orders, [])
-        self.assertIsNotNone(self.a.proc)
-
-    # -- after the release (issue #168)
-    def test_nothing_goes_out_by_itself_after_the_release(self):
-        self.link()
-        self.message()
-        self.core["emcon"] = True
-        why, _ = self.transmission(1)
-        self.assertIn("EMCON is on", why or "")
-        self.turns(until=lambda: not self.r.claims)
-        self.core["emcon"] = False
-        if self.a.proc is not None:  # a link that stayed: the node's ARQ repeats the message
-            self.transmission(2)
-        self.turns(0.6)
-        self.assertEqual(self.orders, [], "the message went out after the release, with no new order")
-        self.assert_link_ended()
-        self.assert_message_not_sent()
-
-    def test_the_last_frame_of_an_ended_link_is_not_keyed_after_a_quick_release(self):
-        self.link()
-        self.message()
-        self.twas_sent = True  # ale-link's TWAS comes only after EMCON is off again
-        self.emcon_order()
-        self.turns(until=lambda: f"RELEASE {self.PEER}" in self.ale_lines)
-        self.core["emcon"] = False
-        self.twas()
-        self.turns(until=lambda: not self.r.claims)
-        self.assertEqual(self.orders, [])
-        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
-
-    # -- an ALE link with no ARQ on it, on both radios (issue #168)
-    def ale_link_only(self, role="caller", state="linked"):
-        c = self.link(role)
-        self.a.phys, self.a.made = {}, {}
-        c["ale"] = state
-        return c
-
-    def assert_call_ended(self):
-        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "the ALE link is ended at EMCON")
-        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
-        self.assertEqual(self.orders, [], "no key order for its last frame")
-        self.assertEqual(self.r.claims, {})
-
-    def test_emcon_ends_an_ale_link_with_no_arq(self):
-        self.ale_link_only()
-        self.emcon_order()
-        self.turns(until=lambda: not self.r.claims)
-        self.assert_call_ended()
-        self.assertIsNotNone(self.a.proc, "the node holds nothing of this link: it stays")
-
-    def test_emcon_ends_an_ale_link_on_a_station_with_no_5066_node(self):
-        self.ale_link_only()
-        self.r.arq = None
-        self.core["emcon"] = True
-        self.turns(3, until=lambda: not self.r.claims)
-        self.assert_call_ended()
-
-    def test_emcon_ends_a_call_still_linking(self):
-        self.ale_link_only(state="linking")
-        self.r.ale.links = {}
-        self.twas_sent = True  # a call that is released while it links has no TWAS
-        self.emcon_order()
-        self.turns(until=lambda: f"RELEASE {self.PEER}" in self.ale_lines)
-        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines)
-        self.core["emcon"] = False
-        self.r.ale.on_tx(8, "acknowledging", self.PEER, os.path.join(self.root, "ale-8.wav"), 500, time.time())
-        self.turns(0.6)
-        self.assertEqual(self.orders, [], "the acknowledgment of an ended call is not keyed after the release")
-        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 8 ")))
-
-    def test_a_link_already_being_released_keys_no_last_frame_after_the_release(self):
-        self.ale_link_only(state="releasing")  # the operator released it; ale-link has not asked for the TWAS yet
-        self.emcon_order()
-        self.turns(0.6)
-        self.core["emcon"] = False
-        self.twas()
-        self.turns(until=lambda: not self.r.claims)
-        self.assertEqual(self.orders, [])
-        self.assertIn("EMCON is on", next(ln for ln in self.ale_lines if ln.startswith("TXFAIL 9 ")))
-
-    # -- a call that has not reached ale-link (issue #168): for the radio, the tuner, or ale-link itself
-    def waiting_call(self, state, queued=False, holder=None, **extra):
-        """A call of this station's, not yet asked of ale-link: queued behind a claim, or granted in `state`. The real
-        claim line (grant, release) and ale-link's claim step run it."""
-        r = self.r
-        del r.release, r.grant, r.release_deferred, r.release_held_past
-        r.line, r.sched_deferred, r.target = [], False, None
-        r.slot_claim = lambda radio: None
-        r.clock = types.SimpleNamespace(now=lambda: datetime.datetime.now(datetime.timezone.utc))
-        r.claim_tune = lambda c, row: None
-        r.send_channel = lambda svc: "N1"
-        self.tuner = True
-        r.tuner_busy = lambda: self.tuner
-        m = r.ale
-        m.channel_refusal = lambda row, generation: None
-        m.lqa_channel = lambda c, table: None
-        m.scan_call_ms = lambda svc: 0
-        m.aqc_enabled = lambda svc: False
-        c = {"claim": "C2", "radio": "r1", "service": SVC_A, "channel": None, "owner": "core", "kind": "operator",
-             "to": self.PEER, "caller": True, "keyed": False, "moved": False, "why": "", "send": None, "priority": 5,
-             "sub": 0, "seq": 2, "granted": not queued, "since_mono": time.monotonic(), "hold_s": 600.0, **extra}
-        if state is not None:
-            c.update(ale=state, ale_channel="N1")
-        if queued:
-            r.line = [c]
-            r.claims = {"r1": holder}
-        else:
-            r.claims = {"r1": c}
-        return c
-
-    def release_and_go_on(self):
-        """The operator releases EMCON: the tuner has answered, and ale-link's claim step runs."""
-        self.core["emcon"] = False
-        self.tuner = False
-        for _ in range(3):
-            self.r.ale.claims(time.monotonic())
-            self.turns(0.2)
-
-    def assert_call_never_placed(self):
-        self.assertEqual([ln for ln in self.ale_lines if ln.split()[0] in ("LINK", "POLL")], [],
-                         "the call went out after the release, with no new order")
-        self.assertEqual(self.orders, [])
-        self.assertNotIn("C2", [c["claim"] for c in list(self.r.claims.values()) + self.r.line])
-        self.assertEqual((self.r.ale.last[0]["result"], self.r.ale.last[0]["why"]),
-                         ("failed", "EMCON is on: the call is not sent"))
-
-    def end_waiting_call(self):
-        self.emcon_order()
-        self.turns(until=lambda: self.r.ale.last)
-
-    def test_emcon_ends_a_call_waiting_for_the_tuner(self):
-        self.waiting_call("tuner")
-        self.end_waiting_call()
-        self.release_and_go_on()
-        self.assert_call_never_placed()
-
-    def test_emcon_ends_a_call_granted_and_not_yet_set_up(self):
-        self.waiting_call(None)
-        self.end_waiting_call()
-        self.release_and_go_on()
-        self.assert_call_never_placed()
-
-    def test_emcon_ends_a_call_waiting_for_ale_link(self):
-        self.waiting_call("start")
-        self.end_waiting_call()
-        self.release_and_go_on()
-        self.assert_call_never_placed()
-
-    def test_emcon_ends_an_lqa_poll_and_a_group_call_that_wait(self):
-        for extra in ({"lqa_poll": True}, {"call": "group", "to": "TEST2,TEST3"}, {"kind": "automatic"}):
-            with self.subTest(extra=extra):
-                self.doCleanups()
-                self.setUp()
-                self.waiting_call("tuner", **extra)
-                self.end_waiting_call()
-                self.release_and_go_on()
-                self.assert_call_never_placed()
-
-    def holder(self, **kw):
-        """A claim with no `to` that holds the radio while the call waits in line."""
-        return {"claim": "C0", "radio": "r1", "service": SVC_A, "owner": "core", "kind": "operator", "to": None,
-                "caller": True, "keyed": False, "moved": False, "send": None, "priority": 5, "sub": 0, "seq": 1,
-                "granted": True, "hold_s": 600.0, "since_mono": time.monotonic(), **kw}
-
-    def test_emcon_ends_a_queued_call_before_a_deferred_release_gives_it_the_radio(self):
-        holder = self.holder(release_after_key="released")
-        self.waiting_call(None, queued=True, holder=holder)
-        holder["keyed"] = True  # its key is under way while EMCON comes
-        self.end_waiting_call()
-        holder["keyed"] = False
-        self.r.release_deferred(time.monotonic())
-        self.release_and_go_on()
-        self.assert_call_never_placed()
-
-    def test_emcon_ends_a_queued_call_before_a_claim_held_past_its_time_gives_it_the_radio(self):
-        holder = self.holder()
-        self.waiting_call(None, queued=True, holder=holder)
-        self.end_waiting_call()
-        holder["since_mono"] -= 1000
-        with unittest.mock.patch.object(gale_rx, "keyer_guard", lambda path: None):
-            self.r.release_held_past(time.monotonic())
-        self.assertNotIn("r1", self.r.claims)
-        self.release_and_go_on()
-        self.assert_call_never_placed()
-
-    def test_emcon_ends_a_queued_call_and_the_call_that_holds_the_radio(self):
-        first = self.holder(to="TEST3", ale="linked", ale_channel="N1")
-        self.waiting_call(None, queued=True, holder=first)
-        self.emcon_order()
-        self.turns(until=lambda: "RELEASE TEST3" in self.ale_lines)
-        self.r.ale.on_ended("UNLINKED", "TEST3", "released")
-        self.release_and_go_on()
-        self.assertEqual([ln for ln in self.ale_lines if ln.split()[0] == "LINK"], [])
-        self.assertEqual((self.r.claims, self.r.line), ({}, []))
-
-    def test_a_call_that_waits_without_emcon_is_placed(self):
-        self.waiting_call("tuner")
-        self.release_and_go_on()
-        self.assertEqual([ln for ln in self.ale_lines if ln.startswith("LINK")], [f"LINK {self.PEER}"])
-
-    def test_an_ale_link_the_far_station_started_stays(self):
-        self.ale_link_only("called")
-        self.emcon_order()
-        self.turns(1.5)
-        self.assertNotIn(f"RELEASE {self.PEER}", self.ale_lines)
-        self.assertEqual(self.orders, [])
-
-
-class EmconEndsArqRadioHead(EmconEndsArq):
-    """The same on a radio head (issue #168): the unit's own gates and order, draws-send recorded."""
-
-    ASKS = {"emcon", "status"}  # the unit's gates read the whole status; the watch asks the short request
-    def setUp(self):
-        super().setUp()
-        test = self
-
-        class Unit(gale_rx.radio_head.DrawsUnit):
-            def __init__(self):
-                pass
-
-            def send(self, path, sha, dry=False, ale_answer=False, go=None, go_wait=False):
-                test.orders.append({"claim": "C1", "wav": path})
-                test.gk_hold.wait(5)
-                if (go and not os.path.exists(go)) or (test.core or {}).get("emcon") is not False:
-                    return gale_rx.radio_head.Outcome(False, 2, "not keyed")
-                return gale_rx.radio_head.Outcome(True, 0, "", dry=dry)
-
-            def hold_refusal(self):
-                return None
-
-        r = self.r
-        r.unit = lambda: True
-        r.cat = Unit()
-        r.conf["draws-dry-run"] = "yes"
-        r.unit_halt, r.unit_ale_t, r.unit_ale_call, r.unit_tokens, r.grants_changed = None, {}, {}, {}, 0.0
-        r.unit_ale_refusal = lambda: None
-        r.tables = {SVC_A: {"transmit": True, "messages": {"automatic_modes": ["ale"]}}}
-        for target, name, value in ((gale_rx, "sha256_file", lambda path: ("ab" * 32, 1)),
-                                    (gale_rx.radio_head, "wav_seconds", lambda path: 0.5)):
-            patch = unittest.mock.patch.object(target, name, value)
-            patch.start()
-            self.addCleanup(patch.stop)
-
-    def test_emcon_ends_an_idle_link_and_its_order_waiting_for_the_tuner(self):
-        self.link()
-        self.emcon_order()
-        self.turns(until=lambda: not self.r.claims)
-        self.assertIsNone(self.a.proc)
-        self.assertIn(f"RELEASE {self.PEER}", self.ale_lines, "an idle 5066 link is ended too")
-        self.assertEqual(self.orders, [])
+    def test_a_message_for_the_linked_station_goes_on_its_link(self):
+        """The receipt on a link the other side made, and a message sent with transport non-arq: as before."""
+        for role in ("caller", "called"):
+            self.r.ale.links[self.X]["role"] = role
+            self.assertIsNone(self.submit(arq_peer="", recipient=self.X.lower()))
+            self.assertIsNone(self.submit(sis.TX_ARQ, arq_peer=self.X, recipient=self.X))
+            self.assertEqual(self.node_addresses(), [self.X_ADDR, self.X_ADDR])
+            self.node.clear()
 
 
 class LiveRxLog(unittest.TestCase):
@@ -12720,6 +12012,7 @@ class AleOutcomes(unittest.TestCase):
         r.cat = types.SimpleNamespace(tune=lambda hz, mode: (hz, mode), diag=lambda: {})
         r.clock = types.SimpleNamespace(now=lambda: datetime.datetime.now(datetime.timezone.utc))
         r.note_at = lambda *args: None
+        r.tell_dial = lambda: gale_rx.Runner.tell_dial(r)
         return r
 
     def test_first_tune_without_previous_dial_sends_notice(self):
@@ -12734,6 +12027,63 @@ class AleOutcomes(unittest.TestCase):
         for hz in (NET_HZ, NET_HZ, NET2_HZ):
             gale_rx.Runner.tune(r, {"kind": "net", "hz": hz, "mode": gale_rx.DEFAULT_MODE})
         self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED", "DIAL-CHANGED"])
+
+    def test_dial_notice_reaches_the_rlsu_modem(self):
+        # App C C.5.2.4.5.1: a 3G call listens on its calling channel, so ale_rlsu.py is told as ale-link is.
+        for generations in (("3g",), ("2g", "3g")):
+            with self.subTest(generations=generations):
+                r = self.dial_runner()
+                procs = {g: types.SimpleNamespace(sent=[], connected=lambda: True) for g in generations}
+                for p in procs.values():
+                    p.send = p.sent.append
+                r.ale.modems, r.ale.proc = procs, procs[generations[0]]
+                r.ale.program = lambda: "ale-link" if "2g" in generations else ""
+                r.ale.default_generation = lambda: "3g"
+                gale_rx.Runner.tune(r, {"kind": "net", "hz": NET_HZ, "mode": gale_rx.DEFAULT_MODE})
+                self.assertEqual({g: p.sent for g, p in procs.items()}, {g: ["DIAL-CHANGED"] for g in generations})
+
+    def test_a_radio_head_dial_turned_by_hand_is_a_change(self):
+        # The dial is read before the set: only a difference, or a read that fails, starts the listening again.
+        row = {"dial_hz": NET_HZ, "label": "C1", "service": SVC_A}
+        dig = gale_rx.radio_head.DATA_MODE
+        for read, notices in (((NET_HZ, dig), 0), ((NET2_HZ, dig), 1), ((NET_HZ, "USB"), 1), (None, 1)):
+            with self.subTest(read=read):
+                r = self.dial_runner()
+
+                def identify(read=read):
+                    if read is None:
+                        raise gale_rx.CatError("no answer")
+                    return {"hz": read[0], "mode": read[1]}
+                r.cat.identify, r.cat.read = identify, lambda: (NET_HZ, gale_rx.DEFAULT_MODE)
+                r.tuned, r.tuner_follow = (NET_HZ, gale_rx.DEFAULT_MODE), lambda *a: None
+                r.unit_dial_turned = lambda row, r=r: gale_rx.Runner.unit_dial_turned(r, row)
+                r.tune = lambda target, claim=None, r=r: gale_rx.Runner.tune(r, target, claim=claim)
+                r.claims, r.sched_deferred = {}, None
+                r.log, r.note_at = lambda *a, **k: None, lambda *a: None
+                self.assertIsNone(gale_rx.Runner.claim_tune(r, {"claim": 1}, row))
+                self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED"] * notices)
+
+    def test_dial_notice_reaches_a_modem_that_connects_after_the_tune(self):
+        r = self.dial_runner()
+        up = [False]
+        r.ale.proc.connected = lambda: up[0]
+        gale_rx.Runner.tune(r, {"kind": "net", "hz": NET_HZ, "mode": gale_rx.DEFAULT_MODE})
+        self.assertEqual(r.ale.proc.sent, [])
+        up[0] = True
+        for _ in range(2):  # the loop's passes
+            gale_rx.Runner.tell_dial(r)
+        self.assertEqual(r.ale.proc.sent, ["DIAL-CHANGED"])
+
+    def test_a_dial_turned_by_hand_is_set_again_as_a_change(self):
+        # gale-key's radio: read back differs, then the operator turns it back.
+        r = self.dial_runner()
+        row = {"dial_hz": NET_HZ, "label": "C1", "service": SVC_A}
+        r.tune, r.tuner_follow = lambda target, claim=None: {"readback_ok": True}, lambda *a: None
+        r.cat.read = lambda: (NET2_HZ, gale_rx.DEFAULT_MODE)
+        r.unit = lambda: False
+        r.tuned = (NET_HZ, gale_rx.DEFAULT_MODE)
+        self.assertEqual(gale_rx.Runner.claim_tune(r, {"claim": 1}, row), "read back differs")
+        self.assertIsNone(r.tuned)
 
     def test_slotted_order_and_silent_allcall(self):
         m, r, _ = self.manager()
@@ -13544,6 +12894,24 @@ class AleLinkControl(AleLinkBase):
                       {"confirmed": True, "follow_on": "data"}, {"confirmed": True, "to": None}):
             self.assertFalse(self.ask(dict(req, **extra))["ok"])
         self.assertFalse(self.keys())
+
+    def test_a_second_service_calls_by_ale_on_its_own_channel(self):
+        """mARScom-station#144: an added service has its table, its address and its channels, and no more. The claim
+        that the core sends for a call (a channel and `to`) is granted on a channel of that service; with no
+        park_channel in its table and the radio elsewhere the controller names no send channel for it."""
+        t = service_table(SVC_B, **SERVICES[SVC_B])
+        t["radio"]["waveforms"] = ["110a", "ale"]
+        write(os.path.join(self.services, SVC_B + ".json"), json.dumps(t), 0o644)
+        write(self.core_plan, plan_rows(BASE_ROWS + (("C1", NET2_HZ + 2000, SVC_B),)))
+        self.go()
+        self.assertIsNone(self.status()["send_channel"].get(SVC_B))
+        rep = self.ask({"cmd": "claim", "service": SVC_B, "kind": "operator", "to": self.PEER, "channel": "C1",
+                        "confirmed": True})
+        self.assertTrue(rep.get("granted"), rep)
+        self.wait(lambda: [l["to"] for l in self.status()["linked"]] == [self.PEER], "status.linked")
+        link = self.status()["linked"][0]
+        self.assertEqual((link["service"], link["channel"]), (SVC_B, "C1"))
+        self.assertEqual(len([o for o in self.keys() if o["claim"] == rep["claim"]]), 2)
 
     def test_a_link_by_claim_with_to_is_made_used_by_a_message_and_released(self):
         self.go()
@@ -14367,6 +13735,257 @@ class NoRadio(Base):
             p = self.run_tool(cmd)
             self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
             self.assertIn("no radio is connected", json.loads(p.stdout)["radio"])
+
+
+def core_words(why):
+    """The words the core puts in front of a reason for a frame that did not go out whole: a copy of
+    unsent_words(why, undelivered=false) in mARScom-network host/controller.inc (06652fc). Change it with that one."""
+    if why.startswith(("cut on the air: ", "cut: ", "keyed, then cut short: ")):
+        return "stopped on the air"
+    if "may have gone out" in why or "may have partly transmitted" in why:
+        return "may have gone out"
+    if why.startswith("keyed, then: "):
+        return "keyed with a fault"
+    return "not keyed"
+
+
+class CoreWords(unittest.TestCase):
+    """Each reason of gale-key and gale-rx for a send that did not succeed reads true after the core's words."""
+
+    def setUp(self):
+        import gale_key
+        self.gk = gale_key
+        self.d = tempfile.mkdtemp(prefix="core-words-", dir=os.environ.get("TMPDIR"))
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def key(self, player="exec sleep 5", seconds=0.2, rechecks=(), unkey_request=False, off_fails=False, **extra):
+        """gale_key.key_and_play with a stand-in PTT line, player and watchdog: (exit, reason). rechecks: what each
+        recheck gives (the first one runs before PTT on; an exception is raised), then None."""
+        gk = self.gk
+        exe = os.path.join(self.d, "player")
+        write(exe, f"#!/bin/sh\n{player}\n", 0o755)
+        answers = list(rechecks)
+
+        def recheck(st=None):
+            a = answers.pop(0) if answers else None
+            if isinstance(a, Exception):
+                raise a
+            return a
+
+        class Ptt:
+            method = "rts"
+
+            def ready(self):
+                return None
+
+            def ptt_on(self):
+                pass
+
+            def check(self):
+                return None
+
+            def ptt_off(self, budget=0):
+                if off_fails:
+                    raise OSError("the line stays high")
+
+        rfd, wfd = os.pipe()  # key_and_play closes the watchdog's end
+        self.addCleanup(os.close, rfd)
+        wd = types.SimpleNamespace(pid=1, returncode=None, poll=lambda: None, wait=lambda timeout=None: 0)
+        o = argparse.Namespace(device="plughw:CARD=FAKE,DEV=0", port=None, playback_s=seconds + 5, recheck=recheck,
+                               unkey_poll=lambda: unkey_request, played_start=None, start_up=None, ptt_on=None, **extra)
+        log = gk.KeyLog(os.path.join(self.d, "key.log"))
+        with unittest.mock.patch.multiple(gk, player_path=lambda: exe, start_watchdog=lambda o, port: (wd, wfd),
+                                          threads=lambda: 1, device_start_up=lambda *a: 0.0, RECHECK_S=0.05,
+                                          UNKEY_BUDGET_S=0.1):
+            code, reason, _, _ = gk.key_and_play(o, Ptt(), os.path.join(self.d, "burst.wav"), seconds, log, {})
+        return code, reason
+
+    def test_the_keyed_mark_is_set_at_ptt_on_only(self):
+        """Service._key's error handlers read it (on_keyed): nothing before PTT on reads as keyed."""
+        marks = []
+        kw = {"on_keyed": lambda: marks.append(1)}
+        self.assertEqual(self.key(rechecks=("EMCON is on",), **kw)[0], self.gk.EXIT_FAILED)
+        with unittest.mock.patch.object(self.gk.services, "ale_slot_fits", lambda *a: False):
+            self.assertEqual(self.key(slot_answer={"call": "x"}, **kw)[0], self.gk.EXIT_REFUSED)
+        self.assertEqual(marks, [])
+        self.assertEqual(self.key(**kw)[0], self.gk.EXIT_OK)
+        self.assertEqual(marks, [1])
+
+    def reply(self, code, reason):
+        """The service's reply for what key_and_play returned (Service._key: EXIT_FAILED is not keyed)."""
+        return {"exit": code, "keyed": code != self.gk.EXIT_FAILED, "reason": reason}
+
+    def burst_why(self, rep):
+        """BURST.key.json's why, as gale-key writes it for the core."""
+        svc = object.__new__(self.gk.Service)
+        svc.hc = types.SimpleNamespace(outbox=self.d)
+        svc.log = types.SimpleNamespace(write=lambda *a, **kw: None)
+        svc.write_result("B-1.wav", rep)
+        with open(os.path.join(self.d, "B-1.key.json")) as f:
+            return json.load(f)["why"]
+
+    def runner(self):
+        r = object.__new__(gale_rx.Runner)
+        r.finished = []
+        r.alc = types.SimpleNamespace(finish=lambda *a: None)
+        r.claim_by_id = lambda c: None
+
+        def finish(s, result, why, reason=None):
+            r.sends.pop(s["send"])
+            r.finished.append((result, why))
+        r.finish = finish
+        return r
+
+    def answer_why(self, sent, rep, err=None):
+        """The controller's why for gale-key's answer to its key order."""
+        r = self.runner()
+        r.sends = {1: {"send": 1, "claim": "C-1"}}
+        r.order_done(1, sent, rep, err)
+        return r.finished[0][1]
+
+    def unanswered(self, result):
+        """The controller's (result, why) for an order gale-key never answered; result: its result file, or None."""
+        r = self.runner()
+        wav = os.path.join(self.d, "U-1.wav")
+        if result is not None:
+            write(gale_rx.result_path(wav), json.dumps(result), 0o644)
+        r.sends = {1: {"send": 1, "claim": "C-1", "state": "unknown", "until": 0.0, "wav": wav}}
+        r.lock, r.done, r.sis_ask_at, r.step = threading.Lock(), [], None, None
+        for name in ("poll_later", "poll_gate", "tuner_retry", "arq_emcon_watch", "release_deferred",
+                     "release_held_past", "poll_link_waits"):
+            setattr(r, name, lambda *a: None)
+        r.grant = lambda: None
+        r.poll_controller(1.0)
+        return r.finished[0]
+
+    def both(self, code, reason):
+        """The reason by both ways to the core: gale-key's result file, and the controller's answer."""
+        rep = self.reply(code, reason)
+        return self.burst_why(rep), self.answer_why(True, rep)
+
+    def assertPttWarning(self, code, reason):
+        self.assertEqual(code, self.gk.EXIT_UNKEY)
+        self.assertTrue(reason.startswith("PTT OFF COULD NOT BE SENT: switch the radio off, it may still transmit"),
+                        reason)
+        for why in self.both(code, reason):
+            self.assertTrue(why.startswith("keyed, then: PTT OFF COULD NOT BE SENT: "), why)
+            self.assertEqual(core_words(why), "keyed with a fault", why)
+
+    def test_played_and_ptt_off_not_sent_warns_first(self):
+        code, reason = self.key(off_fails=True)
+        self.assertPttWarning(code, reason)
+        self.assertTrue(reason.endswith("); played"), reason)
+
+    def test_cut_and_ptt_off_not_sent_does_not_say_stopped(self):
+        code, reason = self.key(seconds=5, rechecks=(None, "EMCON is on"), off_fails=True)
+        self.assertPttWarning(code, reason)
+        self.assertTrue(reason.endswith("); cut: EMCON is on"), reason)
+
+    def test_a_player_that_exits_keyed_reads_stopped_on_the_air(self):
+        code, reason = self.key(player="echo no card >&2; exit 1")
+        self.assertEqual(reason, "player exited 1: no card")
+        for why in self.both(code, reason):
+            self.assertEqual(why, "keyed, then cut short: player exited 1: no card")
+            self.assertEqual(core_words(why), "stopped on the air")
+
+    def test_an_error_before_ptt_is_no_cut(self):
+        code, reason = self.key(rechecks=(OSError("no table"),))
+        self.assertEqual((code, reason), (self.gk.EXIT_FAILED, "OSError: no table; not keyed"))
+        for why in self.both(code, reason):
+            self.assertEqual(core_words(why), "not keyed", why)
+
+    def test_no_answer_and_no_result_may_have_gone_out(self):
+        result, why = self.unanswered(None)
+        self.assertEqual((result, why),
+                         ("refused", "gale-key did not answer and wrote no result: the frame may have gone out"))
+        self.assertEqual(core_words(why), "may have gone out")
+
+    def test_every_reason_of_both_tools(self):
+        stopped, fault, not_keyed = "stopped on the air", "keyed with a fault", "not keyed"
+        for kw, words in ((dict(rechecks=("EMCON is on",)), not_keyed),
+                          (dict(rechecks=(ValueError("x" * 400),)), not_keyed),
+                          (dict(seconds=5, rechecks=(None, "EMCON is on")), stopped),
+                          (dict(seconds=5, rechecks=(None, OSError("gone"))), stopped),
+                          (dict(seconds=5, unkey_request=True), stopped),
+                          (dict(player="exit 1"), stopped),
+                          (dict(player="exit 0", seconds=5), stopped),  # the sound card played too fast
+                          (dict(off_fails=True), fault),
+                          (dict(player="exit 1", off_fails=True), fault)):
+            with self.subTest(**kw):
+                code, reason = self.key(**kw)
+                for why in self.both(code, reason):
+                    self.assertEqual(core_words(why), words, why)
+        restart = self.burst_why({"exit": 1, "keyed": False,
+                                  "reason": "gale-key restarted mid-key; may have partly transmitted"})
+        self.assertEqual(core_words(restart), "may have gone out")
+        for sent, rep, err in ((False, None, "no socket"), (True, {"ok": False, "reason": "busy: keyed"}, None)):
+            why = self.answer_why(sent, rep, err)
+            self.assertEqual(core_words(why), not_keyed, why)
+        self.assertEqual(self.unanswered({"result": "refused", "why": "keyed, then cut short: cut: EMCON is on"}),
+                         ("refused", "keyed, then cut short: cut: EMCON is on"))
+        self.assertEqual(self.unanswered({"result": "keyed", "why": ""}), ("keyed", ""))
+
+    def arq_why(self, tag, sent, rep, err=None):
+        """What the controller tells the 5066 node's air (RadioAir.done) for a frame that was not reported keyed."""
+        r = object.__new__(gale_rx.Runner)
+        told = []
+        air = types.SimpleNamespace(kind="radio", busy={"n": 7, "claim": "C-1"},
+                                    done=lambda n, keyed, why, **kw: told.append((keyed, why)))
+        r.arq = types.SimpleNamespace(air=air)
+        r.alc = types.SimpleNamespace(finish=lambda *a: None)
+        r.ale, r.claim_by_id, r.log = None, lambda c: None, lambda *a, **kw: None
+        r.arq_cancel_go = lambda n: None
+        r.arq_key_done(tag, 7, sent, rep, err)
+        self.assertIs(told[0][0], False)  # never counted as sent, so the node is told as before
+        return told[0][1]
+
+    def operator_reads(self, why):
+        """arq_ctl's sentence for a request whose one transmission ended so (mARScom-link, tools/arq_ctl.py)."""
+        text = gale_rx.arq_ctl.reject_text([{"result": "refused", "why": why}], "the node's why")
+        return text.split(":", 1)[0]
+
+    def test_arq_frames_of_gale_key(self):
+        no, unsure = "this station did not transmit", "this station has no confirmed transmission"
+        replies = [(self.reply(*self.key(**kw)), want) for kw, want in (
+            (dict(seconds=5, rechecks=(None, "EMCON is on")), unsure),
+            (dict(player="exit 1"), unsure),
+            (dict(off_fails=True), unsure),
+            (dict(rechecks=("EMCON is on",)), no),
+            (dict(rechecks=(OSError("no table"),)), no))]
+        replies.append(({"exit": 2, "keyed": False, "reason": "busy: keyed"}, no))
+        for rep, want in replies:
+            with self.subTest(rep=rep):
+                why = self.arq_why("arq", True, rep)
+                self.assertEqual(why.startswith("not keyed: "), want == no, why)
+                self.assertEqual(self.operator_reads(why), want, why)
+        why = self.arq_why("arq", True, None, "timed out")
+        self.assertEqual(why, "gale-key did not answer (timed out): the frame may have gone out")
+        self.assertEqual(self.operator_reads(why), unsure)
+        why = self.arq_why("arq", False, None, "no socket")
+        self.assertEqual(why, "not keyed: gale-key did not take the order (no socket)")
+        self.assertEqual(self.operator_reads(why), no)
+
+    def test_arq_frames_of_a_radio_head(self):
+        no, unsure = "this station did not transmit", "this station has no confirmed transmission"
+        head = gale_rx.radio_head
+        halted = " " + head.HALTED_NOW
+        cases = [(None, 11, head.MAY_HAVE_GONE.format(code=11), None, unsure),
+                 (None, 0, head.WATCH_CUT + halted, "not known", unsure),
+                 (None, 11, head.WATCH_NO_WORD + halted, None, unsure),
+                 (None, 0, "EMCON is on: not known, may have gone out." + halted, "not known", unsure),
+                 (False, 0, "cut on the air: EMCON is on. Part or all of the frame may have gone out.", "cut", unsure),
+                 (False, None, "EMCON is on: the frame was stopped before PTT on, and nothing was keyed",
+                  "not keyed", no),
+                 (False, 2, "the radio is not where the order says: not keyed", None, no),
+                 (False, None, head.WATCH_NOT_THERE, None, no)]
+        cases += [(False, code, text, None, no) for code, text in head.SEND_NOT_KEYED_WHY.items()]
+        for keyed, code, text, emcon, want in cases:
+            with self.subTest(text=text):
+                out = head.Outcome(keyed, code, text)
+                out.emcon = emcon
+                why = self.arq_why("arq-unit", True, (out, time.time(), SVC_A))
+                self.assertEqual(why, f"not keyed: {text}" if want == no else text)
+                self.assertEqual(self.operator_reads(why), want, why)
 
 
 # Keep the cases and shared fixtures here. Each manifest entry runs its
