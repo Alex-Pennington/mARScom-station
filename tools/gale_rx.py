@@ -5252,7 +5252,7 @@ class Runner:
                                                                    "why": "tools/arq_ctl.py is not installed"},
                "ale": self.ale.view() if self.ale is not None else {"radio": None, "running": False, "service": None,
                                                                     "why": "tools/ale_ctl.py is not installed",
-                                                                    "last": []}}
+                                                                    "channel": {"state": "unknown"}, "last": []}}
         with self.lock:
             out["grants"] = [{"service": service, "mode": mode}
                              for service, modes in sorted(self.grants.items()) for mode in sorted(modes)]
