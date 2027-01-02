@@ -396,8 +396,14 @@ class Console:
     def send(self, text):
         self.s.sendall(text.encode())
 
+    LOGIN_GRACE = 60  # s after a trailing "login: " for the image's autologin to bring up the shell
+
     def wait_shell(self, limit):
+        """Until the shell answers the echo. A buffer ending in "login: " is a login prompt only when no shell
+        answers within LOGIN_GRACE s of first seeing it: agetty's autologin prints "HOST login: " and then
+        "USER (automatic login)" a moment later, and the shell comes up after that."""
         t = time.monotonic()
+        login_seen = None
         while time.monotonic() - t < limit:
             self.buf = b""
             self.send(f'\x15echo {TAG}"_"RDY\r')
@@ -409,7 +415,14 @@ class Console:
                     self.read()
                     return
                 if re.search(rb"login: *$", self.buf):
-                    raise CannotRun("the serial console asks for a login: this test needs the image's console shell")
+                    if login_seen is None:
+                        login_seen = time.monotonic()
+                    if time.monotonic() - login_seen >= self.LOGIN_GRACE:
+                        raise CannotRun(f"the serial console asks for a login and no shell came within {self.LOGIN_GRACE} s: "
+                                        "this test needs the image's console shell")
+            if login_seen is not None and time.monotonic() - login_seen >= self.LOGIN_GRACE:
+                raise CannotRun(f"the serial console asked for a login and no shell came within {self.LOGIN_GRACE} s: "
+                                "this test needs the image's console shell")
         raise CannotRun(f"no shell on the serial console within {limit} s")
 
     def command(self, cmd, name, limit):
