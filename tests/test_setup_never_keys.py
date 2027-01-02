@@ -2100,6 +2100,10 @@ class RestartChain(NoKey):
         sv = self.rt.SERVICE
         self.a.wait(lambda: sv in ((self.a.ctl({"cmd": "status"}).get("sis") or {}).get("sockets") or []),
                     "the service's socket")
+        # The core connects to that socket by itself, later. Its services_list gives voice_clip_max_bytes only when
+        # its operator's sender for the service is bound (docs/api.md); before that it refuses the operator's y.
+        self.a.wait(lambda: any(row["service"] == sv and row["voice_clip_max_bytes"]
+                                for row in self.ok(cmd="services_list")["services"]), "the core's sender bound")
 
     def after_each_restart(self):
         """After a stop and after a kill of the three programs: EMCON is on, and a message waits."""
