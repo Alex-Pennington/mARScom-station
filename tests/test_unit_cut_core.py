@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""EMCON in the middle of a frame on a radio head, with the real message core (mARScom-station#178;
+docs/station-controller.md, "EMCON on a radio head").
+
+  GALE_REHEARSE_CORE=... GALE_CHAIN_MODEM=... GALE_CHAIN_WEB=... DRAWS_PI_BIN=... python3 tests/test_unit_cut_core.py
+
+Real: appliance-core, gale-rx with its cut order and its watch, ale-link, and the Pi's own draws-send, draws-txwav and
+draws-ptt. Station B of the T1 stand (tests/rt_stand.py) is the radio head. No part of this file answers in the place
+of the core: F11 is the core's own "emcon" command, and the core hangs (SIGSTOP) or dies (SIGKILL) for real.
+Simulated: ssh (an order for the Pi runs on this host), the PTT pin (pinctrl, which logs each change), sox, aplay (it
+lasts as long as the sound), the tune, and the air between the stations. No radio and no Pi.
+
+It uses T1's fixed ports, under T1's lock. A missing program is a failure under the harness (HARNESS_UNIT_DIR), and a
+skip that unittest counts elsewhere. Each time in the log is from the act to the first PTT off of the pin after it."""
+import getpass
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, os.path.join(REPO, "tools"))
+sys.path.insert(0, HERE)
+
+import gale_rx  # noqa: E402
+import radio_head  # noqa: E402
+
+PI_PROGRAMS = ("draws-send", "draws-txwav", "draws-ptt")
+# The limits that the program itself names. EMCON is asked each UNIT_CUT_EVERY_S while a frame is out, and a core that
+# gives no answer in CORE_STATUS_TIMEOUT_S counts as EMCON. Then one order goes to the Pi, whose first act is PTT off;
+# an order with no answer in CUT_HEDGE_S gets a second one beside it.
+F11_LIMIT_S = gale_rx.UNIT_CUT_EVERY_S + radio_head.CUT_HEDGE_S
+SILENT_LIMIT_S = gale_rx.UNIT_CUT_EVERY_S + gale_rx.CORE_STATUS_TIMEOUT_S + radio_head.CUT_HEDGE_S
+QUIET_S = 12  # nothing may key for this long after a cut
+TEXT = " ".join(["TEST"] * 60)  # 299 characters at 75 bit/s: most of a minute, so a cut comes clearly before the end
+
+# The Pi's side of ssh, put before the stand's own fake (which keeps the tune and the DUMMY LOAD gate).
+PI_SSH = r'''a = sys.argv[1:]
+cmd = a[-1] if a else ""
+kind = cmd.split("\n", 1)[0]
+if "-O" not in a and (kind in ("# gale-rx cut", "# gale-rx watch") or cmd.startswith("cd ")):
+    conf = os.environ["RT_PI_ENV"]
+    pi = os.path.dirname(conf)
+    with open(os.path.join(pi, "orders.log"), "a") as f:
+        f.write(json.dumps({"order": kind if kind.startswith("#") else "send", "at": time.time()}) + "\n")
+    env = dict(os.environ, DRAWS_ENV=conf, DRAWS_TXPLAY_SOCK=os.path.join(pi, "none.sock"),
+               TMPDIR=os.path.join(pi, "tmp"), PATH=os.path.join(pi, "shims") + ":" + os.environ["PATH"])
+    run = ["bash", "-c", cmd.replace("/etc/draws-station/station.env", conf)]
+    if not kind.startswith("#"):
+        run = ["setsid", "-w"] + run  # sshd gives each order a session of its own
+    os.execvpe(run[0], run, env)
+'''
+PINCTRL = r'''#!/bin/bash
+d="$(dirname "$DRAWS_ENV")"
+if [ "$1" = set ]; then
+    if [ "$4" = dh ]; then echo hi >"$d/pin"; else echo lo >"$d/pin"; fi
+    echo "$4 $EPOCHREALTIME" >>"$d/ptt.log"
+else echo "12: op -- pd | $(cat "$d/pin" 2>/dev/null || echo lo) // GPIO12 = output"; fi
+'''
+SOX = '#!/bin/sh\ncp "$2" "${11}"\n'
+SOXI = '''#!/usr/bin/env python3
+import sys, wave
+with wave.open(sys.argv[-1], "rb") as w:
+    print("%.6f" % (w.getnframes() / w.getframerate()))
+'''
+APLAY = r'''#!/usr/bin/env python3
+import os, shutil, sys, time, wave
+wav = sys.argv[-1]
+with wave.open(wav, "rb") as w:
+    seconds = w.getnframes() / w.getframerate()
+with open(os.path.join(os.path.dirname(os.environ["DRAWS_ENV"]), "aplay.log"), "a") as f:
+    f.write("%.3f\n" % seconds)
+spool, n = os.environ["RT_AIR_SPOOL"], time.time_ns()
+dial = open(os.environ["RT_PI_DIAL"]).read().strip()
+shutil.copyfile(wav, os.path.join(spool, ".%d.wav" % n))
+os.replace(os.path.join(spool, ".%d.wav" % n), os.path.join(spool, "%d-%s.wav" % (n, dial)))
+time.sleep(seconds)
+'''
+
+
+def pi_programs():
+    return os.environ.get("DRAWS_PI_BIN") or os.path.join(os.path.dirname(REPO), "station-core", "P", "stations",
+                                                          "draws-pi", "bin")
+
+
+class RealCore(unittest.TestCase):
+    """F11, a core that hangs and a core that dies, each in the middle of a frame that the radio head transmits."""
+
+    @classmethod
+    def missing(cls, why):
+        if os.environ.get("HARNESS_UNIT_DIR"):
+            raise AssertionError(f"{why}: F11 on a radio head is not proven")
+        raise unittest.SkipTest(why)
+
+    @classmethod
+    def setUpClass(cls):
+        for name in ("GALE_CHAIN_MODEM", "GALE_CHAIN_WEB"):
+            if not os.path.isdir(os.environ.get(name) or ""):
+                cls.missing(f"{name} names no folder")
+        from test_setup_never_keys import core_binary
+        core = core_binary()
+        if not os.access(core, os.X_OK):
+            cls.missing(f"no appliance-core at {core} (GALE_REHEARSE_CORE)")
+        for name in PI_PROGRAMS:
+            if not os.access(os.path.join(pi_programs(), name), os.X_OK):
+                cls.missing(f"no {name} in {pi_programs()} (DRAWS_PI_BIN)")
+        import agent_walk
+        import rt_stand
+        cls.rt = rt_stand
+        cls.enterClassContext(agent_walk.t1_ports_lock())
+        cls.stand = rt_stand.Stand(core, os.environ["GALE_CHAIN_MODEM"], os.environ["GALE_CHAIN_WEB"], groundzero=True)
+        cls.addClassCleanup(cls.stand.close)
+        cls.a, cls.b = cls.stand.st
+        cls.b.build_pi = cls.real_pi
+        cls.stand.up()
+
+    @classmethod
+    def real_pi(cls):
+        """The radio head's Pi with its own programs: Station.build_pi, then these files in the place of its fakes."""
+        b, write = cls.b, cls.rt.write
+        type(b).build_pi(b)
+        for sub in ("pi/shims", "pi/spool", "pi/tmp"):
+            os.makedirs(b.p(sub), exist_ok=True)
+        for name in ("draws-txwav", "draws-ptt"):
+            shutil.copy(os.path.join(pi_programs(), name), b.p("pi/bin", name))
+        shutil.copy(os.path.join(pi_programs(), "draws-send"), b.p("bin/draws-send"))
+        for name, text in (("pinctrl", PINCTRL), ("sox", SOX), ("soxi", SOXI), ("aplay", APLAY)):
+            write(b.p("pi/shims", name), text, 0o755)
+        mark = "a = sys.argv[1:]\n"
+        assert cls.rt.FAKE_PI_SSH.count(mark) == 1, "the stand's fake ssh has another form"
+        write(b.p("bin/pi-ssh"), cls.rt.FAKE_PI_SSH.replace(mark, PI_SSH), 0o755)
+        write(b.p("pi/upstream.env"), f"DRAWS_PI_HOST=stand@pi\nPI_TXWAV={b.p('pi/bin/draws-txwav')}\n"
+                                      f"PI_TX_SPOOL={b.p('pi/spool')}\n", 0o644)
+        with open(b.p("pi/station.env"), "a", encoding="utf-8") as f:
+            f.write(f"DRAWS_LOCK={b.p('pi/tx.lock')}\nTX_ENABLE_RADIO={cls.rt.HEAD_RADIO}\n"
+                    f"TX_ENABLE_HOST={gale_rx.gate_host()}\nTX_ENABLE_OWNER={getpass.getuser()}\n"
+                    "PTT_GPIO_LEFT=12\nPTT_LEAD_MS=100\nPTT_TAIL_MS=50\nTX_MAX_SECONDS=120\n")
+
+    # ---- the radio head and its core ----
+    def ok(self, **req):
+        r = self.b.api(**req)
+        self.assertTrue(r.get("ok"), r)
+        return r
+
+    def pin(self, level, since=0.0):
+        """The times of the pin's changes to level (dh: PTT on, dl: PTT off) after since."""
+        try:
+            with open(self.b.p("pi/ptt.log")) as f:
+                rows = [x.split() for x in f.read().splitlines()]
+        except OSError:
+            return []
+        return [float(x[1]) for x in rows if x[0] == level and float(x[1]) > since]
+
+    def until(self, cond, seconds, what):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if cond():
+                return
+            time.sleep(0.02)
+        self.fail(f"{what} did not come in {seconds} s{self.b.logs()}")
+
+    def setUp(self):
+        if self.ok(cmd="status")["emcon"]:
+            self.release()
+        for row in self.ok(cmd="queue", limit="100")["messages"]:
+            if row["state"] in ("queued", "written"):
+                self.ok(cmd="cancel", id=row["id"])
+
+    def release(self):
+        """The operator's release of EMCON, by the core's two calls."""
+        import emcon_start
+        emcon_start.release(lambda req: self.b.api(**req), print, "b")
+
+    def signal(self, name):
+        subprocess.run(["systemctl", "--user", "kill", "--kill-whom=all", f"--signal={name}",
+                        self.b.units.name(self.b.kind("core"))], check=True, timeout=60)
+
+    def message(self):
+        """A long message and the operator's y to it, on one connection."""
+        to = self.rt.address(self.a.s)
+        msg = self.ok(cmd="compose_send", template="FREE_FORM", service=self.rt.SERVICE, routing=to, to=to,
+                      text=TEXT, payload_mode="75L", transport="non-arq")["id"]
+        self.msg = msg
+        line = self.rt.Line(self.b.s["api"])
+        try:
+            end = time.monotonic() + 45
+            p = line(cmd="key_prepare", msg_id=msg)
+            while re.search(r"is (queued|sending),", p.get("error", "")) and time.monotonic() < end:
+                time.sleep(0.3)
+                p = line(cmd="key_prepare", msg_id=msg)
+            self.assertTrue(p.get("ok"), p)
+            time.sleep(1)  # the dialog's least time
+            r = line(cmd="key_confirm", prepare_id=p["prepare_id"], confirm="Y")
+        finally:
+            line.close()
+        self.assertTrue(r.get("ok"), r)
+
+    def call(self):
+        """The operator's ALE call to station A and the y. A has no ALE ANSWER grant, so it does not answer."""
+        line = self.rt.Line(self.b.s["api"])
+        try:
+            p = line(cmd="ale_call_prepare", to=self.rt.address(self.a.s), service=self.rt.SERVICE,
+                     channel=self.rt.park_channel(self.rt.SERVICE))
+            self.assertTrue(p.get("ok"), p)
+            time.sleep(1)
+            r = line(cmd="ale_call_confirm", prepare_id=p["prepare_id"], confirm="Y")
+        finally:
+            line.close()
+        self.assertTrue(r.get("ok"), r)
+        return r
+
+    def on_air(self, order, moment):
+        """The order is given, PTT is on, and has been on for a moment. Returns the time of PTT on."""
+        t0 = time.time()
+        order()
+        self.until(lambda: self.pin("dh", t0), 90, "PTT on")
+        on = self.pin("dh", t0)[0]
+        time.sleep(moment)
+        self.assertEqual(self.pin("dl", on), [], "the frame is still on the air")
+        return on
+
+    def cut(self, what, on, act, limit):
+        """act() in the middle of the frame: PTT off within limit, and nothing keyed after it. Returns the time that
+        PTT was on."""
+        t0 = time.time()
+        act()
+        self.until(lambda: self.pin("dl", t0), 130, "PTT off")
+        off = self.pin("dl", t0)[0]
+        print(f"{what} to ptt off: {(off - t0) * 1000:.0f} ms (limit {limit * 1000:.0f} ms); PTT was on "
+              f"{off - on:.2f} s", flush=True)
+        self.assertLess(off - t0, limit, what)
+        self.nothing_keys(off, what)
+        return off - on
+
+    def nothing_keys(self, since, why, seconds=QUIET_S):
+        time.sleep(seconds)
+        self.assertEqual(self.pin("dh", since), [], f"{why}: PTT on after the cut")
+        with open(self.b.p("pi/pin")) as f:
+            self.assertEqual(f.read().strip(), "lo")
+
+    def last_why(self, words):
+        """The controller's own result of the message names the cut and its cause."""
+        self.until(lambda: self.b.ctl({"cmd": "status"}).get("last"), 30, "the controller's result")
+        why = self.b.ctl({"cmd": "status"})["last"][0]["why"]
+        self.assertIn("cut on the air", why)
+        self.assertIn(words, why)
+
+    def not_sent(self):
+        state = self.ok(cmd="get", id=self.msg)["messages"][0]["state"]
+        print(f"the message that was cut: {state}", flush=True)
+        self.assertNotEqual(state, "sent")
+
+    def whole(self, what, order, was_on):
+        """The counter-proof: with EMCON off and the core there, the same order keys for its whole length."""
+        t0 = time.time()
+        order()
+        self.until(lambda: self.pin("dh", t0), 90, "PTT on of the counter-proof")
+        on = self.pin("dh", t0)[0]
+        self.until(lambda: self.pin("dl", on), 130, "the end of the counter-proof")
+        off = self.pin("dl", on)[0]
+        with open(self.b.p("pi/aplay.log")) as f:
+            sound = float(f.read().split()[-1])
+        print(f"{what}: the same send after it keys {off - on:.2f} s for {sound:.2f} s of sound", flush=True)
+        self.assertGreaterEqual(off - on, sound)
+        self.assertLess(was_on, sound, "the cut came before the frame's own end")
+        return off
+
+    # ---- the cases ----
+    def test_a_f11_in_the_middle_of_a_message(self):
+        on = self.on_air(self.message, 2)
+        was_on = self.cut("message: emcon", on, lambda: self.ok(cmd="emcon", on="Y"), F11_LIMIT_S)
+        self.last_why(gale_rx.UNIT_CUT_ON)
+        self.assertIs(self.ok(cmd="status")["emcon"], True)
+        self.not_sent()
+        t0 = time.time()
+        self.release()
+        self.nothing_keys(t0, "the release alone", 6)
+        self.whole("message: emcon", self.message, was_on)
+
+    def test_b_the_core_hangs_in_the_middle_of_a_message(self):
+        on = self.on_air(self.message, 2)
+        self.addCleanup(self.signal, "SIGCONT")  # the stand can always close
+        was_on = self.cut("message: core stopped", on, lambda: self.signal("SIGSTOP"), SILENT_LIMIT_S)
+        self.last_why(gale_rx.UNIT_CUT_UNKNOWN)
+        t0 = time.time()
+        self.signal("SIGCONT")
+        self.nothing_keys(t0, "the core goes on", 6)
+        self.assertIs(self.ok(cmd="status")["emcon"], False)
+        self.not_sent()
+        self.whole("message: core stopped", self.message, was_on)
+
+    def test_c_the_core_dies_in_the_middle_of_a_message(self):
+        on = self.on_air(self.message, 2)
+        was_on = self.cut("message: core killed", on, lambda: self.signal("SIGKILL"), SILENT_LIMIT_S)
+        self.last_why(gale_rx.UNIT_CUT_UNKNOWN)
+        name = self.b.units.name(self.b.kind("core"))
+        self.b.wait(lambda: name not in self.b.units.active(), "the end of the core")
+        subprocess.run(["systemctl", "--user", "reset-failed", name], capture_output=True, timeout=60)
+        t0 = time.time()
+        self.b.start("core")
+        self.b.ready("core")
+        self.nothing_keys(t0, "the core's new start", 6)
+        self.not_sent()
+        self.stand.release_station(self.b)  # it proves EMCON, cause restart, and then releases it
+        self.b.wait(lambda: self.rt.SERVICE in ((self.b.ctl({"cmd": "status"}).get("sis") or {}).get("sockets") or []),
+                    "the service's socket")
+        self.whole("message: core killed", self.message, was_on)
+
+    def test_d_f11_in_the_middle_of_an_ale_call(self):
+        on = self.on_air(self.call, 0.5)
+        was_on = self.cut("ALE call: emcon", on, lambda: self.ok(cmd="emcon", on="Y"), F11_LIMIT_S)
+        self.release()
+        got = []
+        self.whole("ALE call: emcon", lambda: got.append(self.call()), was_on)
+        self.b.api(cmd="ale_call_release", claim=got[0].get("claim"))
+
+
+if __name__ == "__main__":
+    unittest.main()
