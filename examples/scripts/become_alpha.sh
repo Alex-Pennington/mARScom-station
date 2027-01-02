@@ -812,7 +812,8 @@ RS=(rsync -a -O --no-devices --no-specials --ignore-existing --numeric-ids
     --exclude=/.local/share/ice/ --exclude=/.local/share/applications/ --exclude=/.local/state/
     --exclude='/.ssh/*.bak-*' --exclude=/.ssh/known_hosts.old
     --exclude=/.local/lib/greybeard-ale/m110a_tx_file
-    --exclude=/.local/lib/greybeard-ale/appliance-core-launch)
+    --exclude=/.local/lib/greybeard-ale/appliance-core-launch
+    --exclude=/gale-term/)
 [ "$DRY" = 1 ] && RS+=(--dry-run)
 if [ "$DRY" = 1 ] && [ ! -d "$T/home/operatora" ]; then
   N=$(cd "$UPPER/home/operatora" && find . -mindepth 1 | wc -l)
@@ -919,10 +920,10 @@ if [ "$HOSTCMDS" -gt 0 ]; then
 else
   say "changes: $CHANGES"
 fi
-say "operatora: uid $OPERATORA_UID, groups ${OPERATORA_GROUPS[*]}, password locked; login by ssh key on wg0 or from saga on the LAN, $TTY1"
+say "operatora: uid $OPERATORA_UID, groups ${OPERATORA_GROUPS[*]}, password locked; login by ssh key on wg0 or from saga on the LAN; $TTY1"
 cat <<EOF
 [become-alpha] still left:
-[become-alpha]   - REBOOT. The hostname alpha, $TTY1, the console-only boot
+[become-alpha]   - REBOOT. The hostname alpha, the console-only boot
 [become-alpha]     (multi-user.target), operatora's user units (linger) and the persistent journal
 [become-alpha]     take effect at the next boot. wg0 comes up with NetworkManager once a
 [become-alpha]     network is there ($LAN_CONN on eno1, or ZULU with a Wi-Fi adapter).
@@ -942,6 +943,7 @@ cat <<EOF
 [become-alpha]     runs every instruction Silvermont has. They were not rebuilt.
 [become-alpha]   - Receive only: m110a_tx_file was left out; gale-tx is there as Alpha had it
 [become-alpha]     (it writes WAV files and keys nothing). Nothing that keys is enabled.
+[become-alpha]   - gale-term (~/gale-term) was left out: it has been removed.
 [become-alpha]   - operatora's uid here is $OPERATORA_UID, not Alpha's 1000:
 [become-alpha]     appliance-core-launch was rewritten to /run/user/$OPERATORA_UID/ale-scan.sock.
 EOF
