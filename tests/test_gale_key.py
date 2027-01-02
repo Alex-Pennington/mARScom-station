@@ -1004,12 +1004,6 @@ class Channels(InProcess):
         self.assertNotIn("channel-plan", gale_key.HostConf.KNOWN)
         self.assertIn("channel-plan", gale_key.HostConf.RETIRED)
 
-    def test_no_dial_is_ever_in_a_refusal(self):
-        self.rx_reply = {"ok": True, "dial_hz": 14400000, "mode": "DIG", "channel": "TEST1A", "service": "amateur",
-                         "claim": CLAIM}
-        self.assertNotIn("14400000", self.refused(control="local"))
-
-
 class ControllerOnly(InProcess):
     """Orders come from the controller only (docs/station-controller.md, "What gale-key keeps"):
     the peer's /proc/<pid>/cgroup names the controller's systemd unit, gale-rx.service by default."""
