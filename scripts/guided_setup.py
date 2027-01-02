@@ -1498,6 +1498,8 @@ class Setup:
         a radio one time only, and ends without an error when the USB devices are not there."""
         if sv.head_row(self.files.get("radios.json", "{}")) or sv.head_row(self.installed()):
             return None
+        if sv.open_card_change(self.state) is not None:
+            return sv.CARD_OPEN
         mine, change = self.table()[1], "This version of the installation cannot change or remove an installed radio."
         ask = "ask the person who supports your station. Until then, do not transmit with this station."
         if mine is None:

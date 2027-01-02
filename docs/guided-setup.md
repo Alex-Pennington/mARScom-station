@@ -44,6 +44,11 @@ Then start the setup again and select your radio.
 - The installer adds only the channels that have an `ale_role` to the channel plan of the message core. A normal message
   names no channel, so it does not need the plan: the station controller selects the channel. If a message names a channel
   that is not in the plan, the core refuses it: `refused: no channel NAME in the channel plan`.
+- An ALE call in a service that you added needs the service in your station, `ale` among the waveforms of its service
+  file, and your address in it. The call goes on a channel that you pick on the BOOK screen, or on the channel that the
+  station names for the service. Only a channel with an `ale_role` can be picked. With no pick, the service file needs a
+  `park_channel` (under `receive`) that is one of its channels, or the radio must be on a channel of the service. If
+  neither holds, the station refuses: `names no send channel`. Restart the computer after you add a service.
 - A second run shows the values. Type the number of a value to change it.
 - If the setup finds more than one device, you select. The PTT line has no default.
 
@@ -76,6 +81,31 @@ into a dummy load. The models that cannot transmit are in columns under their ow
 
 "Go back" at a port, at the sound card or at a failed check returns to the radio question. The setup does not ask
 "IS THE RADIO SAFE" before the installation when the files name no transmitter and this computer has none installed.
+
+## The sound card of an installed radio
+
+Station Setup has the row "Radio sound card" when this installation installed a radio on this computer. It lists the
+sound cards by name. It opens no port and no sound device, and it keys nothing.
+
+1. Select the card. A card that is absent, or that cannot record and play, is refused with the remedy.
+2. The setup shows the old and the new card. Type `Y` to save it, then finish and install.
+3. The installation shows the change again. After its `Y` it asks for your password, if it needs it, before it changes
+   anything. Then it writes the radio table, the controller's unit and the keying settings, and reads them back. The
+   change of the card restarts no program, but other parts of the same installation can restart the station programs.
+
+**Do not transmit on the air before these steps are done.** The levels of the new card are not those of the old one.
+The station does not block a transmission for this reason.
+
+1. Connect the radio to a dummy load. Restart the computer.
+2. Set the receive level and the transmit level on the RADIO screen.
+3. Confirm DUMMY LOAD again on the STEPS screen: the radio table changed, so the earlier confirmation does not count.
+4. In Station Setup select "Test the transmitter into the dummy load". It must pass.
+
+If the change stops before its end, the setup, `--check` and `install.sh --verify` say that it is not complete. The
+station can then be on two sound cards. Do not transmit, also not into a dummy load. Finish and install again: this
+completes the change. You can also select the earlier card first.
+
+The installation refuses the change, and writes nothing, when a person changed one of the three files by hand.
 
 ## Encryption
 
@@ -189,5 +219,6 @@ If a port rule of the computer starts `gale-key` when the USB cable is connected
 
 - The copy of a module from outside the program.
 - The DUMMY LOAD and FIRST ON AIR steps, and the start of the station controller.
-- The change or the removal of an installed radio.
+- The removal of an installed radio, and any change to it but
+  [the sound card](#the-sound-card-of-an-installed-radio).
 - A test with a real radio, a real sound card, real services or a real installation.

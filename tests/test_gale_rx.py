@@ -12827,6 +12827,24 @@ class AleLinkControl(AleLinkBase):
             self.assertFalse(self.ask(dict(req, **extra))["ok"])
         self.assertFalse(self.keys())
 
+    def test_a_second_service_calls_by_ale_on_its_own_channel(self):
+        """mARScom-station#144: an added service has its table, its address and its channels, and no more. The claim
+        that the core sends for a call (a channel and `to`) is granted on a channel of that service; with no
+        park_channel in its table and the radio elsewhere the controller names no send channel for it."""
+        t = service_table(SVC_B, **SERVICES[SVC_B])
+        t["radio"]["waveforms"] = ["110a", "ale"]
+        write(os.path.join(self.services, SVC_B + ".json"), json.dumps(t), 0o644)
+        write(self.core_plan, plan_rows(BASE_ROWS + (("C1", NET2_HZ + 2000, SVC_B),)))
+        self.go()
+        self.assertIsNone(self.status()["send_channel"].get(SVC_B))
+        rep = self.ask({"cmd": "claim", "service": SVC_B, "kind": "operator", "to": self.PEER, "channel": "C1",
+                        "confirmed": True})
+        self.assertTrue(rep.get("granted"), rep)
+        self.wait(lambda: [l["to"] for l in self.status()["linked"]] == [self.PEER], "status.linked")
+        link = self.status()["linked"][0]
+        self.assertEqual((link["service"], link["channel"]), (SVC_B, "C1"))
+        self.assertEqual(len([o for o in self.keys() if o["claim"] == rep["claim"]]), 2)
+
     def test_a_link_by_claim_with_to_is_made_used_by_a_message_and_released(self):
         self.go()
         st = self.status()

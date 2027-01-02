@@ -94,6 +94,17 @@ class Calls(Base):
             sv.core({"appliance.conf": "station = TEST-B\n"}, d)
             self.assertIn("The call is the reason if this run ends with an error", sv.not_in_use(d)[1][-1])
 
+    def test_another_call_is_explained_one_time_and_within_80_columns(self):
+        with tempfile.TemporaryDirectory(dir=REPO) as d, mock.patch.object(sv, "wait_core", lambda: {"call": "TEST-A"}), \
+                mock.patch.object(sv, "api", lambda req: {"ok": True, "call": "TEST-A"}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sv.core({"appliance.conf": "station = TEST-B\n"}, d)
+                self.assertEqual(sv.main(["not-in-use", d]), 1)
+        text = out.getvalue()
+        self.assertEqual(" ".join(text.split()).count("another call") + text.count("names another one"), 1, text)
+        self.assertEqual([ln for ln in text.split("\n") if len(ln) > 80], [])
+
     def test_a_new_station_call(self):  # the cases of the message core's test_firststart
         for good in ("A1B", "ABCDEFGHIJ12", "STA-B", "TEST-A"):
             self.assertTrue(sv.own_call_ok(good), good)
@@ -207,6 +218,10 @@ class Radio(Base):
     def test_ptt_line_disagrees(self):
         self.refused(self.files(**{"core-settings.conf": "ptt-line = DTR\n"}), "disagree")
         sv.check(self.files(**{"core-settings.conf": "ptt-line = RTS\n"}))
+
+    def test_encryption_is_not_a_station_setting(self):
+        """mARScom#65: encryption is in the service files; the station values give the settings the PTT line only."""
+        self.refused(self.files(**{"core-settings.conf": "encryption = on\n"}), "only ptt-line")
 
     def test_tuner_by_id_needs_a_serial(self):
         conf = "port = {}\nusb-vendor = aaaa\nusb-product = bbbb\n"
@@ -341,7 +356,7 @@ class Refusals(AloneBase):
         self.refused([self.har], "twice")
 
     def test_a_folder_that_is_not_there(self):
-        self.refused([os.path.join(self.tmp, "absent")], "peer folder 1", "not a directory")
+        self.refused([os.path.join(self.tmp, "absent")], "peer folder 1", "is not there")
 
 
 class PeerNotes(AloneBase):

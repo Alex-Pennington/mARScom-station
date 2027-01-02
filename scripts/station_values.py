@@ -29,6 +29,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import textwrap
 import tempfile
 import time
 import types
@@ -98,7 +99,7 @@ def kind_of(rel):
 
 def read_values(top):
     if not os.path.isdir(top):
-        raise Refused("the station values are not a directory")
+        raise Refused("the folder with your station values is not there")
     out = {}
     for dp, dns, fns in os.walk(top):
         for n in dns + fns:
@@ -956,6 +957,33 @@ def record_units(state, units):
         f.write("\n".join(lines))
 
 
+def record_file(state, path, text):
+    """The install record's `file SHA  PATH` line of a file that a reviewed change wrote, so that install.sh --verify
+    compares with the new file."""
+    record = os.path.join(state, "installed.record")
+    if not os.path.isfile(record):
+        return
+    with open(record, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("file ") and line.endswith(f"  {path}"):
+            lines[i] = f"file {hashlib.sha256(text.encode()).hexdigest()}  {path}"
+    replace_private(record, "\n".join(lines))
+
+
+# The sound cards of a change that is not complete, one on each line. The change makes this file before its first
+# write and removes it after it read back that each place names the new card.
+CARD_CHANGE = "sound-card.change"
+CARD_OPEN = ("The change of the sound card is not complete. The station can be on two sound cards.",
+             "Open Station Setup, finish and install again. Until then do not transmit, also not into a dummy load.")
+
+
+def open_card_change(state_dir):
+    """The cards of a change of the sound card that is not complete, or None."""
+    text = read_text(os.path.join(state_dir, CARD_CHANGE))
+    return None if text is None else text.split()
+
+
 def read_kept(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -976,7 +1004,8 @@ def call_is_kept(now, want):
 
 
 def not_in_use(state_dir):
-    """(the station has another call than the files gave, lines for a person): what the last installation left out.
+    """(the station has another call than the files gave, or a change of the sound card is not complete; lines for a
+    person): what the last installation left out.
     The call is asked again now. The lines hold calls: they go to the terminal, not to a log."""
     kept = read_kept(os.path.join(state_dir, KEPT))
     out, want, other = [], (kept.pop("station call", None) or [""])[0], False
@@ -993,6 +1022,9 @@ def not_in_use(state_dir):
             out += ["The call is the reason if this run ends with an error."]
     for kind, names in sorted(kept.items()):
         out += [f"{kind[:1].upper()}{kind[1:]}, {n}: the station keeps the value that was changed on it." for n in names]
+    if open_card_change(state_dir) is not None:
+        other = True
+        out += CARD_OPEN
     return other, out
 
 
@@ -1060,6 +1092,12 @@ def write_private(path, text):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+def replace_private(path, text):
+    """write_private in one step: a stop leaves the earlier file or the new one, never a part."""
+    write_private(path + ".new", text)
+    os.replace(path + ".new", path)
 
 
 def published_module(data, name):
@@ -1200,7 +1238,7 @@ def report_not_installed(files):
     """Folder names and counts only: a file name can be the operator's own."""
     if head_row(files.get("radios.json", "{}")):
         files = [r for r in files if not r.startswith("draws/")]
-    for kind, what in (("manual", "not installed by this version (manual)"), ("unused", "not used")):
+    for kind, what in (("manual", "not installed by this version (by hand)"), ("unused", "not used")):
         found = [r.split("/")[0] for r in files if kind_of(r) == kind]
         if found:
             print(f"  {what}: {', '.join(f'{d} ({found.count(d)})' for d in sorted(set(found)))}")
@@ -1224,8 +1262,7 @@ def core(files, state_dir):
         return 0
     elif call:  # a call is never replaced
         same = str(status.get("call", "")).upper() == call
-        print("  station call: " + ("already there" if same else "the station keeps its call. Your files name another "
-                                                                 "one, and it is not in use"))
+        print("  station call: " + ("already there" if same else "not changed (see the end of this run)"))
     for rel, text in sorted(files.items()):
         if kind_of(rel) != "identity":
             continue
@@ -1256,7 +1293,7 @@ def core(files, state_dir):
     state.done()
     chrony = sum(1 for r in files if r.startswith("chrony/") and kind_of(r) != "time")
     if chrony:
-        print(f"  not installed by this version (manual): chrony ({chrony})")
+        print(f"  not installed by this version (by hand): chrony ({chrony})")
     return 0
 
 
@@ -1422,7 +1459,8 @@ def main(argv):
             return core(files, argv[2])
         if len(argv) == 2 and argv[0] == "not-in-use":
             other, text = not_in_use(argv[1])
-            print(*text, sep="\n", end="\n" if text else "")
+            for line in text:
+                print(textwrap.fill(line, 80, break_long_words=False, break_on_hyphens=False))
             return 1 if other else 0
         if argv == ["peer-notes"]:
             peer_notes()
