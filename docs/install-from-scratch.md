@@ -63,6 +63,8 @@ A reference is `repository:file:line`.
 
 `B:image/mkosi.conf` builds an Ubuntu 24.04 factory image. It is not a Mint install.
 
+The default image still names gale-term, which was removed, and it cannot be built: `B:scripts/build_image.sh:234` copies `tools/gale_term.py`. It stays so until the image work starts again. The kiosk profile's boot check is `B:scripts/profile_boot_check.py`. `B:docs/factory-image.md` still points to `docs/gale-term.md`, which is no longer in the tree.
+
 ### Run order that the code implies
 
 1. Assemble the source tree (`I:prepare-suite.sh`).
