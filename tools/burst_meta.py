@@ -26,7 +26,7 @@ HEARD = ("receiver", "smeter")
 # A sent burst's ALC or SWR of 0 is the radio's own keyed reply (transmit takes only reads whose F7 says
 # transmitting): the meter's lowest step, a reply and not a missing value. The row keeps the 0 and its
 # reasons carry "<field>_note", a key that is never a field's name, so a field's own key still means missing.
-# The FT-897D's BD into a dummy load answered 20 00 keyed (docs/yaesu-cat-undocumented.md, greybeard-ale#88).
+# The FT-897D's BD into a dummy load answered 20 00 keyed (mARScom-station c08c330:docs/yaesu-cat-undocumented.md, greybeard-ale#88).
 ZERO_NOTES = {"alc": "the radio answered, and its ALC meter reads its lowest step",
               "swr": "the radio answered, and its SWR meter reads its lowest step"}
 SMETER_KEEP = 256  # S-meter reads kept for the bursts still to be built (one a minute by default)
@@ -472,6 +472,8 @@ class Collector:
         cat = getattr(self.r, "cat_radio", lambda: None)()
         if receiver != cat:
             return dict(receiver=receiver, smeter=None), {"smeter": "this receiver has no CAT S-meter"}
+        if self.r.cat is None:  # closed (cat_drop) or reopening: the radio may well give an S-meter
+            return dict(receiver=receiver, smeter=None), {"smeter": "CAT was not open at the burst"}
         if not getattr(self.r.cat, "offers_rx_status", False):
             return dict(receiver=receiver, smeter=None), {"smeter": "the radio gives no S-meter by CAT"}
         reads = [bars for at, radio, bars in self.smeters if radio == receiver and t <= at <= end]

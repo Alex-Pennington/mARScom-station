@@ -7787,6 +7787,38 @@ class BurstMeterZero(unittest.TestCase):
                                                      "swr": "TX meter read failed"}))
         self.assertNotIn(0x08, bytes(self.sim.wire), "no PTT byte was written")
 
+    def heard_row(self):
+        """One received burst from the radio's own receiver, built and stored by the real Collector; returns
+        the stored (receiver, smeter, reasons) of its heard row."""
+        self.runner.cat_radio = lambda: "ft897d"
+        now = time.time()
+        self.c.heard(dict(carrier_sample_utc=now - 2.5, no_carrier_sample_utc=now, snr_db=12.0), True, "svc",
+                     receiver="ft897d")
+        self.c.jobs.put(None)
+        self.c.process()
+        self.c.flush_once()
+        import sqlite3
+        db = sqlite3.connect(pathlib.Path(self.db).as_uri() + "?mode=ro", uri=True)
+        try:
+            rows = db.execute("SELECT receiver, smeter, reasons FROM heard").fetchall()
+        finally:
+            db.close()
+        self.assertEqual(len(rows), 1, "one heard row in the burst store")
+        receiver, smeter, reasons = rows[0]
+        return receiver, smeter, json.loads(reasons)
+
+    def test_a_received_row_says_cat_was_not_open_and_not_that_the_radio_has_no_s_meter(self):
+        """station#4, review F1: with Runner.cat None (after cat_drop, or while CAT reopens) the radio of
+        this receiver is an FT-897D that does give an S-meter. Real Collector and burst store, radio simulated:
+        the row's reason says CAT was not open at the burst; the no-S-meter reason is kept for a driver that
+        offers none."""
+        self.runner.cat = None
+        self.assertEqual(self.heard_row(), ("ft897d", None, {"smeter": "CAT was not open at the burst"}))
+
+    def test_a_received_row_keeps_the_no_s_meter_reason_for_a_driver_that_offers_none(self):
+        self.cat.offers_rx_status = False
+        self.assertEqual(self.heard_row(), ("ft897d", None, {"smeter": "the radio gives no S-meter by CAT"}))
+
 
 class TxState(unittest.TestCase):
     """cpu_activity's tx block (the screen's TX indicator), on a runner with only what it reads."""
