@@ -909,11 +909,10 @@ The dummy-load bench is the step that confirms the PTT line before the radio goe
    supplementary groups, from its unit; the station user is in none of them because of gale-key,
    and the installer refuses when anyone is in `gale-ptt`, as a member or by primary group. The
    command:
-   `scripts/install_gale_key.sh --ptt-line rts|dtr --audio-card CODEC --audio-group scu17-audio --scu17-serial SERIAL [--outbox DIR] [--cat-ptt on]`.
+   `scripts/install_gale_key.sh --ptt-line rts|dtr --audio-card CODEC --audio-group scu17-audio --scu17-serial SERIAL [--outbox DIR]`.
    `--scu17-serial` is required: `SERIAL` is the SCU-17's CP2105 serial (`ID_SERIAL_SHORT`). It is
    the station's own and is written nowhere in this repo.
-   `--channel-plan` and the other `--*-plan` options are retired (ignored, with a NOTE), and with
-   `--cat-ptt on` the service refuses to start.
+   `--channel-plan` and the other `--*-plan` options are retired (ignored, with a NOTE).
    It installs gale-key with `cat_guard.py`, `radio_mode.py`, `gale_msg.py` and `services.py` (the
    service tables' loader) beside it. The host file's `outbox` is the station controller's spool,
    `/var/lib/gale-rx/outbox` (`docs/station-controller.md`, "The burst"), unless `--outbox` names

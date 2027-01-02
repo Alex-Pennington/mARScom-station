@@ -493,6 +493,48 @@ sudo() {
         self.assertNotEqual(self.check("10" * 30 + "0"), 0)
 
 
+class WebScreen(Base):
+    """install.sh stage 5: the two field guides that the GUIDE screen opens lie below the web folder."""
+
+    GUIDES = ("NIFOG-2.02-2025-01.pdf", "AUXFOG-1.1.pdf")
+    STUBS = r'''
+WEB=$T/web SRC=$T/src DRY=0
+at_pin() { true; }
+npm_ci() { :; }
+npm() { mkdir -p "$SRC/mARScom-web/dist" && echo page >"$SRC/mARScom-web/dist/index.html"; }
+must() { "$@" || die "This command failed: $*"; }
+'''
+
+    def setUp(self):
+        super().setUp()
+        for name in self.GUIDES:
+            self.put("src/mARScom-web/docs/references/cisa/" + name, "invented " + name)
+
+    def stage(self, body):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            part = f.read().split("\n# ---- Stage 5: ")[1].split("\n# ---- Stage 6: ")[0]
+        return self.sh(self.STUBS + part.partition("\n")[2] + "\n" + body + "\n")
+
+    def guide(self, name):
+        with open(os.path.join(self.t, "web/references", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_both_guides_are_installed(self):
+        self.assertEqual(self.stage("work_5 && check_5")[0], 0)
+        for name in self.GUIDES:
+            self.assertEqual(self.guide(name), "invented " + name)
+
+    def test_the_same_command_repairs_a_missing_guide(self):
+        self.assertEqual(self.stage("work_5")[0], 0)
+        for name in self.GUIDES:
+            path = os.path.join(self.t, "web/references", name)
+            if os.path.exists(path):
+                os.remove(path)
+            self.assertNotEqual(self.stage("check_5")[0], 0, name)
+            self.assertEqual(self.stage("check_5 || work_5; check_5")[0], 0, name)
+            self.assertEqual(self.guide(name), "invented " + name)
+
+
 class InstalledCopy(unittest.TestCase):
     """install.sh started from the tree that it installs, which stage 8 deletes and copies from its own source. Only the
     part of the script before its first function runs here, then a line that says that the run would go on."""

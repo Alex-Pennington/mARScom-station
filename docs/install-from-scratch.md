@@ -182,7 +182,7 @@ current source file uses it.
 | 31 | Channel tables in `/etc/greybeard-ale/channels`, root-owned | A | `S:scripts/install.sh` installs the public `amateur` table. The operator must still check the channels against the licence. | gale-rx start log | R, SDR |
 | 32 | Channel plan and address book in the core | M | Operator forms on the screen (`A:appliance/forms/`). `--fresh` loads them from private files. | `channels_list`, `book_list` | none |
 | 33 | Identity file for each service (own address) | M | `keying.identity_file` in the service table. Operator value. | gale-key accepts the service | R |
-| 34 | STANAG 5066 node address and peer list | M | Operator values. `--fresh` builds the peer list from private files. | Node start log | R |
+| 34 | STANAG 5066 node address and peer list | M | The values are the operator's. `mARScom Station Setup` asks for both and installs them (`S:scripts/guided_setup.py`, `node` and `peers`). With `--station-files`, `S:scripts/install.sh` installs them, and `--peer-station-files` builds the peer list. The node's settings in `gale-rx.conf` and the transmitter unit are not manual: stage 9 writes them for a station that transmits (`S:scripts/install_modems.sh`, `rx_wanted` and `work_appa`), and `Make the station ready to transmit` starts the unit by USB (section 7). | Node start log | R |
 | 35 | Kiosk user, `cage chromium libpam-systemd`, kiosk units | A | `S:scripts/install.sh --screen monitor` does it on the station, without SSH (section 7). The old installer is `B:scripts/install_gale_kiosk.sh`. | The screen shows on tty1 | none |
 
 ### 2.7 Radio side
@@ -432,6 +432,10 @@ receiver when it is asked to (below).
 | 8 Radio, first part | 9, 30, 31 and the controller with no radio. |
 | 9 Receiver, first part | 11, 12, 23, 24, 45, 46, 48, 51, 52, the modem programs and the station health. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
+
+Before its first change, stage 0 also stops when a program holds the package system, and names it.
+An update program that only runs does not stop it: a notice says to close it, because its window
+can take the keyboard and a typed password would go into it.
 
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
 with the operator. Without the own address every send is refused. With `--station-files`, stage 8
