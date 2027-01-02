@@ -160,6 +160,8 @@ class Base(unittest.TestCase):
                     "version": "1.0.0", "resolved": f"{self.registry.url}/invented/-/invented-1.0.0.tgz",
                     "integrity": integrity}}}),
         }
+        for name in ("NIFOG-2.02-2025-01.pdf", "AUXFOG-1.1.pdf"):  # stage 5 copies the field guides
+            web["docs/references/cisa/" + name] = "invented\n"
         pins = [f"{r} {self.origin(r, web if r == 'mARScom-web' else {'file': r})}" for r in REPOS]
         helper = 'download_source() { git "$@" || git "$@"; }\n'
         self.origin("mARScom", {"station-pins.txt": "\n".join(pins) + "\n", "station-files.txt": "\n",
@@ -167,7 +169,8 @@ class Base(unittest.TestCase):
 
     def install_old(self):
         """An installation that works, and its snapshot."""
-        for rel in ("src/mARScom-web/old", "core/old", "web/index.html", "station/tools/gale_rx.py"):
+        for rel in ("src/mARScom-web/old", "core/old", "web/index.html", "station/tools/gale_rx.py",
+                    "web/references/NIFOG-2.02-2025-01.pdf", "web/references/AUXFOG-1.1.pdf"):
             self.put(os.path.join("home/.local/share/marscom-install", rel), "old\n")
         self.put("home/.local/state/marscom-install/web.pin", "old\n")
         return self.snapshot()

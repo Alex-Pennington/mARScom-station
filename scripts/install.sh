@@ -986,13 +986,18 @@ work_4() {
 
 # ---- Stage 5: web screen ----
 
-check_5() { [[ $(cat "$STATE/web.pin" 2>/dev/null) == "$(pin mARScom-web)" && -f $WEB/index.html ]]; }
+check_5() {  # with the two field guides that the GUIDE screen opens
+    [[ $(cat "$STATE/web.pin" 2>/dev/null) == "$(pin mARScom-web)" && -f $WEB/index.html &&
+       -f $WEB/references/NIFOG-2.02-2025-01.pdf && -f $WEB/references/AUXFOG-1.1.pdf ]]
+}
 work_5() {
     ((DRY)) || at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
     npm_ci "$SRC/mARScom-web"
     must npm --prefix "$SRC/mARScom-web" run build  # ends with scripts/check-offline.mjs
     must rm -rf "$WEB"
     must cp -r "$SRC/mARScom-web/dist" "$WEB"
+    must mkdir -p "$WEB/references"
+    must cp "$SRC/mARScom-web/docs/references/cisa/"{NIFOG-2.02-2025-01,AUXFOG-1.1}.pdf "$WEB/references/"
     record "$STATE/web.pin" "$(pin mARScom-web)"
 }
 
