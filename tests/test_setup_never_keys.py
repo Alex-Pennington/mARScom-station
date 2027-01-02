@@ -2032,7 +2032,7 @@ def ws_reply(s, rid):
 @unittest.skipUnless(os.environ.get("GALE_CHAIN_MODEM") and os.environ.get("GALE_CHAIN_WEB"),
                      "the chain of real programs needs GALE_CHAIN_MODEM (rt_stand.build_modem's bin directory), "
                      "GALE_CHAIN_WEB (the built gale-web) and appliance-core")
-class RestartChain(NoKey):
+class StationChain(NoKey):
     """Station A of the T1 stand (tests/rt_stand.py): the real message core, station controller and gale-key, each a
     unit of its own, with the simulated FT-897D and the fake PTT port that the counter reads. Each case runs after a
     stop of the three programs and again after a kill. The stand uses T1's fixed ports, under T1's lock."""
@@ -2151,6 +2151,13 @@ class RestartChain(NoKey):
         self.assertGreaterEqual(q["confirm"]["waiting"], 1)
         return q
 
+
+@unittest.skipUnless(os.environ.get("GALE_CHAIN_MODEM") and os.environ.get("GALE_CHAIN_WEB"),
+                     "the chain of real programs needs GALE_CHAIN_MODEM (rt_stand.build_modem's bin directory), "
+                     "GALE_CHAIN_WEB (the built gale-web) and appliance-core")
+class RestartChain(StationChain):
+    """No key order goes out by itself after the station programs start again."""
+
     def test_a_old_steps_and_a_message_that_waits(self):
         for waits in self.after_each_restart():
             self.nothing_keys(waits, "a: old transmit steps and a message that waits")
@@ -2246,6 +2253,54 @@ class RestartChain(NoKey):
         self.assertEqual(setup.confirm_steps(), 0)
         self.assertIn("ALE ANSWER granted through the core's step", " ".join(said))
         self.a.wait(grants, "the ALE ANSWER grant")
+
+    def test_f_the_guided_setup_starts_the_keying_services(self):
+        """The real core, controller and gale-key. systemctl and the approver, which is root's, are stand-ins."""
+        folder = os.path.join(self.a.d, "values")
+        on = {gs.CONTROLLER: "rx", gs.KEYER: "key"}
+        approver = [False]
+        enabled = set()
+
+        def systemctl(verb, *names, root=False):
+            name = names[-1]
+            if verb == "show":
+                unit = self.a.units.name(self.a.kind(on[name])) if name in on else None
+                active = unit in self.a.units.active() if unit else name.startswith("gale-key-approver") and approver[0]
+                there = name in on or name.startswith("gale-key-approver")
+                pid = subprocess.run(["systemctl", "--user", "show", "--value", "--property=MainPID", unit], text=True,
+                                     capture_output=True, timeout=60).stdout.strip() if active and unit else "0"
+                return 0, (f"LoadState={'loaded' if there else 'not-found'}\n"
+                           f"ActiveState={'active' if active else 'inactive'}\n"
+                           f"UnitFileState={'enabled' if name in enabled else 'disabled'}\nMainPID={pid}\n")
+            if verb not in ("start", "stop"):  # enable: the stand has no unit files
+                enabled.update(names) if verb == "enable" else enabled.difference_update(names)
+                return 0, ""
+            if gs.KEYER in names:
+                self.a.start("key") if verb == "start" else self.end(("key",), "stop")
+            approver[0] = verb == "start"
+            return 0, ""
+
+        # The stand's core and folder: the setup's defaults are the core and the records of this computer.
+        code, text = guided(folder, [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "3"],
+                            systemctl=systemctl, installed=lambda: "{}", core=lambda req: self.api(**req),
+                            state=self.a.d)
+        self.assertEqual(code, 0, text)
+        for waits in self.after_each_restart():
+            self.end(("key",), "stop")
+            approver[0] = False
+            text = guided(folder, ["", "10", "1", "Y"], systemctl=systemctl, installed=lambda: "{}",
+                          ask=lambda path: self.key_status(), core=lambda req: self.api(**req), state=self.a.d)[1]
+            self.assertIn("RADIO SILENCE (EMCON) IS ON.", text)
+            self.assertIn("Messages that wait: ", text)
+            self.nothing_keys(waits, "f: the guided setup starts the keying services")
+
+
+@unittest.skipUnless(os.environ.get("GALE_CHAIN_MODEM") and os.environ.get("GALE_CHAIN_WEB"),
+                     "the chain of real programs needs GALE_CHAIN_MODEM (rt_stand.build_modem's bin directory), "
+                     "GALE_CHAIN_WEB (the built gale-web) and appliance-core")
+class CutChain(StationChain):
+    """A key that is on the air ends at once by EMCON, and when the core does not answer. A class of its own, so that
+    it is a harness target of its own: the harness stops a target after 900 s."""
 
     # ---- EMCON and a core that is away, while station A is keyed (docs/gale-tx.md "Rechecked while keyed") ----
     # "PTT off" here is what gk/ptt.fake records: gale-key ordered the line low. That a real radio is then silent is
@@ -2435,46 +2490,6 @@ class RestartChain(NoKey):
             self.core_signal("SIGSTOP")
         reason = self.cut("l", "core stopped", order, lambda: self.core_signal("SIGCONT"))
         self.assertEqual(reason, self.NO_ANSWER)
-
-    def test_f_the_guided_setup_starts_the_keying_services(self):
-        """The real core, controller and gale-key. systemctl and the approver, which is root's, are stand-ins."""
-        folder = os.path.join(self.a.d, "values")
-        on = {gs.CONTROLLER: "rx", gs.KEYER: "key"}
-        approver = [False]
-        enabled = set()
-
-        def systemctl(verb, *names, root=False):
-            name = names[-1]
-            if verb == "show":
-                unit = self.a.units.name(self.a.kind(on[name])) if name in on else None
-                active = unit in self.a.units.active() if unit else name.startswith("gale-key-approver") and approver[0]
-                there = name in on or name.startswith("gale-key-approver")
-                pid = subprocess.run(["systemctl", "--user", "show", "--value", "--property=MainPID", unit], text=True,
-                                     capture_output=True, timeout=60).stdout.strip() if active and unit else "0"
-                return 0, (f"LoadState={'loaded' if there else 'not-found'}\n"
-                           f"ActiveState={'active' if active else 'inactive'}\n"
-                           f"UnitFileState={'enabled' if name in enabled else 'disabled'}\nMainPID={pid}\n")
-            if verb not in ("start", "stop"):  # enable: the stand has no unit files
-                enabled.update(names) if verb == "enable" else enabled.difference_update(names)
-                return 0, ""
-            if gs.KEYER in names:
-                self.a.start("key") if verb == "start" else self.end(("key",), "stop")
-            approver[0] = verb == "start"
-            return 0, ""
-
-        # The stand's core and folder: the setup's defaults are the core and the records of this computer.
-        code, text = guided(folder, [*GuidedSetup.START, str(len(ri_models()) + 1), "", "", "3"],
-                            systemctl=systemctl, installed=lambda: "{}", core=lambda req: self.api(**req),
-                            state=self.a.d)
-        self.assertEqual(code, 0, text)
-        for waits in self.after_each_restart():
-            self.end(("key",), "stop")
-            approver[0] = False
-            text = guided(folder, ["", "10", "1", "Y"], systemctl=systemctl, installed=lambda: "{}",
-                          ask=lambda path: self.key_status(), core=lambda req: self.api(**req), state=self.a.d)[1]
-            self.assertIn("RADIO SILENCE (EMCON) IS ON.", text)
-            self.assertIn("Messages that wait: ", text)
-            self.nothing_keys(waits, "f: the guided setup starts the keying services")
 
 
 if __name__ == "__main__":
