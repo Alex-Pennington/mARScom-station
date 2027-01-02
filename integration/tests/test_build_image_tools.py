@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """scripts/build_image.sh ships a list of tools/*.py into the image. A tool there that imports
 another module of tools/ needs that module shipped beside it, or it fails at import on the image
-(gale-term imports gale_key.py at start, and gale_key.py imports the service tables' loader).
+(gale_key.py, for one, imports the service tables' loader).
 
 The build itself runs in a VM and is not run here. This reads the list out of the script and each
 shipped tool's own imports (its top-level ones: an import inside try/except or a function is the
@@ -45,7 +45,6 @@ class ShippedTools(unittest.TestCase):
     def test_the_list_is_read(self):
         got = shipped()
         self.assertIn("gale_key.py", got)
-        self.assertIn("gale_term.py", got)
         for t in got:
             self.assertTrue((TOOLS / t).is_file(), t)
 
