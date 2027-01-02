@@ -129,6 +129,20 @@ SIM = "gale_key_late_controller_simradio.py"
 LATE_STATUS_WAIT_S = 5.0  # auditor condition 3: after the late start, this long, then the status with no order
 # The old file's refusal (d90913f^:tools/gale_key.py:2264-2265, no_cgroup_why): both pieces must be in the reason.
 OLD_WORDS = ("when gale-key started", "then restart gale-key")
+
+
+def no_cgroup_whys(unit):
+    """The exact words of no_cgroup_why() for `unit`, by the file that gives them: HEAD's two (tools/gale_key.py:2302-2307,
+    with NO_ANSWER of :271) and d90913f^'s one (:2263-2265). The status's why_not carries that return value unchanged
+    (HEAD :2489, d90913f^ :2447), so an entry about the controller equals one of these."""
+    return {
+        "head": f"{unit} has no control group that systemd names, so no order from the station controller is taken: "
+                "start the station controller. gale-key then finds it without a restart",
+        "head-no-answer": f"systemd did not answer about {unit}, so no order from the station controller is taken: "
+                          "gale-key asks again",
+        "d90913f^": f"{unit} has no control group that systemd named when gale-key started, so no order from the "
+                    "station controller is taken: start the controller, then restart gale-key",
+    }
 PEER_WORDS = "the peer does not run in " + "gale-rx.service"  # tools/gale_key.py:3442 (auditor condition 6)
 # Names that are gale-rx's fake environment, or gale-key's own fake hooks: none may be in gale-key's environ.
 FAKE_ENV_PREFIXES = ("GALE_KEY_", "GALE_RX_", "FAKE_")
@@ -1218,22 +1232,33 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
     # -- auditor condition 3: wait, then gale-key's status with NO order sent --
     time.sleep(LATE_STATUS_WAIT_S)
     st = ask_unix(KEY_SOCK, {"cmd": "status"})
-    ctl_why = [w for w in (st.get("why_not") or []) if isinstance(w, str) and unit and unit in w]
-    sent_none = len(refusals()) == n_before  # no order reached gale-key meanwhile
+    why_all = st.get("why_not") or []
+    ctl_why = [w for w in why_all if isinstance(w, str) and unit and unit in w]
+    # Auditor's third answer: the entry is matched on the exact words no_cgroup_why() gives (HEAD and d90913f^).
+    exact = no_cgroup_whys(unit) if unit else {}
+    matched = {k: v for k, v in exact.items() if v in why_all}
+    others = [w for w in why_all if w not in exact.values() and w not in ctl_why]
+    sent_none = len(refusals()) == n_before  # no order refused meanwhile: gale-key's journal, late start to this read
     ev = gale_key_events()[events0:]
+    c.note(f"{LATE_STATUS_WAIT_S:g} s status: the whole why_not (the entries but the controller's must match in red and "
+           "green)", why_not=why_all, controller_entry_exact=sorted(matched), why_not_others=others,
+           orders_refused_meanwhile=not sent_none)
     if not red:
         c.check(f"{LATE_STATUS_WAIT_S:g} s after gale-rx started, with no order sent: gale-key's status shows its control "
                 "group resolved, and why_not carries no reason about the controller",
-                st.get("controller_cgroup") == "resolved" and not ctl_why and sent_none,
-                controller_cgroup=st.get("controller_cgroup"), why_not=st.get("why_not"), orders_refused_meanwhile=not sent_none)
+                st.get("controller_cgroup") == "resolved" and not ctl_why and not matched and sent_none,
+                controller_cgroup=st.get("controller_cgroup"), why_not=why_all, controller_entry_exact=sorted(matched),
+                orders_refused_meanwhile=not sent_none)
         c.check("gale-key logged controller-found after gale-rx started, before any order",
                 [e for e, _f in ev].count("controller-found") == 1 and "order-refused" not in [e for e, _f in ev],
                 events_since_start=[e for e, _f in ev])
     else:
         c.check(f"red: {LATE_STATUS_WAIT_S:g} s after gale-rx started, with no order sent: gale-key's status still shows "
                 "its control group unresolved, why_not still gives the old reason",
-                st.get("controller_cgroup") == "unresolved" and bool(ctl_why) and all(w in ctl_why[0] for w in OLD_WORDS),
-                controller_cgroup=st.get("controller_cgroup"), why_not=st.get("why_not"))
+                st.get("controller_cgroup") == "unresolved" and bool(ctl_why) and all(w in ctl_why[0] for w in OLD_WORDS)
+                and list(matched) == ["d90913f^"] and ctl_why == [exact["d90913f^"]],
+                controller_cgroup=st.get("controller_cgroup"), why_not=why_all, controller_entry_exact=sorted(matched),
+                orders_refused_meanwhile=not sent_none)
 
     # -- the controller ready for the core: SIS open, the core's control group known --
     def controller_ready():
