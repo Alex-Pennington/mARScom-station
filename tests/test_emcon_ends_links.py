@@ -318,7 +318,7 @@ class EmconEndsLinks(SNK.NoKey):
         self.ok(cmd="emcon", on="Y")
         self.judged_wait(lambda: not self.claimed(), "the end of the waiting call")
         took = time.time() - t0
-        last = self.status()["ale"]["last"][0]
+        last = (self.status()["ale"]["last"] or [{}])[0]  # no entry: nothing says why the call ended
         print(f"link 3: EMCON on to claim gone: {took:.2f} s; status.ale.last: {last.get('result')}, "
               f"{last.get('why')!r}", flush=True)
         self.assertLessEqual(took, self.ENDS_WITHIN_S)
