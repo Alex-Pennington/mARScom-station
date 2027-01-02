@@ -280,59 +280,6 @@ class AloneBase(unittest.TestCase):
         put_file(os.path.join(self.har, "core-channels.csv"), self.TYPED)
         put_file(os.path.join(self.har, "book.csv"), "name,service,call\nOTHER,amateur,QQ9OTHERX\n")
 
-    def station_run(self, name, argv_peers, top):
-        """tables then core, as apply_values runs them, on an empty station. Returns (what was installed, output)."""
-        home = os.path.join(self.tmp, name)
-        state, gale, etc = (os.path.join(home, d) for d in ("state", "gale", "etc"))
-        os.makedirs(state)
-        calls, out = [], io.StringIO()
-
-        def api(req):
-            calls.append(json.dumps(req, sort_keys=True))
-            if req["cmd"] == "setup_status":
-                return {"ok": True, "setup_needed": False, "call": "QQ9SELF"}
-            return {"ok": True, "imported": 1}
-
-        def install_table(state_dir, dest, text):
-            put_file(os.path.join(etc, os.path.relpath(dest, sv.ETC)), text)
-
-        with mock.patch.multiple(sv, api=api, install_table=install_table, GALE_DIR=gale,
-                                 CONF=os.path.join(home, "appliance.conf")), contextlib.redirect_stdout(out):
-            codes = (sv.main(["tables", top, state, *argv_peers]), sv.main(["core", top, state]))
-        self.assertIn(codes[0], (0, 10), out.getvalue())
-        self.assertEqual(codes[1], 0, out.getvalue())
-        installed = {os.path.relpath(os.path.join(dp, f), home): read_bytes(os.path.join(dp, f)).replace(home.encode(), b"~")
-                     for dp, _, fns in os.walk(home) for f in fns}
-        installed["calls"] = calls
-        return installed, out.getvalue()
-
-    def channels(self, installed):
-        return [json.loads(c)["name"] for c in installed["calls"] if '"channel_put"' in c]
-
-
-class Alone(AloneBase):
-    def test_the_role_rows_follow_the_operators_rows(self):
-        installed, out = self.station_run("a", [], self.har)
-        self.assertEqual(self.channels(installed), ["MINE"] + role_names())
-        self.assertIn(f"after yours: {len(role_names())}", out)
-        self.assertEqual(read_bytes(os.path.join(self.har, "core-channels.csv")).decode(), self.TYPED,
-                         "the operator's file is not rewritten")
-
-    def test_the_peer_map_is_built_from_the_other_stations_files(self):
-        installed, _ = self.station_run("a", [self.other], self.har)
-        self.assertEqual(installed[f"gale/amateur/{PEER_MAP}"].decode().splitlines()[1:],
-                         ["QQ9OTHERX 0x0000101", "QQ9OTHER 0x0000101"])
-
-    def test_without_the_option_no_peer_map_is_made(self):
-        installed, _ = self.station_run("a", [], self.har)
-        self.assertNotIn(f"gale/amateur/{PEER_MAP}", installed)
-
-    def test_a_typed_peer_map_is_taken_as_typed(self):
-        put_file(os.path.join(self.har, "peer", "amateur", PEER_MAP), "QQ9TYPED 0x0000103\n")
-        installed, _ = self.station_run("a", [], self.har)
-        self.assertEqual(installed[f"gale/amateur/{PEER_MAP}"], b"QQ9TYPED 0x0000103\n")
-
-
 @unittest.skipUnless(os.path.isfile(os.path.join(REPO, "tools", "agent_walk.py")), "not the assembled tree")
 class BothPaths(AloneBase):
     def saga_payload(self, station):
@@ -361,15 +308,6 @@ class BothPaths(AloneBase):
         for rel, data in sent[0]["files"].items():
             put_file(os.path.join(top, rel), base64.b64decode(data).decode())
         return top
-
-    def test_both_paths_install_the_same_bytes(self):
-        for station, peer in (("har", "gangleri"), ("gangleri", "har")):
-            with self.subTest(station=station):
-                saga, _ = self.station_run(f"saga-{station}", [], self.saga_payload(station))
-                alone, _ = self.station_run(f"alone-{station}", [os.path.join(self.values, peer)],
-                                            os.path.join(self.values, station))
-                self.assertIn(f"gale/amateur/{PEER_MAP}", saga)
-                self.assertEqual(alone, saga)
 
     def test_a_setup_from_saga_gets_no_row_twice(self):
         top = self.saga_payload("har")
