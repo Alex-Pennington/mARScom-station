@@ -610,7 +610,8 @@ version_verify() {
         return 0
     fi
     ! same_files "$OWN" "$pin" || return 0
-    { echo "The versions do not agree. This folder is $(own_name). The installed version list names version ${pin:0:12}."
+    { echo "The versions do not agree. This folder is $(own_name)."
+      echo "The installed version list names version ${pin:0:12}."
       echo "To update the station, see \"Update a station\" in"
       echo "docs/operator-setup.md."
     } | tee "$STATE/version.cause"

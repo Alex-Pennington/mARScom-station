@@ -681,9 +681,10 @@ finish() { end_report "" 0; }
         self.folder(self.b)
         code, out = self.run_install("verify", extra=stubs)
         self.assertEqual(code, 1, out)
-        said = (f"The versions do not agree. This folder is version {self.b[:12]}. The installed version list names "
-                f"version {self.a[:12]}.")
+        said = (f"The versions do not agree. This folder is version {self.b[:12]}.\n"
+                f"The installed version list names version {self.a[:12]}.")
         self.assertIn(said, out)
+        self.assertEqual([ln for ln in out.split("\n") if len(ln) > 80], [])
         with open(cause, encoding="utf-8") as f:
             self.assertIn(said, f.read())
         self.assertIn("Verify: FAILED. The cause is above.", out)
