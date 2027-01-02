@@ -70,6 +70,24 @@ class AppaTx(unittest.TestCase):
         self.assertIsNone(a)
         self.assertEqual(station_read.appa_line(a), ("cannot be asked", True))
 
+    def test_the_whole_read_says_not_ready(self):
+        """Through read_station: the other checks of the read answer as a ready station would (patched), and
+        this check's own command runs here. Nothing listens with s5066-air = radio: the read is NOT ready."""
+        self.conf(f"s5066-air = radio\nappa-tx = 127.0.0.1:{self.port}\n")
+        ok = {u: "active" for u in station_read.UNITS_UP + station_read.UNITS_SEEN}
+        with mock.patch.object(station_read, "on", self.on_here), \
+                mock.patch.object(station_read, "eng", return_value=(0, "")), \
+                mock.patch.object(station_read, "busy", return_value=(0, [])), \
+                mock.patch.object(station_read, "units", return_value=ok), \
+                mock.patch.object(station_read, "probe", return_value={"ok": True, "marker": None}), \
+                mock.patch.object(station_read, "record_state", return_value=False), \
+                mock.patch.object(station_read, "checkout", return_value=("0" * 40, [])), \
+                mock.patch.object(station_read, "wwv", return_value="scanner scan"):
+            lines, verdict, bad = station_read.read_station("station-a", False, None, "0" * 40)
+        self.assertEqual((verdict, bad), (1, ["ARQ transmitter (gale-appa-tx)"]))
+        self.assertIn(f"station-a: ARQ transmitter (gale-appa-tx): nothing listens on port {self.port} "
+                      "(s5066-air = radio)  <- not as a run needs", lines)
+
 
 if __name__ == "__main__":
     unittest.main()
