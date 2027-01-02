@@ -71,6 +71,19 @@ Three senders, chosen with --sender:
      gale-rx.service's control group), nor the core -> gale-rx -> gale-key route, which needs a radio this VM
      cannot have without gale-rx's --test-fakes.
   The same two sentences go in run.json ("proves", "does_not_prove").
+     The auditor's conditions, as the core-route-simradio mode meets them and with its helpers: C1, gale-key's
+     /proc/<MainPID>/cmdline and environ NAMES are logged, with no --test-fakes and no GALE_KEY_* (nor GALE_RX_*, FAKE_*)
+     name, and the installed gale_key.py's sha256; C2, "systemctl cat gale-rx.service" and "systemctl show -p
+     ControlGroup --value gale-rx.service" before and after the late start; C3, 5 s after the late start, with no order
+     sent, gale-key's status is resolved, no why_not entry equals no_cgroup_why()'s exact words, and controller-found is
+     logged before any order (red: still unresolved, with exactly the old entry); C6, after gale-key found the
+     controller, the other senders are each refused with exactly gale-key's peer refusal ("the peer does not run in
+     gale-rx.service" as its cause). All are in REQUIRED_CHECKS_CGROUP.
+     Red with d90913f^ (auditor condition 4): the order from the process in gale-rx.service's group is refused with the
+     old words and CGROUP_RED_LINE is written; then systemctl restart gale-key.service, and the same order from the same
+     sender must be accepted. A valid red has the RED line, nothing required missing, and exactly the two checks of that
+     first order failed (the accept and gale-key's journal of the same refusal: CGROUP_RED_FAILS); else CANNOT RUN.
+     Red and green differ only in tools/gale_key.py.
   core-route-simradio: the core -> gale-rx -> gale-key route, with the real installed gale-rx.service, the real core,
      the real gale-key and the real systemd, and ONE systemd drop-in for gale-rx, in the T1 stand's pattern
      (tests/rt_stand.py:704-705, :663-689, :692-694), which is how the accepted chain tests and the two-station stand
@@ -693,8 +706,30 @@ CGROUP_PROVES = ("gale-key's real lookup against the real systemd finds a contro
 CGROUP_NOT_PROVEN = ("that gale-rx's own code sends the order (the sender is the test, in gale-rx.service's control "
                      "group), nor the core -> gale-rx -> gale-key route, which needs a radio this VM cannot have without "
                      "gale-rx's --test-fakes.")
+CGROUP_PEER_WORDS = "the peer does not run in gale-rx.service"
+CGROUP_LATE_GREEN = ("5 s after gale-rx started, with no order sent: gale-key's status shows its control group resolved, "
+                     "and why_not carries no reason about the controller",                                  # C3 (green)
+                     "gale-key logged controller-found after gale-rx started, before any order")             # C3 (green)
+CGROUP_LATE_RED = ("red: 5 s after gale-rx started, with no order sent: gale-key's status still shows its control group "
+                   "unresolved, why_not still gives the old reason")                                          # C3 (red)
+CGROUP_RESTART = CGROUP_PREFIX + ("red: after systemctl restart gale-key.service, the same order from the same sender in "
+                                  "the running gale-rx.service's control group is accepted, with a confirm phrase, "
+                                  "gale-key refused none")                                                     # C4 (red)
+CGROUP_ACCEPT = CGROUP_PREFIX + ("a process in the running gale-rx.service's control group: its order is accepted, with a "
+                                 "confirm phrase (the sender is the test, not gale-rx's code)")
+CGROUP_REFUSED_NONE = CGROUP_PREFIX + "a process in the running gale-rx.service's control group: gale-key refused no order from it"
 REQUIRED_CHECKS_CGROUP = tuple(CGROUP_PREFIX + n for n in (
     "no network device: the guest's links are lo only",
+    "the installed gale_key.py is the one this mode ships",                                  # C1 (sha256)
+    "gale-key runs the installed gale_key.py without --test-fakes and without GALE_KEY_TEST_CONTROLLER_CGROUP "
+    "(/proc/<MainPID>/cmdline and environ names)",                                          # C1
+    "no name of gale-rx's fake environment reaches gale-key (no GALE_KEY_*, GALE_RX_* or FAKE_* name in its environ)",  # C1
+    *CGROUP_LATE_GREEN, CGROUP_LATE_RED,                                                     # C3
+    "after gale-key found the controller: an order from a plain process is refused, '" + CGROUP_PEER_WORDS + "'",  # C6
+    "after gale-key found the controller: an order from a transient system unit is refused, '" + CGROUP_PEER_WORDS
+    + "'",                                                                                   # C6
+    "after gale-key found the controller: an order from a transient user unit named gale-rx.service is refused, '"
+    + CGROUP_PEER_WORDS + "'",                                                               # C6
     "controller stopped: an order is refused with the status's reason",
     "controller stopped: an order from a user unit named gale-rx.service is refused, gale-key stays unresolved",
     "gale-rx.service started with systemctl: active, with a control group, its MainPID in it "
@@ -709,14 +744,18 @@ REQUIRED_CHECKS_CGROUP = tuple(CGROUP_PREFIX + n for n in (
     "gale-key was not restarted (MainPID, InvocationID, NRestarts)",
     "gale-rx.service was not stopped, restarted or altered by the sender's move (MainPID, InvocationID, NRestarts, "
     "ActiveState, ControlGroup; its MainPID still in its group)",
-    "an order from a plain process is refused",
-    "an order from a transient system unit is refused",
-    "an order from a transient user unit named gale-rx.service is refused",
     "nothing keyed",
-    "gale-key's journal has no key, held port, grant, step or marker event"))
+    "gale-key's journal has no key, held port, grant, step or marker event")) + (CGROUP_RESTART,)
+# The C6 senders were "an order from <who> is refused" with the controller's unit in the reason; they are now the names
+# above, asked only after gale-key found the controller, each refused with exactly gale-key's peer refusal (the guest's
+# peer_refusal: CGROUP_PEER_WORDS as its cause).
 GREEN_ONLY_CGROUP = (CGROUP_PREFIX + "gale-key logged controller-found after gale-rx.service started, before the reply "
-                     "to the order from its control group",)
-# ^ as GREEN_ONLY: the red file (d90913f^) has no controller-found event
+                     "to the order from its control group",) + tuple(CGROUP_PREFIX + n for n in CGROUP_LATE_GREEN)
+# ^ as GREEN_ONLY: the red file (d90913f^) has no controller-found event, and its status stays unresolved
+RED_ONLY_CGROUP = (CGROUP_PREFIX + CGROUP_LATE_RED, CGROUP_RESTART)
+# A valid d90913f^ red (auditor condition 4): the RED line, nothing required missing, and the failed checks exactly the
+# accept of the order from gale-rx.service's group and its twin from gale-key's journal (both read the one refusal).
+CGROUP_RED_FAILS = frozenset((CGROUP_ACCEPT, CGROUP_REFUSED_NONE))
 CGROUP_RED_LINE = ("RED (controller-cgroup mode): gale-rx.service started, the order from a process in its control group "
                    "still refused")
 # ---- the core-route-simradio mode (--sender core-route-simradio) ----
@@ -803,7 +842,6 @@ REQUIRED_CHECKS_SIMRADIO = tuple([_S + n for n in (
 # a red run's only. C5; C4 (red).
 ANY_OF = {SENDER_SIMRADIO: (((SIMRADIO_ACCEPT, SIMRADIO_TAKEN), False),
                             ((SIMRADIO_RED_RESTART, SIMRADIO_RED_RESTART_TAKEN), True))}
-
 GREEN_ONLY_SIMRADIO = (_S + "5 s after gale-rx started, with no order sent: gale-key's status shows its control group "
                        "resolved, and why_not carries no reason about the controller",
                        _S + "gale-key logged controller-found after gale-rx started, before any order")
@@ -814,7 +852,7 @@ SIMRADIO_RED_LINE = ("RED (core-route-simradio mode): gale-rx.service started, g
 MODES = {SENDER_CORE: (REQUIRED_CHECKS, GREEN_ONLY, RED_LINE),
          SENDER_CGROUP: (REQUIRED_CHECKS_CGROUP, GREEN_ONLY_CGROUP, CGROUP_RED_LINE),
          SENDER_SIMRADIO: (REQUIRED_CHECKS_SIMRADIO, GREEN_ONLY_SIMRADIO, SIMRADIO_RED_LINE)}
-RED_ONLY = {SENDER_SIMRADIO: RED_ONLY_SIMRADIO}  # checks only a red run records: not required in green
+RED_ONLY = {SENDER_SIMRADIO: RED_ONLY_SIMRADIO, SENDER_CGROUP: RED_ONLY_CGROUP}  # checks only a red run records: not required in green
 
 
 def names_seen(share):
@@ -1010,7 +1048,7 @@ def main(argv=None):
     if code == EXIT_PASS and missing:
         say("CANNOT RUN: the guest's record lacks required checks: " + "; ".join(missing))
         code = EXIT_CANNOT
-    if o.red and red and code == EXIT_FAIL and o.sender != SENDER_SIMRADIO:
+    if o.red and red and code == EXIT_FAIL and o.sender == SENDER_CORE:
         say("red run: gale-key's journal shows the refusal of the controller's order; the exit is 1 at the accept check"
             if o.sender == SENDER_CORE else
             "red run: gale-key's journal shows the refusal of the order from gale-rx.service's control group; the exit is 1 "
@@ -1028,6 +1066,20 @@ def main(argv=None):
                 "systemctl restart gale-key.service gale-key took the same order"
                 + (" (the reply exactly '" + NOTHING_TO_CLEAR + "')" if SIMRADIO_RED_RESTART_TAKEN in names_seen(share)
                    else " (accepted)") + "; the exit is 1 at the accept check")
+        else:
+            say("CANNOT RUN: not a valid red: " + ("no RED line; " if not red else "")
+                + (f"missing: {'; '.join(missing)}; " if missing else "")
+                + f"failed: {'; '.join(sorted(failed_names)) or 'none'}")
+            code = EXIT_CANNOT
+    if o.sender == SENDER_CGROUP and o.red and code == EXIT_FAIL:
+        # A valid red (auditor condition 4): the RED line, nothing required missing, and the failed checks exactly
+        # CGROUP_RED_FAILS; the accept after the restart of the old gale-key is required, so it passed.
+        valid = red and not missing and failed_names == CGROUP_RED_FAILS
+        ok_text = ("red run: the order from gale-rx.service's control group was refused with the old words; after "
+                   "systemctl restart gale-key.service the same order from the same sender was accepted; the exit is "
+                   "1 at the accept check")
+        if valid:
+            say(ok_text)
         else:
             say("CANNOT RUN: not a valid red: " + ("no RED line; " if not red else "")
                 + (f"missing: {'; '.join(missing)}; " if missing else "")

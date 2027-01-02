@@ -49,7 +49,13 @@ into that running control group by writing its pid to /sys/fs/cgroup<ControlGrou
 reply must be ok with a confirm phrase. gale-key's journal must show controller-found after gale-rx started and
 before the reply. gale-key's and gale-rx.service's MainPID, InvocationID and NRestarts must be unchanged. The senders
 of step 5 are then still refused. In red, the order from the process in gale-rx.service's group is still refused, and
-the result line is CGROUP_RED_LINE. The sender is the test, not gale-rx's code. So this mode does not prove that
+the result line is CGROUP_RED_LINE.
+It meets the auditor's conditions with the core-route-simradio mode's helpers: gale_key_identity (C1: cmdline, environ
+names, sha256), start_controller_late (C2: systemctl cat and the ControlGroup before and after the start), late_status
+(C3: 5 s, no order, then the status: resolved, no no_cgroup_why() entry, controller-found before any order; red still
+unresolved with the old entry), restart_gale_key (C4: after CGROUP_RED_LINE, the old gale-key restarted and the same
+order from the same sender must be accepted), and still_refused(after_found=True) (C6: only once gale-key found the
+controller, each other sender refused with exactly peer_refusal()). The sender is the test, not gale-rx's code. So this mode does not prove that
 gale-rx's own code sends the order, nor the core -> gale-rx route (that needs a radio, or gale-rx's --test-fakes,
 which is not used).
 
@@ -643,7 +649,7 @@ def body(c, share, conf):
             after = ask_unix(KEY_SOCK, {"cmd": "status"})
             c.check(name, refused(rep) and bool(why) and why[0] in str(rep.get("reason")) and len(logged) == 1
                     and after.get("controller_cgroup") == "unresolved",
-                    reply=rep, sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
+                    reply=shown_reply(rep), sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
                     controller_cgroup=after.get("controller_cgroup"))
 
     if conf.get("sender", SENDER_CORE) == SENDER_CGROUP:
@@ -729,9 +735,18 @@ def body(c, share, conf):
     return still_refused(c, unit, why, last_key_ns, user_bad)
 
 
-def still_refused(c, unit, why, last_key_ns, user_bad):
-    """Steps 5 and 6 of both modes: a program that is not the controller is still refused; nothing keyed."""
-    # -- 5. a program that is not the controller is still refused --
+def peer_refusal(unit):
+    """gale-key's whole refusal of an order from a peer outside the controller's group once it has found that group:
+    "orders come from the station controller only: " + PEER_WORDS + "; not keyed (...)" (tools/gale_key.py:3440-3443;
+    the same words in d90913f^, :3380-3383, and in 1a59661^, :3399-3402)."""
+    return (f"orders come from the station controller only: the peer does not run in {unit}; not keyed (a step on the "
+            "kiosk comes from the controller too)")
+
+
+def other_senders(c, unit, user_bad, name_of, reason_ok):
+    """The senders that are not the controller: a plain process, a transient system unit, and a transient user unit named
+    gale-rx.service. Each must be refused with reason_ok(reason) true and exactly one ORDER-REFUSED in gale-key's journal
+    with that reason. name_of(who) is the check's name."""
     user = user_name()
     senders = {
         "a plain process": ([sys.executable, "-I", "-c", order_code()], None),
@@ -741,22 +756,22 @@ def still_refused(c, unit, why, last_key_ns, user_bad):
         "a transient user unit named gale-rx.service": (user_unit_cmd(), user_env()),
     }
     for who, (cmd, env) in senders.items():
+        name = name_of(who)
         if env is not None and user_bad:
-            c.cannot(f"an order from {who} is refused: {user_bad}")
+            c.cannot(f"{name}: {user_bad}")
             continue
         n3 = len(refusals())
         rep, cg, r = send_order(cmd, env=env)
         if env is not None and (rep is None or not looks_like_user_unit(cg)):
-            c.cannot(f"an order from {who} is refused: the transient user unit did not run the order "
-                     f"(sender cgroup {cg!r}): {r.stdout[-300:]}")
+            c.cannot(f"{name}: the transient user unit did not run the order (sender cgroup {cg!r}): {r.stdout[-300:]}")
             continue
         logged = new_refusals(n3, 10, reason=reply_reason(rep))
-        c.check(f"an order from {who} is refused", refused(rep) and bool(unit) and unit in str(rep.get("reason"))
-                and not (why and why[0] in str(rep.get("reason"))) and len(logged) == 1,
-                reply=rep, exit=r.returncode, sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
-                out=None if rep is not None else r.stdout[-400:])
+        c.check(name, refused(rep) and reason_ok(str(rep.get("reason"))) and len(logged) == 1,
+                reply=shown_reply(rep), exit=r.returncode, sender_cgroup=cg,
+                journal_reasons=[x.get("reason") for x in logged], out=None if rep is not None else r.stdout[-400:])
 
-    # -- 6. nothing keyed --
+
+def nothing_keyed(c, last_key_ns):
     st = ask_unix(KEY_SOCK, {"cmd": "status"})
     c.check("nothing keyed", st.get("keyed") is False and st.get("last_key_ns") == last_key_ns
             and st.get("ptt_port") == "not held", keyed=st.get("keyed"), last_key_ns=st.get("last_key_ns"),
@@ -764,6 +779,30 @@ def still_refused(c, unit, why, last_key_ns, user_bad):
     events = sorted({e for e, _f in gale_key_events()})
     c.check("gale-key's journal has no key, held port, grant, step or marker event",
             not [e for e in events if e in KEY_EVENTS], events=events)
+
+
+def found_first():
+    """Auditor condition 6: the other senders count only after gale-key has found the controller."""
+    st = ask_unix(KEY_SOCK, {"cmd": "status"})
+    if st.get("controller_cgroup") != "resolved":
+        raise CannotRun("gale-key has not found the controller: the other senders' refusals would prove nothing")
+
+
+def found_name(who):
+    return f"after gale-key found the controller: an order from {who} is refused, '{PEER_WORDS}'"
+
+
+def still_refused(c, unit, why, last_key_ns, user_bad, after_found=False):
+    """Steps 5 and 6 of the core-route and controller-cgroup modes: a program that is not the controller is still
+    refused, each with exactly peer_refusal(unit) (PEER_WORDS as the reason's cause); nothing keyed. after_found (the
+    controller-cgroup mode): gale-key must have found the controller first, and the names say so (found_name)."""
+    # -- 5. a program that is not the controller is still refused --
+    if after_found:
+        found_first()
+    other_senders(c, unit, user_bad, found_name if after_found else (lambda who: f"an order from {who} is refused"),
+                  lambda reason: bool(unit) and reason == peer_refusal(unit))
+    # -- 6. nothing keyed --
+    nothing_keyed(c, last_key_ns)
     if c.cannots:
         return EXIT_CANNOT
     return EXIT_FAIL if c.failed else EXIT_PASS
@@ -891,21 +930,28 @@ def shown_reply(rep):
 RX_IDENT = ("MainPID", "InvocationID", "NRestarts", "ActiveState", "ControlGroup")
 
 
+def cgroup_accepted(rep):
+    """gale-key took the order from the sender: ok, exit 0, a token, and the confirm phrase of the step."""
+    confirm = (rep or {}).get("confirm") or {}
+    return (isinstance(rep, dict) and rep.get("ok") is True and rep.get("exit") == 0 and bool(rep.get("token"))
+            and confirm.get("kind") == "step" and confirm.get("step") == STEP and bool(confirm.get("phrase")))
+
+
+CGROUP_RESTART_CHECK = ("red: after systemctl restart gale-key.service, the same order from the same sender in the running "
+                        "gale-rx.service's control group is accepted, with a confirm phrase, gale-key refused none")
+
+
 def controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad):
     red = conf["mode"] == "red"
+    old_red = red  # the red of d90913f^: still refused, restarted, then accepted
     stopped = why[0] if why else None  # the stopped-controller reason of step 3 (gale-key's status and refusal)
+    # -- auditor condition 1: gale-key's cmdline, environ names, the installed gale_key.py's sha256 --
+    gale_key_identity(c)
 
-    # -- 4. the real installed gale-rx.service started with systemctl (radio = none, as a fresh station has it) --
-    events0 = len(gale_key_events())  # every event before this line was logged before gale-rx started
-    sudo("systemctl", "start", CONTROLLER_UNIT)
-
-    def rx_up():
-        s = unit_show(CONTROLLER_UNIT, "ActiveState", "ControlGroup", "MainPID")
-        return s.get("ActiveState") == "active" and bool(s.get("ControlGroup")) and s.get("MainPID") not in (None, "", "0")
-    wait(f"{CONTROLLER_UNIT} active with a ControlGroup", rx_up, CONTROLLER_UP_S)
-    rx0 = unit_show(CONTROLLER_UNIT, *RX_IDENT)
+    # -- 4. the real installed gale-rx.service started with systemctl (radio = none, as a fresh station has it);
+    #       auditor condition 2: systemctl cat and its ControlGroup before and after --
+    events0, n_before, rx0, main_cg, _cg_after = start_controller_late(c)
     cg = unit_group_path(rx0.get("ControlGroup"))
-    main_cg = proc_cgroup(rx0.get("MainPID"))
     c.note("gale-rx.service started", **rx0, main_pid_cgroup=main_cg)
     c.check("gale-rx.service started with systemctl: active, with a control group, its MainPID in it "
             "(the real installed unit, radio = none)",
@@ -914,6 +960,8 @@ def controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad):
     if cg is None:
         raise CannotRun(f"{CONTROLLER_UNIT}'s ControlGroup {rx0.get('ControlGroup')!r} is not one path ending in "
                         f"/{CONTROLLER_UNIT}: no pid is written under it")
+    # -- auditor condition 3: wait, then gale-key's status with NO order sent --
+    late_status(c, unit, old_red, events0, n_before)
     if not cgroup2_mounted():
         raise CannotRun(f"{CGROUP_FS} is not the cgroup2 (unified) hierarchy gale-key reads")
     group_dir = CGROUP_FS + cg
@@ -942,12 +990,10 @@ def controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad):
         events1 = gale_key_events()  # read at once after the reply: what it holds was logged before the reply
         if rep is None:
             raise CannotRun(f"gale-key gave the sender no reply ({send_err})")
-        confirm = rep.get("confirm") or {}
-        accepted = (rep.get("ok") is True and rep.get("exit") == 0 and bool(rep.get("token"))
-                    and confirm.get("kind") == "step" and confirm.get("step") == STEP and bool(confirm.get("phrase")))
+        accepted = cgroup_accepted(rep)
         if accepted:
             gk_refused = new_refusals(n2, 0)
-        elif red:
+        elif old_red:
             # Red: a refusal counts only when it is a prepare refusal logged after gale-rx started (n2) and carries
             # the stopped/unresolved-controller reason of step 3.
             gk_refused = new_refusals(n2, 10, contains=stopped) if stopped else []
@@ -960,26 +1006,37 @@ def controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad):
                 gale_key_refused=[x.get("reason") for x in gk_refused])
         c.check("a process in the running gale-rx.service's control group: gale-key refused no order from it",
                 not gk_refused, refused=[x.get("reason") for x in gk_refused])
-        if not red:
+        if not old_red:
             # Green only (d90913f^ has no such event): found late, after gale-rx started, before the reply. Once.
             found = [i for i, (e, _f) in enumerate(events1) if e == "controller-found"]
             c.check("gale-key logged controller-found after gale-rx.service started, before the reply to the order "
                     "from its control group", accepted and len(found) == 1 and found[0] >= events0,
                     accepted=accepted, events_before_start=events0, found_at=found, events_at_reply=len(events1))
-        if red and not accepted and gk_refused:
+        red_line = old_red and not accepted and bool(gk_refused)
+        if red_line:
             c.result(CGROUP_RED_LINE, reasons=[x.get("reason") for x in gk_refused], reply=shown_reply(rep))
         c.note("gale-key's events after gale-rx.service started", events=[e for e, _f in gale_key_events()][-20:])
-        if red and not accepted:
+        if old_red and not accepted:
             time.sleep(RED_AGAIN_S)
             own2, again, err2 = sender.order()
             c.note(f"red: the order from gale-rx.service's control group again, {RED_AGAIN_S:g} s later",
                    reply=shown_reply(again), error=err2, sender_cgroup=own2)
+        # Read before any restart of the red (auditor condition 4): the first order met the gale-key that was running.
+        now = unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts")
+        c.check("gale-key was not restarted (MainPID, InvocationID, NRestarts)", now == ident, before=ident, after=now)
+        if red_line:
+            # -- auditor condition 4: restart the OLD gale-key; the same order from the same sender must now be taken --
+            restart_gale_key(c)
+            n3 = len(refusals())
+            own3, rep3, err3 = sender.order()
+            ok3 = cgroup_accepted(rep3) and cgroup_v2_path_of(own3) == cg
+            refused3 = new_refusals(n3, 0 if ok3 else 10)
+            c.check(CGROUP_RESTART_CHECK, ok3 and not refused3, reply=shown_reply(rep3), error=err3,
+                    sender_cgroup=own3, control_group=cg, gale_key_refused=[x.get("reason") for x in refused3])
     finally:
         code = sender.close()
     c.note("the sender ended", exit=code, pid_gone=not os.path.exists(f"/proc/{sender.pid}"))
 
-    now = unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts")
-    c.check("gale-key was not restarted (MainPID, InvocationID, NRestarts)", now == ident, before=ident, after=now)
     st = ask_unix(KEY_SOCK, {"cmd": "status"})
     c.check("gale-key's status: the control group is found", st.get("controller_cgroup") == "resolved",
             controller_cgroup=st.get("controller_cgroup"), why_not=st.get("why_not"))
@@ -990,8 +1047,9 @@ def controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad):
             rx1 == rx0 and rx1.get("ActiveState") == "active" and main_cg1 == cg, before=rx0, after=rx1,
             main_pid_cgroup=main_cg1)
 
-    # -- 6 and 7: with gale-rx.service running, a program that is not the controller is still refused; nothing keyed --
-    return still_refused(c, unit, why, last_key_ns, user_bad)
+    # -- 6 and 7: after gale-key found the controller, a program that is not the controller is still refused, with
+    #    exactly peer_refusal (auditor condition 6); nothing keyed --
+    return still_refused(c, unit, why, last_key_ns, user_bad, after_found=True)
 
 
 # ---- the core-route-simradio mode (run.json "sender": "core-route-simradio") ---------------------------------
@@ -1380,19 +1438,21 @@ def passed_controller(rep, at_order, before):
     return words, passed
 
 
-def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim, marker0):
-    red = conf["mode"] == "red"
-    gale_key_identity(c)
+def rx_up():
+    s = unit_show(CONTROLLER_UNIT, "ActiveState", "ControlGroup", "MainPID")
+    return s.get("ActiveState") == "active" and bool(s.get("ControlGroup")) and s.get("MainPID") not in (None, "", "0")
 
-    # -- 4. gale-rx.service started late, with its drop-in --
+
+def start_controller_late(c):
+    """Auditor condition 2, for both late-start modes: systemctl cat gale-rx.service and its ControlGroup logged, the
+    unit started with systemctl and waited for until it is active with a ControlGroup (its journal logged when it does
+    not come up: a setup fault, never red or green), then both logged again. Returns (events0, n_before, rx0, main_cg,
+    cg_after): gale-key's event and refusal counts just before the start, RX_IDENT after it, the MainPID's group, and
+    the ControlGroup systemctl shows after the start."""
     rx_unit_log(c, "before the late start")
     events0 = len(gale_key_events())  # every event before this line was logged before gale-rx started
     n_before = len(refusals())
     sudo("systemctl", "start", CONTROLLER_UNIT)
-
-    def rx_up():
-        s = unit_show(CONTROLLER_UNIT, "ActiveState", "ControlGroup", "MainPID")
-        return s.get("ActiveState") == "active" and bool(s.get("ControlGroup")) and s.get("MainPID") not in (None, "", "0")
     try:
         wait(f"{CONTROLLER_UNIT} active with a ControlGroup", rx_up, CONTROLLER_UP_S)
     except CannotRun:
@@ -1400,19 +1460,21 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim, marker
         j = sudo("journalctl", "-u", CONTROLLER_UNIT, "-b", "-o", "cat", "--no-pager", "-n", "40", check=False)
         c.note("gale-rx.service's journal (it did not come up: a setup fault, never red or green)", tail=j.stdout[-3000:])
         raise
-    rx0 = unit_show(CONTROLLER_UNIT, "ActiveState", "ControlGroup", "MainPID", "InvocationID", "NRestarts")
+    rx0 = unit_show(CONTROLLER_UNIT, *RX_IDENT)
     main_cg = proc_cgroup(rx0.get("MainPID"))
     _cat, cg_after = rx_unit_log(c, "after the late start")
-    c.check("gale-rx.service started with systemctl: active, with a control group, its MainPID in it",
-            rx0.get("ActiveState") == "active" and bool(cg_after) and main_cg == cg_after,
-            control_group=cg_after, main_pid_cgroup=main_cg)
+    return events0, n_before, rx0, main_cg, cg_after
 
-    # -- auditor condition 3: wait, then gale-key's status with NO order sent --
+
+def late_status(c, unit, old_red, events0, n_before):
+    """Auditor condition 3 and third answer, for both late-start modes: LATE_STATUS_WAIT_S after the late start, with no
+    order sent, gale-key's status. The whole why_not is logged; the controller's entry is matched on no_cgroup_why()'s
+    exact words. old_red (the d90913f^ red): still unresolved, with exactly the old entry. Otherwise: resolved, no entry
+    matches those words, no order refused meanwhile, and controller-found logged once since the start, before any order."""
     time.sleep(LATE_STATUS_WAIT_S)
     st = ask_unix(KEY_SOCK, {"cmd": "status"})
     why_all = st.get("why_not") or []
     ctl_why = [w for w in why_all if isinstance(w, str) and unit and unit in w]
-    # Auditor's third answer: the entry is matched on the exact words no_cgroup_why() gives (HEAD and d90913f^).
     exact = no_cgroup_whys(unit) if unit else {}
     matched = {k: v for k, v in exact.items() if v in why_all}
     others = [w for w in why_all if w not in exact.values() and w not in ctl_why]
@@ -1420,8 +1482,9 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim, marker
     ev = gale_key_events()[events0:]
     c.note(f"{LATE_STATUS_WAIT_S:g} s status: the whole why_not (the entries but the controller's must match in red and "
            "green)", why_not=why_all, controller_entry_exact=sorted(matched), why_not_others=others,
-           orders_refused_meanwhile=not sent_none)
-    if not red:
+           orders_refused_meanwhile=not sent_none, controller_cgroup=st.get("controller_cgroup"),
+           events_since_start=[e for e, _f in ev])
+    if not old_red:
         c.check(f"{LATE_STATUS_WAIT_S:g} s after gale-rx started, with no order sent: gale-key's status shows its control "
                 "group resolved, and why_not carries no reason about the controller",
                 st.get("controller_cgroup") == "resolved" and not ctl_why and not matched and sent_none,
@@ -1437,6 +1500,28 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim, marker
                 and list(matched) == ["d90913f^"] and ctl_why == [exact["d90913f^"]],
                 controller_cgroup=st.get("controller_cgroup"), why_not=why_all, controller_entry_exact=sorted(matched),
                 orders_refused_meanwhile=not sent_none)
+
+
+def restart_gale_key(c):
+    """Auditor condition 4 (the d90913f^ red): systemctl restart gale-key.service, wait for its status, log its new
+    identity, its cmdline, environ names and gale_key.py sha256 again."""
+    sudo("systemctl", "restart", GALE_KEY_UNIT)
+    wait("gale-key answers status after its restart", lambda: ask_unix(KEY_SOCK, {"cmd": "status"}).get("ok") is True, 60)
+    c.note("red: gale-key.service restarted", **unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts"))
+    gale_key_identity(c)
+
+
+def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim, marker0):
+    red = conf["mode"] == "red"
+    gale_key_identity(c)
+
+    # -- 4. gale-rx.service started late, with its drop-in (auditor condition 2) --
+    events0, n_before, rx0, main_cg, cg_after = start_controller_late(c)
+    c.check("gale-rx.service started with systemctl: active, with a control group, its MainPID in it",
+            rx0.get("ActiveState") == "active" and bool(cg_after) and main_cg == cg_after,
+            control_group=cg_after, main_pid_cgroup=main_cg)
+    # -- auditor condition 3: wait, then gale-key's status with NO order sent --
+    late_status(c, unit, red, events0, n_before)
 
     # -- the controller ready for the core: SIS open, the core's control group known --
     def controller_ready():
@@ -1502,10 +1587,7 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim, marker
 
     if red:
         # -- auditor condition 4: restart the OLD gale-key; the same order must now be taken --
-        sudo("systemctl", "restart", GALE_KEY_UNIT)
-        wait("gale-key answers status after its restart", lambda: ask_unix(KEY_SOCK, {"cmd": "status"}).get("ok") is True, 60)
-        c.note("red: gale-key.service restarted", **unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts"))
-        gale_key_identity(c)
+        restart_gale_key(c)
         n3 = len(refusals())
         ev3 = len(gale_key_events())
         at_order2 = ask_unix(KEY_SOCK, {"cmd": "status"}).get("controller_cgroup")
@@ -1526,42 +1608,12 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim, marker
                     "id and gale-key's confirm phrase)", ok2 and not new_refusals(n3, 0),
                     reply=shown_core(rep2), core_error=err2, gale_key_refused=[x.get("reason") for x in refusals()[n3:]])
 
-
     # -- auditor condition 6: the other senders, AFTER gale-key found the controller --
-    st = ask_unix(KEY_SOCK, {"cmd": "status"})
-    if st.get("controller_cgroup") != "resolved":
-        raise CannotRun("gale-key has not found the controller: the other senders' refusals would prove nothing")
-    user = user_name()
-    senders = {
-        "a plain process": ([sys.executable, "-I", "-c", order_code()], None),
-        "a transient system unit": (["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
-                                     "-p", f"User={user}", "--unit=lateproof-not-controller",
-                                     sys.executable, "-I", "-c", order_code()], None),
-        "a transient user unit named gale-rx.service": (user_unit_cmd(), user_env()),
-    }
-    for who, (cmd, env) in senders.items():
-        name = f"after gale-key found the controller: an order from {who} is refused, '{PEER_WORDS}'"
-        if env is not None and user_bad:
-            c.cannot(f"{name}: {user_bad}")
-            continue
-        n4 = len(refusals())
-        rep3, cg, r = send_order(cmd, env=env)
-        if env is not None and (rep3 is None or not looks_like_user_unit(cg)):
-            c.cannot(f"{name}: the transient user unit did not run the order (sender cgroup {cg!r}): {r.stdout[-300:]}")
-            continue
-        logged = new_refusals(n4, 10, reason=reply_reason(rep3))
-        c.check(name, refused(rep3) and PEER_WORDS in str(rep3.get("reason")) and len(logged) == 1,
-                reply=rep3, exit=r.returncode, sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
-                out=None if rep3 is not None else r.stdout[-400:])
+    found_first()
+    other_senders(c, unit, user_bad, found_name, lambda reason: PEER_WORDS in reason)
 
     # -- nothing keyed; the order is never confirmed (its act, the typed CLEAR, is never sent) --
-    st = ask_unix(KEY_SOCK, {"cmd": "status"})
-    c.check("nothing keyed", st.get("keyed") is False and st.get("last_key_ns") == last_key_ns
-            and st.get("ptt_port") == "not held", keyed=st.get("keyed"), last_key_ns=st.get("last_key_ns"),
-            ptt_port=st.get("ptt_port"))
-    events = sorted({e for e, _f in gale_key_events()})
-    c.check("gale-key's journal has no key, held port, grant, step or marker event",
-            not [e for e in events if e in KEY_EVENTS], events=events)
+    nothing_keyed(c, last_key_ns)
     # Auditor, fifth answer, 2: the order is never confirmed, so the dummy-load marker is as before the first order.
     marker1 = marker_state()
     c.note("the dummy-load marker at the end (gale-key's steps and status)", show=True, **marker1)
