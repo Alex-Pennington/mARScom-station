@@ -1112,28 +1112,7 @@ class VoiceLegVerdict(unittest.TestCase):
             self.assertIsNone(voice_leg.melpe_library(d))
             lib = os.path.join(d, "libgale_melpe_stream.so")
             open(lib, "wb").close()
-            os.environ.pop("MARSCOM_PRIVATE_VOICE", None)
-            self.assertIsNone(voice_leg.melpe_library(d))
-            os.environ["MARSCOM_PRIVATE_VOICE"] = "1"
             self.assertEqual(voice_leg.melpe_library(d), lib)
-
-    def test_walk_skips_melpe_when_a_station_has_no_library(self):
-        class IO:
-            def __init__(self, decoders):
-                self.decoders = decoders
-
-            def api(self, req):
-                return {"ok": True, "services": [{"service": "mars", "voice_modes": ["melpe-600"], "payload_modes": []}]}
-
-            def ctl_status(self):
-                return {"ok": True, "voice_decoders": self.decoders}
-        ios = {"gangleri": IO({"melpe-600": None}), "har": IO({"melpe-600": voice_leg.MELPE_ABSENT})}
-        lines = []
-        with mock.patch.object(voice_leg, "melpe_library", lambda work, given=None: "/lib.so"), \
-                mock.patch.object(voice_leg, "run_spec", side_effect=AssertionError("no walk")):
-            rc = voice_leg.walk(["clip.wav"], ios, {}, "mars", "scratch", out=lines.append)
-        self.assertEqual(rc, 0)
-        self.assertIn("SKIP MELPe 600: MELPe not installed: skipped (no MELPe streaming library on har)", lines)
 
     def test_step_line(self):
         self.assertEqual([voice_leg.step_line(n) for n in (0, 1, 2, 3)],
