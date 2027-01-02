@@ -143,6 +143,7 @@ def unit(tier, files):
         'test_core_channels.py': service_bins[:1],
         'test_gale_msg.py': service_bins[:1],
         'test_setup_never_keys.py': service_bins[:1],  # the practice case runs the core
+        'test_gale_ctl.py': [program('ale-scan', gale), program('ale-engine', gale)],  # its EndToEnd case; no core
         'test_m110d_stream.py': [program(n, modem, builder='modem') for n in ('m110d_rx', 'm110d_tx')],
         'test_reencode_serial.py': [*(program(n, test_build) for n in ('appc_rx', 'appc_tx')),
                                     *(program(n, modem, builder='modem') for n in ('m110d_rx', 'm110d_tx'))],
