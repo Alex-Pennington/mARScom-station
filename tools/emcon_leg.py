@@ -23,7 +23,7 @@ station in turn, Gangleri then Har:
      An ALE call prepare must be refused for EMCON, with gale-key idle and its last key timestamp unchanged where fitted.
   4. F11 again must ask to turn EMCON off, still on until y. After y, status.emcon reads false, and still no grant anywhere: EMCON
      off grants nothing back; SETTINGS reads radio silence off and BBS-SETUP's standing grants line none.
-     Check SETTINGS e, y once each way.
+     Check SETTINGS e once each way: ON at once with no question, off after y.
   5. Whatever happened: EMCON off through the core if it is still on, every mode off (standing_off), the BBS settings
      (machine mode, Acknowledge, routing) back to what step 1 read; each read back. Anything not back fails the step.
 No key goes on the air here: nothing is sent, and a grant is made only on an idle station.
@@ -56,7 +56,6 @@ RESTORE_S = 15
 # entry their state word draws (parity/Settings.tsx settings-emcon, settings-ale: .on or .off), read back as "ON" or
 # "off"; EMCON's questions by their entries (screens/settings/acts.ts askEmcon); BBS-ROUTES by its screen id, its
 # routing value by the entry it names (BbsRoutes.tsx routes-routing: bbs-value.on or .off), and its question.
-EMCON_ON_ASKS = ("act.emcon.on.ask", {})
 EMCON_OFF_ASKS = ("act.emcon.off.ask", {})
 ROUTES_SCREEN = "BBS-ROUTES"
 ROUTING_ASKS = ("bbs-acts.ron-question", {})
@@ -339,10 +338,9 @@ class KioskWalks:
         return self._on(fn)
 
     def settings_emcon(self, on):
-        """SETTINGS e and the y; the SETTINGS line read back. Returns words."""
+        """SETTINGS e; the SETTINGS line read back. ON goes at once, as F11; off asks and needs y. Returns words."""
         import agent_walk as aw
         want = "ON" if on else "off"
-        asks = EMCON_ON_ASKS if on else EMCON_OFF_ASKS
 
         def fn(d):
             def steps(press):
@@ -351,9 +349,14 @@ class KioskWalks:
                 if emcon_line(text) == want:
                     raise aw.DriverError(f"SETTINGS reads radio silence {want} before e was pressed")
                 press("e")
-                aw._answer_y(d, press, asks)
+                if on:
+                    if aw.question_open(d.do({"op": "text", "wait": 1})["text"]):
+                        raise aw.DriverError("SETTINGS e opened a question")
+                else:
+                    aw._answer_y(d, press, EMCON_OFF_ASKS)
                 aw._wait_screen(d, lambda t: emcon_line(t) == want, 15, f"SETTINGS to read radio silence {want}")
-                return f"SETTINGS e, y to {asks[0]}: radio silence {want}"
+                how = "no question" if on else f"y to {EMCON_OFF_ASKS[0]}"
+                return f"SETTINGS e, {how}: radio silence {want}"
             return aw._walk(d, steps)
         said, keys = self._on(fn)
         return f"{said} (pressed {' '.join(keys)})"
@@ -572,7 +575,7 @@ def station_check(io, service, out, peer, walks=None, gk=None, sleep=time.sleep,
                 for on in (True, False):
                     said = walks.settings_emcon(on)
                     if io.api({"cmd": "status"}).get("emcon") is not on:
-                        raise RuntimeError(f"status.emcon did not read {on} after SETTINGS e, y")
+                        raise RuntimeError(f"status.emcon did not read {on} after SETTINGS e")
                     out(f"PASS {io.station}: {said}")
             except Exception as e:  # noqa: BLE001
                 out(f"FAIL {io.station}: SETTINGS EMCON: {type(e).__name__}: {e}")
