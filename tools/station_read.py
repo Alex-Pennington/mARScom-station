@@ -386,6 +386,46 @@ def units(station):
     return {u: (got[i] if i < len(got) else "unknown") for i, u in enumerate(names)}
 
 
+# station#121 item 2: with s5066-air = radio each ARQ transmission goes to the Appendix A transmitter
+# (gale-appa-tx) on appa-tx's TCP port. Read as gale-rx reads gale-rx.conf (the last line wins); asked of the
+# kernel's socket table only (ss): nothing connects to the program.
+RX_CONF = "$HOME/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf"
+APPA_TX_DEFAULT = "127.0.0.1:3400"   # tools/gale_rx.py DEFAULTS["appa-tx"]
+APPA_SCRIPT = (f'c="{RX_CONF}"; '
+               'v() { [ -r "$c" ] && awk -v key="$1" \'{ sub(/#.*/, ""); i = index($0, "="); if (!i) next; '
+               'k = tolower(substr($0, 1, i - 1)); gsub(/[ \\t\\r]/, "", k); v = substr($0, i + 1); '
+               'gsub(/^[ \\t]+|[ \\t\\r]+$/, "", v); if (k == key) last = v } END { print last }\' "$c"; }; '
+               f'air=$(v s5066-air); at=$(v appa-tx); at=${{at:-{APPA_TX_DEFAULT}}}; port=${{at##*:}}; '
+               'case $port in ""|*[!0-9]*) echo "air=$air port=? listen=?"; exit 0;; esac; '
+               'if o=$(ss -Hltn "sport = :$port" 2>/dev/null); then n=$(printf "%s" "$o" | grep -c .); else n="?"; fi; '
+               'echo "air=$air port=$port listen=${n:-?}"')
+
+
+def appa_tx(station):
+    """(air, port, listening) of the station's ARQ transmitter: s5066-air, appa-tx's port and whether a program
+    listens on it (None when the port or the socket table cannot be read), or None when it cannot be asked."""
+    rc, out = on(station, APPA_SCRIPT, 6)
+    m = re.search(r"^air=(\S*) port=(\S+) listen=(\S+)$", out or "", re.M)
+    if rc != 0 or not m:
+        return None
+    air, port, n = m.groups()
+    return air, port, (int(n) > 0 if n.isdigit() else None)
+
+
+def appa_line(a):
+    """(value, red) of the read's ARQ transmitter line, from appa_tx()."""
+    if a is None:
+        return "cannot be asked", True
+    air, port, listening = a
+    if air != "radio":
+        return "not used (s5066-air is not radio)", False
+    if listening:
+        return f"listens on port {port}", False
+    if listening is False:
+        return f"nothing listens on port {port} (s5066-air = radio)", True
+    return f"cannot be read on port {port}", True
+
+
 def checkout(station, timeout=ASK_S):
     """(head, [modified tracked files]) of the station's greybeard-ale checkout, or (None, why)."""
     rc, out = on(station, f"cd {CHECKOUT} && git rev-parse HEAD && "
@@ -757,6 +797,9 @@ def read_station(station, in_run, head, main):
     cant = cant or b == 2
     say("round trip running", "; ".join(blines) if b else "none", b != 0)
     cant = service_state(station, say) or cant
+    a = appa_tx(station)
+    cant = cant or a is None
+    say("ARQ transmitter (gale-appa-tx)", *appa_line(a))
     installed = record_state(station)
     if installed:
         got = install_state(station, on)
