@@ -7721,6 +7721,7 @@ class BurstMeterZero(unittest.TestCase):
 
     def setUp(self):
         from radio_sims import SimPort, SimYaesu5
+        import burst_meta
         tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
         self.addCleanup(tmp.cleanup)
         self.conf = dict(gale_rx.DEFAULTS, store=tmp.name, terminal="testterm",
