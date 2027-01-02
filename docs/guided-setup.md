@@ -87,7 +87,8 @@ into a dummy load. The models that cannot transmit are in columns under their ow
 Station Setup has the row "Radio sound card" when this installation installed a radio on this computer. It lists the
 sound cards by name. It opens no port and no sound device, and it keys nothing.
 
-1. Select the card. A card that is absent, or that cannot record and play, is refused with the remedy.
+1. Select the card. A card that is absent, or that is not a USB card with an input and an output, is
+   refused with the remedy.
 2. The setup shows the old and the new card. Type `Y` to save it, then finish and install.
 3. The installation shows the change again. After its `Y` it asks for your password, if it needs it, before it changes
    anything. Then it writes the radio table, the controller's unit and the keying settings, and reads them back. The
@@ -97,7 +98,7 @@ sound cards by name. It opens no port and no sound device, and it keys nothing.
 The station does not block a transmission for this reason.
 
 1. Connect the radio to a dummy load. Restart the computer.
-2. Set the receive level and the transmit level on the RADIO screen.
+2. Set the receive level and the transmit drive on the RADIO screen.
 3. Confirm DUMMY LOAD again on the STEPS screen: the radio table changed, so the earlier confirmation does not count.
 4. In Station Setup select "Test the transmitter into the dummy load". It must pass.
 

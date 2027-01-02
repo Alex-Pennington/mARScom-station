@@ -2352,10 +2352,10 @@ finish() {
     fi
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
-    local side="not installed"
+    local side="manual"
     [[ ! -e $STATE/radio-side.done ]] || side="radio installed; set up the receiver by hand"
     say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
-    local own chans="not set"
+    local own chans=manual
     ((!APPLIED)) || chans="plan from the station values and the service channel tables; check your licence"
     for n in $(all_services); do
         own="not set (sends are refused without it)"

@@ -99,7 +99,7 @@ def kind_of(rel):
 
 def read_values(top):
     if not os.path.isdir(top):
-        raise Refused("the folder with your station values is not there")
+        raise Refused("the station values are not a directory")
     out = {}
     for dp, dns, fns in os.walk(top):
         for n in dns + fns:
@@ -1262,7 +1262,8 @@ def core(files, state_dir):
         return 0
     elif call:  # a call is never replaced
         same = str(status.get("call", "")).upper() == call
-        print("  station call: " + ("already there" if same else "not changed (see the end of this run)"))
+        print("  station call: " + ("already there" if same else "the station keeps its call. Your files name another "
+                                                                 "one, and it is not in use"))
     for rel, text in sorted(files.items()):
         if kind_of(rel) != "identity":
             continue
