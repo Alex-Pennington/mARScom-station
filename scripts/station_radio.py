@@ -649,6 +649,36 @@ def code(host):
     return RESTART if changed else DONE
 
 
+def sound_card(host, new, write=True):
+    """Give the installed radio another sound card: the patch row of the radio table, gale-key.conf and the
+    controller's unit. Nothing is started, stopped or restarted, and no port is opened. Returns the new unit's
+    text. Raises Refused before the first write; write=False only examines the files."""
+    unit_path = f"{host.ri.UNITS}/gale-rx.service"
+    table_path, conf_path = f"{host.ri.ETC}/radios.json", f"{host.ri.ETC}/gale-key.conf"
+    old_unit = sv.read_text(host.path(unit_path)) or ""
+    unit = host.ri.rx_unit_update(old_unit)
+    table = json.loads(sv.read_text(host.path(table_path)) or "{}")
+    conf = sv.read_text(host.path(conf_path)) or ""
+    old = sv.key_values(conf, "gale-key.conf").get("audio-card")
+    radio = (transmit_row({"radios.json": json.dumps(table)}) or {}).get("radio")
+    rows = [p for p in table.get("patchConnectionsTable") or []
+            if p.get("patchPortA") == f"{radio}:data" and p.get("patchPortB") == f"audio:{old}"]
+    if unit is None or not old or not radio or len(rows) != 1:
+        raise sv.Refused("a file of the installed radio was changed by hand, so the sound card is not changed. Ask the "
+                         "person who supports your station")
+    rows[0]["patchPortB"] = f"audio:{new}"
+    unit = unit.replace(f"GALE_RX_AUDIO_CARD={old}\n", f"GALE_RX_AUDIO_CARD={new}\n")
+    unit = unit.replace(f"/proc/asound/{old}/id", f"/proc/asound/{new}/id")
+    plan = host.plan()
+    plan.file(table_path, host.ri.jdump(table), 0o644)
+    plan.file(conf_path, re.sub(r"(?m)^audio-card *=.*$", f"audio-card = {new}", conf).encode(), 0o644)
+    plan.file(unit_path, unit.encode(), 0o644)
+    plan.cmd(["systemctl", "daemon-reload"])
+    if write:
+        host.apply(plan)
+    return unit
+
+
 def main(argv):
     if len(argv) != 4 or argv[0] not in ("radio", "tuner", "core-unit", "code", "transmitter", "head", "pi", "health"):
         print("usage: station_radio.py radio|tuner|core-unit|code|transmitter|head|pi|health DIR STATE TREE", file=sys.stderr)

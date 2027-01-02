@@ -21,9 +21,10 @@ from unittest.mock import Mock, patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import station_setup as op  # noqa: E402
+import station_radio  # noqa: E402
 import station_review as review  # noqa: E402
 
-gs, sv = op.gs, op.sv
+gs, sv, ri = op.gs, op.sv, op.ri
 PEER = "peer/amateur/peer_5066_addresses.txt"
 NODE = "identity/amateur/own_5066_address.txt"
 OWN = "identity/amateur/own_address.txt"
@@ -630,6 +631,24 @@ class Faults(Station):
         self.assertEqual(code, 1)
         self.assertIn("F11", out)
 
+    def test_a_station_with_no_transmitter_is_not_said_to_send(self):
+        """mARScom-station#182: the check names a transmitter only when one is installed."""
+        self.checking()
+        self.silent = False
+        table = Path(sv.ETC, "radios.json")
+        table.parent.mkdir(parents=True, exist_ok=True)
+        table.write_text(json.dumps(RADIO))
+        with patch.object(op, "missing_radio", return_value=False):
+            self.assertIn("The station can send.", " ".join(self.verify()[1].split()))
+        table.write_text("{}\n")
+        out = " ".join(self.verify()[1].split())
+        self.assertIn("receives only", out)
+        self.assertNotIn("can send", out)
+        table.unlink()  # nothing says what is installed, and the setup files name no radio
+        out = " ".join(self.verify()[1].split())
+        self.assertIn("Radio silence (EMCON) is off.", out)
+        self.assertNotIn("can send", out)
+
     def test_the_result_of_the_check_at_startup_is_shown_later(self):
         self.checking()
         self.silent = False
@@ -910,6 +929,140 @@ class PttLine(Station):
             self.assertIn("They are saved, and not installed yet.", self.finish()[1])
             sv.write_private(receipt, sv.State.h(sv.built(self.top)[0]))  # recorded, and the radio differs
             self.assertIn("They are saved, and not installed yet.", self.finish()[1])
+
+
+class SoundCard(Station):
+    """Station Setup changes only the sound card of an installed radio (Alex-Pennington/mARScom-station#17). The
+    installed files are those that tools/radio_install.py writes, under a test root."""
+
+    write, text, review, editor = Faults.write, Faults.text, Faults.review, Faults.editor
+
+    def api(self, req):
+        if req["cmd"] == "keying_settings":
+            return {"keying": {"ptt_line": "rts"}}
+        if req["cmd"] == "channels_list":
+            return {"channels": []}
+        return super().api(req)
+
+    def setUp(self):
+        super().setUp()
+        self.top, self.out = str(self.home / "values"), []
+        self.root = str(self.home / "root")
+        self.card(0, "CODEC")
+        self.card(1, "Device")
+        self.card(2, "Mic", playback=False)
+        model = ri.pick_model(ri.load_models(), "ft897d")
+        table = ri.build_table(model, model["radio"], "/dev/serial/by-id/usb-X-if00-port0",
+                               "/dev/serial/by-id/usb-X-if01-port0", True, False, None, "CODEC")
+        a = {"home": "/home/member", "user": "member", "group": "member", "uid": 1000, "card": "CODEC",
+             "audio_group": "audio", "terminal": "test", "core_port": None, "ptt_line": "rts", "ptt_port": None,
+             "outbox": None}
+        self.etc = self.root + ri.ETC
+        self.put(self.etc + "/radios.json", ri.jdump(table).decode())
+        self.put(self.etc + "/gale-key.conf", ri.render_key_conf(a).decode())
+        self.unit_file = self.root + ri.UNITS + "/gale-rx.service"
+        self.put(self.unit_file, ri.render_rx_unit(a).decode())
+        self.record = os.path.join(self.state, "installed.record")
+        self.put(self.record, f"file {'0' * 64}  {ri.UNITS}/gale-rx.service\nunit gale-rx.service enabled")
+        self.put(os.path.join(self.state, "radio-side.done"), "done\n")
+        self.files = {"appliance.conf": "station = TESTA\n", "radios.json": ri.jdump(table).decode(),
+                      "gale-key.conf": "ptt-line = rts\naudio-card = CODEC\n", "core-settings.conf": "ptt-line = RTS\n"}
+        self.write(self.files)
+        for target, name, value in ((sv, "ETC", self.etc), (sv, "run_loaders", lambda *a: None),
+                                    (review, "system", lambda: ri.System(self.root)),
+                                    (review, "radio_host", lambda state: station_radio.Host(
+                                        state, sv.REPO, root=self.root, home="/home/member", user="member"))):
+            edit = patch.object(target, name, value)
+            edit.start()
+            self.addCleanup(edit.stop)
+
+    def put(self, path, text):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(text)
+
+    def card(self, number, name, playback=True):
+        top = Path(self.root, f"proc/asound/card{number}")
+        for sub in ("pcm0c", *(("pcm0p",) if playback else ())):
+            (top / sub).mkdir(parents=True)
+        (top / "id").write_text(name + "\n")
+        (top / "usbid").write_text("0000:0000\n")
+        os.symlink(top, Path(self.root, "proc/asound", name))
+
+    def installed(self):
+        return [Path(p).read_text() for p in (self.etc + "/radios.json", self.etc + "/gale-key.conf", self.unit_file)]
+
+    def choose_card(self, *answers):
+        left = list(answers)
+        self.screen = gs.Screen(lambda prompt: (self.out.append(prompt), left.pop(0))[1], self.out.append)
+        editor = self.editor(system=ri.System(self.root), installed=lambda: self.installed()[0],
+                             key_conf=lambda: self.installed()[1])
+        editor.unit = lambda name: {"LoadState": "loaded", "ActiveState": "inactive", "UnitFileState": "disabled"}
+        row = [action for label, _, action in editor.items() if label == "Radio sound card"]
+        self.assertEqual(len(row), 1)
+        row[0]()
+        self.assertEqual(left, [], self.text())
+        return editor
+
+    def number(self, name):
+        return str(1 + ["CODEC", "Device", "Mic"].index(name))
+
+    def test_offered_only_for_a_radio_that_the_installer_installed(self):
+        def offered():
+            return "Radio sound card" in [label for label, _, _ in self.editor(
+                installed=lambda: self.installed()[0]).items()]
+        self.assertTrue(offered())
+        os.unlink(os.path.join(self.state, "radio-side.done"))
+        self.assertFalse(offered())
+
+    def test_only_the_card_changes_after_the_y_of_the_installation(self):
+        before = self.installed()
+        editor = self.choose_card(self.number("Device"), "Y")
+        self.assertIn("Sound card: CODEC -> Device", self.text())
+        self.assertEqual(self.installed(), before)  # saved in the values only
+        self.assertIsNotNone(editor.radio_not_installed())
+        code, out = self.review("Y")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Change the sound card of the radio: CODEC to Device", out)
+        self.assertLess(out.index("Change the sound card"), out.index("Type Y to apply"))
+        table, key, unit = self.installed()
+        self.assertEqual([json.loads(table)["patchConnectionsTable"][0]["patchPortB"]], ["audio:Device"])
+        self.assertEqual(key, before[1].replace("audio-card = CODEC", "audio-card = Device"))
+        self.assertEqual(unit, before[2].replace("=CODEC\n", "=Device\n").replace("asound/CODEC/", "asound/Device/"))
+        self.assertIsNone(editor.radio_not_installed())
+        self.assertIn(sv.hashlib.sha256(unit.encode()).hexdigest(), Path(self.record).read_text())
+
+    def test_without_the_y_the_installed_files_stay(self):
+        before = self.installed()
+        self.choose_card(self.number("Device"), "Y")
+        code, out = self.review("N")
+        self.assertEqual(code, 2, out)
+        self.assertEqual(self.installed(), before)
+
+    def test_a_card_that_cannot_record_and_play_is_refused_with_the_remedy(self):
+        before = self.files
+        self.choose_card(self.number("Mic"), "")
+        self.assertIn("NOT ACCEPTED", self.text())
+        self.assertIn("record and play", self.text())
+        self.assertIn("WHAT TO DO:", self.text())
+        self.assertEqual(gs.Folder(self.top).files()["gale-key.conf"], before["gale-key.conf"])
+
+    def test_a_card_that_is_gone_at_the_installation_is_refused(self):
+        before = self.installed()
+        self.choose_card(self.number("Device"), "Y")
+        os.unlink(Path(self.root, "proc/asound/Device"))
+        code, out = self.review()
+        self.assertEqual(code, 2, out)
+        self.assertIn("is not connected", out)
+        self.assertEqual(self.installed(), before)
+
+    def test_a_controller_unit_that_a_person_changed_is_kept(self):
+        self.put(self.unit_file, self.installed()[2] + "# mine\n")
+        before = self.installed()
+        self.choose_card(self.number("Device"), "Y")
+        code, out = self.review()
+        self.assertEqual(code, 2, out)
+        self.assertIn("by hand", out)
+        self.assertEqual(self.installed(), before)
 
 
 class TransmitTestEnd(Station):

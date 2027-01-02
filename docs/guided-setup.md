@@ -82,6 +82,20 @@ into a dummy load. The models that cannot transmit are in columns under their ow
 "Go back" at a port, at the sound card or at a failed check returns to the radio question. The setup does not ask
 "IS THE RADIO SAFE" before the installation when the files name no transmitter and this computer has none installed.
 
+## The sound card of an installed radio
+
+Station Setup has the row "Radio sound card" when this installation installed a radio on this computer. It lists the
+sound cards by name. It opens no port and no sound device, and it keys nothing.
+
+1. Select the card. A card that is absent, or that cannot record and play, is refused with the remedy.
+2. The setup shows the old and the new card. Type `Y` to save it, then finish and install.
+3. The installation shows the change again. After its `Y` it writes the radio table, the keying settings and the
+   controller's unit. It can ask for your password. It restarts nothing.
+4. Restart the computer. Confirm DUMMY LOAD again on the STEPS screen: the radio table changed, so the earlier
+   confirmation does not count.
+
+The installation refuses the change, and writes nothing, when a person changed one of the three files by hand.
+
 ## Encryption
 
 The setup writes `messages.encryption` and `messages.module` in `services/<service>.json`. SETTINGS does not show
@@ -194,5 +208,5 @@ If a port rule of the computer starts `gale-key` when the USB cable is connected
 
 - The copy of a module from outside the program.
 - The DUMMY LOAD and FIRST ON AIR steps, and the start of the station controller.
-- The change or the removal of an installed radio.
+- The removal of an installed radio, and any change to it but the sound card (below).
 - A test with a real radio, a real sound card, real services or a real installation.

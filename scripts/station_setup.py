@@ -12,7 +12,8 @@ import time
 
 SCRIPT = Path(__file__).resolve()
 sys.path.insert(0, str(SCRIPT.parent))
-import guided_setup as gs  # noqa: E402
+import guided_setup as gs  # noqa: E402  (it puts tools/ on the path)
+import alsa_inventory  # noqa: E402
 import station_review as review  # noqa: E402
 
 sv, ri = gs.sv, gs.ri
@@ -106,7 +107,14 @@ def problems(files, state, api, run=checked, folder=VALUES, boot=False, notes=No
     elif boot:
         errors.append("Radio silence is off. Restore EMCON on the station screen (F11) before continuing.")
     else:
-        notes.append("Radio silence (EMCON) is off. The station can send.")
+        table = sv.installed_table()
+        if any(r.get("transmit") for r in review.radio_rows(table)):
+            can = " The station can send."
+        elif table or "radios.json" in files:
+            can = " This station receives only: it has no transmitter."
+        else:
+            can = ""
+        notes.append("Radio silence (EMCON) is off." + can)
     if plan.conflicts or plan.asks or plan.differences:
         names = ", ".join(dict.fromkeys(plan.differences)) or "station values"
         errors.append(f"Check {names} in Station Setup. Review the active values and apply the corrections.")
@@ -348,9 +356,62 @@ class Editor(gs.Setup):
                 if mine != set(live):
                     value = f"{len(mine)} in your setup, {len(live)} on the station"
             out.append((label, value, action))
+            if action == self.radio and installed and self.table()[1] is not None and \
+                    os.path.exists(os.path.join(self.state, "radio-side.done")):
+                now = self.card_of(self.files.get("gale-key.conf", "")) or "(empty)"
+                out.append(("Radio sound card", now, self.sound_card))
             if action == self.ready:
                 out.append((gs.TEST_TX, "", self.test_transmitter))
         return out
+
+    # -- the sound card of an installed radio (Alex-Pennington/mARScom-station#17)
+
+    @staticmethod
+    def card_of(conf):
+        return sv.key_values(conf, "gale-key.conf").get("audio-card")
+
+    def sound_card(self):
+        """Another sound card for the installed radio. Reads names only: no port and no sound device is opened, and
+        nothing keys. The installation shows the change again and writes it after its Y."""
+        s = self.screen
+        now = self.card_of(self.files.get("gale-key.conf", ""))
+        remedy = ("connect the USB sound card of the radio interface. It must have an input and an output. Then "
+                  "select this again.")
+        while True:
+            proc = self.system.p("/proc")
+            found = sorted({e["card"] for e in alsa_inventory.audio_inventory(proc)})
+            usable = self.system.audio_cards()
+            if not found:
+                s.refused("this computer sees no sound card.", remedy)
+                return
+            n = s.choose(f"SOUND CARD OF THE RADIO\nNow: {now or '(empty)'}\nSelect the card of the radio.",
+                         found, keep="no change",
+                         lines=[f"  {i}  {c}" + ("" if c in usable else "  (cannot record and play)")
+                                for i, c in enumerate(found, 1)])
+            if n is None or found[n] == now:
+                s.say("The sound card is not changed.")
+                return
+            new = found[n]
+            if new in usable:
+                break
+            s.refused(f"the card {new} cannot record and play.", remedy)
+        s.say("", f"Sound card: {now or '(empty)'} -> {new}")
+        if not s.confirm("Save this change?"):
+            s.say("Nothing was changed.")
+            return
+        changes = {"gale-key.conf": gs.set_line(self.files.get("gale-key.conf", ""), "audio-card", new)}
+        table = json.loads(self.files["radios.json"])
+        radio = self.table()[1].get("radio")
+        for row in table.get("patchConnectionsTable") or []:
+            if row.get("patchPortA") == f"{radio}:data":
+                row["patchPortB"] = f"audio:{new}"
+        changes["radios.json"] = ri.jdump(table).decode()
+        try:
+            self.save(changes)
+        except sv.Refused as e:
+            s.refused(e, "select the radio again.")
+            return
+        s.say('Select "finish" and install. The installation shows this change and asks for Y.')
 
     # -- the bench key and the PTT line step (Alex, 2026-12-30), by the path of tools/bench_steps.py
 
@@ -568,7 +629,13 @@ class Editor(gs.Setup):
         if "core-channels.csv" in files:
             rows = sv.rows(files["core-channels.csv"], "core-channels.csv", sv.CHANNEL_COLUMNS, ("name", "service"))
             self.screen.say(f"Channels to apply  {self.channels_text(rows)}")
-        return super().finish()
+        before = self.card_of(self.key_conf())
+        code = super().finish()
+        after = self.card_of(self.key_conf())
+        if before and after != before:
+            self.screen.say("", f"The radio now uses the sound card {after}. Restart the computer. Then confirm DUMMY "
+                            "LOAD again on the STEPS screen.")
+        return code
 
 
 def operate(args, screen):
