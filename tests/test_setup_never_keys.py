@@ -1984,9 +1984,6 @@ class Practice(NoKey):
 
 # ---- (g) a restart: the real core, station controller and gale-key together ----------------------------------------
 
-@unittest.skipUnless(os.environ.get("GALE_CHAIN_MODEM") and os.environ.get("GALE_CHAIN_WEB"),
-                     "the chain of real programs needs GALE_CHAIN_MODEM (rt_stand.build_modem's bin directory), "
-                     "GALE_CHAIN_WEB (the built gale-web) and appliance-core")
 def ws_open(port, target):
     """A WebSocket to the core's web port, as gale-web opens it (loopback, no Origin header)."""
     s = socket.create_connection(("127.0.0.1", port), timeout=30)
@@ -2030,6 +2027,9 @@ def ws_reply(s, rid):
                 return obj
 
 
+@unittest.skipUnless(os.environ.get("GALE_CHAIN_MODEM") and os.environ.get("GALE_CHAIN_WEB"),
+                     "the chain of real programs needs GALE_CHAIN_MODEM (rt_stand.build_modem's bin directory), "
+                     "GALE_CHAIN_WEB (the built gale-web) and appliance-core")
 class RestartChain(NoKey):
     """Station A of the T1 stand (tests/rt_stand.py): the real message core, station controller and gale-key, each a
     unit of its own, with the simulated FT-897D and the fake PTT port that the counter reads. Each case runs after a
@@ -2245,7 +2245,8 @@ class RestartChain(NoKey):
 
     ON_FOR_S = 2.0  # PTT has been on this long when the order comes: in the middle of the frame
     ALLOW_S = 0.5  # the test computer (a run at nice 19): the start of systemctl, the scheduling of two processes
-    # gale_key.py RECHECK_S (EMCON read again while keyed) and CORE_TIMEOUT_S (no answer: EMCON cannot be checked)
+    # The program's own rule is gale_key.py RECHECK_S, 1.0 s (EMCON read again while keyed, docs/gale-tx.md), plus
+    # CORE_TIMEOUT_S, 0.5 s (no answer: EMCON cannot be checked, the key is cut). ALLOW_S above is the only addition.
     CUT_WITHIN_S = gale_key.RECHECK_S + gale_key.CORE_TIMEOUT_S + ALLOW_S
     LONG_TEXT = " ".join(["TEST"] * 60)  # 299 characters; at 75 bit/s one frame of most of a minute
 
