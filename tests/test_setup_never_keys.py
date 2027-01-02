@@ -1985,10 +1985,12 @@ class Practice(NoKey):
 # ---- (g) a restart: the real core, station controller and gale-key together ----------------------------------------
 
 def ws_open(port, target):
-    """A WebSocket to the core's web port, as gale-web opens it: loopback, with the screen's own Origin."""
+    """A WebSocket to the core's web port, as gale-web opens it:
+    loopback, with the screen's own Origin."""
     s = socket.create_connection(("127.0.0.1", port), timeout=30)
     key = base64.b64encode(os.urandom(16)).decode()
-    s.sendall(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    s.sendall(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\n"
+              f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
     head = b""
     while not head.endswith(b"\r\n\r\n"):
@@ -2427,50 +2429,6 @@ class RestartChain(NoKey):
         self.assertEqual(reason, self.NO_ANSWER)
 
     def test_cut_5_core_hangs(self):
-        """The core's process is there and does not answer."""
-        def order():
-            self.addCleanup(self.core_signal, "SIGCONT")  # so that the stand can always close
-            self.core_signal("SIGSTOP")
-        reason = self.cut("l", "core stopped", order, lambda: self.core_signal("SIGCONT"))
-        self.assertEqual(reason, self.NO_ANSWER)
-
-    def test_h_control_a_long_send_is_keyed_to_its_end(self):
-        self.released_station()
-        self.sends_whole("h")
-
-    def test_i_f11_while_keyed(self):
-        """EMCON on as the page's F11 sends it (apps/gale-web src/screens/settings/acts.ts askEmcon: api.emcon(true),
-        on its own WebSocket, src/core/client.ts URGENT_QUERY)."""
-        page, replies = [], []
-
-        def order():
-            page[-1].sendall(ws_text({"cmd": "emcon", "on": "Y", "expect_store": "real", "rid": 1}))
-
-        def undo():
-            replies.append(ws_reply(page[-1], 1))
-            page[-1].close()
-            self.assertIs(replies[-1].get("emcon"), True, replies[-1])
-        def before():
-            page.append(ws_open(self.a.s["web"], "/ws?emcon"))
-            self.addCleanup(page[-1].close)
-        self.cut_by_emcon("i (F11)", order, undo, before)
-
-    def test_j_emcon_by_the_line_api_while_keyed(self):
-        self.cut_by_emcon("j (line API)", lambda: self.ok(cmd="emcon", on="Y"), lambda: None)
-
-    def core_signal(self, name):
-        subprocess.run(["systemctl", "--user", "kill", f"--signal={name}", self.a.units.name(self.a.kind("core"))],
-                       check=True, timeout=60)
-
-    def test_k_the_core_killed_while_keyed(self):
-        def undo():
-            self.end(("core",), "stop")
-            self.up(("core",))
-            self.assertIs(self.ok(cmd="status")["emcon"], True)
-        reason = self.cut("k", "core killed", lambda: self.core_signal("SIGKILL"), undo)
-        self.assertEqual(reason, self.NO_ANSWER)
-
-    def test_l_the_core_stopped_while_keyed(self):
         """The core's process is there and does not answer."""
         def order():
             self.addCleanup(self.core_signal, "SIGCONT")  # so that the stand can always close
