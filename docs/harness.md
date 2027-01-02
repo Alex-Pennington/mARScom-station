@@ -311,7 +311,8 @@ for Gangleri and 4 for Har.
 
 The station steps of choice 6 and `harness.py run choice6 --stations` start with `prekey` (tools/prekey_check.py): a read-only check of a few
 seconds per station. Each core answers on its line API, accepts its installed service tables (`--check-services`) and
-passes the T2 preflight (T3's own checks, `agent_walk.py t2 --preflight-only`). A station that fails stops the run before
+passes the T2 preflight (T3's own checks, `agent_walk.py t2 --preflight-only`). With `s5066-air = radio`, a program must
+also listen on the `appa-tx` port: without the STANAG 5066 transmitter program each ARQ message fails. A station that fails stops the run before
 scan cleanup or any setup, and the output names the station and the check.
 
 
