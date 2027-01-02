@@ -1451,9 +1451,11 @@ radio counts when it is decoded, whether or not the core takes it up (over indic
 bound); a burst that was our own transmission (its air time overlaps our key's, `docs/live-110a.md`), or heard on another radio, does not. ale-link itself starts Twa over on
 every ALE frame from the peer.
 
-While ale-link runs, the controller asks it `STATUS` every 5 s, with a link held or not, and again 1 s after a dial
-change or a transmission of our own. The answer's channel word is `status.ale.channel`, a label only: `state` is `busy`,
-`clear` or `unknown`, with `over_db`, `age_s` and `why` when there are any (`tools/ale_ctl.py` `channel_view`).
+While a claim holds a link, the controller asks the link's modem `STATUS` every 5 s. With no link held it asks ale-link
+every 5 s too, and again 1 s after a dial change or a transmission of our own, but not while the 3G modem (RLSU) is the
+selected one. ale-link's answer has a channel word, which is `status.ale.channel`, a label only: `state` is `busy`,
+`clear` or `unknown`, with `over_db`, `age_s` and `why` when there are any (`tools/ale_ctl.py` `channel_view`). RLSU's
+modem gives no channel word.
 
 The bound against a stuck link is ale-link's liveness, never the link's age. While a claim
 holds a link, with no line from ale-link for 90 s (3 Twa), ale-link is stopped, logged
