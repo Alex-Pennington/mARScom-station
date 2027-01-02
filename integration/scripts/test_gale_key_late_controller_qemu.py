@@ -556,17 +556,28 @@ def power_off(con, work):
         t = time.monotonic()
         while time.monotonic() - t < 120 and pid_alive(work):
             if con is not None:
-                con.read()
+                try:
+                    con.read()
+                except OSError:
+                    con = None  # the console is gone: wait for the poweroff, then the monitor's quit
             time.sleep(1)
     if pid_alive(work):
         try:
             m = socket.socket(socket.AF_UNIX)
+            m.settimeout(5)
             m.connect(os.path.join(work, "mon.sock"))
+            try:
+                m.recv(4096)  # the monitor's banner and prompt first: a quit sent before it can be lost
+            except OSError:
+                pass
             m.sendall(b"quit\n")
+            time.sleep(1)
             m.close()
         except OSError:
             pass
-        time.sleep(3)
+        t = time.monotonic()
+        while time.monotonic() - t < 15 and pid_alive(work):
+            time.sleep(1)
     return "still running" if pid_alive(work) else "powered off"
 
 
@@ -1062,6 +1073,11 @@ def main(argv=None):
             code = EXIT_CANNOT
     except CannotRun as e:
         say(f"CANNOT RUN: {e}")
+        code = EXIT_CANNOT
+    except OSError as e:
+        # The serial console or the share failed (e.g. the console connection reset during the boot): the test's
+        # own plumbing, never a check. CANNOT RUN (exit 3), and the VM is still powered off below.
+        say(f"CANNOT RUN: {type(e).__name__}: {e}")
         code = EXIT_CANNOT
     finally:
         hold_signals()  # the cleanup below runs whole; a signal that came meanwhile is never delivered
