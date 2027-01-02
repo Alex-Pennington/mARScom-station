@@ -670,8 +670,8 @@ def card_files(host):
     return table, rows[0], unit, conf, (rows[0]["patchPortB"].split(":", 1)[1], in_unit, card)
 
 
-BY_HAND = ("a file of the installed radio was changed by hand, so the sound card is not changed. Ask the person who "
-           "supports your station")
+BY_HAND = ("the files of the installed radio are not in a form that the setup can change, so the sound card is not "
+           "changed. Ask the person who supports your station")
 
 
 def sound_card(host, new, write=True):
