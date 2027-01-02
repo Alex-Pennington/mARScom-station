@@ -28,7 +28,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 SCRATCH = os.path.join(REPO, ".t", "tmp")
-REPOS = ("mARScom-apps", "mARScom-network", "mARScom-contracts", "mARScom-web", "mARScom-modem", "mARScom-link")
+REPOS = ("mARScom-apps", "mARScom-network", "mARScom-contracts", "mARScom-web", "mARScom-modem", "mARScom-link",
+         "mARScom-harness")
 BROKE = "The internet connection broke."
 KEPT = "The old installation was not changed."
 

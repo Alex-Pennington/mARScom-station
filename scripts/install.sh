@@ -76,12 +76,12 @@ EXAMPLE=$HOME/.local/share/appliance-core/appliance.conf.example
 # MARSCOM_GIT_BASE: another place that holds REPO.git for each repository (a fresh setup from saga gives the station's
 # own copies, ~/.local/share/marscom-git).
 GIT_BASE=${MARSCOM_GIT_BASE:-https://github.com/Alex-Pennington}
-REPOS=(mARScom-apps mARScom-network mARScom-contracts mARScom-web mARScom-modem mARScom-link)
+REPOS=(mARScom-apps mARScom-network mARScom-contracts mARScom-web mARScom-modem mARScom-link mARScom-harness)
 # The controller's station files are those of the checkout that holds this script. A script copied
 # alone takes the station repository at the index's pin.
 OWN=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 if [[ -f $OWN/tools/gale_rx.py ]]; then STATION_SRC=$OWN; else STATION_SRC=$SRC/mARScom-station; REPOS+=(mARScom-station); fi
-TREE=$BASE/station                  # the controller's files: station, modem and link, as one tree
+TREE=$BASE/station                  # the controller's files: station, modem, link, web and harness, as one tree
 TABLES=/etc/greybeard-ale
 GALE_DATA=$HOME/.local/share/greybeard-ale/private/rx-sched
 RX_CONF=$GALE_DATA/gale-rx.conf
@@ -878,7 +878,7 @@ radio_refresh() {
     [[ -e $STATE/radio-side.done ]] || return 0
     stamp=$(radio_stamp)
     if [[ $(cat "$STATE/radio.stamp" 2>/dev/null) != "$stamp" || ! -d $TREE/tools ]]; then
-        at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
+        at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web && at_pin mARScom-harness || die "The sources are not there. Run stage 3 first."
         need_sudo "New program files of the radio side need sudo."
         say "  New program files: the controller's tree and copies are brought to this version."
         build_tree
@@ -1371,7 +1371,7 @@ r = json.loads(s.makefile().readline())
 sys.exit(not (r.get("ok") is True and r.get("no_radio") is True))' "$CTL" 2>/dev/null
 }
 radio_stamp() {
-    { pin mARScom-modem; pin mARScom-link; pin mARScom-web
+    { pin mARScom-modem; pin mARScom-link; pin mARScom-web; pin mARScom-harness
       (cd "$STATION_SRC" && find tools plans scripts integration/tools/health_sample.py -type f ! -path '*/__pycache__/*' -print0 |
            LC_ALL=C sort -z | xargs -0 sha256sum); } 2>/dev/null | sha256sum | cut -d' ' -f1
 }
@@ -1436,13 +1436,14 @@ build_tree() {
     must mkdir -p "$TREE"
     must cp -r "$STATION_SRC/tools" "$STATION_SRC/plans" "$STATION_SRC/scripts" "$TREE/"
     [[ ! -f $IDLE_SRC ]] || must cp "$IDLE_SRC" "$TREE/tools/health_sample.py"
-    if ((DRY)); then would "copy the modem, link and web files that the index's station-files.txt names into $TREE"; return 0; fi
+    if ((DRY)); then would "copy the modem, link, web and harness files that the index's station-files.txt names into $TREE"; return 0; fi
     while read -r owner name target; do
         must mkdir -p "$TREE/$(dirname "$target")"
         must cp "$SRC/mARScom-$owner/$name" "$TREE/$target"
     done < <(awk '(($1 == "modem" || $1 == "link") && $3 ~ /^(tools|plans|scripts)\//) ||
-                  ($1 == "web" && $3 ~ /^tools\/(agent_walk|gale_ctl|gale_msg|gale_sheet)\.py$/)' "$SRC/mARScom/station-files.txt")
-    for name in content_check sis gale_msg gale_ctl agent_walk gale_sheet; do
+                  ($1 == "web" && $3 ~ /^tools\/(agent_walk|gale_ctl|gale_msg|gale_sheet)\.py$/) ||
+                  ($1 == "harness" && $3 ~ /^tools\/((ale_leg|emcon_leg|first_send_live|frontend_leg|harness|harness_paths|harness_preflight|run_record|standing_leg|station_read)\.py|harness_targets\.json)$/)' "$SRC/mARScom/station-files.txt")
+    for name in content_check sis gale_msg gale_ctl agent_walk gale_sheet harness station_read; do
         [[ -f $TREE/tools/$name.py ]] || die "The controller's files are not complete."
     done
 }
@@ -1483,7 +1484,7 @@ work_8() {
     local i user group table names new_tables=0
     user=$(id -un) group=$(id -gn)
     if ((!DRY)); then
-        at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
+        at_pin mARScom-modem && at_pin mARScom-link && at_pin mARScom-web && at_pin mARScom-harness || die "The sources are not there. Run stage 3 first."
         grep -q '"radio": ""' "$STATION_SRC/tools/gale_rx.py" 2>/dev/null ||
             die "$STATION_SRC has no controller that runs with no radio. Run this script from a current mARScom-station checkout."
         [[ -e $STATE/owns-radio || ! -e $RX_UNIT ]] || die "A controller that this script did not install is here. It is not changed."

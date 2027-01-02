@@ -644,7 +644,7 @@ class StationTools(Base):
     def setUp(self):
         super().setUp()
         self.sources = os.path.dirname(REPO)
-        for owner in ("station", "web", "link", "modem"):
+        for owner in ("station", "web", "link", "modem", "harness"):
             self.assertTrue(os.path.isdir(os.path.join(self.sources, "mARScom-" + owner)),
                             f"mARScom-{owner} is not beside the assembled tree")
         self.tree = os.path.join(self.t, "installed")
@@ -663,7 +663,8 @@ class StationTools(Base):
                 # a repository keeps a file of the tree at the same path, or under integration/ (web: operator/)
                 names = [(owner, os.path.join(sub, rel))
                          for owner, sub in (("modem", ""), ("modem", "integration"), ("link", ""),
-                                            ("link", "integration"), ("web", "operator"), ("web", "integration"))]
+                                            ("link", "integration"), ("web", "operator"), ("web", "integration"),
+                                            ("harness", ""))]
                 for owner, name in names:
                     if os.path.isfile(os.path.join(self.sources, "mARScom-" + owner, name)):
                         yield f"{owner} {name} {rel}\n"
@@ -671,7 +672,7 @@ class StationTools(Base):
 
     def build_tree(self):
         self.put("src/mARScom/station-files.txt", "".join(self.station_files()))
-        for owner in ("web", "link", "modem"):
+        for owner in ("web", "link", "modem", "harness"):
             os.symlink(os.path.join(self.sources, "mARScom-" + owner), os.path.join(self.t, "src", "mARScom-" + owner))
         with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
             function = re.search(r"^build_tree\(\) \{\n.*?^\}\n", f.read(), re.M | re.S).group(0)
