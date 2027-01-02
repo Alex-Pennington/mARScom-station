@@ -3875,6 +3875,8 @@ class Runner:
                 lock.release()
         self.seg.meta["rx_status"].append({"s": round(self.seg.frames / RATE, 1), "smeter": b & 0x0F,
                                            "squelch_open": not b >> 7})
+        if getattr(self, "metadata", None):
+            self.metadata.smeter(self.cat_radio(), b & 0x0F)  # this read, kept for a burst heard now
 
     # -- recording
     def rec_start(self, mono):
@@ -7092,7 +7094,8 @@ class Runner:
             at, keyed = self.radio_at(radio)
             if not self.own_transmission(radio, m, keyed):
                 dial = self.tuned[0] if radio == self.cat_radio() and self.tuned else None
-                self.metadata.heard(m, decoded, (at or {}).get("service"), (at or {}).get("channel"), dial)
+                self.metadata.heard(m, decoded, (at or {}).get("service"), (at or {}).get("channel"), dial,
+                                    receiver=radio)
 
     def live_burst(self, m):
         """One burst from a live decoder: up to the core as one S_UNIDATA_INDICATION on the SIS
