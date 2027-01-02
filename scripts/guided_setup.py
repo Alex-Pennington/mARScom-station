@@ -784,14 +784,18 @@ class Setup:
             if not self.screen.confirm("Replace it with new values?"):
                 self.screen.say("Nothing was changed.")
                 return True
-        call = self.screen.ask("Type its address in the service, for example TESTB.").upper()
+        services = self.chosen() or sorted(self.tables())
+        rule = f"Type its address in the service: {sv.MESSAGE_CALL}."
+        arq = [self.title(s) for s in services if s in self.arq()]
+        if arq and not sv.ADDRESS.fullmatch("A-B"):  # can_have_node refuses what the node address file does not take
+            rule += f" In {' and '.join(arq)}, use no '-'."
+        call = self.screen.ask(f"{rule} For example TESTB.").upper()
         before = rows[same[0]] if same else {}
         if re.fullmatch(r"[A-Z0-9-]{2,12}", call) and sv.no_message_call(
                 {"call": call, "ale": before.get("ale")}, before.get("call")):
             self.screen.say(f"Nothing was saved. Messages go only to an address of {sv.MESSAGE_CALL}.",
                             "For ALE calls only, add the station on the BOOK screen, with its ALE address.")
             return True
-        services = self.chosen() or sorted(self.tables())
         n = 0 if len(services) == 1 else self.screen.choose("Select the service.", [self.title(s) for s in services])
         svc = services[n]
         # An address that the book itself refuses is left to save_book, which says what the book takes.

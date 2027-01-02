@@ -127,7 +127,7 @@ health_args() {
 receiver_ok() {
     local u f
     if ! receiver_wanted; then
-        note "SDR receiver: not installed. It needs --sdrplay-run FILE --accept-sdrplay-licence"
+        note $'SDR receiver: not installed. It needs these options:\n        --sdrplay-run FILE --accept-sdrplay-licence'
         return 0
     fi
     [[ -e $STATE/owns-receiver && $(cat "$STATE/receiver.stamp" 2>/dev/null) == "$(receiver_stamp)" ]] &&
@@ -151,7 +151,7 @@ work_receiver() {
             die "A receiver that this script did not install is in ~/greybeard-ale. It is not changed."
     fi
     driver_there || [[ -n $SDR_RUN ]] ||
-        die "The SDRplay driver is gone. Give --sdrplay-run FILE --accept-sdrplay-licence."
+        die "The SDRplay driver is gone. Give these options:" "  --sdrplay-run FILE --accept-sdrplay-licence"
     record "$STATE/owns-receiver" "The SDR receiver on this computer was installed by scripts/install.sh."
     install_packages libusb-1.0-0
     driver_there || install_driver

@@ -570,10 +570,17 @@ is absent, and restarts `gale-rx` once:
   The units wait for the network and `draws-rtprecv`.
 - An `audio-source` or `ale-audio-source` that you set is kept. Then the sender and the live decoders
   are not installed. Units of the same programs that were installed another way are not changed.
+- For a transmitter on this computer by USB or on a Raspberry Pi also the settings of the STANAG 5066
+  node (`s5066-node`, `s5066-air = radio`, `appa-tx-spool`) and the unit `gale-appa-tx`, the Appendix A
+  transmitter. It makes audio only and keys nothing. Stage 9 installs the unit and does not enable or start
+  it. For a transmitter by USB, `Make the station ready to transmit` in the guided setup starts it, now and at
+  each start of the computer (`docs/guided-setup.md`). For a transmitter on a Raspberry Pi the guided setup
+  refuses that choice, so neither the installer nor the guided setup starts the unit. If a transmitter unit
+  was installed another way, it is not changed and these settings are not added.
+- With the SDR receiver also `defer-lag-s = 30` and `scanner-lag-file`: a decode waits while the scanner is
+  more than 30 s behind its radio.
 
-Still manual: the 5066 node's settings (`s5066-node`, `s5066-air`) and the Appendix A transmitter
-(`gale-appa-tx`), 3G ALE (`ale-rlsu-*`), the link-quality database, the decode deferral settings
-(`defer-lag-s`, `scanner-lag-file`).
+Still manual: 3G ALE (`ale-rlsu-*`).
 
 Stage 9, records folder:
 
@@ -590,8 +597,9 @@ Stage 9, records folder:
 Stage 9, station health and time:
 
 - `marscom-health.timer` runs `tools/station_health.py` every 5 minutes. It is the station health of
-  `tools/ale_health.py`, plus a warning when the records store has less than 30 GB free. gale-rx
-  pauses recording below 10 GB. Nothing deletes a recording. The core shows the file
+  `tools/ale_health.py`, plus a warning when the records store has less than 30 GB free. Below 10 GB
+  free on the store no recording moves to it. gale-rx pauses recording when the computer's own disk has less
+  than 10 GB free. Nothing deletes a recording. The core shows the file
   (`health-file`). With no WWV program (`wwv_live`) there is no WWV clock fix, so the health judges
   the host's clock: it warns only when chrony does not answer, is not synchronised, or has an error
   bound over 0.5 s. No standard governs that limit.

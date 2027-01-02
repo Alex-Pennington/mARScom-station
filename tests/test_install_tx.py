@@ -22,6 +22,7 @@ REPO = os.path.dirname(HERE)
 SCRATCH = os.path.join(REPO, ".t", "tmp")
 
 STUBS = r'''
+wrap() { printf '%s\n' "$1"; }  # each text whole; test_install_gaps.py (Columns) judges the wrapping
 mkdir -p "$STATE"
 LOG=$STATE/run-test.log
 : >>"$LOG"
