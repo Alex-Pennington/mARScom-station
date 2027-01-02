@@ -219,6 +219,10 @@ class Radio(Base):
         self.refused(self.files(**{"core-settings.conf": "ptt-line = DTR\n"}), "disagree")
         sv.check(self.files(**{"core-settings.conf": "ptt-line = RTS\n"}))
 
+    def test_encryption_is_not_a_station_setting(self):
+        """mARScom#65: encryption is in the service files; the station values give the settings the PTT line only."""
+        self.refused(self.files(**{"core-settings.conf": "encryption = on\n"}), "only ptt-line")
+
     def test_tuner_by_id_needs_a_serial(self):
         conf = "port = {}\nusb-vendor = aaaa\nusb-product = bbbb\n"
         self.refused({"ldg-tuner.conf": conf.format("/dev/serial/by-id/usb-Invented-port0")}, "usb-serial")
@@ -414,7 +418,7 @@ class Refusals(AloneBase):
         self.refused([self.har], "twice")
 
     def test_a_folder_that_is_not_there(self):
-        self.refused([os.path.join(self.tmp, "absent")], "peer folder 1", "not a directory")
+        self.refused([os.path.join(self.tmp, "absent")], "peer folder 1", "is not there")
 
 
 class PeerNotes(AloneBase):

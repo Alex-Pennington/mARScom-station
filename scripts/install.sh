@@ -2219,7 +2219,7 @@ end_report() {  # end_report STAGE OLD: the stage that was cut, or empty; 1 when
 }
 
 finish() {
-    local rc=$? n call="manual" cut=$CURRENT old=0
+    local rc=$? n call="not set" cut=$CURRENT old=0
     trap - EXIT
     trap '' INT TERM HUP PIPE
     ((rc || !RUNNING)) || rc=1  # status 0 before the end of the run is not a success
@@ -2262,20 +2262,20 @@ finish() {
     fi
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
-    local side="manual"
-    [[ ! -e $STATE/radio-side.done ]] || side="radio installed; receiver manual"
+    local side="not installed"
+    [[ ! -e $STATE/radio-side.done ]] || side="radio installed; set up the receiver by hand"
     say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
-    local own chans=manual
+    local own chans="not set"
     ((!APPLIED)) || chans="plan from the station values and the service channel tables; check your licence"
     for n in $(all_services); do
-        own="manual (sends are refused without it)"
+        own="not set (sends are refused without it)"
         ! grep -qs '^[[:space:]]*[^#[:space:]]' "$HOME/greybeard-ale/local/$n/own_address.txt" || own="already set"
         ((!APPLIED)) || [[ ! -f $VALUES/identity/$n/own_address.txt ]] || own="from the station values"
         say "$(printf '      %-22s %s' "$(service_label "$n") own address" "$own")"
     done
     say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     ((DRY)) || [[ ! -d $TABLES/services || ! -f $VALUES_PY ]] || ! command -v python3 >/dev/null || values peer-notes
-    if [[ $call == manual ]]; then
+    if [[ $call == "not set" ]]; then
         say "This station has no call yet. Start the guided setup. It asks for each value of your station:"
         say "python3 $STATION_SRC/scripts/guided_setup.py"
         say "Or give only the call in a browser on this computer: $URL"
@@ -2310,7 +2310,7 @@ finish() {
         say "(docs/guided-setup.md)."
     fi
     local m
-    for m in "${NOTES[@]}"; do say "      manual: $m"; done
+    for m in "${NOTES[@]}"; do say "      by hand: $m"; done
     # A run that did no work keeps the record, so that --verify still shows what changed since.
     if ((!DRY && !rc)) && [[ -e $STATE/owns-core ]] && { ((CHANGED)) || [[ ! -e $STATE/installed.record ]]; }; then
         save_record

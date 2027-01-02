@@ -99,7 +99,7 @@ def kind_of(rel):
 
 def read_values(top):
     if not os.path.isdir(top):
-        raise Refused("the station values are not a directory")
+        raise Refused("the folder with your station values is not there")
     out = {}
     for dp, dns, fns in os.walk(top):
         for n in dns + fns:
@@ -957,6 +957,21 @@ def record_units(state, units):
         f.write("\n".join(lines))
 
 
+def record_file(state, path, text):
+    """The install record's `file SHA  PATH` line of a file that a reviewed change wrote, so that install.sh --verify
+    compares with the new file."""
+    record = os.path.join(state, "installed.record")
+    if not os.path.isfile(record):
+        return
+    with open(record, encoding="utf-8") as f:
+        lines = f.read().split("\n")
+    for i, line in enumerate(lines):
+        if line.startswith("file ") and line.endswith(f"  {path}"):
+            lines[i] = f"file {hashlib.sha256(text.encode()).hexdigest()}  {path}"
+    with open(record, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+
 def read_kept(path):
     try:
         with open(path, encoding="utf-8") as f:
@@ -1201,7 +1216,7 @@ def report_not_installed(files):
     """Folder names and counts only: a file name can be the operator's own."""
     if head_row(files.get("radios.json", "{}")):
         files = [r for r in files if not r.startswith("draws/")]
-    for kind, what in (("manual", "not installed by this version (manual)"), ("unused", "not used")):
+    for kind, what in (("manual", "not installed by this version (by hand)"), ("unused", "not used")):
         found = [r.split("/")[0] for r in files if kind_of(r) == kind]
         if found:
             print(f"  {what}: {', '.join(f'{d} ({found.count(d)})' for d in sorted(set(found)))}")
@@ -1256,7 +1271,7 @@ def core(files, state_dir):
     state.done()
     chrony = sum(1 for r in files if r.startswith("chrony/") and kind_of(r) != "time")
     if chrony:
-        print(f"  not installed by this version (manual): chrony ({chrony})")
+        print(f"  not installed by this version (by hand): chrony ({chrony})")
     return 0
 
 

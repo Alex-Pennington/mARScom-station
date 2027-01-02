@@ -557,6 +557,41 @@ class InstalledCopy(unittest.TestCase):
         self.assertEqual(self.start(checkout)[:2], (0, "GOES ON\n"))
 
 
+# The station files that hold a station's identity (scripts/station_values.py, PLACES).
+IDENTITY = {"appliance.conf", "book.csv", "core-channels.csv", "own_address.txt", "own_5066_address.txt",
+            "peer_5066_addresses.txt", "upstream.env", "pi_known_hosts"}
+
+
+class ReleaseFolder(Base):
+    """mARScom#65: the installer takes no station's values and no identity from its source folder. build_tree is that
+    of scripts/install.sh; the values folder is put in the release folder, where it does not belong."""
+
+    @staticmethod
+    def identity(top):
+        return sorted(os.path.relpath(os.path.join(d, n), top) for d, _, names in os.walk(top) for n in names
+                      if n in IDENTITY)
+
+    def build(self):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            function = "\nbuild_tree() {" + f.read().split("\nbuild_tree() {")[1].split("\n}\n")[0] + "\n}\n"
+        code, out = self.sh('must() { "$@"; }\nDRY=1 STATION_SRC=$T/release IDLE_SRC=$T/none\n' + function + "build_tree\n")
+        self.assertEqual(code, 0, out)
+        return self.identity(os.path.join(self.t, "tree"))
+
+    def test_a_values_folder_and_an_identity_are_not_taken(self):
+        release = os.path.join(self.t, "release")
+        for folder in ("tools", "plans", "scripts"):
+            shutil.copytree(os.path.join(REPO, folder), os.path.join(release, folder),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        self.assertEqual(self.identity(release), [], "the release folder holds an identity")
+        for rel in ("appliance.conf", "book.csv", "identity/amateur/own_address.txt"):
+            self.put(f"release/{rel}", "made up\n")
+            self.put(f"release/station-files/{rel}", "made up\n")
+        self.assertEqual(self.build(), [])
+        self.put("release/plans/identity/amateur/own_address.txt", "made up\n")  # the search does find one
+        self.assertEqual(self.build(), ["plans/identity/amateur/own_address.txt"])
+
+
 @unittest.skipUnless(os.path.isfile(os.path.join(REPO, "tools", "agent_walk.py")), "not the assembled tree")
 class StationTools(Base):
     """Every program that is run out of a station's tools folder, with every tools/ module it imports, is in the
