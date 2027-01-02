@@ -166,7 +166,6 @@ class StuckTransmitter(SNK.NoKey):
         held = self.held_syncs()[self.held_at:]
         self.assertEqual(len(held), 1, held)
         pid = held[0]["keylog_sync_pid"]
-        self.assertNotEqual(pid, self.main, "gale-key itself synced the key-up line")
         # The guard writes the sync's time before it holds it; the player's own record has its start.
         sync = [r["t"] for r in self.jsonl("key_guard.jsonl") if "sync" in r and r["pid"] == pid and r["t"] >= self.on]
         self.assertEqual(len(sync), 1, sync)
@@ -174,6 +173,7 @@ class StuckTransmitter(SNK.NoKey):
         self.assertEqual(len(played), 1, played)
         print(f"{case}: after ptt on: the key-up line's sync at {(sync[0] - self.on) * 1000:.0f} ms, held for "
               f"{self.HELD_S * 1000:g} ms; the player's start at {(played[0] - self.on) * 1000:.0f} ms", flush=True)
+        self.assertNotEqual(pid, self.main, "gale-key itself synced the key-up line")
         self.assertLess(played[0], sync[0] + self.HELD_S, "the player waited for the key-up line's sync")
 
     def middle(self):
