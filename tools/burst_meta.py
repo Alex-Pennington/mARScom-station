@@ -24,11 +24,11 @@ FIELDS = ("id", "utc", "source", "direction", "mode", "service", "recording", *T
 # it: a table of their own beside bursts, one row per received burst, so the bursts row and schema v2 stay.
 HEARD = ("receiver", "smeter")
 # A sent burst's ALC or SWR of 0 is the radio's own keyed reply (transmit takes only reads whose F7 says
-# transmitting): the meter's lowest step, a true reading and not a missing one. The row keeps the 0 and its
+# transmitting): the meter's lowest step, a reply and not a missing value. The row keeps the 0 and its
 # reasons carry "<field>_note", a key that is never a field's name, so a field's own key still means missing.
 # The FT-897D's BD into a dummy load answered 20 00 keyed (docs/yaesu-cat-undocumented.md, greybeard-ale#88).
-ZERO_NOTES = {"alc": "the radio's ALC meter reads its lowest step: below the ALC threshold that is expected",
-              "swr": "the radio's SWR meter reads its lowest step: into a matched load that is expected"}
+ZERO_NOTES = {"alc": "the radio answered, and its ALC meter reads its lowest step",
+              "swr": "the radio answered, and its SWR meter reads its lowest step"}
 SMETER_KEEP = 256  # S-meter reads kept for the bursts still to be built (one a minute by default)
 LQA_FIELDS = ("id", "utc", "service", "peer", "channel", "dial_hz", "kind",
               "rx_ber", "rx_sinad", "tx_ber", "tx_sinad")

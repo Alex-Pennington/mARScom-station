@@ -7706,12 +7706,12 @@ for _n in [n for n in vars(Controller) if n.startswith("test_")]:
     setattr(BurstReceiver, _n, None)  # the controller's own tests run once, in Controller
 
 
-ALC_NOTE = "the radio's ALC meter reads its lowest step: below the ALC threshold that is expected"
-SWR_NOTE = "the radio's SWR meter reads its lowest step: into a matched load that is expected"
+ALC_NOTE = "the radio answered, and its ALC meter reads its lowest step"
+SWR_NOTE = "the radio answered, and its SWR meter reads its lowest step"
 
 
 class BurstMeterZero(unittest.TestCase):
-    """station#4: a sent burst's ALC and SWR of 0 are the radio's lowest meter step, a true reading. The row keeps
+    """station#4: a sent burst's ALC and SWR of 0 are the radio's reply at its lowest meter step. The row keeps
     the 0 and says so in its reasons ("alc_note", "swr_note"); a meter the radio does not answer is null with its
     reason, never 0. The real FT-897D driver (radio_drivers.Yaesu5, its F7 and BD reads) and the real burst_meta
     Collector, from the passive meter read through the private queue to the sqlite store. The radio is simulated
