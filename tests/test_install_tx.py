@@ -298,7 +298,8 @@ class Stopped(unittest.TestCase):
         self.assertNotIn("MARSCOM_INDEX_REF", out)
 
     def test_the_texts_of_the_end_need_no_program_words(self):
-        """mARScom#111: a stopped run of the setup names no option of the program; an unset value is "not set"."""
+        """mARScom#111: a stopped run of the setup names no option of the program; a station call that is not set is
+        "not set". The radio side and the channel plan read "manual": this run did not set them, but a person can have."""
         script = os.path.join(self.t, "checkout/scripts/run.sh")
         with open(script, encoding="utf-8") as f:
             plain = f.read()
@@ -310,8 +311,10 @@ class Stopped(unittest.TestCase):
         self.assertNotIn("browser", out)  # no advice for a finished station after a failed stage
         self.put(script, plain)
         _, out = self.run_setup()
-        self.assertIn("Station call not set", " ".join(out.split()))
-        self.assertNotIn("manual", out)
+        lines = [" ".join(line.split()) for line in out.splitlines()]
+        self.assertIn("Station call not set", lines)
+        self.assertEqual([line for line in lines if "manual" in line],
+                         ["Radio and receiver manual", "Channels and licence manual"])
 
     def test_a_repeated_run_reports_an_own_address_that_is_set(self):
         script = os.path.join(self.t, "checkout/scripts/run.sh")

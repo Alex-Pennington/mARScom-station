@@ -356,7 +356,7 @@ class Refusals(AloneBase):
         self.refused([self.har], "twice")
 
     def test_a_folder_that_is_not_there(self):
-        self.refused([os.path.join(self.tmp, "absent")], "peer folder 1", "is not there")
+        self.refused([os.path.join(self.tmp, "absent")], "peer folder 1", "not a directory")
 
 
 class PeerNotes(AloneBase):
