@@ -4,14 +4,18 @@
 
   prekey_check.py [--bare-from DIR|HOST:DIR] [--quick]
 
-Per station, in this order, each one only when the one before passed:
+Per station, in this order, each one only when the one before passed (arq-transmitter does not ask the core, so it
+is always read):
   line-api        the core answers {"cmd":"status"} on its line API (127.0.0.1:4100 on the station) with ok true
   check-services  the running core's own binary accepts the station's installed service tables:
                   <core> --check-services /etc/greybeard-ale/services, run in the core's working directory
+  arq-transmitter with s5066-air = radio in gale-rx.conf: a program listens on the appa-tx port, so the STANAG 5066
+                  transmitter program runs (issue #121). Read from /proc/net: it is never connected to, because
+                  gale-rx is its only client. It does not prove that the program works
   t2              the T2 preflight on that station alone (agent_walk.py t2 --preflight-only --station STATION: the
                   checks T3's own PREFLIGHT makes, which hold at rest; the addresses from the bare files)
 --services-dir DIR and --core-port N check a copy of the tables and another port instead (a proof of the red cases).
---quick leaves t2 out (the two checks that need no bare files).
+--quick leaves t2 out (the checks that need no bare files).
 
 Read only: it reads each station over ssh and changes nothing, takes no lock and keys nothing. Output is one line
 per check, "PASS|FAIL STATION CHECK: why", through the bare files' mask, then a last line "prekey: PASS" or
@@ -37,7 +41,8 @@ CORE_PORT = 4100
 ASK_S = 60
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 
-# Runs on the station (python3 -I - PORT DIR [CORE]): prints one JSON object, {"api": [ok, why], "tables": [ok, why]}.
+# Runs on the station (python3 -I - PORT DIR [CORE]): prints one JSON object, {"api": [ok, why], "tables": [ok, why],
+# "arq": [ok, why]}.
 # CORE overrides the running core's binary (tests only; empty: the running core's own /proc/PID/exe and cwd).
 REMOTE = r'''
 import json, os, socket, subprocess, sys
@@ -76,12 +81,38 @@ try:
         res["tables"] = [False, "the core's --check-services refused the tables (exit %d): %s" % (r.returncode, " | ".join(last)[:300])]
 except Exception as e:
     res["tables"] = [False, str(e) if isinstance(e, RuntimeError) else "--check-services could not run (%s)" % type(e).__name__]
+try:
+    conf = {"s5066-air": "", "appa-tx": "127.0.0.1:3400"}   # the defaults of tools/gale_rx.py
+    path = os.path.expanduser("~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf")
+    if os.path.exists(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                k, _, v = ln.split("#", 1)[0].partition("=")
+                conf[k.strip().lower()] = v.strip()
+    if conf["s5066-air"] != "radio":
+        res["arq"] = [True, "not used: s5066-air is not radio on this station"]
+    else:
+        where = conf["appa-tx"]
+        end = ":%04X" % int(where.rpartition(":")[2])
+        mine = {"0100007F" + end, "00000000" + end, "0" * 32 + end}   # 127.0.0.1, and every address by IPv4 or IPv6
+        rows = []
+        for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+            if os.path.exists(name):
+                with open(name) as f:
+                    rows += [ln.split() for ln in f][1:]
+        if any(r[1] in mine and r[3] == "0A" for r in rows):   # 0A: LISTEN
+            res["arq"] = [True, "a program listens on %s, the STANAG 5066 transmitter's port" % where]
+        else:
+            res["arq"] = [False, "the STANAG 5066 transmitter program of this station does not run (nothing listens on %s). "
+                          "No message can go by ARQ. Start the gale-appa-tx service on this station" % where]
+except Exception as e:
+    res["arq"] = [False, "the STANAG 5066 transmitter settings in gale-rx.conf cannot be read (%s)" % type(e).__name__]
 print(json.dumps(res))
 '''
 
 
 def ask(station, port=CORE_PORT, sdir=SERVICES_DIR, core="", on=None):
-    """{"api": [ok, why], "tables": [ok, why]} read from the station, or None and the reason when it cannot be asked."""
+    """{"api": [ok, why], "tables": [ok, why], "arq": [ok, why]} read from the station, or None and the reason when it cannot be asked."""
     if on is None:
         def on(st, script, argv):
             r = subprocess.run(SSH + [st, "python3 -I - " + " ".join(f"'{a}'" for a in argv)], input=script,
@@ -100,17 +131,18 @@ def ask(station, port=CORE_PORT, sdir=SERVICES_DIR, core="", on=None):
 
 
 def quick(station, **kw):
-    """[(check, ok, why)] for the line API and the service tables, or (None, reason) when it cannot be asked."""
+    """[(check, ok, why)] for the line API, the service tables and the 5066 transmitter program, or (None, reason) when it cannot be asked."""
     got, why = ask(station, **kw)
     if got is None:
         return None, why
-    return [("line-api", *got["api"]), ("check-services", *got["tables"])], ""
+    return [("line-api", *got["api"]), ("check-services", *got["tables"]),
+            ("arq-transmitter", *got["arq"])], ""
 
 
 def main(argv=None, on=None, t2=None, out=print):
     ap = argparse.ArgumentParser(prog="prekey_check.py")
     ap.add_argument("--bare-from", default=fs.DEFAULT_BARE)
-    ap.add_argument("--quick", action="store_true", help="the line API and the service tables only")
+    ap.add_argument("--quick", action="store_true", help="without the T2 preflight")
     ap.add_argument("--services-dir", default=SERVICES_DIR,
                     help="a copy of the tables on the station to check instead of the installed ones (a proof; not root's)")
     ap.add_argument("--core-port", type=int, default=CORE_PORT, help="the line API port (a closed one proves a stopped core)")
@@ -151,11 +183,14 @@ def main(argv=None, on=None, t2=None, out=print):
             say(f"FAIL {st} ask: {why}")
             unasked.append(f"{st} ask")
             continue
+        core_ok = True
         for check, ok, text in rows:
+            if not core_ok and check != "arq-transmitter":
+                continue   # the core's checks after a failed one say nothing new
             say(f"{'PASS' if ok else 'FAIL'} {st} {check}: {text}")
             if not ok:
                 failed.append(f"{st} {check}")
-                break    # the checks after a failed one say nothing new
+                core_ok = False
     if not a.quick:
         for st in stations:
             if st in a.defer_t2 or any(f.startswith(st + " ") for f in failed + unasked):
