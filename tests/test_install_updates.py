@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for scripts/install.sh with an update program at work: the Update Manager of Linux Mint or Ubuntu can hold
-the package system and take the keyboard. Stage 0 stops before the first change; a wait of apt is named on the screen.
+the package system and take the keyboard. Stage 0 stops before the first change while the package system is held. A
+program that only runs gets a notice before the first password question. A wait of apt is named on the screen.
 
   python3 -I tests/test_install_updates.py
 
@@ -70,11 +71,11 @@ class Base(unittest.TestCase):
 
 
 class Preflight(Base):
-    """The real check_0: it stops before the first change."""
+    """The real check_0: it stops, or gives its notice, before the first change."""
 
     def check(self, dry=0):
         stubs = (f"STATE=$T/state DATA=$T/data CONF=$T/conf BIN=$T/bin UNIT=$T/unit VALUES= MELPE_SRC= PEERS=() "
-                 f"DRY={dry}\ntake_tx_start() {{ :; }}; receiver_preflight() {{ :; }}")
+                 f"DRY={dry}\ntake_tx_start() {{ echo PASSWORD; }}; receiver_preflight() {{ :; }}")
         return self.bash("\n".join([FUNCTIONS, stubs, cut(r"^(?:updates_preflight\(\) \{.*?^\}\n\n)?check_0\(\) \{.*?^\}$"),
                                      "check_0; echo PASSED"]))
 
@@ -88,19 +89,37 @@ class Preflight(Base):
         self.assertEqual([x for x in err.splitlines() if len(x) > 80], [])
         return text
 
+    def noticed(self, name):
+        code, out, err = self.check()
+        self.assertEqual((code, out.splitlines()[-1:]), (0, ["PASSED"]), err)
+        # The notice comes before the first step that can ask for the password.
+        notice = out.partition("PASSWORD")[0]
+        self.assertEqual([x for x in out.splitlines() if len(x) > 80], [])
+        text = " ".join(notice.split())
+        for part in (f"NOTICE: {name} is running.", "take the keyboard", "Close it now",
+                     "Never type your password into another window."):
+            self.assertIn(part, text)
+        return text
+
     def test_nothing_at_work_passes(self):
         self.program("another")
         code, out, err = self.check()
         self.assertEqual((code, out.splitlines()[-1:]), (0, ["PASSED"]), err)
+        self.assertNotIn("NOTICE", out)
 
-    def test_the_update_manager_of_mint(self):
+    def test_the_update_manager_of_mint_without_a_lock_goes_on(self):
         p = self.program("mintUpdate")
-        self.assertIn("next to the clock", self.stopped("The Update Manager"))
+        self.assertIn("next to the clock", self.noticed("The Update Manager"))
         self.assertIsNone(p.poll())
 
-    def test_the_update_manager_of_ubuntu(self):
+    def test_the_update_manager_of_ubuntu_without_a_lock_goes_on(self):
         self.program("update-manager")
-        self.stopped("The Software Updater")
+        self.assertNotIn("next to the clock", self.noticed("The Software Updater"))
+
+    def test_the_update_manager_with_a_held_lock_stops(self):
+        p = self.program("mintUpdate", lock=True)
+        self.assertIn("next to the clock", self.stopped("The Update Manager"))
+        self.assertIsNone(p.poll())
 
     def test_a_held_package_lock_names_its_holder(self):
         for name, plain in (("apt-get", "Another installation program"), ("unattended-upgrade", "automatic updates"),
@@ -116,7 +135,7 @@ class Preflight(Base):
         self.assertEqual(self.check()[0], 0)
 
     def test_a_dry_run_goes_on(self):
-        self.program("mintUpdate")
+        self.program("mintUpdate", lock=True)
         self.assertEqual(self.check(dry=1)[0], 0)
 
 

@@ -433,6 +433,10 @@ receiver when it is asked to (below).
 | 9 Receiver, first part | 11, 12, 23, 24, 45, 46, 48, 51, 52, the modem programs and the station health. |
 | 10 Lock check | Checks only: no active keying unit, no transmit step marker. |
 
+Before its first change, stage 0 also stops when a program holds the package system, and names it.
+An update program that only runs does not stop it: a notice says to close it, because its window
+can take the keyboard and a typed password would go into it.
+
 The call (step 29), the service's own address (step 33) and the licence check of the channels stay
 with the operator. Without the own address every send is refused. With `--station-files`, stage 8
 also does steps 29 to 34 from your values (section 8), and steps 37 to 41 for a transmitter on this

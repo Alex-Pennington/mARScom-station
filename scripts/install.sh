@@ -688,18 +688,28 @@ receiver_preflight() {
         die "The SDRplay installer file is not the pinned API 3.15.2 for Linux. Nothing was changed."
 }
 
-updates_preflight() {  # before the first change
+updates_preflight() {  # before the first change and before the first password question
     local name hint=''
     name=$(lock_holder)
-    [[ -n $name ]] || name=$(update_window)
+    if [[ -n $name ]]; then
+        [[ $name != "the Update Manager" ]] || hint=" It can also run as a small icon next to the clock."
+        die "${name^} is open or at work.$hint Close it, or wait until it has ended. Then run the installer again. Nothing was changed."
+    fi
+    name=$(update_window)
     [[ -n $name ]] || return 0
-    [[ $name != "the Update Manager" ]] || hint=" It can also run as a small icon next to the clock."
-    die "${name^} is open or at work.$hint Close it, or wait until it has ended. Then run the installer again. Nothing was changed."
+    # No stop: on Linux Mint the Update Manager runs as a small icon after each login.
+    [[ $name != "the Update Manager" ]] || hint=", also the small icon next to the clock"
+    say ""
+    say "NOTICE: ${name^} is running."
+    say "Its window can open during the installation and take the keyboard. A password that you type then goes into that window."
+    say "Close it now$hint. Never type your password into another window."
+    say ""
 }
 
 check_0() {
     local id version
     ((EUID != 0)) || die "Do not run this script as root. Run it as the station user."
+    ((DRY)) || updates_preflight  # before take_tx_start: that can ask for the password
     take_tx_start
     [[ $HOME =~ ^[A-Za-z0-9_./-]+$ ]] || die "The home folder path has a space or a special character. Use an account without one."
     # shellcheck source=/dev/null
@@ -721,7 +731,6 @@ check_0() {
             die "A message core that this script did not install is here. It is not changed."
     fi
     [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. Nothing in it is changed or removed."
-    ((DRY)) || updates_preflight
     receiver_preflight
     [[ -z $MELPE_SRC ]] || grep -qs gale_melpe_stream "$MELPE_SRC/CMakeLists.txt" ||
         die "--melpe-source: $MELPE_SRC holds no CMakeLists.txt of the MELPe stream library. Nothing was changed."
