@@ -22,6 +22,7 @@ import tempfile
 import time
 import unittest
 import unittest.mock
+import wave
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -335,6 +336,27 @@ class Driver(unittest.TestCase):
         self.unit.send(wav, 10, dry=True, ale_answer=True)
         self.assertEqual([c["argv"] for c in self.f.calls(self.f.send_log)],
                          [[wav], ["--ale-answer", wav], ["--ale-answer", wav]])
+
+    def test_the_stand_s_draws_send_records_which_file_the_one_use_name_points_at(self):
+        """T1's stand counts a radio head's ALE frames by this (tools/agent_walk.py ale_frames): the order's own name,
+        tx-<token>.wav, says nothing of what the frame is."""
+        import rt_stand
+        write(self.f.send, rt_stand.FAKE_DRAWS_SEND, 0o755)
+        wav = os.path.join(self.d, "ale-77-1.wav")
+        with wave.open(wav, "wb") as w:
+            w.setnchannels(1), w.setsampwidth(2), w.setframerate(8000)
+            w.writeframes(b"\0\0" * 80)
+        log, spool = os.path.join(self.d, "aplay.jsonl"), os.path.join(self.d, "air")
+        os.mkdir(spool)
+        frame = radio_head.Frame(self.unit)
+        with unittest.mock.patch.dict(os.environ, {"FAKE_APLAY_LOG": log, "RT_AIR_SPOOL": spool,
+                                                   "RT_PI_DIAL": os.path.join(self.d, "no-dial")}):
+            out = self.unit.send(wav, 10, ale_answer=True, frame=frame)
+        frame.over.set(), frame.wake.set()
+        self.assertEqual(out.code, 0, out.why)
+        start = self.f.calls(log)[0]
+        self.assertEqual(os.path.basename(start["args"][-1]), f"tx-{frame.token}.wav")
+        self.assertEqual(start["of"], "ale-77-1.wav")
 
     def test_a_5066_frame_names_its_go_file_and_no_go_is_not_keyed(self):
         """Issue #95: with go, draws-send has the Pi ask go? just before PTT on (DRAWS_SEND_GO); its exit 4, no go,
