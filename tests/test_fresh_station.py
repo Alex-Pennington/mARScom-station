@@ -2572,7 +2572,8 @@ class BareSaga(unittest.TestCase):
     """Saga's bare repositories in a temporary folder, a station home beside them, and GitHub not usable: git may use
     local folders and the stand-in ssh only."""
 
-    REPOS = ("mARScom-apps", "mARScom-network", "mARScom-contracts", "mARScom-web", "mARScom-modem", "mARScom-link")
+    REPOS = ("mARScom-apps", "mARScom-network", "mARScom-contracts", "mARScom-web", "mARScom-modem", "mARScom-link",
+             "mARScom-harness")
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="bare.", dir=os.environ.get("TMPDIR") or None)
