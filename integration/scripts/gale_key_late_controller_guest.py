@@ -70,7 +70,16 @@ rx-sched/gale-rx.conf, scripts/install.sh:86-87) with its "radio = none" line le
 file only, not from the unit's environment: tools/gale_rx.py:375-381, :828-835; with radio = none it refuses every
 step, :4403, and opens no SIS, :6791-6792), and any installed line of a FIXTURE_KEYS key replaced by the stand's value.
 The installed file is not changed. The sockets stay the installed ones: no gale-key-socket and no control-socket from
-the stand. The simulated radio is the stand's FT-897D simulator (tests/test_gale_rx.py FakeFT897, started as
+the stand.
+THE WIDER FIXTURE (auditor, fourth answer; wider than the fixture accepted before): FIXTURE's gale-rx.conf also carries
+services-dir and radio-table, as tests/rt_stand.py:663 sets them (WIDER_KEYS). services-dir is FIXTURE/test-services/
+plans/services, in an UNCHANGED copy of the repo's tests/fixtures/test-services; radio-table is FIXTURE/etc/radios.json,
+an unchanged copy of examples/plans/radios.json with the data files of plans/radios beside it in FIXTURE/etc/radios
+(the table and files tests/rt_stand.py:563 and :611-613 use). All are shipped in the tree; the host half lists the
+sha256 of every file in run.json "wider_fixture" and the log, and the guest checks its copies against that list and
+logs the two added conf lines. Only gale-rx gets them: gale-key and the core stay as installed. Red and green use the
+same fixture.
+The simulated radio is the stand's FT-897D simulator (tests/test_gale_rx.py FakeFT897, started as
 tests/rt_stand.py:637 does), as its own process (gale_key_late_controller_simradio.py). It is the far side only, writes
 no result and decides no check. gale-key gets nothing of this: no --test-fakes, no GALE_KEY_* name, and its
 /proc cmdline and environ names are logged and checked. Red and green use the same drop-in, fixture and simulator:
@@ -78,7 +87,10 @@ only gale_key.py differs (its sha256 is in both records).
 Its sequence, after steps 1 to 3: gale-key's identity; gale-rx.service started late (systemctl cat and its ControlGroup
 logged before and after); 5 s with no order, then gale-key's status must show the controller found by itself (red: still
 unresolved, with the old reason); then the core's step_prepare of ptt_line_clear must be accepted with a prepare id and
-gale-key's confirm phrase. Refused for any other reason, the exact words are recorded and the run is CANNOT RUN. In red
+gale-key's confirm phrase. Refused for any other reason, the exact words are recorded and the run is CANNOT RUN; when
+gale-key had found the controller, logged no controller refusal of the order and the reply is a refusal for other words
+(for example no PTT port or line: gale-key holds none here), the result line is PASSED_CONTROLLER_LINE + those words,
+the other checks still run, and the run still ends CANNOT RUN (awaiting the auditor's word), never PASS. In red
 the order is refused with the old words (d90913f^:tools/gale_key.py:2264-2265, OLD_WORDS), the result SIMRADIO_RED_LINE
 is written, gale-key.service is restarted, and the same order must then be accepted. Then the other senders, with gale-key
 having found the controller, are refused with "the peer does not run in gale-rx.service", and nothing is keyed. The order
@@ -535,7 +547,7 @@ def body(c, share, conf):
     if conf.get("sender", SENDER_CORE) == SENDER_SIMRADIO:
         # Before gale-key starts: the simulated radio, the fixture and gale-rx's one drop-in (gale-rx stays stopped
         # from step 3 until its late start). The simulator ends with this process in any case (its stdin closes).
-        simradio = simradio_setup(c, share)
+        simradio = simradio_setup(c, share, conf)
 
     # -- 3. the controller stopped, then gale-key started --
     sudo("systemctl", "stop", CONTROLLER_UNIT)
@@ -959,10 +971,24 @@ FIXTURE_KEYS = (
     # unit (scripts/station_radio.py:48, set as scripts/station_radio.py:593 sets it) and its line API port (CORE_API).
     ("core-unit", CORE_UNIT, "tests/rt_stand.py:689; value scripts/station_radio.py:48"),
     ("core-port", str(CORE_API[1]), "tests/rt_stand.py:689; value tools/fresh_station.py INSTALLED_API_PORT"),
+    # The wider fixture (auditor, fourth answer): gale-rx's service tables and radio table, as tests/rt_stand.py:663
+    # sets them, from UNCHANGED copies shipped in the tree (WIDER_SERVICES, WIDER_RADIO_TABLE; simradio_fixture).
+    ("services-dir", os.path.join(FIXTURE, "test-services", "plans", "services"),
+     "tests/rt_stand.py:663 (its tables: tests/fixtures/test-services, rt_stand.py:68-71, :565-568)"),
+    ("radio-table", os.path.join(FIXTURE, "etc", "radios.json"),
+     "tests/rt_stand.py:663 (its table: examples/plans/radios.json, rt_stand.py:563; data files plans/radios, :611-613)"),
 )
+# The conf lines the wider fixture adds (auditor, fourth answer, point 4): only gale-rx gets them.
+WIDER_KEYS = ("services-dir", "radio-table")
+# The unchanged copies, in the shipped tree (TREE_EXTRACT) -> under FIXTURE. Each file's sha256 is listed by the host
+# half in run.json "wider_fixture" and checked here against the copies gale-rx reads.
+WIDER_SERVICES = ("tests/fixtures/test-services", "test-services")
+WIDER_RADIO_TABLE = ("examples/plans/radios.json", "etc/radios.json")
+WIDER_RADIO_FILES = ("plans/radios", "etc/radios")
 # Not taken from the stand, on purpose: gale-key-socket and control-socket (auditor limit 1: the installed
-# /run/gale-key/key.sock and the unit's GALE_RX_CONTROL_SOCKET stay), live-socket, scanner-socket, services-dir,
-# radio-table, channels-dir, host-conf (the installed tables and gale-key.conf stay), claim-max-s, ale-*, s5066-*.
+# /run/gale-key/key.sock and the unit's GALE_RX_CONTROL_SOCKET stay), live-socket, scanner-socket, channels-dir,
+# host-conf (the installed channel tables and gale-key.conf stay), claim-max-s, ale-*, s5066-*. gale-key and the core
+# get no table setting at all: they stay as installed.
 
 # gale-rx's fake environment, tests/rt_stand.py:692-694 (the gale-rx names only; the stand's GALE_KEY_*, RT_*, aplay,
 # tx-file, PATH, TMPDIR and table names are not taken: they are not gale-rx's, or the installed ones stay).
@@ -1087,9 +1113,68 @@ def simradio_fixture(pty):
         0o644)                                                                                       # rt_stand.py:630
     put("sched/net_plans/scan.plan", "# scan plan\nrate 8000000\nbw_khz 7000\ndwell 30\nwindow 7000000 7100000\n",
         0o644)                                                                                       # rt_stand.py:631
+    # The wider fixture: byte-for-byte copies of the shipped files (no file is edited), files 0644 and directories
+    # 0755 as tests/rt_stand.py:560-568 and :611-613 make them (a table writable by group or others is refused).
+    def copy_tree(src_rel, dst_rel):
+        src, dst = os.path.join(TREE_EXTRACT, src_rel), os.path.join(FIXTURE, dst_rel)
+        if not os.path.isdir(src):
+            raise CannotRun(f"{src_rel} is not in the shipped tree")
+        for top, dirs, files in os.walk(src):
+            out = os.path.join(dst, os.path.relpath(top, src))
+            os.makedirs(out, exist_ok=True)
+            os.chmod(out, 0o755)
+            for n in files:
+                shutil.copyfile(os.path.join(top, n), os.path.join(out, n))
+                os.chmod(os.path.join(out, n), 0o644)
+    os.makedirs(os.path.join(FIXTURE, "etc"), exist_ok=True)
+    os.chmod(os.path.join(FIXTURE, "etc"), 0o755)
+    copy_tree(*WIDER_SERVICES)
+    copy_tree(*WIDER_RADIO_FILES)
+    src_table = os.path.join(TREE_EXTRACT, WIDER_RADIO_TABLE[0])
+    if not os.path.isfile(src_table):
+        raise CannotRun(f"{WIDER_RADIO_TABLE[0]} is not in the shipped tree")
+    shutil.copyfile(src_table, os.path.join(FIXTURE, WIDER_RADIO_TABLE[1]))
+    os.chmod(os.path.join(FIXTURE, WIDER_RADIO_TABLE[1]), 0o644)
     text, left_out = fixture_conf(installed, pty)
     put("gale-rx.conf", text, 0o600)
     return text, left_out
+
+
+def tree_sha256(root):
+    """{relative path: sha256} of every regular file under root (a link or any other kind is listed as such)."""
+    out = {}
+    for top, _dirs, files in os.walk(root):
+        for n in files:
+            path = os.path.join(top, n)
+            rel = os.path.relpath(path, root)
+            out[rel] = sha256(path) if os.path.isfile(path) and not os.path.islink(path) else "not a regular file"
+    return out
+
+
+def wider_fixture_check(c, conf, conf_text):
+    """Auditor, fourth answer: the copies gale-rx reads are the shipped files unchanged (each sha256 against the host
+    half's list in run.json), and the conf lines added are exactly the two, in gale-rx's fixture conf only."""
+    want = conf.get("wider_fixture") or {}
+    got = {"test_services_sha256": tree_sha256(os.path.join(FIXTURE, WIDER_SERVICES[1])),
+           "radio_table_sha256": {os.path.basename(WIDER_RADIO_TABLE[0]): sha256(os.path.join(FIXTURE, WIDER_RADIO_TABLE[1]))},
+           "radio_files_sha256": tree_sha256(os.path.join(FIXTURE, WIDER_RADIO_FILES[1]))}
+    shipped = {"test_services_sha256": tree_sha256(os.path.join(TREE_EXTRACT, WIDER_SERVICES[0])),
+               "radio_table_sha256": {os.path.basename(WIDER_RADIO_TABLE[0]): sha256(os.path.join(TREE_EXTRACT, WIDER_RADIO_TABLE[0]))},
+               "radio_files_sha256": tree_sha256(os.path.join(TREE_EXTRACT, WIDER_RADIO_FILES[0]))}
+    values = dict((k, v) for k, v, _w in FIXTURE_KEYS)
+    added = [f"{k} = {values[k]}" for k in WIDER_KEYS]
+    lines = [ln.strip() for ln in conf_text.splitlines()]
+    c.note("the wider fixture: the conf lines added to gale-rx's fixture conf (gale-rx only; gale-key and the core stay "
+           "as installed)", added_conf_lines=added, services_dir_copy_of=WIDER_SERVICES[0],
+           radio_table_copy_of=WIDER_RADIO_TABLE[0], radio_files_copy_of=WIDER_RADIO_FILES[0], sha256_in_guest=got)
+    lists = ("test_services_sha256", "radio_table_sha256", "radio_files_sha256")
+    c.check("the wider fixture: gale-rx's services-dir and radio-table are unchanged copies of the shipped "
+            "tests/fixtures/test-services and of the radio table tests/rt_stand.py uses (every sha256 as run.json lists "
+            "it), and its fixture conf carries exactly those two added lines",
+            all(want.get(k) and got[k] == want[k] == shipped[k] for k in lists)
+            and all(lines.count(a) == 1 for a in added)
+            and all(sum(1 for ln in lines if ln.split("=", 1)[0].strip() == k) == 1 for k in WIDER_KEYS),
+            added_conf_lines=added, mismatched=[k for k in lists if not (want.get(k) and got[k] == want[k] == shipped[k])])
 
 
 def unit_argv(unit):
@@ -1111,7 +1196,7 @@ def rx_unit_log(c, when):
     return cat.stdout, cg.stdout.strip()
 
 
-def simradio_setup(c, share):
+def simradio_setup(c, share, conf):
     """The simulated radio started, gale-rx's fixture written, and gale-rx's one drop-in installed, with
     daemon-reload. Nothing of it touches gale-key's unit. Returns the running SimRadio."""
     argv, ex = unit_argv(CONTROLLER_UNIT)
@@ -1147,6 +1232,7 @@ def simradio_setup(c, share):
            drop_in_path=DROP_IN_FILE, drop_in=drop_in, fixture_dir=FIXTURE, fixture_conf=conf_text,
            installed_conf=RX_CONF_INSTALLED, installed_lines_left_out=left_out,
            fixture_keys={k: w for k, _v, w in FIXTURE_KEYS}, env_names=[k for k, _v in FIXTURE_ENV])
+    wider_fixture_check(c, conf, conf_text)
     cat, _cg = rx_unit_log(c, "with the drop-in, before the late start")
     argv1, _ex1 = unit_argv(CONTROLLER_UNIT)
     kept1 = unit_show(CONTROLLER_UNIT, *RX_UNIT_KEPT)
@@ -1200,6 +1286,21 @@ def core_order():
 
 def shown_core(rep):
     return {k: (rep or {}).get(k) for k in ("ok", "reason", "error", "step", "prepare_id", "confirm", "exit")}
+
+
+CONTROLLER_REFUSAL = "orders come from the station controller only"  # tools/gale_key.py handle, every such refusal
+PASSED_CONTROLLER_LINE = "the order passed the controller check and was refused for: "
+RED_RESTART_PREFIX = "red, after systemctl restart gale-key.service: "
+
+
+def passed_controller(rep, at_order, before):
+    """(words, passed): the reason of the core's refusal, and whether the order passed gale-key's controller check:
+    gale-key's status said its control group resolved just before the order, gale-key logged no ORDER-REFUSED for it
+    (it logs every controller refusal), and the reply is a refusal with words that are not the controller's."""
+    words = reply_reason(rep)
+    passed = (isinstance(rep, dict) and rep.get("ok") is False and words is not None
+              and CONTROLLER_REFUSAL not in words and at_order == "resolved" and not new_refusals(before, 10))
+    return words, passed
 
 
 def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
@@ -1278,21 +1379,35 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
 
     # -- auditor condition 5: the core's order; accepted means a prepare id and gale-key's confirm phrase --
     n2 = len(refusals())
+    at_order = ask_unix(KEY_SOCK, {"cmd": "status"}).get("controller_cgroup")  # a status, not an order
     rep, core_err, accepted = core_order()
-    gk_refused = [] if accepted else new_refusals(n2, 10, contains="orders come from the station controller only")
+    gk_refused = [] if accepted else new_refusals(n2, 10, contains=CONTROLLER_REFUSAL)
     if red and not accepted:
         gk_refused = [x for x in gk_refused if all(w in str(x.get("reason")) for w in OLD_WORDS)]
     if not accepted and not gk_refused:
-        # Refused for another reason (no PTT port, no SIS, the fixture ...), or not by gale-key for the controller: the
-        # exact words are recorded and the run stops. It is never counted, in green or red.
+        # Refused for another reason (no PTT port, no PTT line, no SIS, the fixture ...), or not by gale-key for the
+        # controller: the exact words are recorded. It is never counted as accepted, in green or red.
+        words, passed = passed_controller(rep, at_order, n2)
         c.note("the core's step_prepare reply (refused, not for the controller's control group)", reply=shown_core(rep),
-               error=core_err, gale_key_refusals=[x.get("reason") for x in refusals()[n2:]])
-        raise CannotRun("the core's order was not accepted and gale-key did not refuse it for the controller"
-                        + (" with the old words" if red else "") + f": {json.dumps(shown_core(rep), default=str)}"
-                        + (f" ({core_err})" if core_err else ""))
-    c.check("controller started: the core's order is accepted (a prepare id and gale-key's confirm phrase), gale-key "
-            "refused none", accepted and not new_refusals(n2, 0),
-            reply=shown_core(rep), core_error=core_err, gale_key_refused=[x.get("reason") for x in gk_refused])
+               error=core_err, controller_cgroup_at_order=at_order,
+               gale_key_refusals=[x.get("reason") for x in refusals()[n2:]])
+        if passed:
+            # The auditor's end state: gale-key had found the controller, logged no controller refusal of this order
+            # (every one is logged: tools/gale_key.py handle), and refused it for another, NAMED reason. Recorded as a
+            # result line; the run ends CANNOT RUN until the auditor counts those words (condition 5), never PASS.
+            c.result(PASSED_CONTROLLER_LINE + words, reply=shown_core(rep), controller_cgroup_at_order=at_order,
+                     gale_key_controller_refusals=[])
+        if passed and not red:
+            c.cannot(SIMRADIO_PREFIX + "controller started: the core's order is accepted: not counted: "
+                     + PASSED_CONTROLLER_LINE + words + " (awaiting the auditor's word)")
+        else:
+            raise CannotRun("the core's order was not accepted and gale-key did not refuse it for the controller"
+                            + (" with the old words" if red else "") + f": {json.dumps(shown_core(rep), default=str)}"
+                            + (f" ({core_err})" if core_err else ""))
+    else:
+        c.check("controller started: the core's order is accepted (a prepare id and gale-key's confirm phrase), gale-key "
+                "refused none", accepted and not new_refusals(n2, 0),
+                reply=shown_core(rep), core_error=core_err, gale_key_refused=[x.get("reason") for x in gk_refused])
     if red and gk_refused:
         c.result(SIMRADIO_RED_LINE, reasons=[x.get("reason") for x in gk_refused], core_reply=shown_core(rep))
     now = unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts")
@@ -1306,7 +1421,13 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
         c.note("red: gale-key.service restarted", **unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts"))
         gale_key_identity(c)
         n3 = len(refusals())
+        at_order2 = ask_unix(KEY_SOCK, {"cmd": "status"}).get("controller_cgroup")
         rep2, err2, ok2 = core_order()
+        if not ok2:
+            words2, passed2 = passed_controller(rep2, at_order2, n3)
+            if passed2:
+                c.result(RED_RESTART_PREFIX + PASSED_CONTROLLER_LINE + words2, reply=shown_core(rep2),
+                         controller_cgroup_at_order=at_order2)
         c.check("red: after systemctl restart gale-key.service, the same order from the core is accepted (a prepare id "
                 "and gale-key's confirm phrase)", ok2 and not new_refusals(n3, 0),
                 reply=shown_core(rep2), core_error=err2, gale_key_refused=[x.get("reason") for x in refusals()[n3:]])

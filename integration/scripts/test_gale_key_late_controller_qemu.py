@@ -81,7 +81,14 @@ Three senders, chosen with --sender:
      installed one with its "radio = none" line left out (gale-rx reads radio from that file only), and the stand's
      keys cat-port (the simulator's pty), cat-baud, scu17-serial, audio-card, decode, decode-unit, mover-unit,
      schedule-host, schedule-path, store, terminal, min-free-gb, core-unit and core-port in place of any installed line
-     of the same key. The installed file is not changed. The sockets stay the installed ones. The simulated radio is
+     of the same key. The installed file is not changed. The sockets stay the installed ones.
+     THE WIDER FIXTURE (auditor, fourth answer; wider than the fixture accepted before): FIXTURE's gale-rx.conf also
+     carries services-dir and radio-table, as tests/rt_stand.py:663 sets them. services-dir points at an UNCHANGED copy
+     of tests/fixtures/test-services, radio-table at an unchanged copy of examples/plans/radios.json with plans/radios
+     beside it (the table tests/rt_stand.py:563 and :611-613 use), all shipped in the tree. The sha256 of every file
+     (from git HEAD) is in run.json "wider_fixture" and in the log, the guest checks its copies against that list, and
+     the log names the two added conf lines (WIDER_CONF_LINES). Only gale-rx gets them; gale-key and the core stay as
+     installed. Red and green use the same fixture. The simulated radio is
      the stand's FT-897D simulator (tests/test_gale_rx.py FakeFT897, started as tests/rt_stand.py:637 does), as its own
      process in the VM (gale_key_late_controller_simradio.py, beside this file). It is the far side only, writes no
      result and decides no check. gale-key gets no --test-fakes and no GALE_KEY_* name; its cmdline and environ names
@@ -91,7 +98,11 @@ Three senders, chosen with --sender:
      unresolved 5 s after the late start, the core's order is refused with the old words and SIMRADIO_RED_LINE is
      written, and after systemctl restart gale-key.service the same order is accepted. Anything else is CANNOT RUN.
      An order refused for any reason but the controller's control group (no PTT port, no SIS, the fixture ...) is
-     CANNOT RUN, with the exact words recorded. The guest half's docstring gives the sequence. Its limits: a VM, a
+     CANNOT RUN, with the exact words recorded. When gale-key had found the controller, logged no controller refusal
+     of the order, and the reply refuses it for other words (gale-key holds no PTT port and no PTT line here), the
+     named result line is "the order passed the controller check and was refused for: <exact words>" and the run ends
+     CANNOT RUN (awaiting the auditor's word), never PASS; in red the same order must be refused with the controller
+     reason. The guest half's docstring gives the sequence. Its limits: a VM, a
      simulated radio, gale-rx's identity checks partly off under --test-fakes (tools/gale_rx.py:11117), no reboot of
      the whole machine. Nothing transmits: no network device, no sound device and no USB in the VM, gale-key's PTT on
      a made-up serial, and the order never confirmed.
@@ -553,6 +564,19 @@ def file_sha256(path):
     return h.hexdigest()
 
 
+def wider_sha256():
+    """{list name: {path relative to the source: sha256}} of the wider fixture's files, read from git HEAD (what is
+    shipped). A single file is listed by its base name."""
+    out = {}
+    for name, src in WIDER_SOURCES:
+        files = [f for f in git("ls-tree", "-r", "--name-only", "HEAD", "--", src).decode().split("\n") if f]
+        if not files:
+            raise CannotRun(f"{src} is not in git HEAD: the wider fixture cannot be shipped")
+        out[name] = {(os.path.basename(f) if f == src else os.path.relpath(f, src)):
+                     hashlib.sha256(git("show", f"HEAD:{f}")).hexdigest() for f in files}
+    return out
+
+
 def write_conf(share, conf):
     with open(os.path.join(share, "run.json"), "w", encoding="utf-8") as f:
         json.dump(conf, f, indent=1)
@@ -601,6 +625,9 @@ def prepare(o, work, share):
         conf["limits"] = SIMRADIO_LIMITS
         conf["drop_in"] = SIMRADIO_DROP_IN
         conf["simradio_sha256"] = file_sha256(os.path.join(HERE, SIMRADIO))
+        conf["wider_fixture"] = wider_sha256()
+        conf["wider_fixture_text"] = WIDER_FIXTURE
+        conf["wider_conf_lines_added"] = list(WIDER_CONF_LINES)
     write_conf(share, conf)
     say(f"base image sha256 {base_sha}")
     say(f"mode {conf['mode']}{', sender ' + o.sender if o.sender != SENDER_CORE else ''}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']}, controller {o.controller}"
@@ -610,6 +637,12 @@ def prepare(o, work, share):
         say(f"core-route-simradio: limits: {SIMRADIO_LIMITS}")
         say(f"core-route-simradio: gale-rx's one drop-in: {SIMRADIO_DROP_IN}; the simulated radio "
             f"{SIMRADIO} sha256 {conf['simradio_sha256']}; gale-key gets no --test-fakes and no GALE_KEY_* name")
+        say(f"core-route-simradio: {WIDER_FIXTURE}")
+        for ln in WIDER_CONF_LINES:
+            say(f"core-route-simradio: wider fixture: conf line added to gale-rx's fixture conf: {ln}")
+        for name, src in WIDER_SOURCES:
+            for rel, digest in sorted(conf["wider_fixture"][name].items()):
+                say(f"core-route-simradio: wider fixture: sha256 {digest}  {src if rel == os.path.basename(src) else src + '/' + rel}")
     return conf, hosts
 
 
@@ -675,7 +708,21 @@ CGROUP_RED_LINE = ("RED (controller-cgroup mode): gale-rx.service started, the o
 SENDER_SIMRADIO = "core-route-simradio"
 SIMRADIO_PREFIX = "core-route-simradio mode: "
 SIMRADIO = "gale_key_late_controller_simradio.py"  # the simulated radio's runner, beside this file (the far side only)
-SIMRADIO_TESTS = ("tests/test_gale_rx.py", "tests/ft897_fake.py", "tests/rt_stand.py")  # read by their syntax tree only
+SIMRADIO_TESTS = ("tests/test_gale_rx.py", "tests/ft897_fake.py", "tests/rt_stand.py",  # read by their syntax tree only
+                  "tests/fixtures/test-services", "examples/plans/radios.json")  # the wider fixture, copied unchanged
+# The wider fixture (auditor, fourth answer): gale-rx's services-dir and radio-table, as tests/rt_stand.py:663 sets them,
+# from unchanged copies of these shipped files (plans/radios is in the tree already). Every file's sha256, from git
+# HEAD, goes in run.json "wider_fixture" and the log; the guest checks its copies against it.
+WIDER_SOURCES = (("test_services_sha256", "tests/fixtures/test-services"),
+                 ("radio_table_sha256", "examples/plans/radios.json"),
+                 ("radio_files_sha256", "plans/radios"))
+WIDER_CONF_LINES = ("services-dir = <fixture>/test-services/plans/services",
+                    "radio-table = <fixture>/etc/radios.json")
+WIDER_FIXTURE = ("the wider fixture (auditor, fourth answer; wider than the fixture accepted before): gale-rx's fixture "
+                 "conf only also carries services-dir (an unchanged copy of tests/fixtures/test-services) and radio-table "
+                 "(an unchanged copy of examples/plans/radios.json, with plans/radios beside it), as tests/rt_stand.py:663 "
+                 "does; gale-key and the core stay as installed; the same fixture in red and green")
+PASSED_CONTROLLER_LINE = "the order passed the controller check and was refused for: "  # the guest's named result line
 SIMRADIO_LIMITS = ("a VM; a simulated radio (the far side of gale-rx only); gale-rx's identity checks partly off under "
                    "--test-fakes (tools/gale_rx.py:11117); no reboot of the whole machine")
 SIMRADIO_DROP_IN = ("/etc/systemd/system/gale-rx.service.d/90-lateproof-simradio.conf: ExecStart reset to the installed "
@@ -710,7 +757,10 @@ REQUIRED_CHECKS_SIMRADIO = tuple([_S + n for n in (
     "after gale-key found the controller: an order from a transient user unit named gale-rx.service is refused, '"
     + PEER_WORDS + "'",                                                                      # C6
     "nothing keyed",                                                                         # C5
-    "gale-key's journal has no key, held port, grant, step or marker event")]                # C5
+    "gale-key's journal has no key, held port, grant, step or marker event",                 # C5
+    "the wider fixture: gale-rx's services-dir and radio-table are unchanged copies of the shipped "
+    "tests/fixtures/test-services and of the radio table tests/rt_stand.py uses (every sha256 as run.json lists "
+    "it), and its fixture conf carries exactly those two added lines")]                      # fourth answer, 1-4
     + [SIMRADIO_ACCEPT, SIMRADIO_RED_RESTART])                                               # C5; C4 (red)
 GREEN_ONLY_SIMRADIO = (_S + "5 s after gale-rx started, with no order sent: gale-key's status shows its control group "
                        "resolved, and why_not carries no reason about the controller",
@@ -739,6 +789,7 @@ def report(share, red_mode=False, sender=SENDER_CORE):
     red = False
     names = set()
     failed_names = set()
+    passed_other = []  # the guest's named result lines: the order passed the controller check, refused for other words
     path = os.path.join(share, "result.jsonl")
     for ln in open(path, encoding="utf-8") if os.path.exists(path) else []:
         try:
@@ -755,11 +806,14 @@ def report(share, red_mode=False, sender=SENDER_CORE):
         elif r.get("result") == red_line:
             red = True
             say(red_line)
+        elif PASSED_CONTROLLER_LINE in str(r.get("result")):
+            passed_other.append(r["result"])
+            say(f"result: {r['result']}")
         elif r.get("note") == "cannot run":
             cannot = cannot or r.get("reason")
     missing = [n for n in required if n not in names and not (red_mode and n in green_only)
                and not (not red_mode and n in red_only)]
-    return checks, failed, cannot, red, missing, failed_names
+    return checks, failed, cannot, red, missing, failed_names, passed_other
 
 
 def main(argv=None):
@@ -841,9 +895,13 @@ def main(argv=None):
             code = EXIT_CANNOT
         if os.path.exists(overlay) and not o.keep_overlay and state != "still running":
             os.remove(overlay)
-    checks, failed, cannot, red, missing, failed_names = report(share, o.red, o.sender)
+    checks, failed, cannot, red, missing, failed_names, passed_other = report(share, o.red, o.sender)
     if cannot:
         say(f"CANNOT RUN: {cannot}")
+        code = EXIT_CANNOT
+    if passed_other and not o.red and code == EXIT_PASS:
+        # The order was refused for another, named reason: never a pass until the auditor counts those words.
+        say("CANNOT RUN: awaiting the auditor's word on: " + "; ".join(passed_other))
         code = EXIT_CANNOT
     if code == EXIT_PASS and missing:
         say("CANNOT RUN: the guest's record lacks required checks: " + "; ".join(missing))
