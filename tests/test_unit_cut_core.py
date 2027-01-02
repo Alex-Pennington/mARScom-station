@@ -36,8 +36,11 @@ PI_PROGRAMS = ("draws-send", "draws-txwav", "draws-ptt")
 # The limits that the program itself names. EMCON is asked each UNIT_CUT_EVERY_S while a frame is out, and a core that
 # gives no answer in CORE_STATUS_TIMEOUT_S counts as EMCON. Then one order goes to the Pi, whose first act is PTT off;
 # an order with no answer in CUT_HEDGE_S gets a second one beside it.
-F11_LIMIT_S = gale_rx.UNIT_CUT_EVERY_S + radio_head.CUT_HEDGE_S
-SILENT_LIMIT_S = gale_rx.UNIT_CUT_EVERY_S + gale_rx.CORE_STATUS_TIMEOUT_S + radio_head.CUT_HEDGE_S
+# F11 has the same limit: a core that is busy with F11 itself can give no answer in that time, and the controller's
+# question (emcon_refusal) then cuts with that cause. So F11 may name either cause; a core that is away only the one.
+CUT_LIMIT_S = gale_rx.UNIT_CUT_EVERY_S + gale_rx.CORE_STATUS_TIMEOUT_S + radio_head.CUT_HEDGE_S
+F11_CAUSES = (gale_rx.UNIT_CUT_ON, gale_rx.UNIT_CUT_UNKNOWN)
+AWAY_CAUSES = (gale_rx.UNIT_CUT_UNKNOWN,)
 QUIET_S = 12  # nothing may key for this long after a cut
 RESULT_S = 30  # the core shows a message's result this soon after PTT off
 TEXT = " ".join(["TEST"] * 60)  # 299 characters at 75 bit/s: most of a minute, so a cut comes clearly before the end
@@ -274,15 +277,24 @@ class RealCore(unittest.TestCase):
         """The controller's own list of its sends: {its number: the entry}."""
         return {x["send"]: x for x in self.b.ctl({"cmd": "status"}).get("last") or [] if x.get("send") is not None}
 
-    def last_why(self, words):
+    def last_why(self, causes):
         """The controller's own result of THIS message, one new entry, names the cut and its cause."""
         def new():
             return [x for n, x in self.sends().items() if n not in self.before]
         self.until(lambda: [x for x in new() if x.get("result") == "refused"], RESULT_S, "the controller's result")
         self.assertEqual(len(new()), 1, new())
-        why = new()[0]["why"]
-        self.assertIn("cut on the air", why)
-        self.assertIn(words, why)
+        self.cause(new()[0]["why"], causes)
+
+    def cause(self, why, causes):
+        """The result says "cut on the air" and then one of these causes of the program."""
+        named = [x for x in causes if f"cut on the air: {x}" in why]
+        print(f"the cause that the controller names: {named or why}", flush=True)
+        self.assertEqual(len(named), 1, why)
+
+    def ale_frames_done(self):
+        """The ends of the ALE frames in the controller's own log."""
+        with open(self.b.p("priv/gale-rx.log")) as f:
+            return [x for x in map(json.loads, f) if x.get("event") == "ale-frame-done"]
 
     def failed(self):
         """The core that got the result shows the message that was cut as failed."""
@@ -310,8 +322,8 @@ class RealCore(unittest.TestCase):
     # ---- the cases ----
     def test_a_f11_in_the_middle_of_a_message(self):
         on = self.on_air(self.message, 2)
-        was_on = self.cut("message: emcon", on, lambda: self.ok(cmd="emcon", on="Y"), F11_LIMIT_S)
-        self.last_why(gale_rx.UNIT_CUT_ON)
+        was_on = self.cut("message: emcon", on, lambda: self.ok(cmd="emcon", on="Y"), CUT_LIMIT_S)
+        self.last_why(F11_CAUSES)
         self.assertIs(self.ok(cmd="status")["emcon"], True)
         self.failed()
         t0 = time.time()
@@ -322,8 +334,8 @@ class RealCore(unittest.TestCase):
     def test_b_the_core_hangs_in_the_middle_of_a_message(self):
         on = self.on_air(self.message, 2)
         self.addCleanup(self.signal, "SIGCONT")  # the stand can always close
-        was_on = self.cut("message: core stopped", on, lambda: self.signal("SIGSTOP"), SILENT_LIMIT_S)
-        self.last_why(gale_rx.UNIT_CUT_UNKNOWN)
+        was_on = self.cut("message: core stopped", on, lambda: self.signal("SIGSTOP"), CUT_LIMIT_S)
+        self.last_why(AWAY_CAUSES)
         t0 = time.time()
         self.signal("SIGCONT")
         self.nothing_keys(t0, "the core goes on", 6)
@@ -332,8 +344,13 @@ class RealCore(unittest.TestCase):
         self.whole("message: core stopped", self.message, was_on)
 
     def test_c_f11_in_the_middle_of_an_ale_call(self):
+        before = len(self.ale_frames_done())
         on = self.on_air(self.call, 0.5)
-        was_on = self.cut("ALE call: emcon", on, lambda: self.ok(cmd="emcon", on="Y"), F11_LIMIT_S)
+        was_on = self.cut("ALE call: emcon", on, lambda: self.ok(cmd="emcon", on="Y"), CUT_LIMIT_S)
+        done = self.ale_frames_done()[before:]
+        self.assertEqual([(x.get("ok"), x.get("state")) for x in done], [(False, "calling")], done)
+        self.cause(done[0]["why"], F11_CAUSES)
+        self.assertIs(self.ok(cmd="status")["emcon"], True)
         self.release()
         got = []
         self.whole("ALE call: emcon", lambda: got.append(self.call()), was_on)
@@ -342,8 +359,8 @@ class RealCore(unittest.TestCase):
 
     def test_d_the_core_dies_in_the_middle_of_a_message(self):
         on = self.on_air(self.message, 2)
-        was_on = self.cut("message: core killed", on, lambda: self.signal("SIGKILL"), SILENT_LIMIT_S)
-        self.last_why(gale_rx.UNIT_CUT_UNKNOWN)
+        was_on = self.cut("message: core killed", on, lambda: self.signal("SIGKILL"), CUT_LIMIT_S)
+        self.last_why(AWAY_CAUSES)
         name = self.b.units.name(self.b.kind("core"))
         self.b.wait(lambda: name not in self.b.units.active(), "the end of the core")
         subprocess.run(["systemctl", "--user", "reset-failed", name], capture_output=True, timeout=60)
