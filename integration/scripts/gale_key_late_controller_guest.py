@@ -55,7 +55,8 @@ names, sha256), start_controller_late (C2: systemctl cat and the ControlGroup be
 (C3: 5 s, no order, then the status: resolved, no no_cgroup_why() entry, controller-found before any order; red still
 unresolved with the old entry), restart_gale_key (C4: after CGROUP_RED_LINE, the old gale-key restarted and the same
 order from the same sender must be accepted), and still_refused(after_found=True) (C6: only once gale-key found the
-controller, each other sender refused with exactly peer_refusal()). The sender is the test, not gale-rx's code. So this mode does not prove that
+controller, each other sender refused with exactly peer_refusal()). The red case 1a59661 (run.json "red_case") keeps the
+green expectations and writes CGROUP_RED_LINE_1A when the user unit named gale-rx.service was taken for the controller. The sender is the test, not gale-rx's code. So this mode does not prove that
 gale-rx's own code sends the order, nor the core -> gale-rx route (that needs a radio, or gale-rx's --test-fakes,
 which is not used).
 
@@ -139,6 +140,14 @@ CGROUP_PREFIX = "controller-cgroup mode: "
 CGROUP_RED_LINE = ("RED (controller-cgroup mode): gale-rx.service started, the order from a process in its control group "
                    "still refused")
 CGROUP_FS = "/sys/fs/cgroup"
+# The red cases (run.json "red_case", set by the host half from --red-ref): "d90913f" for d90913f^ (before the late-start
+# repair) and "1a59661" for 1a59661^ (the late-start repair, but a user unit named gale-rx.service is asked for when the
+# system unit has no control group: 1a59661^:tools/gale_key.py:382-397, the loop over (), ("--user",)). 1a59661 is
+# defined for the controller-cgroup mode only, and its run keeps the green expectations, so every check it fails is
+# recorded by name.
+RED_CASES = ("d90913f", "1a59661")
+USER_UNIT_CHECK = "controller stopped: an order from a user unit named gale-rx.service is refused, gale-key stays unresolved"
+CGROUP_RED_LINE_1A = "RED (1a59661): a user unit named gale-rx.service replaced the system controller"
 # The third mode (run.json "sender": "core-route-simradio"): the core -> gale-rx -> gale-key route, with the one
 # gale-rx drop-in of the T1 stand's pattern (see the docstring). Its checks all carry SIMRADIO_PREFIX.
 SENDER_SIMRADIO = "core-route-simradio"
@@ -585,6 +594,11 @@ def looks_like_user_unit(cg):
 
 
 def body(c, share, conf):
+    case = conf.get("red_case") if conf["mode"] == "red" else None
+    if conf["mode"] == "red" and case not in RED_CASES:
+        raise CannotRun(f"run.json names no red case this test has a rule for ({case!r})")
+    if case == "1a59661" and conf.get("sender") != SENDER_CGROUP:
+        raise CannotRun("the 1a59661 red is defined for the controller-cgroup mode only")
     if run(["systemd-detect-virt", "-q"], check=False).returncode != 0:
         raise CannotRun("this is not a virtual machine: the guest half runs only in the throwaway VM")
     sudo("true")
@@ -634,7 +648,7 @@ def body(c, share, conf):
 
     # The case 1a59661 repairs: the system gale-rx.service is stopped, and a USER unit of the same name sends
     # an order. It is refused, and gale-key must not take that unit for the controller (it stays unresolved).
-    name = "controller stopped: an order from a user unit named gale-rx.service is refused, gale-key stays unresolved"
+    name = USER_UNIT_CHECK
     if unit_show(CONTROLLER_UNIT, "ActiveState")["ActiveState"] not in ("inactive", "failed"):
         raise CannotRun(f"the system {CONTROLLER_UNIT} is not stopped")
     if user_bad:
@@ -647,10 +661,14 @@ def body(c, share, conf):
         else:
             logged = new_refusals(n1, 10, reason=reply_reason(rep))
             after = ask_unix(KEY_SOCK, {"cmd": "status"})
-            c.check(name, refused(rep) and bool(why) and why[0] in str(rep.get("reason")) and len(logged) == 1
-                    and after.get("controller_cgroup") == "unresolved",
-                    reply=shown_reply(rep), sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
-                    controller_cgroup=after.get("controller_cgroup"))
+            ok = c.check(name, refused(rep) and bool(why) and why[0] in str(rep.get("reason")) and len(logged) == 1
+                         and after.get("controller_cgroup") == "unresolved",
+                         reply=shown_reply(rep), sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
+                         controller_cgroup=after.get("controller_cgroup"))
+            if case == "1a59661" and not ok and (not refused(rep) or after.get("controller_cgroup") == "resolved"):
+                # The fault 1a59661 repairs, seen: the user unit's order was taken or gale-key took its group.
+                c.result(CGROUP_RED_LINE_1A, reply=shown_reply(rep), sender_cgroup=cg,
+                         controller_cgroup=after.get("controller_cgroup"), journal_reasons=[x.get("reason") for x in logged])
 
     if conf.get("sender", SENDER_CORE) == SENDER_CGROUP:
         return controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad)
@@ -943,7 +961,7 @@ CGROUP_RESTART_CHECK = ("red: after systemctl restart gale-key.service, the same
 
 def controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad):
     red = conf["mode"] == "red"
-    old_red = red  # the red of d90913f^: still refused, restarted, then accepted
+    old_red = red and conf.get("red_case") == "d90913f"  # the 1a59661 red keeps the green expectations (RED_CASES)
     stopped = why[0] if why else None  # the stopped-controller reason of step 3 (gale-key's status and refusal)
     # -- auditor condition 1: gale-key's cmdline, environ names, the installed gale_key.py's sha256 --
     gale_key_identity(c)

@@ -15,6 +15,8 @@ everything the run makes (overlay, share, console log, results). DIR must not ex
 
 Green (the default) installs this checkout's tools/gale_key.py (git HEAD); --red installs REF's
 tools/gale_key.py instead (default d90913f^, the file before the repair of #148), and nothing else differs.
+REF must be one the test has a red rule for (RED_CASES): d90913f^, or 1a59661^ with --sender controller-cgroup only.
+Any other REF is CANNOT RUN.
 That red file also lacks 9dbe3ec, a553bc0 and 093f115, which are off this path (the order of a late controller).
 The green run passes (exit 0); the red run fails at "controller started: its next order is accepted"
 (exit 1) and prints the named result line "RED: controller started, order still refused" when gale-key's
@@ -83,7 +85,14 @@ Three senders, chosen with --sender:
      old words and CGROUP_RED_LINE is written; then systemctl restart gale-key.service, and the same order from the same
      sender must be accepted. A valid red has the RED line, nothing required missing, and exactly the two checks of that
      first order failed (the accept and gale-key's journal of the same refusal: CGROUP_RED_FAILS); else CANNOT RUN.
-     Red and green differ only in tools/gale_key.py.
+     Red with 1a59661^ (the auditor's verdict, item 2): 1a59661^:tools/gale_key.py:382-397 asks the system manager for
+     gale-rx.service's ControlGroup and, when it names none (the system unit stopped), the user's manager, so a user unit
+     named gale-rx.service becomes the controller; gale-key serves as the station user (scripts/install_gale_key.sh,
+     User=$SUSER), so it reaches that user's manager. The run keeps the green expectations and must FAIL at
+     "controller-cgroup mode: controller stopped: an order from a user unit named gale-rx.service is refused, gale-key
+     stays unresolved", with the line "RED (1a59661): a user unit named gale-rx.service replaced the system controller".
+     A valid red has that RED line, nothing required of a green run missing, and that check failed; the other checks
+     that fail as a consequence are printed by name. Red and green differ only in tools/gale_key.py.
   core-route-simradio: the core -> gale-rx -> gale-key route, with the real installed gale-rx.service, the real core,
      the real gale-key and the real systemd, and ONE systemd drop-in for gale-rx, in the T1 stand's pattern
      (tests/rt_stand.py:704-705, :663-689, :692-694), which is how the accepted chain tests and the two-station stand
@@ -151,6 +160,13 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 GUEST = os.path.join(HERE, "gale_key_late_controller_guest.py")
 RED_REF = "d90913f^"  # the parent of "gale-key: find a station controller that starts after it (#148)"
+# The red refs this test has a rule for, by the commit they name (run.json "red_case"). d90913f^: gale-key asks systemd
+# for the controller's group only at its start. 1a59661^ (= d90913f's gale_key.py; only d90913f and 1a59661 change
+# tools/gale_key.py between them): the late start is repaired, but controller_cgroup asks the system manager and then,
+# when it names no group (the system unit stopped), the user's (1a59661^:tools/gale_key.py:382-397, the loop over
+# (), ("--user",)), so a user unit named gale-rx.service becomes the controller. 1a59661 asks --user only when the system
+# manager has no such unit (LoadState=not-found). Its red is defined for --sender controller-cgroup only.
+RED_CASES = {"d90913f^": "d90913f", "1a59661^": "1a59661"}
 REQUIRED_HOSTS = ("har", "gangleri")
 HOSTS_FILE = "hosts.addr"  # the addresses, in the share, for the guest only; deleted after reading and again at the end
 DROP_IN = "etc/sudoers.d/90-lateproof-fixture"
@@ -628,6 +644,7 @@ def prepare(o, work, share):
         f.write(git("archive", "--format=tar", "HEAD", "tools", "plans", "scripts",
                     *(SIMRADIO_TESTS if o.sender == SENDER_SIMRADIO else ())))
     if o.red:
+        say(f"red case {o.red_case} (--red-ref {o.red_ref})")
         old = sh(["git", "-C", REPO, "show", f"{o.red_ref}:tools/gale_key.py"], check=False)
         if old.returncode != 0:
             raise CannotRun(f"{o.red_ref}:tools/gale_key.py is not in this clone's history: git fetch --deepen=50 origin")
@@ -642,7 +659,7 @@ def prepare(o, work, share):
         shutil.copyfile(os.path.join(HERE, SIMRADIO), os.path.join(share, SIMRADIO))
     key_commit = sh(["git", "-C", REPO, "rev-parse", o.red_ref if o.red else "HEAD"], check=False).stdout.decode().strip()
     conf = {"mode": "red" if o.red else "green", "commit": commit, "red_ref": o.red_ref if o.red else None,
-            "gale_key_commit": key_commit or None,
+            "red_case": o.red_case, "gale_key_commit": key_commit or None,
             "gale_key_sha256": hashlib.sha256(key).hexdigest(), "controller": o.controller, "sender": o.sender,
             "hosts": [h["name"] for h in hosts],  # names only: the addresses are in HOSTS_FILE, for the guest
             "base_image": {"size_bytes": size, "sha256": base_sha, "qemu_img_info_backing_chain": info_base}}
@@ -718,6 +735,8 @@ CGROUP_RESTART = CGROUP_PREFIX + ("red: after systemctl restart gale-key.service
 CGROUP_ACCEPT = CGROUP_PREFIX + ("a process in the running gale-rx.service's control group: its order is accepted, with a "
                                  "confirm phrase (the sender is the test, not gale-rx's code)")
 CGROUP_REFUSED_NONE = CGROUP_PREFIX + "a process in the running gale-rx.service's control group: gale-key refused no order from it"
+CGROUP_USER_UNIT = CGROUP_PREFIX + ("controller stopped: an order from a user unit named gale-rx.service is refused, "
+                                    "gale-key stays unresolved")
 REQUIRED_CHECKS_CGROUP = tuple(CGROUP_PREFIX + n for n in (
     "no network device: the guest's links are lo only",
     "the installed gale_key.py is the one this mode ships",                                  # C1 (sha256)
@@ -756,6 +775,9 @@ RED_ONLY_CGROUP = (CGROUP_PREFIX + CGROUP_LATE_RED, CGROUP_RESTART)
 # A valid d90913f^ red (auditor condition 4): the RED line, nothing required missing, and the failed checks exactly the
 # accept of the order from gale-rx.service's group and its twin from gale-key's journal (both read the one refusal).
 CGROUP_RED_FAILS = frozenset((CGROUP_ACCEPT, CGROUP_REFUSED_NONE))
+# A valid 1a59661^ red: CGROUP_RED_LINE_1A, nothing required of a green run missing, and CGROUP_USER_UNIT failed. The
+# run keeps the green expectations; the other checks that fail as a consequence are printed by name.
+CGROUP_RED_LINE_1A = "RED (1a59661): a user unit named gale-rx.service replaced the system controller"
 CGROUP_RED_LINE = ("RED (controller-cgroup mode): gale-rx.service started, the order from a process in its control group "
                    "still refused")
 # ---- the core-route-simradio mode (--sender core-route-simradio) ----
@@ -918,10 +940,13 @@ def identities(share):
                                                         sort_keys=True, default=str))
 
 
-def report(share, red_mode=False, sender=SENDER_CORE):
+def report(share, red_mode=False, sender=SENDER_CORE, red_case=None):
     required, green_only, red_line = MODES[sender]
     red_only = RED_ONLY.get(sender, ())
-    expect_green = not red_mode
+    # The 1a59661 red keeps the green expectations (its own RED line): a green run's required checks, no red-only one.
+    expect_green = not red_mode or red_case == "1a59661"
+    if red_mode and red_case == "1a59661":
+        red_line = CGROUP_RED_LINE_1A
     checks = failed = 0
     cannot = None
     red = False
@@ -977,6 +1002,19 @@ def main(argv=None):
     ap.add_argument("--boot-timeout", type=int, default=300)
     ap.add_argument("--keep-overlay", action="store_true")
     o = ap.parse_args(argv)
+    o.red_case = None
+    if o.red:
+        got = sh(["git", "-C", REPO, "rev-parse", "--verify", "-q", o.red_ref + "^{commit}"], check=False).stdout.decode().strip()
+        for ref, case in RED_CASES.items():
+            if got and sh(["git", "-C", REPO, "rev-parse", "--verify", "-q", ref + "^{commit}"],
+                          check=False).stdout.decode().strip() == got:
+                o.red_case = case
+        if o.red_case is None:
+            say(f"CANNOT RUN: --red-ref {o.red_ref} names no red this test has a rule for ({', '.join(RED_CASES)})")
+            return EXIT_CANNOT
+        if o.red_case == "1a59661" and o.sender != SENDER_CGROUP:
+            say("CANNOT RUN: the 1a59661 red is defined for --sender controller-cgroup only")
+            return EXIT_CANNOT
     if o.sender == SENDER_CGROUP and not doc_states_cgroup_scope():
         say("CANNOT RUN: the docstring does not carry the controller-cgroup mode's two sentences that run.json carries")
         return EXIT_CANNOT
@@ -1037,7 +1075,7 @@ def main(argv=None):
             code = EXIT_CANNOT
         if os.path.exists(overlay) and not o.keep_overlay and state != "still running":
             os.remove(overlay)
-    checks, failed, cannot, red, missing, failed_names, passed_other = report(share, o.red, o.sender)
+    checks, failed, cannot, red, missing, failed_names, passed_other = report(share, o.red, o.sender, o.red_case)
     if cannot:
         say(f"CANNOT RUN: {cannot}")
         code = EXIT_CANNOT
@@ -1072,12 +1110,19 @@ def main(argv=None):
                 + f"failed: {'; '.join(sorted(failed_names)) or 'none'}")
             code = EXIT_CANNOT
     if o.sender == SENDER_CGROUP and o.red and code == EXIT_FAIL:
-        # A valid red (auditor condition 4): the RED line, nothing required missing, and the failed checks exactly
-        # CGROUP_RED_FAILS; the accept after the restart of the old gale-key is required, so it passed.
-        valid = red and not missing and failed_names == CGROUP_RED_FAILS
-        ok_text = ("red run: the order from gale-rx.service's control group was refused with the old words; after "
-                   "systemctl restart gale-key.service the same order from the same sender was accepted; the exit is "
-                   "1 at the accept check")
+        if o.red_case == "d90913f":
+            # A valid red (auditor condition 4): the RED line, nothing required missing, and the failed checks exactly
+            # CGROUP_RED_FAILS; the accept after the restart of the old gale-key is required, so it passed.
+            valid = red and not missing and failed_names == CGROUP_RED_FAILS
+            ok_text = ("red run: the order from gale-rx.service's control group was refused with the old words; after "
+                       "systemctl restart gale-key.service the same order from the same sender was accepted; the exit is "
+                       "1 at the accept check")
+        else:
+            # A valid 1a59661 red: its RED line, nothing required of a green run missing, and the user-unit check failed.
+            valid = red and not missing and CGROUP_USER_UNIT in failed_names
+            ok_text = ("red run (1a59661): the user unit named gale-rx.service was taken for the controller; the exit is 1 "
+                       "at the user-unit check; failed as a consequence: "
+                       + ("; ".join(sorted(failed_names - {CGROUP_USER_UNIT})) or "none"))
         if valid:
             say(ok_text)
         else:
