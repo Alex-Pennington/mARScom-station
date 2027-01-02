@@ -364,6 +364,18 @@ def install(c, share, conf):
             run(["cp", "-r", os.path.join(tree, d), TREE + "/"])
         c.check("the controller installed is this tree's", sha256(rx) == sha256(os.path.join(tree, "tools", "gale_rx.py")),
                 gale_rx_sha256=sha256(rx))
+    # install_gale_key.sh installs tools/gale_msg.py beside gale_key.py, and that file is mARScom-web's: this repo
+    # has none. On a station it comes from the installed tree, where build_tree put it (scripts/install.sh, the
+    # station-files.txt copy) and where scripts/station_radio.py copies the key modules from. So the test takes
+    # the image's own installed copy into its extract; it is the same file in green and red.
+    msg = os.path.join(tree, "tools", "gale_msg.py")
+    if not os.path.exists(msg):
+        src_msg = os.path.join(TREE, "tools", "gale_msg.py")
+        if not os.path.isfile(src_msg):
+            raise CannotRun(f"{src_msg} is not in the image: install_gale_key.sh needs tools/gale_msg.py")
+        shutil.copyfile(src_msg, msg)
+        c.note("tools/gale_msg.py for install_gale_key.sh, from the image's installed tree", src=src_msg,
+               sha256=sha256(msg))
     r = run(["bash", os.path.join(tree, "scripts", "install_gale_key.sh"), "--ptt-line", "rts", "--audio-card",
              "LateProofNone", "--audio-group", "audio", "--scu17-serial", "LATEPROOF148"], timeout=300, check=False)
     c.note("install_gale_key.sh", exit=r.returncode, tail=r.stdout[-1500:])
