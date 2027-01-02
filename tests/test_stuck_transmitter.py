@@ -265,11 +265,11 @@ class StuckTransmitter(SNK.NoKey):
         limit = self.UNKEY_S + self.ALLOW_S
         off = self.wait_off(t0 + 150)
         self.assertIsNotNone(off, "PTT stayed on")
+        print(f"{case}: to ptt off: {(off['t'] - t0) * 1000:.0f} ms, by {self.who(off)}", flush=True)
+        self.assertLessEqual(off["t"] - t0, limit)  # before the wait: a key cut too late may leave no key-down record
         self.a.wait(lambda: self.logged("key-down"), "the key-down record")
         down = self.logged("key-down")[0]
-        print(f"{case}: to ptt off: {(off['t'] - t0) * 1000:.0f} ms, by {self.who(off)}; {down['by']}: "
-              f"{down['reason']!r}", flush=True)
-        self.assertLessEqual(off["t"] - t0, limit, down)
+        print(f"{case}: {down['by']}: {down['reason']!r}", flush=True)
         self.assertEqual((self.who(off), down["by"], down["reason"]), ("gale-key", "gale-key", reason))
         self.assertEqual(self.logged("watchdog-unkey"), [])
         self.failed(case, why_in_message)
