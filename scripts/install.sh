@@ -226,6 +226,57 @@ die() {  # die WHY [LINES]; LINES are a command or settings to copy, and each st
 }
 would() { printf '  would %s\n' "$*"; }
 
+# Another program can hold the package system, and an update window takes the keyboard while a password is typed.
+# Both are looked for, read only. Nothing here stops or changes a program.
+LOCKS=(/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock)
+LOCK_LOOK=2  # seconds between two looks while a package command runs
+program_name() {  # program_name PID: what the person knows the program as
+    local a argv=()
+    { mapfile -d '' -t argv <"/proc/$1/cmdline"; } 2>/dev/null
+    for a in "${argv[@]:0:4}"; do
+        case ${a##*/} in
+            mintUpdate | mintUpdate.py | mintupdate) echo "the Update Manager"; return ;;
+            update-manager) echo "the Software Updater"; return ;;
+            unattended-upgrade | unattended-upgrades) echo "the work of the automatic updates"; return ;;
+            synaptic) echo "the Synaptic Package Manager"; return ;;
+            apt | apt-get | aptitude | dpkg) echo "another installation program"; return ;;
+        esac
+    done
+    echo "another program"
+}
+ours() {  # ours PID: this run started it
+    local p=$1 key value
+    while ((p > 1)); do
+        ((p != $$)) || return 0
+        value=0
+        while read -r key value _; do [[ $key != PPid: ]] || break; done 2>/dev/null <"/proc/$p/status"
+        [[ $key == PPid: ]] || return 1
+        p=$value
+    done
+    return 1
+}
+lock_holder() {  # the name of a program, not of this run, that holds a package lock; empty when none does
+    local f maj min ino pid at _n _kind _how _mode
+    for f in "${LOCKS[@]}"; do
+        read -r maj min ino < <(stat -c '%Hd %Ld %i' "$f" 2>/dev/null) || continue
+        # A line "-> ..." is a program that waits. Its fields are shifted and never match.
+        while read -r _n _kind _how _mode pid at _; do
+            # A btrfs folder shows a device of its own (major 0) that the list of locks does not have.
+            [[ $at == "$(printf '%02x:%02x:%d' "$maj" "$min" "$ino")" || ($maj == 0 && $at == *:"$ino") ]] || continue
+            ((pid > 0)) && ! ours "$pid" || continue
+            program_name "$pid"
+            return
+        done </proc/locks
+    done
+}
+update_window() {  # the name of an update program that runs, with or without a window; empty when none does
+    local d name
+    for d in /proc/[0-9]*; do
+        name=$(program_name "${d#/proc/}")
+        case $name in "the Update Manager" | "the Software Updater") echo "$name"; return ;; esac
+    done
+}
+
 # While a command runs for a long time, the screen says so: after PROGRESS_FIRST seconds, then each GAP seconds. Only a
 # run on a terminal does this, and only on the screen: the log and the output that a program reads do not change.
 PROGRESS=0 PROGRESS_FIRST=30 TICKER='' GAP=0
@@ -245,12 +296,25 @@ progress_what() {  # progress_what COMMAND...: what it does, in plain words
 # The lines of one command, until its input ends. No process of its own waits: read does, so nothing can stay behind,
 # also when the installer is killed. A sudo command can wait for a password, and then it does not work yet.
 progress_lines() {  # progress_lines WHAT FIRST_WORD
-    local start=$SECONDS s t ask=0
+    local start=$SECONDS s t ask=0 next wait held seen=''
     [[ $2 != sudo ]] || ask=1
     GAP=$PROGRESS_FIRST
+    next=$((start + GAP))
     while true; do
-        read -r -t "$GAP"
+        wait=$GAP
+        [[ $1 != packages ]] || wait=$LOCK_LOOK
+        read -r -t "$wait"
         (($? > 128)) || return 0
+        if [[ $1 == packages ]]; then
+            held=$(lock_holder)
+            if [[ -n $held && $held != "$seen" ]]; then
+                printf '  The installer waits: %s holds the package system.\n' "$held"
+                printf '  Close it, or wait until it has ended. The installer then goes on by itself.\n'
+                printf '  It waits at most 10 minutes.\n'
+            fi
+            seen=$held
+            ((SECONDS >= next)) || continue
+        fi
         s=$((SECONDS - start))
         if ((s < 60)); then t="$s seconds"
         elif ((s < 3600)); then t="$((s / 60)) min"
@@ -263,6 +327,7 @@ progress_lines() {  # progress_lines WHAT FIRST_WORD
             printf '  The installer still works: %s. Time: %s.\n' "$1" "$t"
         fi
         progress_gap "$s"
+        next=$((SECONDS + GAP))
     done
 }
 # The command gets 7>&-: the lines end when the installer closes 7. Its standard input does not change.
@@ -623,6 +688,15 @@ receiver_preflight() {
         die "The SDRplay installer file is not the pinned API 3.15.2 for Linux. Nothing was changed."
 }
 
+updates_preflight() {  # before the first change
+    local name hint=''
+    name=$(lock_holder)
+    [[ -n $name ]] || name=$(update_window)
+    [[ -n $name ]] || return 0
+    [[ $name != "the Update Manager" ]] || hint=" It can also run as a small icon next to the clock."
+    die "${name^} is open or at work.$hint Close it, or wait until it has ended. Then run the installer again. Nothing was changed."
+}
+
 check_0() {
     local id version
     ((EUID != 0)) || die "Do not run this script as root. Run it as the station user."
@@ -647,6 +721,7 @@ check_0() {
             die "A message core that this script did not install is here. It is not changed."
     fi
     [[ ! -e /srv/greybeard-store ]] || say "  /srv/greybeard-store is there. Nothing in it is changed or removed."
+    ((DRY)) || updates_preflight
     receiver_preflight
     [[ -z $MELPE_SRC ]] || grep -qs gale_melpe_stream "$MELPE_SRC/CMakeLists.txt" ||
         die "--melpe-source: $MELPE_SRC holds no CMakeLists.txt of the MELPe stream library. Nothing was changed."
