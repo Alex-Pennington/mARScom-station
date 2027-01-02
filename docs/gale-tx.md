@@ -32,8 +32,8 @@ A send carries its own service. The station-wide transmit world retires (#18 sec
 value for one release. gale-tx is installed alone and reads no table. Whether a service may key,
 and where, is the station controller's decision from the service's table, made before the key
 (`docs/station-controller.md`). Without `--service`, gale-tx writes the WAV untagged, as
-before. gale-voice passes it through (`gale-voice send --service S`), and gale-term's Voice
-view sets it. `tests/test_gale_tx.py` tests it, with a stand-in backend; `tests/run_all.py`
+before. gale-voice passes it through (`gale-voice send --service S`).
+`tests/test_gale_tx.py` tests it, with a stand-in backend; `tests/run_all.py`
 runs it as `gale_tx_world.tests_ok`.
 
 ## Output

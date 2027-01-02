@@ -12,7 +12,7 @@ status), until it reads clock "wwv" with a WWV block run and the fix's time; its
 a JSON line says what the scanner read. Exit 0 when every check holds, 1 when one does not, 2 on bad use.
 
 The stand-in decodes nothing: whether a real wwv_live finds a fix on the air is the station's, shown by the scanner's
-`clock` field (docs/gale-term.md, status) and the health check (tools/ale_health.py). Test-only frequencies.
+`clock` field and the health check (tools/ale_health.py). Test-only frequencies.
 """
 import json
 import os

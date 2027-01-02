@@ -1931,8 +1931,7 @@ class ParallelUnits(unittest.TestCase):
                     [('unit:rx-offline', 'tests/test_m110d_stream.py')])
             self.assertEqual(launch.call_args.kwargs['env']['M110D_BIN'], expected)
 
-    CORE_VARS = {'tests/test_core_channels.py': 'GALE_REHEARSE_CORE', 'tests/test_gale_msg.py': 'PNA_CORE_BIN',
-                 'tests/test_gale_term.py': 'PNA_CORE_BIN'}
+    CORE_VARS = {'tests/test_core_channels.py': 'GALE_REHEARSE_CORE', 'tests/test_gale_msg.py': 'PNA_CORE_BIN'}
 
     def test_the_core_files_get_the_core_their_preflight_names(self):
         for path, var in self.CORE_VARS.items():

@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import subprocess
@@ -111,8 +112,9 @@ setpriv() { printf '%s\n' "$@" > "$L/scanner.args"; return 0; }
 
     def test_image_stages_the_shared_parser(self):
         script = (Path(REPO) / "scripts/build_image.sh").read_text()
-        tools = script.split("for t in gale_term.py", 1)[1].split("; do", 1)[0]
-        self.assertIn("sdr_input.py", tools.split())
+        loop = re.search(r'^ +for t in ((?:[^\n]*\\\n)*[^\n]*); do\n\s+echo "\$t"\n +done > "\$PLAN/tools"', script, re.M)
+        self.assertIsNotNone(loop, "the loop that installs tools/ into the image was not found")
+        self.assertIn("sdr_input.py", loop.group(1).replace("\\\n", " ").split())
 
 
 if __name__ == "__main__":

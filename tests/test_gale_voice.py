@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Tests for tools/gale_voice.py (Codec2 voice as a 110A payload) and gale-term's Voice
-view (w).
+"""Tests for tools/gale_voice.py (Codec2 voice as a 110A payload).
 
   python3 -I tests/test_gale_voice.py
 
@@ -9,9 +8,8 @@ Most tests run c2enc, c2dec and gale-tx as stand-ins written here, so they need 
 and no modem. VoiceLoopback runs the real ones: Codec2 from GALE_CODEC2_ROOT (or
 GALE_C2ENC/GALE_C2DEC, or c2enc and c2dec on PATH) and m110a_tx_file and m110a_rx from
 GALE_M110A_TX_FILE and GALE_M110A_RX (or ~/.local/lib/greybeard-ale); it is skipped
-without them. Every fixture is made in a fresh directory under $TMPDIR. Stations and
-channels are made up, as in tests/test_gale_term.py. Audio is played only to ALSA's null
-device.
+without them. Every fixture is made in a fresh directory under $TMPDIR. Channels are made
+up. Audio is played only to ALSA's null device.
 """
 import hashlib
 import json
@@ -29,13 +27,63 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(REPO, "tools"))
 sys.path.insert(0, HERE)
 
-import gale_ctl  # noqa: E402
-import gale_term  # noqa: E402
 import gale_voice  # noqa: E402
-import test_gale_term as tgt  # noqa: E402  (fixtures: ScreenBase, modems_capture, verdict, FAKE_GALE_TX)
 
 VOICE = os.path.join(REPO, "tools", "gale_voice.py")
 HEADER = b"\xc0\xde\xc2\x01\x02\x05\x00"  # Codec2 1.2, mode 5 (1200), no flags
+FAKE_KHZ = 1234.5  # fake channel
+
+
+class Base(unittest.TestCase):
+    """A fresh directory under $TMPDIR for each test."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="gale_voice_")
+        self.addCleanup(shutil.rmtree, self.d)
+        self.now = time.time()
+
+    def path(self, *p):
+        q = os.path.join(self.d, *p)
+        os.makedirs(os.path.dirname(q), exist_ok=True)
+        return q
+
+    def write(self, rel, text):
+        p = self.path(rel)
+        with open(p, "w") as f:
+            f.write(text)
+        return p
+
+
+def modem_backends():
+    """The real gale-tx backend and m110a_rx, where scripts/install_dev_modem.sh puts them or
+    where GALE_M110A_TX_FILE and GALE_M110A_RX point."""
+    lib = os.path.expanduser("~/.local/lib/greybeard-ale")
+    tx_file = os.environ.get("GALE_M110A_TX_FILE", os.path.join(lib, "m110a_tx_file"))
+    rx = os.environ.get("GALE_M110A_RX", os.path.join(lib, "m110a-build", "bin", "m110a_rx"))
+    ok = all(os.access(p, os.X_OK) for p in (tx_file, rx))
+    try:
+        import numpy  # noqa: F401
+        import scipy  # noqa: F401
+    except ImportError:
+        ok = False
+    return ok, tx_file, rx
+
+
+# A stand-in for gale-tx (docs/gale-tx.md): its arguments, its JSON line, its exit status.
+FAKE_GALE_TX = """#!{exe}
+import json, sys
+a = sys.argv[1:]
+arg = lambda k: a[a.index(k) + 1]
+with open(arg("--out") + ".argv", "w") as f:
+    json.dump(a, f)
+data = open(arg("--in"), "rb").read()
+if b"REFUSE" in data:
+    sys.stderr.write("gale-tx: the payload holds the 110A EOM bit pattern\\n")
+    sys.exit(2)
+with open(arg("--out"), "wb") as f:
+    f.write(b"RIFF" + bytes(40))
+print(json.dumps({{"out": arg("--out"), "mode": arg("--mode"), "bytes": len(data), "seconds": 1.0, "sha256": "0"}}))
+"""
 
 
 def c2(frames, fill=0x5A):
@@ -124,7 +172,7 @@ class FakeCoders:
         self.set_env({"GALE_C2ENC": self.path("bin", "none-c2enc"), "GALE_C2DEC": self.path("bin", "none-c2dec"),
                       "GALE_CODEC2_ROOT": None})
 
-    def fake_tx(self, text=tgt.FAKE_GALE_TX):
+    def fake_tx(self, text=FAKE_GALE_TX):
         return self.script("gale-tx", text)
 
 
@@ -153,7 +201,7 @@ class Payload(unittest.TestCase):
         self.assertEqual(6 * 8 / 0.040, 1200)
 
 
-class Cli(tgt.Base, FakeCoders):
+class Cli(Base, FakeCoders):
     """gale-voice from the shell, with stand-in coders."""
 
     def run_voice(self, *args):
@@ -263,258 +311,19 @@ class Cli(tgt.Base, FakeCoders):
         self.assertFalse(os.path.exists(self.path("r.bin")) or os.path.exists(self.path("r.wav")))
 
 
-class VoiceView(tgt.ScreenBase, FakeCoders):
-    """gale-term's Voice view (w): voice heard, played; a WAV sent to the queue."""
-
-    NAME = "20000101T000000Z_1234.5kHz"
-
-    def heard(self, frames=10, name=None):
-        n = name or self.NAME
-        voice, binary = c2(frames), b"\x00\x01HIDDEN\xfe\xff"
-        tgt.modems_capture(self, n, [tgt.verdict("1200S", 2.0, n + ".m110a.1.bin", voice),
-                                     tgt.verdict("600S", 9.0, n + ".m110a.2.bin", binary)],
-                           payloads=[(n + ".m110a.1.bin", voice), (n + ".m110a.2.bin", binary)])
-        return voice
-
-    def test_heard_in_messages_and_voice(self):
-        self.no_coders()
-        self.heard(frames=50)
-        _, out = self.screen(size=(120, 40))
-        self.assertIn("+- MESSAGES 2", out)
-        self.assertIn("voice Codec2 1200, 2.0 s", out)
-        self.assertIn("10 bytes binary", out)
-        a, out = self.screen(view="voice")
-        lines = out.splitlines()
-        self.assertEqual(len(lines), 25)
-        self.assertTrue(all(len(l) <= 80 for l in lines), [l for l in lines if len(l) > 80])
-        self.assertIn("GALE-TERM  Voice (Codec2, files only, nothing is keyed)", out)
-        self.assertIn("Heard (1)  < j/k", out)
-        row = next(l for l in lines if "voice Codec2" in l)
-        self.assertTrue(row.lstrip().startswith(">"), row)
-        self.assertIn("110A 1200S", row)
-        self.assertNotIn("HIDDEN", out)
-        self.assertNotIn("bytes binary", out)  # only voice is listed here
-        self.assertIn("off: Codec2 not found", out)
-        # The keys wrap onto the last two rows at 80 columns, q on the second (ed86fd5).
-        self.assertIn("Tab list  j/k pick  a play  s stop  1-3 mode  Enter send", lines[-2])
-        self.assertIn("q quit", lines[-1])
-
-    def test_legacy_m110a_json_voice(self):
-        self.no_coders()
-        voice = c2(25)
-        cap = "captures/" + self.NAME
-        self.write(cap + ".wav", "RIFF")
-        self.write(cap + ".json", json.dumps({"utc_start_unix": self.now - 60, "khz": tgt.FAKE_KHZ}))
-        self.write(cap + ".m110a.json", json.dumps({"messages": [{"mode": "2400S", "success": 1, "start_s": 1.0,
-                                                                  "hex": voice.hex()}]}))
-        a, out = self.screen(view="voice")
-        self.assertIn("Heard (1)", out)
-        self.assertIn("voice Codec2 1200, 1.0 s", out)
-        self.assertEqual(a._voice_rx[0]["c2"], voice)
-
-    def test_without_the_module(self):
-        self.heard()
-        old = gale_term.gale_voice
-        gale_term.gale_voice = None
-        try:
-            _, out = self.screen(size=(120, 40))
-            self.assertIn("67 bytes binary", out)  # shown as before: binary
-            _, out = self.screen(view="voice")
-            self.assertIn("off: gale_voice.py is not installed beside gale_term.py", out)
-            self.assertIn("Heard: none yet", out)
-        finally:
-            gale_term.gale_voice = old
-
-    def test_play_decodes_once(self):
-        self.fake_coders()
-        voice = self.heard(frames=5)
-        a = gale_term.parse_args(["--dir", self.d, "--audio-device", "null"])
-        self.assertEqual(a.voice_dir, os.path.join(self.d, "voice"))
-        gale_term.key(a, None, ord("w"))
-        self.assertEqual(a._view, "voice")
-        self.screen(a=a)
-        aplay = gale_ctl.aplay_path()
-        gale_term.key(a, None, ord("a"))
-        out = os.path.join(a.voice_dir, "rx", hashlib.sha256(voice).hexdigest()[:20] + ".wav")
-        self.assertTrue(os.path.isfile(out))
-        with wave.open(out, "rb") as w:
-            self.assertEqual((w.getframerate(), w.getnframes()), (8000, 5 * 320))
-        if aplay:
-            self.assertIsNotNone(a._player, a._msg)
-            self.assertEqual(a._player.wait(timeout=10), 0)
-            self.assertTrue(a._msg.startswith("playing voice"), a._msg)
-        else:
-            self.assertIn("aplay not found", a._msg)
-        before = os.stat(out).st_mtime_ns
-        gale_term.key(a, None, ord("a"))
-        self.assertEqual(os.stat(out).st_mtime_ns, before)  # decoded once
-        gale_term.key(a, None, ord("s"))
-        self.assertEqual(a._msg, "stopped")
-        self.assertIsNone(a._player)
-        # Nothing was written beside the captures.
-        self.assertEqual(sorted(n for n in os.listdir(self.path("captures")) if n.endswith(".wav")),
-                         [self.NAME + ".wav"])
-
-    def test_play_without_codec2(self):
-        self.no_coders()
-        self.heard()
-        a, _ = self.screen(view="voice")
-        gale_term.voice_play(a)
-        self.assertIn("Codec2 not found", a._msg)
-        self.assertIsNone(a._player)
-        self.assertFalse(os.path.exists(os.path.join(a.voice_dir, "rx")))
-
-    def finish(self, a):
-        end = time.time() + 60
-        while a._voice_job and time.time() < end:
-            gale_term.voice_poll(a)
-            time.sleep(0.05)
-        self.assertIsNone(a._voice_job)
-
-    def test_send_from_a_wav(self):
-        self.fake_coders()
-        write_wav(self.path("voice", "in", "a-first.wav"), 1.0)
-        write_wav(self.path("voice", "in", "b-second.wav"), 2.0, freq=300)
-        a = gale_term.parse_args(["--dir", self.d, "--gale-tx", self.fake_tx()])
-        _, out = self.screen(a=a, view="voice")
-        self.assertIn("> a-first.wav", out)
-        self.assertIn("1.0 s, 8000 Hz, mono", out)
-        self.assertIn("[1] 1200S <", out)
-        for k in (9, ord("j"), ord("2")):  # Tab to the WAVs, down to the second, 1200L
-            gale_term.voice_key(a, k)
-        self.assertEqual((a._voice_focus, os.path.basename(a._vsel_src), a._voice_mode), ("src", "b-second.wav", "1200L"))
-        gale_term.voice_key(a, 13)
-        self.finish(a)
-        self.assertFalse(a._voice_err, a._voice_msg)
-        self.assertIn("queued, not keyed: stage 6a", a._voice_msg)
-        names = sorted(n for n in os.listdir(a.tx_dir) if not n.endswith(".argv"))
-        stem = names[0][:-4]
-        self.assertRegex(stem, r"^\d{8}T\d{6}Z-1200L-voice$")
-        self.assertEqual(names, [stem + s for s in (".bin", ".json", ".wav")])
-        with open(os.path.join(a.tx_dir, stem + ".bin"), "rb") as f:
-            self.assertEqual(gale_voice.info(f.read())["frames"], 50)
-        with open(os.path.join(a.tx_dir, stem + ".wav.argv")) as f:
-            argv = json.load(f)  # 6a run 6: the Voice view asks gale-tx for -10 dBFS peak
-        self.assertEqual(argv[argv.index("--level-dbfs") + 1], "-10")
-        with open(os.path.join(a.tx_dir, stem + ".json")) as f:
-            rec = json.load(f)
-        self.assertEqual((rec["mode"], rec["state"], rec["gale_tx"]["codec2"]["seconds"]),
-                         ("1200L", "queued, not keyed: stage 6a", 2.0))
-        _, out = self.screen(a=a, view="voice")
-        self.assertIn("Queued voice (1)", out)
-        self.assertIn("110A 1200L queued, not keyed: stage 6a: voice Codec2 1200, 2.0 s", out)
-        self.assertIn("Heard: none yet", out)  # our own send is not voice heard
-        _, out = self.screen(a=a, size=(160, 40))
-        self.assertIn("sent         110A 1200L queued, not keyed: stage 6a: voice Codec2 1200, 2.0 s", out)
-        # A queued voice WAV is never played: a in the Voice view plays only voice heard.
-        gale_term.voice_key(a, ord("a"))
-        self.assertIsNone(a._player)
-        self.assertEqual(a._msg, "no voice heard to play")
-
-    def test_send_refusals(self):
-        a = gale_term.parse_args(["--dir", self.d, "--gale-tx", self.fake_tx()])
-        self.no_coders()
-        self.screen(a=a, view="voice")
-        gale_term.voice_send_start(a)
-        self.assertIn("Codec2 not found", a._voice_msg)
-        self.fake_coders()
-        self.screen(a=a, view="voice")
-        gale_term.voice_send_start(a)
-        self.assertEqual(a._voice_msg, f"no WAV to send in {a.voice_in}")
-        self.write("voice/in/bad.wav", "not a wav")
-        _, out = self.screen(a=a, view="voice")
-        self.assertIn("bad.wav", out)
-        self.assertIn("not a PCM WAV", out)
-        gale_term.voice_send_start(a)
-        self.assertEqual(a._voice_msg, "bad.wav: not a PCM WAV")
-        self.assertTrue(a._voice_err)
-        self.assertFalse(os.path.exists(a.tx_dir))
-        # gale-tx refusing the bits: nothing is queued, the reason is shown.
-        write_wav(self.path("voice", "in", "good.wav"), 0.5)
-        a.gale_tx = self.fake_tx(FAKE_TX_REFUSES)
-        self.screen(a=a, view="voice")
-        a._vsel_src = self.path("voice", "in", "good.wav")
-        gale_term.voice_send_start(a)
-        self.finish(a)
-        self.assertTrue(a._voice_err)
-        self.assertIn("voice not sent", a._voice_msg)
-        self.assertIn("EOM bit pattern", a._voice_msg)
-        self.assertEqual([n for n in os.listdir(a.tx_dir) if not n.endswith(".argv")], [])
-
-    def test_quit_stops_a_running_send(self):
-        self.fake_coders()
-        write_wav(self.path("voice", "in", "s.wav"), 0.5)
-        slow = self.script("slow-tx", f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
-        a = gale_term.parse_args(["--dir", self.d, "--gale-tx", slow])
-        self.screen(a=a, view="voice")
-        gale_term.voice_send_start(a)
-        self.assertIsNotNone(a._voice_job)
-        _, out = self.screen(a=a, view="voice")
-        self.assertIn("gale-voice writing", out)
-        gale_term.stop_voice(a)
-        self.assertIsNone(a._voice_job)
-        self.assertEqual(os.listdir(a.tx_dir), [])
-
-    def test_keys_and_view(self):
-        self.no_coders()
-        for i in range(3):
-            self.heard(name=f"2000010{i + 1}T000000Z_1234.5kHz")
-        a = gale_term.parse_args(["--dir", self.d])
-        for k, v in ((ord("w"), "voice"), (ord("w"), "main"), (ord("w"), "voice"), (27, "main"), (ord("w"), "voice")):
-            gale_term.key(a, None, k)
-            self.assertEqual(a._view, v)
-        _, out = self.screen(a=a)
-        self.assertIn("Heard (3)", out)
-        first, caps = a._vsel_rx, (a._sel, a._sel_wav)
-        gale_term.key(a, None, ord("j"))
-        self.assertNotEqual(a._vsel_rx, first)
-        self.assertEqual(a._vsel_rx, gale_term.rx_key(a._voice_rx[1]))
-        for _ in range(5):
-            gale_term.key(a, None, ord("j"))
-        self.assertEqual(a._vsel_rx, gale_term.rx_key(a._voice_rx[2]))  # stops at the end
-        gale_term.key(a, None, ord("3"))
-        self.assertEqual(a._voice_mode, "2400S")
-        self.assertEqual((a._sel, a._sel_wav), caps)  # j/k here never moved the capture pick
-        r = subprocess.run([sys.executable, "-I", tgt.TOOL, "--dir", self.d, "--once", "--view", "voice"],
-                           capture_output=True, text=True, timeout=30)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("GALE-TERM  Voice", r.stdout)
-
-    def test_main_key_line_and_help(self):
-        _, out = self.screen()
-        self.assertIn("w voice", out.splitlines()[-1])
-        _, out = self.screen(view="help")
-        self.assertIn("w  voice (Codec2)", out)
-        _, out = self.screen(view="settings", size=(200, 40))
-        self.assertIn("voice           ", out)
-        self.assertIn("voice to send   WAVs in " + os.path.join(self.d, "voice", "in"), out)
-
-    def test_voice_dir_is_never_the_captures_dir(self):
-        import contextlib
-        import io
-        err = io.StringIO()
-        with self.assertRaises(SystemExit), contextlib.redirect_stderr(err):
-            gale_term.parse_args(["--dir", self.d, "--voice-dir", os.path.join(self.d, "captures")])
-        self.assertIn("--voice-dir must not be the captures directory", err.getvalue())
-
-    def test_curses(self):
-        text = tgt.Curses.run_pty(self, "linux", ["w", "\t", "j", "2"], expect="Codec2 voice over 110A")
-        self.assertIn("Heard", text)
-
-
 def real_chain():
     """Real Codec2 and the modem programs, or None."""
-    ok, tx_file, rx = tgt.modem_backends()
+    ok, tx_file, rx = modem_backends()
     return (tx_file, rx) if ok and gale_voice.found() else None
 
 
 @unittest.skipUnless(real_chain(), "needs Codec2 (GALE_CODEC2_ROOT or c2enc/c2dec) and m110a_tx_file, m110a_rx")
-class VoiceLoopback(tgt.ScreenBase):
-    """The M7 Codec2 exit through the screen, no radio: a speech WAV picked in the Voice
-    view, sent (Codec2 1200, real gale-tx) to the queue; the queued WAV goes in as a
-    capture, tools/modem_verdict.py receives it with m110a_rx; the Voice view lists it as
-    heard, a decodes it, and the decoded speech equals a direct decode of the sent bits.
-    Speech: tests/make_speech_wav.py (synthetic, this repository's licence)."""
+class VoiceLoopback(Base, FakeCoders):
+    """The M7 Codec2 exit, no radio: a speech WAV sent with gale-voice (Codec2 1200, the real
+    gale-tx) to a WAV; the WAV goes in as a capture, tools/modem_verdict.py receives it with
+    m110a_rx bit-exact, and gale-voice decodes what was received to the same speech as a direct
+    decode of the sent bits. Speech: tests/make_speech_wav.py (synthetic, this repository's licence)."""
+    run_voice = Cli.run_voice
 
     def test_voice_comes_back(self):
         tx_file, rx = real_chain()
@@ -523,56 +332,37 @@ class VoiceLoopback(tgt.ScreenBase):
                             "--speech-from", "0.3", "--speech-to", "7.7", "--snr-db", "40", "--seed", "3"],
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
-        a = gale_term.parse_args(["--dir", self.d, "--gale-tx", os.path.join(REPO, "tools", "gale_tx.py"),
-                                  "--audio-device", "null"])
-        old = os.environ.get("GALE_M110A_TX_FILE")
-        os.environ["GALE_M110A_TX_FILE"] = tx_file
-        try:
-            self.screen(a=a, view="voice")
-            gale_term.voice_send_start(a)
-            end = time.time() + 300
-            while a._voice_job and time.time() < end:
-                gale_term.voice_poll(a)
-                time.sleep(0.1)
-        finally:
-            if old is None:
-                os.environ.pop("GALE_M110A_TX_FILE")
-            else:
-                os.environ["GALE_M110A_TX_FILE"] = old
-        self.assertFalse(a._voice_err, a._voice_msg)
-        stem = next(n[:-4] for n in os.listdir(a.tx_dir) if n.endswith(".wav"))
-        with open(os.path.join(a.tx_dir, stem + ".bin"), "rb") as f:
+        self.set_env({"GALE_M110A_TX_FILE": tx_file})
+        r = self.run_voice("send", "--in", sp, "--mode", "1200S", "--payload", self.path("tx", "v.bin"),
+                           "--out", self.path("tx", "v.wav"), "--gale-tx", os.path.join(REPO, "tools", "gale_tx.py"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(self.path("tx", "v.bin"), "rb") as f:
             sent = f.read()
         self.assertEqual(gale_voice.info(sent)["frames"], 200)
         name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(self.now - 120)) + "_1234.5kHz"
-        shutil.copy(os.path.join(a.tx_dir, stem + ".wav"), self.path("captures", name + ".wav"))
+        shutil.copy(self.path("tx", "v.wav"), self.path("captures", name + ".wav"))
         self.write(f"captures/{name}.json", json.dumps({"utc_start_unix": self.now - 120, "seconds": 9,
-                                                        "trigger": "after-link", "rate": 8000, "khz": tgt.FAKE_KHZ}))
+                                                        "trigger": "after-link", "rate": 8000, "khz": FAKE_KHZ}))
         r = subprocess.run([sys.executable, "-I", os.path.join(REPO, "tools", "modem_verdict.py"), "--m110a", rx,
                             "--m110d", os.path.join(self.d, "no-m110d"), self.path("captures", name + ".wav")],
                            capture_output=True, text=True, timeout=600)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        with open(self.path("captures", name + ".m110a.1.bin"), "rb") as f:
+        heard = self.path("captures", name + ".m110a.1.bin")
+        with open(heard, "rb") as f:
             self.assertEqual(f.read(), sent)  # bit-exact
-        _, out = self.screen(a=a, view="voice")
-        self.assertIn("Heard (1)", out)
-        self.assertIn("110A 1200S", out)
-        self.assertIn("voice Codec2 1200, 8.0 s", out)
-        gale_term.voice_key(a, ord("a"))
-        got = os.path.join(a.voice_dir, "rx", hashlib.sha256(sent).hexdigest()[:20] + ".wav")
-        self.assertTrue(os.path.isfile(got), a._msg)
-        if a._player:
-            a._player.wait(timeout=30)
+        self.assertEqual(gale_voice.describe(sent), "voice Codec2 1200, 8.0 s")
+        got = self.path("rx", hashlib.sha256(sent).hexdigest()[:20] + ".wav")
+        r = self.run_voice("decode", heard, got)
+        self.assertEqual(r.returncode, 0, r.stderr)
         direct = self.path("direct.wav")
         gale_voice.decode(sent, direct)
         self.assertEqual(pcm_of(got), pcm_of(direct))
         self.assertEqual(len(pcm_of(got)), 2 * 8 * 8000)
 
 
-class VoiceService(tgt.ScreenBase, FakeCoders):
+class VoiceService(Base, FakeCoders):
     """#18 section 2: a send carries its own service. gale-voice passes --service to gale-tx,
-    which tags the burst; gale-term's Voice view writes WAVs of --service and tags what it queues."""
-    finish = VoiceView.finish
+    which tags the burst."""
     run_voice = Cli.run_voice
 
     def test_cli_passes_the_service_and_the_real_gale_tx_refuses_tx_world(self):
@@ -590,26 +380,6 @@ class VoiceService(tgt.ScreenBase, FakeCoders):
                            "--tx-world", "test-svc")
         self.assertEqual(r.returncode, 2, r.stderr)  # retired
         self.assertFalse(os.path.exists(self.path("x.bin")) or os.path.exists(self.path("x.wav")))
-
-    def test_voice_view_tags_and_refuses(self):
-        self.fake_coders()
-        write_wav(self.path("voice", "in", "a.wav"), 1.0)
-        a = gale_term.parse_args(["--dir", self.d, "--gale-tx", self.fake_tx(), "--service", "no-such"])
-        self.screen(a=a, view="voice")
-        gale_term.voice_key(a, 13)
-        self.assertIsNone(a._voice_job)
-        self.assertIn("not written: no table for service `no-such`", a._voice_msg)
-        a = gale_term.parse_args(["--dir", self.d, "--gale-tx", self.fake_tx()])
-        self.screen(a=a, view="voice")
-        gale_term.voice_key(a, 13)
-        self.finish(a)
-        self.assertFalse(a._voice_err, a._voice_msg)
-        stem = [n for n in os.listdir(a.tx_dir) if n.endswith(".json")][0][:-5]
-        with open(os.path.join(a.tx_dir, stem + ".wav.argv")) as f:
-            argv = json.load(f)
-        self.assertEqual(argv[argv.index("--service") + 1], tgt.SVC)
-        with open(os.path.join(a.tx_dir, stem + ".json")) as f:
-            self.assertEqual(json.load(f)["service"], tgt.SVC)
 
 
 # ---- the station voice step (tools/voice_leg.py): the source clip, its encoding, the pass ----------------------------
