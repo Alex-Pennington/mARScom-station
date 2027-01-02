@@ -879,6 +879,9 @@ class VoiceLegVerdict(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         with mock.patch.dict(os.environ, {"GALE_MELPE_STREAM": ""}), mock.patch.object(voice_leg, "REPO", d), \
                 mock.patch.object(voice_leg, "HERE", d):
+            os.environ.pop("MARSCOM_PRIVATE_VOICE", None)
+            self.assertIsNone(voice_leg.melpe_library(d))
+            os.environ["MARSCOM_PRIVATE_VOICE"] = "1"
             self.assertIsNone(voice_leg.melpe_library(d))
             lib = os.path.join(d, "libgale_melpe_stream.so")
             open(lib, "wb").close()
