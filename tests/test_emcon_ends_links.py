@@ -119,10 +119,16 @@ class EmconEndsLinks(SNK.NoKey):
         self.ok(cmd="emcon", on="Y")
         return t0
 
+    def judged_wait(self, gone, what):
+        """The wait that the case judges: that the link or call does not go is a failure, not a fault of the stand."""
+        try:
+            self.a.wait(gone, what, timeout=30)
+        except self.rt.StandError as e:
+            self.fail(f"the link or call was not ended by EMCON: {e}")
+
     def ended(self, case, t0):
         """The link or call and its claim are gone within the limit."""
-        self.a.wait(lambda: not self.linked() and not self.claimed() and not self.made(), "the end at EMCON",
-                    timeout=30)
+        self.judged_wait(lambda: not self.linked() and not self.claimed() and not self.made(), "the end at EMCON")
         took = time.time() - t0
         print(f"{case}: EMCON on to link and claim gone: {took:.2f} s", flush=True)
         self.assertLessEqual(took, self.ENDS_WITHIN_S)
@@ -311,7 +317,7 @@ class EmconEndsLinks(SNK.NoKey):
         self.waiting_call(signal)
         t0 = time.time()
         self.ok(cmd="emcon", on="Y")
-        self.a.wait(lambda: not self.claimed(), "the end of the waiting call", timeout=30)
+        self.judged_wait(lambda: not self.claimed(), "the end of the waiting call")
         took = time.time() - t0
         last = self.status()["ale"]["last"][0]
         print(f"link 3: EMCON on to claim gone: {took:.2f} s; status.ale.last: {last.get('result')}, "
