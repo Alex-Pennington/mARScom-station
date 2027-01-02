@@ -44,9 +44,9 @@ class EmconEndsLinks(SNK.NoKey):
     # last_activity + twa_ms; Twa, MIL-STD-188-141B A.5.5.3.5.2).
     TWA_S = 30
     # Nothing keys after the release, watched this long. It is over every time after which one of the programs
-    # acts by itself: the ALE wait Twa 30 s (MIL-STD-188-141B A.5.5.3.5.2, ale-link) and the TWAS wait after it, 10 s (tools/ale_ctl.py
-    # TWAS_WAIT_S); the node's link time limit on the stand, 60 s (tests/rt_stand.py S5066_STAND); the wait of the
-    # controller's tuner child, 40 s (tools/gale_rx.py CORE_TIMEOUT_S).
+    # acts by itself: the ALE wait Twa 30 s (MIL-STD-188-141B A.5.5.3.5.2, ale-link) and the TWAS wait after it,
+    # 10 s (tools/ale_ctl.py TWAS_WAIT_S); the node's link time limit on the stand, 60 s (tests/rt_stand.py
+    # S5066_STAND); the wait of the controller's tuner child, 40 s (tools/gale_rx.py CORE_TIMEOUT_S).
     WATCH_S = 75
 
     @classmethod
