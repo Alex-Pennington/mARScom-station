@@ -16,6 +16,7 @@ import station_values as sv  # noqa: E402
 
 # The hash of the files that the last reviewed apply installed. The operator may change them in the review.
 RECEIPT = "reviewed-values.sha256"
+CALL_CONFLICT = "The station has a different call. Reopen setup and keep the active call."
 
 
 def contacts(files):
@@ -141,7 +142,7 @@ class Review:
             self.differences.append("station call")
         else:
             if call and self.status.get("call") != call:
-                self.conflicts.append("The station has a different call. Reopen setup and keep the active call.")
+                self.conflicts.append(CALL_CONFLICT)
             status = api({"cmd": "status"})
             self.silent = status.get("emcon") is True
             if status.get("training"):
@@ -572,7 +573,8 @@ def main(top, state_dir):
         sv.write_private(os.path.join(state_dir, RECEIPT), sv.State.h(wanted))
         return result
     except sv.Refused as e:
-        print(e, file=sys.stderr)
+        from guided_setup import plain, wrap
+        print(wrap(plain(e)), file=sys.stderr)
     except (KeyboardInterrupt, EOFError):
         print("Cancelled. Reopen setup to check your values.", file=sys.stderr)
     except (OSError, ValueError, KeyError, TypeError):

@@ -94,6 +94,17 @@ class Calls(Base):
             sv.core({"appliance.conf": "station = TEST-B\n"}, d)
             self.assertIn("The call is the reason if this run ends with an error", sv.not_in_use(d)[1][-1])
 
+    def test_another_call_is_explained_one_time_and_within_80_columns(self):
+        with tempfile.TemporaryDirectory(dir=REPO) as d, mock.patch.object(sv, "wait_core", lambda: {"call": "TEST-A"}), \
+                mock.patch.object(sv, "api", lambda req: {"ok": True, "call": "TEST-A"}):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                sv.core({"appliance.conf": "station = TEST-B\n"}, d)
+                self.assertEqual(sv.main(["not-in-use", d]), 1)
+        text = out.getvalue()
+        self.assertEqual(" ".join(text.split()).count("another call") + text.count("names another one"), 1, text)
+        self.assertEqual([ln for ln in text.split("\n") if len(ln) > 80], [])
+
     def test_a_new_station_call(self):  # the cases of the message core's test_firststart
         for good in ("A1B", "ABCDEFGHIJ12", "STA-B", "TEST-A"):
             self.assertTrue(sv.own_call_ok(good), good)

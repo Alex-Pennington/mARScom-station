@@ -181,9 +181,12 @@ done
 if ((!VERIFY && !DRY && !UNDO)) && [[ $(realpath -m -- "$STATION_SRC")/ == "$(realpath -m -- "$TREE")"/* ]]; then
     again="the mARScom-station folder that you installed from"
     [[ ! -f $SRC/mARScom-station/scripts/install.sh ]] || again=$SRC/mARScom-station
-    echo "REFUSED: This is the installed copy of the program. An installation from it deletes its own files." >&2
-    echo "Nothing was changed. Start scripts/install.sh in $again." >&2
-    echo "If you do not have that folder: git clone $GIT_BASE/mARScom-station.git" >&2
+    echo "REFUSED: This is the installed copy of the program." >&2
+    echo "An installation from it deletes its own files." >&2
+    echo "Nothing was changed. Start scripts/install.sh in" >&2
+    echo "$again." >&2
+    echo "If you do not have that folder, get it with this command:" >&2
+    echo "  git clone $GIT_BASE/mARScom-station.git" >&2
     exit 2
 fi
 
@@ -514,10 +517,11 @@ version_refused() {  # version_refused PIN LAST_SENTENCE
     local head index=''
     head=$(own_head) || head=''
     [[ -n $INDEX_GIVEN || -z $head ]] || index=$(index_of "$head")
-    echo "REFUSED: This folder and the version list are not of the same version. $2"
+    echo "REFUSED: This folder and the version list are not of the same version."
+    echo "  $2"
     echo "  This folder is $(own_name) of mARScom-station: $OWN"
     echo "  The version list names version ${1:0:12}."
-    [[ -z $INDEX_GIVEN ]] || echo "  You gave this list with MARSCOM_INDEX_REF=$INDEX_GIVEN."
+    [[ -z $INDEX_GIVEN ]] || printf '  You gave this list with\n    MARSCOM_INDEX_REF=%s\n' "$INDEX_GIVEN"
     if [[ -n $index ]]; then
         echo "To install the version of this folder, type:"
         version_lines "export MARSCOM_INDEX_REF=$index"
@@ -528,8 +532,8 @@ version_refused() {  # version_refused PIN LAST_SENTENCE
     echo "To install the version that the list names, type:"
     version_of_list "$1"
     [[ -z $INDEX_GIVEN ]] || return 0  # a folder with no version gets this choice too
-    echo "To install the version of this folder, type this. Put the index version that came with your station"
-    echo "version in place of INDEX_VERSION:"
+    echo "To install the version of this folder, type this. Put the index version that"
+    echo "came with your station version in place of INDEX_VERSION:"
     version_lines "export MARSCOM_INDEX_REF=INDEX_VERSION"
 }
 # Compare this folder with the version that the list names. The run goes on, or ends here with exit 2.
@@ -600,13 +604,15 @@ version_verify() {
     VERSION_SKIP=$(other_files "$SRC/mARScom/station-files.txt")
     [[ -n $pin && $(own_head) != "$pin" ]] || return 0
     if ! own_has "$pin"; then
-        echo "Version: this folder is $(own_name). The installed version list names version ${pin:0:12}."
+        echo "Version: this folder is $(own_name)."
+        echo "The installed version list names version ${pin:0:12}."
         echo "  This folder does not hold that version, so the two are not compared."
         return 0
     fi
     ! same_files "$OWN" "$pin" || return 0
     { echo "The versions do not agree. This folder is $(own_name). The installed version list names version ${pin:0:12}."
-      echo "To update the station, see \"Update a station\" in docs/operator-setup.md."
+      echo "To update the station, see \"Update a station\" in"
+      echo "docs/operator-setup.md."
     } | tee "$STATE/version.cause"
     return 1
 }

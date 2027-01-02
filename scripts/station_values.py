@@ -29,6 +29,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import textwrap
 import tempfile
 import time
 import types
@@ -1224,8 +1225,7 @@ def core(files, state_dir):
         return 0
     elif call:  # a call is never replaced
         same = str(status.get("call", "")).upper() == call
-        print("  station call: " + ("already there" if same else "the station keeps its call. Your files name another "
-                                                                 "one, and it is not in use"))
+        print("  station call: " + ("already there" if same else "not changed (see the end of this run)"))
     for rel, text in sorted(files.items()):
         if kind_of(rel) != "identity":
             continue
@@ -1422,7 +1422,8 @@ def main(argv):
             return core(files, argv[2])
         if len(argv) == 2 and argv[0] == "not-in-use":
             other, text = not_in_use(argv[1])
-            print(*text, sep="\n", end="\n" if text else "")
+            for line in text:
+                print(textwrap.fill(line, 80, break_long_words=False, break_on_hyphens=False))
             return 1 if other else 0
         if argv == ["peer-notes"]:
             peer_notes()

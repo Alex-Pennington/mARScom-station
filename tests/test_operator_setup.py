@@ -640,6 +640,37 @@ class Faults(Station):
         self.assertIn("Check at the last start", out)
         self.assertIn("Restore EMCON", out)
 
+    def long_lines(self, text):
+        return [ln for ln in text.split("\n") if len(ln) > 80]
+
+    def test_the_check_and_the_last_start_fit_80_columns(self):
+        self.checking()
+        self.silent = False
+        code, out = self.verify()
+        self.assertEqual((code, self.long_lines(out)), (0, []), out)
+        with patch.object(op, "problems", functools.partial(op.problems.func, run=lambda a: False, system=self.system)):
+            code, out = self.verify(boot=True)
+            self.assertEqual((code, self.long_lines(out)), (1, []), out)
+            code, out = self.verify()
+        self.assertIn("Check at the last start", out)
+        self.assertEqual((code, self.long_lines(out)), (1, []), out)
+
+    def test_a_refusal_of_the_review_fits_and_has_no_file_names(self):
+        self.write({"appliance.conf": "station = @@@\n"})
+        code, out = self.review()
+        self.assertEqual(code, 2, out)
+        self.assertNotIn("appliance.conf", out)
+        self.assertEqual(self.long_lines(out), [])
+
+    def test_another_call_in_the_files_is_named_one_time(self):
+        self.write({"appliance.conf": "station = TESTZ\n"})
+        self.screen = gs.Screen(lambda _: "n", self.out.append)
+        editor = self.editor()
+        with patch.object(gs.Setup, "run", lambda s: s.call() or 0):
+            self.assertEqual(editor.run(), 0)
+        said = " ".join(self.text().split())
+        self.assertEqual(said.count("different call") + said.count("keeps its call"), 1, self.text())
+
     def test_an_apply_waits_for_radio_silence(self):
         self.silent = False
         def read(prompt):

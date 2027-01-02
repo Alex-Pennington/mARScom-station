@@ -483,7 +483,11 @@ screen_plan() { :; }
     def assert_refused(self, got, folder, listed, before=None):
         code, out, stages = got
         self.assertEqual((code, stages), (2, []), out)
-        self.assertIn("REFUSED: This folder and the version list are not of the same version. Nothing was changed.", out)
+        self.assertIn("REFUSED: This folder and the version list are not of the same version.\n  Nothing was changed.", out)
+        # A command, and a line that ends in a folder's name, stay whole.
+        long = [x for x in out.splitlines() if len(x) > 80 and self.t not in x and not x.lstrip().startswith(
+            ("export ", "git ", "cd ", "MARSCOM_INDEX_REF=", "scripts/"))]
+        self.assertEqual(long, [], out)
         self.assertIn(f"version {folder[:12]} of mARScom-station: {self.checkout}", out)
         self.assertIn(f"The version list names version {listed[:12]}.", out)
         if before is not None:

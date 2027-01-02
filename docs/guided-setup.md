@@ -44,6 +44,11 @@ Then start the setup again and select your radio.
 - The installer adds only the channels that have an `ale_role` to the channel plan of the message core. A normal message
   names no channel, so it does not need the plan: the station controller selects the channel. If a message names a channel
   that is not in the plan, the core refuses it: `refused: no channel NAME in the channel plan`.
+- An ALE call in a service that you added needs the service in your station, `ale` among the waveforms of its service
+  file, and your address in it. The call goes on a channel that you pick on the BOOK screen, or on the channel that the
+  station names for the service. Only a channel with an `ale_role` can be picked. With no pick, the service file needs a
+  `park_channel` (under `receive`) that is one of its channels, or the radio must be on a channel of the service. If
+  neither holds, the station refuses: `names no send channel`. Restart the computer after you add a service.
 - A second run shows the values. Type the number of a value to change it.
 - If the setup finds more than one device, you select. The PTT line has no default.
 

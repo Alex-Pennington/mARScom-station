@@ -145,7 +145,8 @@ def show_last_check():
     text = sv.read_text(LAST_CHECK)
     if text:
         when, *lines = text.splitlines()
-        print(f"Check at the last start ({when}):", *(f"  {line}" for line in lines), "Check now:", sep="\n")
+        print(gs.wrap("\n".join([f"Check at the last start ({when}):", *(f"  {line}" for line in lines),
+                                  "Check now:"])))
 
 
 def verify(boot=False):
@@ -169,9 +170,9 @@ def verify(boot=False):
         sv.write_private(LAST_CHECK, "\n".join([time.strftime("%Y-%m-%d %H:%M"),
                                                 *(errors or ["No fault found."])]) + "\n")
     if errors:
-        print(*errors, *notes, sep="\n")
+        print(gs.wrap("\n".join([*errors, *notes])))
         return 1
-    print("Station services are running. Checked values agree.", *notes, sep=" ")
+    print(gs.wrap("\n".join(["Station services are running. Checked values agree.", *notes])))
     return 0
 
 
@@ -542,7 +543,8 @@ class Editor(gs.Setup):
                 (r.get("radio") or "installed" for r in self.installed_rows() if r.get("transmit")), "no transmitter")
             self.screen.say("ACTIVE STATION", f"Station call  {active.status['call']}", f"Radio  {radio}",
                             f"Active channels  {self.channels_text(channels)}",
-                            *active.lines, *active.conflicts,
+                            # call() says this one just below, with what to do.
+                            *active.lines, *(c for c in active.conflicts if c != review.CALL_CONFLICT),
                             *(f"{q} The setup asks you about it before it installs."
                               for q, *_ in active.asks.values()))
             if active.silent is False:
