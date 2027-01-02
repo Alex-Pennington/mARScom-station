@@ -691,13 +691,16 @@ health() {
   if [ -z "$LAN_ADDR" ]; then warn+=("ssh on the LAN: unknown, no LAN address ($LAN_BAD)")
   elif ss -Hltn 'sport = :22' 2>/dev/null | listen_set "$WG_ADDR:22" "$LAN_ADDR:22"; then ok+=("ssh on $WG_ADDR:22 and $LAN_ADDR:22 only")
   else warn+=("ssh listens on '$(ss -Hltn 'sport = :22' 2>/dev/null | awk '{print $4}' | xargs)', not exactly $WG_ADDR:22 and $LAN_ADDR:22"); fi
-  # tty1: the gale-web kiosk when it is there. Read only: tty1 is never touched.
+  # tty1: the gale-web kiosk when it is there, else gale-term. Read only: tty1 is never touched.
   if kiosk_on /; then
     s=$(systemctl is-active gale-kiosk.service 2>/dev/null)
     if [ "$s" = active ]; then ok+=("gale-kiosk active on tty1 (tty1 is the kiosk's; left alone)")
     else warn+=("gale-kiosk.service is ${s:-unknown} (tty1 is the kiosk's; left alone)"); fi
+  elif [ -f /etc/systemd/system/getty@tty1.service.d/gale-term.conf ]; then
+    s=$(systemctl is-active getty@tty1.service 2>/dev/null)
+    if [ "$s" = active ]; then ok+=("gale-term on tty1"); else warn+=("getty@tty1 (gale-term) is ${s:-unknown}"); fi
   else
-    warn+=("no gale-web kiosk on tty1 (tty1 left alone)")
+    warn+=("nothing set up on tty1: no gale-term drop-in and no gale-web kiosk")
   fi
   a=$(core_path --db-dir)
   case ${a% (*} in
