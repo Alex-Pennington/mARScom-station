@@ -182,7 +182,7 @@ current source file uses it.
 | 31 | Channel tables in `/etc/greybeard-ale/channels`, root-owned | A | `S:scripts/install.sh` installs the public `amateur` table. The operator must still check the channels against the licence. | gale-rx start log | R, SDR |
 | 32 | Channel plan and address book in the core | M | Operator forms on the screen (`A:appliance/forms/`). `--fresh` loads them from private files. | `channels_list`, `book_list` | none |
 | 33 | Identity file for each service (own address) | M | `keying.identity_file` in the service table. Operator value. | gale-key accepts the service | R |
-| 34 | STANAG 5066 node address and peer list | M | Operator values. `--fresh` builds the peer list from private files. | Node start log | R |
+| 34 | STANAG 5066 node address and peer list | M | Operator values: the guided setup asks for them, and stage 8 installs them. `--peer-station-files` and `--fresh` build the peer list. The node's settings in `gale-rx.conf` are not manual: stage 9 writes them (section 7). | Node start log | R |
 | 35 | Kiosk user, `cage chromium libpam-systemd`, kiosk units | A | `S:scripts/install.sh --screen monitor` does it on the station, without SSH (section 7). The old installer is `B:scripts/install_gale_kiosk.sh`. | The screen shows on tty1 | none |
 
 ### 2.7 Radio side
@@ -573,10 +573,11 @@ is absent, and restarts `gale-rx` once:
 - For a transmitter on this computer by USB or on a Raspberry Pi also the settings of the STANAG 5066
   node (`s5066-node`, `s5066-air = radio`, `appa-tx-spool`) and the unit `gale-appa-tx`, the Appendix A
   transmitter. It makes audio only and keys nothing. Stage 9 installs the unit and does not enable or start
-  it. For a transmitter by USB, `Make the station ready to transmit` in the guided setup starts it, now and at
-  each start of the computer (`docs/guided-setup.md`). For a transmitter on a Raspberry Pi the guided setup
-  refuses that choice, so neither the installer nor the guided setup starts the unit. If a transmitter unit
-  was installed another way, it is not changed and these settings are not added.
+  it. Only that step stays with the operator. For a transmitter by USB, select `Make the station ready to transmit`
+  in the guided setup. It shows the programs and asks `Do this now?`. After your yes it starts the unit and enables
+  it, so that it starts at each start of the computer (`docs/guided-setup.md`). For a transmitter on a
+  Raspberry Pi the guided setup refuses that choice, so neither the installer nor the guided setup starts the
+  unit. If a transmitter unit was installed another way, it is not changed and these settings are not added.
 - With the SDR receiver also `defer-lag-s = 30` and `scanner-lag-file`: a decode waits while the scanner is
   more than 30 s behind its radio.
 
