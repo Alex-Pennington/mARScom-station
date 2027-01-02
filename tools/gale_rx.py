@@ -549,6 +549,7 @@ BACKENDS = ("native",)
 FAKES = False  # --test-fakes, tests only: set by main()
 
 EXIT_OK, EXIT_FAILED, EXIT_REFUSED = 0, 1, 2
+EXIT_CUT = 4  # gale-key's: keyed, then cut short
 
 
 class ParseError(ValueError):
@@ -2058,7 +2059,14 @@ DEFAULT_CORE_API = "127.0.0.1:4100"  # the core's local API, for EMCON, as gale-
 ARQ_EMCON_EVERY_S = 1.0  # EMCON asked this often while EMCON has a link or a 5066 request to end (arq_emcon_watch)
 UNIT_CUT_EVERY_S = 1.0  # a radio head's frame is out: EMCON asked this often, as gale-key's RECHECK_S while keyed
 UNIT_GO_QUICK_S = 0.05  # at an answer's or an acknowledgment's go?, the core has this long to say "EMCON off"
-ANSWER_ASKS_GO = False  # whether an ALE answer and an acknowledgment ask go? (mARScom-station#25)
+UNIT_GO_ASK_S = 0.5  # at each other go?; both are a limit on the whole question, not on each step of the socket
+# The longest frame the Pi plays: its TX_MAX_SECONDS (120) less PTT lead (0.15) and tail (0.1), as delivered.
+UNIT_TX_MAX_S = 119.75
+# The 5066 node's longest transmission on a radio head. Its max_tx_ms counts the D_PDU bytes at the data rate
+# alone; the 110A waveform adds, at 75 bps long, about 4.8 s of preamble, 4.8 s to fill the last interleaver block
+# and 2.4 s of EOM and flush: 12 s, by the standard's figures and not measured. 100 s leaves more than that.
+UNIT_NODE_MAX_TX_MS = 100000
+ANSWER_ASKS_GO = True  # whether an ALE answer, an acknowledgment and a channel reply ask go? (mARScom-station#25)
 UNIT_CUT_ON = "EMCON is on"  # the words a cut's Outcome begins with
 UNIT_CUT_UNKNOWN = "EMCON could not be checked (the core does not answer)"
 EMCON_ON_WHY = "EMCON is on: nothing is sent"
@@ -4487,6 +4495,8 @@ class Runner:
         CAT_SPEC = self.cat_spec()
         cat = self.cat_radio()
         CAT_UNIT = self.radios[cat] if self.unit() else None
+        if CAT_UNIT is not None:  # before the 5066 node is started
+            unit_node_max_tx(self.conf)
         for name in list(self.others):
             self.other_drop(name)
         self.others = {n: {"drv": None, "next": 0.0, "at": None, "stopped": False, "why": "not opened yet"}
@@ -6007,9 +6017,9 @@ class Runner:
         dry = self.conf.get("draws-dry-run") == "yes"
         sched = order.get("rlsu_reply") if not call else None
         go = None
-        # An answer and an acknowledgment get no go?: their reply window has no room for the question
-        # (mARScom-station#25). Every other frame of ALE asks it.
-        quick = sched is None and state in (None, "responding", "acknowledging")
+        # An answer, an acknowledgment and a channel reply have a short reply window: at their go? the core has
+        # UNIT_GO_QUICK_S, and no watch is waited for (mARScom-station#25). ANSWER_ASKS_GO off: they ask no go?.
+        quick = sched is None and state in (None, "responding", "acknowledging", "channel-reply")
         if why is None and not dry and (ANSWER_ASKS_GO or not quick):
             go, why = self.unit_rlsu_go(path) if sched is not None else self.unit_go(path)
         if why:
@@ -6106,7 +6116,12 @@ class Runner:
     def unit_may_go(self, quick):
         """At a frame's go?, from its thread: None while the core says now that EMCON is off, else the cause.
         quick (an answer, an acknowledgment): the core has UNIT_GO_QUICK_S to say it."""
-        why = self.emcon_refusal(short=True, limit=UNIT_GO_QUICK_S if quick else None)
+        limit = UNIT_GO_QUICK_S if quick else UNIT_GO_ASK_S
+        got = []  # a core that sends its answer byte by byte would hold a socket's own timeout for ever
+        asking = threading.Thread(target=lambda: got.append(self.emcon_refusal(short=True, limit=limit)), daemon=True)
+        asking.start()
+        asking.join(limit)
+        why = got[0] if got else "the core does not answer"
         if why == EMCON_ON_WHY:
             self.arq_emcon_on = True  # the link ends on the loop's next pass
             return UNIT_CUT_ON
@@ -6379,6 +6394,8 @@ class Runner:
                 self.unit_halt = out.why
                 self.log("UNIT-SEND-UNKNOWN-SENDS-STOPPED-UNTIL-RESTART", exit=out.code)
             keyed, said = out.keyed is True, out.why
+            # a cut frame was keyed in part, and one with no proof may have gone out: "not keyed" would not be true
+            went = out.keyed is None or getattr(out, "emcon", None) in ("cut", "not known")
             start = ale_ctl.utc_s(times.get("play_start"))
             lead = ale_ctl.key_lead(None, times, "arq") if keyed else None
             key_at = ale_ctl.utc_s(times.get("ptt_on")) or start  # the Pi's PTT on: the key's start
@@ -6386,7 +6403,15 @@ class Runner:
         else:
             self.alc.finish(n, rep)
             keyed = sent and rep is not None and rep.get("exit") == 0 and rep.get("keyed") is True
-            said = (rep or {}).get("reason") or f"gale-key did not answer ({why})"
+            # went: it keyed and failed, or took the order and gave no answer. arq_ctl reads the words (UNCONFIRMED).
+            went = sent and (rep is None or rep.get("keyed") is True)
+            if rep is None:
+                said = (f"gale-key did not answer ({why}): the frame may have gone out" if sent
+                        else f"gale-key did not take the order ({why})")
+            else:
+                said = str(rep.get("reason") or "not keyed")
+                if not keyed and rep.get("keyed") is True:  # the prefixes of order_done
+                    said = ("keyed, then cut short: " if rep.get("exit") == EXIT_CUT else "keyed, then: ") + said
             start = ale_ctl.Manager.audio_start(rep, None)
             lead = ale_ctl.key_lead(rep, None, "arq") if keyed else None
             key_at = start
@@ -6401,9 +6426,7 @@ class Runner:
                  **({"ptt_on": lead["ptt_on"], "audio_start": lead["audio_start"], "lead_ms": lead["lead_ms"]}
                     if lead else {}))
         if air is not None and air.kind == "radio":
-            # a cut frame was keyed in part: "not keyed" would not be true of it
-            cut = tag == "arq-unit" and getattr(out, "emcon", None) in ("cut", "not known")
-            air.done(n, keyed, "" if keyed else said if cut else f"not keyed: {said}", key_at=key_at, lead=lead)
+            air.done(n, keyed, "" if keyed else said if went else f"not keyed: {said}", key_at=key_at, lead=lead)
         if self.ale is not None and getattr(self.ale, "after_arq", None):
             self.ale.arq_over(n, keyed)  # an ALE frame waiting on this one: ordered now, or refused if it keyed
 
@@ -7768,7 +7791,8 @@ class Runner:
                     if getattr(self, "metadata", None):
                         self.metadata.finish(("data", s["send"]), {"keyed": (res or {}).get("result") == "keyed"})
                     self.finish(s, "keyed" if res and res["result"] == "keyed" else "refused",
-                                str((res or {}).get("why") or "gale-key did not answer and wrote no result"))
+                                str(res.get("why") or "") if res else
+                                "gale-key did not answer and wrote no result: the frame may have gone out")
         self.poll_link_waits(mono)
         self.grant()
         for s in list(self.sends.values()):
@@ -7874,7 +7898,10 @@ class Runner:
             s["why"] = f"gale-key did not answer ({why})"
         else:
             keyed = rep.get("exit") == EXIT_OK and rep.get("keyed") is True
-            self.finish(s, "keyed" if keyed else "refused", "" if keyed else str(rep.get("reason") or "not keyed"),
+            why = "" if keyed else str(rep.get("reason") or "not keyed")
+            if not keyed and rep.get("keyed") is True:  # as gale-key's write_result: the core reads the start
+                why = ("keyed, then cut short: " if rep.get("exit") == EXIT_CUT else "keyed, then: ") + why
+            self.finish(s, "keyed" if keyed else "refused", why,
                         sis.UD_REJ_TTL_EXPIRED if rep.get("ttl") else None)
         if c is not None:
             self.key_off(c, played_start(rep))
@@ -7996,8 +8023,8 @@ class Runner:
             with socket.create_connection(api, timeout=wait) as c:
                 c.settimeout(wait)
                 c.sendall(b'{"cmd":"emcon"}\n' if short else b'{"cmd":"status"}\n')
-                buf = b""
-                while b"\n" not in buf and len(buf) < 1 << 20:
+                buf, end = b"", time.monotonic() + wait  # wait bounds the whole answer, not each step of it
+                while b"\n" not in buf and len(buf) < 1 << 20 and time.monotonic() < end:
                     d = c.recv(65536)
                     if not d:
                         break
@@ -8020,6 +8047,9 @@ class Runner:
             return "the cut of the frame before has not ended: not sent"
         if seconds is None:
             return "the burst's length could not be read: not sent"
+        if seconds > UNIT_TX_MAX_S:
+            return (f"this frame is {int(seconds) + (seconds > int(seconds))} s long; this radio sends at "
+                    f"most {int(UNIT_TX_MAX_S)} s. Make the message shorter or use a faster mode.")
         return None
 
     def unit_send_gates(self, s):
@@ -8099,8 +8129,9 @@ class Runner:
             frame = self.unit_frame(drv, go)
         threading.Thread(target=self.unit_thread, args=(s["send"], drv, s["wav"], dry, s["payload_mode"],
                                                         s["c"]["channel"], s["c"]["service"], s["claim"],
-                                                        lambda: unit_cut_why(frame) or self.unit_send_again(s),
-                                                        frame),
+                                                        # the gates first: they note an ended time to live
+                                                        lambda: (lambda why: unit_cut_why(frame) or why)(
+                                                            self.unit_send_again(s)), frame),
                          daemon=True).start()
 
     def unit_thread(self, sid, drv, wav, dry, mode, channel, service=None, claim=None, again=None, frame=None):
@@ -10670,10 +10701,21 @@ class TunerKey:
             self.r.tuner_lock.release()
 
 
+def unit_node_max_tx(conf):
+    """On a radio head the node's s5066-max-tx-ms is at most UNIT_NODE_MAX_TX_MS; a smaller value set stays."""
+    try:
+        value = int(conf.get("s5066-max-tx-ms") or 0)
+    except ValueError:
+        value = 0
+    if not 0 < value <= UNIT_NODE_MAX_TX_MS:
+        conf["s5066-max-tx-ms"] = str(UNIT_NODE_MAX_TX_MS)
+
+
 def unit_cut_why(frame):
     """The refusal of a radio head's frame that has a cut ordered, for the gates that run again after the tuner's
-    waits: the cut removed the go file, and another gate may have another reason by now, or none. Else None."""
-    return f"{frame.cause}: not keyed" if frame is not None and frame.ordered.is_set() else None
+    waits: the cut removed the go file, and another gate may have another reason by now, or none. Else None. The
+    cause alone: the core and the node put "not keyed" in front."""
+    return frame.cause if frame is not None and frame.ordered.is_set() else None
 
 
 def unit_tuner(runner, service, channel, claim, dry, again=None):

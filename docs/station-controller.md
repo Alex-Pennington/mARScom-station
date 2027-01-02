@@ -2462,8 +2462,7 @@ the time until the next question (1 s at most). It is then cut.
 holds when F11 is pressed on and off again at once: the 5066 node does not send the cut frame again. A core that does
 not answer ends no link, as with gale-key. The node can repeat the data when the core says again that EMCON is off.
 
-**No start.** Each frame but an ALE answer and an ALE acknowledgment has a go file beside its WAV (`WAV.go`,
-`DRAWS_SEND_GO`). The Pi asks `go?` as its last act before PTT on. The go file is a FIFO, and `draws-send` reads it in
+**No start.** Each frame has a go file beside its WAV (`WAV.go`, `DRAWS_SEND_GO`). The Pi asks `go?` as its last act before PTT on. The go file is a FIFO, and `draws-send` reads it in
 its timed go (`DRAWS_SEND_GO_WAIT=1`) only when the Pi asks. So the controller sees the question at that moment, asks
 the core for EMCON, and writes `go` or `stop`. No frame that asks `go?` starts after F11.
 
@@ -2473,11 +2472,15 @@ the core for EMCON, and writes `go` or `stop`. No frame that asks `go?` starts a
 - A prepared RLSU reply keeps its timed go, a plain file. EMCON is asked just before its `go` is written.
 - F11 between `go` and PTT on ends in a cut.
 
-**An answer and an acknowledgment** get no `go?`: their reply window has no room for the question
-(mARScom-station#25). One that is on its way to the Pi at F11 can start. The controller orders the cut again and again
-until it finds the send program, and the frame is then cut after a short time on the air (about the time of one cut
-order). When the connection is lost before a cut order arrives, the watch of the connection (below) stops the frame
-after 5 s, and the screen says "not known".
+**An answer, an acknowledgment and a channel reply** have a short reply window (mARScom-station#25). They ask `go?`
+as each other frame does, and the core has 50 ms to say that EMCON is off: else `stop`. Their watch of the connection
+is started only once `go` is written, and is not waited for. It begins about 0.1 s after `go` over a held connection,
+and up to some seconds after it without one or over a slow network. In that time, or when the watch never starts,
+nothing but F11 and the Pi's limit ends the frame.
+**Is the connection held?** `status.unit_ssh` reads `"held": false`, with `why`, when no master ran at the check
+after the last send. (`"ssh": "held"` in a send's `unit_times` says only that the setting is in use.)
+`ANSWER_ASKS_GO` in `tools/gale_rx.py` is the one switch: off, they ask no `go?`, and one that is on its way to the Pi
+at F11 can start and is then cut after a short time on the air.
 
 **The cut.** One order to the Pi, over the same ssh as the tune. The controller sends the script, so nothing is
 installed on the Pi.
@@ -2489,7 +2492,11 @@ installed on the Pi.
    KILL after 1 s. Nothing is stopped by program name alone. A `draws-ptt off` and the held player's service
    (`draws-txplay`) are never signalled. A send program that needed KILL leaves its watchdog (sleep, then PTT off),
    which could cut a later frame short. It is ended only after the proof: our processes gone and the pin low. Without
-   the proof it stays, as a guard.
+   the proof it stays, as a guard. The script says which watchdogs it noted before its first signal, and the
+   controller gives them to its next script, which can no longer find them by the send program.
+   **Known limit:** when no order gives the proof, the watchdog stays. It can then take PTT from a frame that starts
+   within 2 minutes after a new start of gale-rx. The watch's own cut gives no watchdogs to the controller.
+   A send program that is gone when the cut starts leaves its watchdog with no sure sign, and no order ends it.
 3. PTT off again after each step, also when the step fails or hangs.
 4. Wait at most 1 s for the transmit lock to be free. Then PTT off again, and read the pin.
 
@@ -2518,13 +2525,14 @@ main loop, core or log does not stop the lines.
   TCP waits longer before each repeat, so the silence is longer than the gap. With the connection lost for good, PTT
   is off 4.6 to 4.8 s after the loss.
 - It touches nothing while no process has the frame's token, so it never reaches the next frame. It ends after the
-  line "end", after its cut, or after 135 s.
+  line "end", after its cut, or when no line came for 135 s.
 - A frame that asks `go?` gets its go only when the watch says that it runs (waited for at most 1 s at `go?`). A
   watch that does not start means: not keyed.
 - An answer, an acknowledgment and a prepared RLSU reply do not wait for it. The log (`unit-watch`,
   `why_code=not-there`) says when it did not run.
 - A frame that the watch cut reads "not known". So does a frame for which a watch that ran does not say what it did.
-  After the line "end" the controller waits 7 s for that answer, so a gap at a frame's end does no harm.
+  After the line "end" the controller waits 7 s for that answer from a watch that was ready, so a gap at a frame's
+  end does no harm. A frame does not wait for a watch that is not ready at its end.
 - After a lost connection the controller sends no "end", and the watch cuts what is left of the frame.
 - **A network gap of 3 s or more can cut a good frame without F11.** The screen says "not known", and no send goes
   to the unit until gale-rx starts again. When the watch ran and did not answer, the text says that the connection to
@@ -2533,6 +2541,8 @@ main loop, core or log does not stop the lines.
 **Start again after a halt.** The screen tells the operator to check that the radio does not transmit and then to turn
 the station computer off and on: the service starts with the computer. No button and no command is on the screen. At
 a terminal, `sudo systemctl restart gale-rx.service` does the same for gale-rx alone.
+Each new start of gale-rx clears the stop, without the operator's check. This is also so after a crash (systemd
+starts it again after 30 s, `Restart=on-failure`) and after a deploy.
 
 **The next frame.** PTT off works on the pin, not on a frame. A frame has no result, and no next frame is ordered to
 the unit, before its cut orders have stopped.
@@ -2549,12 +2559,38 @@ the unit, before its cut orders have stopped.
 
 An exit code of `draws-send` alone is not proof of "not keyed" either: a program that is ended by TERM after PTT off
 can end with 2. Once "go" can have reached the Pi, exit 2 is "may have gone out". After a cut, by EMCON or by the
-watch, exit 2 and 3 prove nothing. A result with a transmit line is never "not keyed".
+watch, exit 2 and 3 prove nothing. A result with a transmit line is never "not keyed". Exit 2 with no confirmed
+copy is draws-send's own, from before any key, when no "go" can have been written.
+
+**Not keyed, and no halt**, when no "go" can have reached the Pi: the frame's go file is a FIFO, there is no
+transmit line, and either the controller wrote no "go" (the Pi asked, or the program ended by itself), or
+`draws-send` ended by SIGPIPE at its write of the answer, as after a network gap at `go?`. The controller writes
+"go" only within 1.2 s of `draws-send`'s read; later it writes "stop". The core has 0.5 s for the whole question
+(50 ms for a short frame). A prepared RLSU reply's plain go file counts as written.
+**Limit:** so exit 2 of such a reply stops the sends: a real one after a confirmed copy, and also one from settings
+that `draws-send` finds missing before any copy.
+The same holds after a cut that has the proof ("Proof", above): with no "go" written, no transmit line and no
+"may have gone out" from `draws-txwav`, the frame is `not-keyed`, not `cut`, and nothing stops later sends.
+That holds only when the Pi has asked `go?` for this frame, or for an earlier one since gale-rx started. A frame
+that ends with exit 0 and was never asked takes that mark away and logs `pi-does-not-ask-go`.
+**Limit:** a connection lost during the copy reads "may have gone out" and stops the sends.
+**The Pi must ask `go?`** for this to hold: its `station.env` has no `DRAWS_TXWAV_GO=0` line, and its `draws-txwav`
+is the current one. A Pi that keys without asking can fail after PTT on with no transmit line. Until the Pi has asked once since gale-rx started,
+exit 2 after a confirmed copy, of a frame that was not asked, reads "may have gone out"; so does exit 3 after a cut
+that has no proof. Exit 3 with no cut stays "nothing was keyed": the Pi's keying is off. Once a frame has run to exit 0 with no question (or left a transmit line, or `draws-txwav` said "may have
+gone out"), every such end reads "may have gone out" and stops the sends. **Limit:** until then, on such a Pi, EACH
+frame that fails with another code (the player fails) can read "nothing was keyed", not only the first one.
+
+**A frame longer than 119.75 s** (the Pi's `TX_MAX_SECONDS` less the PTT lead and tail) is refused before its
+order. On a radio head the 5066 node's longest transmission (`s5066-max-tx-ms`) is 100000 ms at most.
+**Limit:** the 100000 ms is not measured: no WAV of the largest frame was made.
 
 After a cut order, exit 0 of `draws-send` alone does not mean "sent". PTT off by itself does not stop the send
 program, which then ends with exit 0.
 
 **Limits.** The pin is the Pi's PTT output. It does not show what the radio does. The real unit has not been tested.
+- After a proven cut no "end" goes to the watch: it stays on the Pi until its limit.
+- When a long frame's watch was never ready, the result can wait 7 s for the answer to "end".
 
 ## What gale-key keeps (Physical)
 
