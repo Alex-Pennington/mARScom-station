@@ -231,7 +231,7 @@ else
   # the station controller writes CAT (docs/station-controller.md). gale_voice.py: the Voice view,
   # with the codec2 package (image/mkosi.conf).
   # tests/test_build_image_tools.py holds this list closed under each tool's own imports.
-  for t in gale_term.py gale_ctl.py gale_msg.py lqa_db.py repair_captures.py daylog.py ale_health.py gps_pps.py \
+  for t in gale_ctl.py gale_msg.py lqa_db.py repair_captures.py daylog.py ale_health.py gps_pps.py \
            gale_key.py cat_guard.py radio_mode.py services.py gale_voice.py sdr_input.py; do
     echo "$t"
   done > "$PLAN/tools"
