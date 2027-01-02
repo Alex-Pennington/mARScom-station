@@ -8,11 +8,11 @@
 # what is not, and what each step shows. Nothing here opens a device, installs anything, or
 # reaches another host.
 #
-#   scripts/rehearse_sis.sh --core-repo DIR [options]
+#   scripts/rehearse_sis.sh --core-repo DIR --core-ref REF [options]
 #
 #   --core-repo DIR         the core's repository (the one that holds src/appliance-core). Read
 #                           only: its tree at --core-ref is taken by git archive
-#   --core-ref REF          the commit or branch to build (default 9f65a97, feat/appliance-core)
+#   --core-ref REF          the commit or branch to build. There is no default
 #   --modem-repo DIR        a modem source tree to build as it stands, in place of this repo's
 #                           third_party/m110-modem at HEAD (the modem scripts/install_rx_sched.sh
 #                           installs). Read only
@@ -33,7 +33,7 @@ set -euo pipefail
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 BUILD=${GALE_REHEARSE_BUILD:-$HOME/.cache/greybeard-ale/rehearse}
-CORE_REPO= CORE_REF=9f65a97
+CORE_REPO= CORE_REF=
 MODEM=
 MODEM_COMMIT= SQLITE_INC= SQLITE_LIB= REPORT= NO_BUILD= BUILD_ONLY=
 
@@ -63,6 +63,7 @@ mkdir -p "$BUILD"
 
 build_core() {
   [ -n "$CORE_REPO" ] || die "--core-repo DIR is needed: the repository that holds src/appliance-core"
+  [ -n "$CORE_REF" ] || die "--core-ref REF is needed: the commit or branch of the core to build"
   CORE_SHA=$(git -C "$CORE_REPO" rev-parse --verify --quiet "$CORE_REF^{commit}") \
     || die "$CORE_REF is not a commit in $CORE_REPO"
   # The core: its tree at the commit, by git archive, built out of tree.
