@@ -233,7 +233,6 @@
   "tools/ale3g_tables.py",
   "tools/build_x86_scan.sh",
   "tools/gps_probe.py",
-  "tools/kiosk_screenshots.sh",
   "tools/m110a_tx/CMakeLists.txt",
   "tools/m110a_tx/build.sh",
   "tools/proofs_check.py",
