@@ -86,15 +86,16 @@ no result and decides no check. gale-key gets nothing of this: no --test-fakes, 
 only gale_key.py differs (its sha256 is in both records).
 Its sequence, after steps 1 to 3: gale-key's identity; gale-rx.service started late (systemctl cat and its ControlGroup
 logged before and after); 5 s with no order, then gale-key's status must show the controller found by itself (red: still
-unresolved, with the old reason); then the core's step_prepare of ptt_line_clear must be accepted with a prepare id and
-gale-key's confirm phrase. Refused for any other reason, the exact words are recorded and the run is CANNOT RUN; when
-gale-key had found the controller, logged no controller refusal of the order and the reply is a refusal for other words
-(for example no PTT port or line: gale-key holds none here), the result line is PASSED_CONTROLLER_LINE + those words,
-the other checks still run, and the run still ends CANNOT RUN (awaiting the auditor's word), never PASS. In red
-the order is refused with the old words (d90913f^:tools/gale_key.py:2264-2265, OLD_WORDS), the result SIMRADIO_RED_LINE
-is written, gale-key.service is restarted, and the same order must then be accepted. Then the other senders, with gale-key
+unresolved, with the old reason); then the core's step_prepare of SIMRADIO_STEP (dummy_load_clear; auditor, fifth
+answer) must be TAKEN: ok, a prepare id or gale-key's token, and the confirm shape of that step. gale-key's whole answer,
+as the core relays it, and its journal lines from the order on are logged (answer_note). Refused for words not the
+controller's, the result line is REFUSED_FOR + those words, the other checks still run, and the run ends CANNOT RUN,
+never PASS. Any other outcome is CANNOT RUN with the exact words. In red the order is refused with the old file's exact
+sentence (d90913f^:tools/gale_key.py:2264-2265 and :3380-3383, old_refusal), the result SIMRADIO_RED_LINE is written, gale-key.service is restarted, and the same order must then be accepted. Then the other senders, with gale-key
 having found the controller, are refused with "the peer does not run in gale-rx.service", and nothing is keyed. The order
-is never confirmed. Its limits: a VM, a simulated radio, gale-rx's identity checks partly off under --test-fakes
+is never confirmed: the dummy-load marker, as gale-key's steps and status give it, is logged before the first order and
+at the end, and SIMRADIO_MARKER_CHECK requires it unchanged. The install record's pins, the source commits and the
+sha256 of the core, gale-rx and gale-key are in the note "installed versions (...)". Its limits: a VM, a simulated radio, gale-rx's identity checks partly off under --test-fakes
 (tools/gale_rx.py:11117), no reboot of the whole machine.
 """
 import errno
@@ -155,6 +156,14 @@ def no_cgroup_whys(unit):
         "d90913f^": f"{unit} has no control group that systemd named when gale-key started, so no order from the "
                     "station controller is taken: start the controller, then restart gale-key",
     }
+
+
+def old_refusal(unit):
+    """The old file's whole refusal of an order with no control group (d90913f^:tools/gale_key.py:3380-3383)."""
+    return (f"orders come from the station controller only: {no_cgroup_whys(unit)['d90913f^']}; not keyed (a step on "
+            "the kiosk comes from the controller too)")
+
+
 PEER_WORDS = "the peer does not run in " + "gale-rx.service"  # tools/gale_key.py:3442 (auditor condition 6)
 # Names that are gale-rx's fake environment, or gale-key's own fake hooks: none may be in gale-key's environ.
 FAKE_ENV_PREFIXES = ("GALE_KEY_", "GALE_RX_", "FAKE_")
@@ -164,6 +173,17 @@ INSTALL_RECORD = os.path.expanduser("~/.local/state/marscom-install/installed.re
 TREE = os.path.join(INSTALL_BASE, "station")                           # scripts/install.sh TREE
 STEP = "ptt_line_clear"                 # keys nothing: gale-key's PTT_CLEAR_STEP
 ORDER = {"cmd": "prepare", "kind": "step:" + STEP}
+# The core-route-simradio mode's order after the late start (auditor, fifth answer): the core's step_prepare of
+# dummy_load_clear. The image's core is older than this tree's gale-rx, and its step list has no ptt_line_clear (its
+# refusal in sr-green-2: "step is dummy_load, dummy_load_clear, bench, ptt_line, first_on_air or ale_answer").
+# dummy_load_clear is in both that list and this tree's (tools/gale_rx.py:2002); gale-rx relays it as gale-key's
+# prepare of kind step:dummy_load_clear, as it relays every step that keys nothing (tools/gale_rx.py:6646-6661), and
+# gale-key takes that kind (STEP_PREPARE_KINDS, tools/gale_key.py:253) only after the controller check in handle().
+# It keys nothing; its act (the typed CLEAR) is never sent, so the dummy-load marker is never touched.
+SIMRADIO_STEP = "dummy_load_clear"
+REFUSED_FOR = "refused for: "
+SIMRADIO_MARKER_CHECK = ("the dummy-load marker is unchanged: gale-key's steps dummy_load (ok, why, written, attested) and "
+                         "status interlock.dummy_load at the end are as before the first order (the order never confirmed)")           # the named result of a green order refused for words not the controller's
 PROBE_PORTS = (22, 80, 443)
 PROBE_TIMEOUT_S = 3.0
 CONTROLLER_UP_S = 120.0                 # gale-rx up and the core's control group known (its retry is 10 s)
@@ -432,9 +452,9 @@ def versions(c, when):
         heads[name] = r.stdout.strip() if r.returncode == 0 else None
     rx, rx_exec = exec_path(CONTROLLER_UNIT)
     core, core_exec = exec_path(CORE_UNIT, user=True)
-    c.note(f"installed versions ({when})", install_record_pins=pins, source_heads=heads,
+    c.note(f"installed versions ({when})", show=True, install_record_pins=pins, source_heads=heads,
            gale_rx=rx, gale_rx_sha256=sha256(rx) if rx else None, gale_rx_execstart=rx_exec,
-           core=core, core_sha256=sha256(core) if core else None,
+           core=core, core_sha256=sha256(core) if core else None, core_execstart=core_exec,
            gale_key=INSTALLED_KEY, gale_key_sha256=sha256(INSTALLED_KEY))
     return rx
 
@@ -567,6 +587,10 @@ def body(c, share, conf):
     c.check("the PTT port is not held and nothing is keyed", st.get("ptt_port") == "not held" and st.get("keyed") is False,
             ptt_port=st.get("ptt_port"), keyed=st.get("keyed"))
     last_key_ns = st.get("last_key_ns")
+    marker0 = None
+    if simradio is not None:  # before the first order (auditor, fifth answer, 2): the marker as gale-key reports it
+        marker0 = marker_state()
+        c.note("the dummy-load marker before the first order (gale-key's steps and status)", show=True, **marker0)
     n0 = len(refusals())
     rep, _cg, _r = send_order([sys.executable, "-I", "-c", order_code()])
     c.check("controller stopped: an order is refused with the status's reason",
@@ -600,7 +624,7 @@ def body(c, share, conf):
         return controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad)
     if simradio is not None:
         try:
-            return simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, simradio)
+            return simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, simradio, marker0)
         finally:
             simradio.close()
             c.note("the simulated radio ended", pid_gone=not os.path.exists(f"/proc/{simradio.pid}"))
@@ -1273,15 +1297,41 @@ def gale_key_identity(c):
 
 
 def core_order():
-    """The core's step_prepare of ptt_line_clear: (reply or None, error name or None, accepted)."""
+    """The core's step_prepare of SIMRADIO_STEP: (reply or None, error name or None, accepted). Accepted means TAKEN: ok,
+    a prepare id or gale-key's token, and the confirm shape of that step (kind "step" and step SIMRADIO_STEP, or kind
+    SIMRADIO_STEP, with its typed answer: as tools/ldg_tune_walk.py open_tx_gate reads the core's step prepare)."""
     rep, err = None, None
     try:
-        rep = ask_core({"cmd": "step_prepare", "step": STEP})
+        rep = ask_core({"cmd": "step_prepare", "step": SIMRADIO_STEP})
     except (OSError, ValueError) as e:
         err = type(e).__name__
-    accepted = (isinstance(rep, dict) and rep.get("ok") is True and bool(rep.get("prepare_id"))
-                and bool((rep.get("confirm") or {}).get("phrase")))
+    c_ = (rep or {}).get("confirm") if isinstance(rep, dict) else None
+    shape = (isinstance(c_, dict) and bool(c_.get("phrase"))
+             and ((c_.get("kind") == "step" and c_.get("step") == SIMRADIO_STEP) or c_.get("kind") == SIMRADIO_STEP))
+    accepted = (isinstance(rep, dict) and rep.get("ok") is True and bool(rep.get("prepare_id") or rep.get("token"))
+                and shape)
     return rep, err, accepted
+
+
+def marker_state():
+    """The dummy-load marker as gale-key reports it on its operator socket (public): the steps answer's dummy_load
+    (ok, why, written, attested; age_s is left out, it grows) and the status's interlock.dummy_load (ok, why)."""
+    steps = ask_unix(KEY_SOCK, {"cmd": "steps"})
+    dl = steps.get("dummy_load") if isinstance(steps, dict) else None
+    if not isinstance(dl, dict):
+        raise CannotRun(f"gale-key's steps answer carries no dummy_load: {json.dumps(steps, default=str)[:300]}")
+    st = ask_unix(KEY_SOCK, {"cmd": "status"})
+    il = (st.get("interlock") or {}).get("dummy_load") if isinstance(st, dict) else None
+    return {"steps_dummy_load": {k: dl.get(k) for k in ("ok", "why", "written", "attested")},
+            "status_interlock_dummy_load": il}
+
+
+def answer_note(c, when, rep, err, ev_from):
+    """gale-key's whole answer to the core's order, as the core relays it, and every event gale-key logged in its
+    journal from just before the order (a step prepare gale-key refuses writes no journal line: prepare(),
+    tools/gale_key.py:2819-2822; a controller refusal writes ORDER-REFUSED: handle(), :3444)."""
+    c.note(f"gale-key's whole answer, as the core relays it ({when})", show=True, reply=rep, core_error=err,
+           gale_key_journal_since_order=[{"event": e, **f} for e, f in gale_key_events()[ev_from:]])
 
 
 def shown_core(rep):
@@ -1303,7 +1353,7 @@ def passed_controller(rep, at_order, before):
     return words, passed
 
 
-def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
+def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim, marker0):
     red = conf["mode"] == "red"
     gale_key_identity(c)
 
@@ -1379,27 +1429,31 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
 
     # -- auditor condition 5: the core's order; accepted means a prepare id and gale-key's confirm phrase --
     n2 = len(refusals())
+    ev2 = len(gale_key_events())
     at_order = ask_unix(KEY_SOCK, {"cmd": "status"}).get("controller_cgroup")  # a status, not an order
     rep, core_err, accepted = core_order()
     gk_refused = [] if accepted else new_refusals(n2, 10, contains=CONTROLLER_REFUSAL)
+    answer_note(c, "red, the order after the late start" if red else "green, the order after the late start",
+                rep, core_err, ev2)
     if red and not accepted:
-        gk_refused = [x for x in gk_refused if all(w in str(x.get("reason")) for w in OLD_WORDS)]
+        # Auditor, fifth answer, 1: red is only the controller's reason, matched on the old file's exact sentence.
+        gk_refused = [x for x in gk_refused if all(w in str(x.get("reason")) for w in OLD_WORDS)
+                      and x.get("reason") == old_refusal(unit)]
     if not accepted and not gk_refused:
-        # Refused for another reason (no PTT port, no PTT line, no SIS, the fixture ...), or not by gale-key for the
-        # controller: the exact words are recorded. It is never counted as accepted, in green or red.
+        # Refused for another reason (nothing to clear, no PTT port, no SIS, the fixture ...), or not by gale-key for
+        # the controller: the exact words are recorded. It is never counted as accepted, in green or red.
         words, passed = passed_controller(rep, at_order, n2)
         c.note("the core's step_prepare reply (refused, not for the controller's control group)", reply=shown_core(rep),
                error=core_err, controller_cgroup_at_order=at_order,
                gale_key_refusals=[x.get("reason") for x in refusals()[n2:]])
-        if passed:
-            # The auditor's end state: gale-key had found the controller, logged no controller refusal of this order
-            # (every one is logged: tools/gale_key.py handle), and refused it for another, NAMED reason. Recorded as a
-            # result line; the run ends CANNOT RUN until the auditor counts those words (condition 5), never PASS.
-            c.result(PASSED_CONTROLLER_LINE + words, reply=shown_core(rep), controller_cgroup_at_order=at_order,
-                     gale_key_controller_refusals=[])
-        if passed and not red:
+        if not red and words is not None and CONTROLLER_REFUSAL not in words and rep.get("ok") is False:
+            # Auditor, fifth answer, 1: green is only TAKEN; any other refusal in green is the named result
+            # "refused for: <words>" and the run ends CANNOT RUN (shown to the auditor), never PASS. Whether it passed
+            # the controller check (status resolved just before, no ORDER-REFUSED logged) is recorded beside it.
+            c.result(REFUSED_FOR + words, reply=rep, passed_controller_check=passed,
+                     controller_cgroup_at_order=at_order, gale_key_controller_refusals=[])
             c.cannot(SIMRADIO_PREFIX + "controller started: the core's order is accepted: not counted: "
-                     + PASSED_CONTROLLER_LINE + words + " (awaiting the auditor's word)")
+                     + REFUSED_FOR + words)
         else:
             raise CannotRun("the core's order was not accepted and gale-key did not refuse it for the controller"
                             + (" with the old words" if red else "") + f": {json.dumps(shown_core(rep), default=str)}"
@@ -1421,12 +1475,16 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
         c.note("red: gale-key.service restarted", **unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts"))
         gale_key_identity(c)
         n3 = len(refusals())
+        ev3 = len(gale_key_events())
         at_order2 = ask_unix(KEY_SOCK, {"cmd": "status"}).get("controller_cgroup")
         rep2, err2, ok2 = core_order()
         if not ok2:
+            new_refusals(n3, 10)  # lets a controller refusal reach the journal before the answer is logged
+        answer_note(c, "red, after systemctl restart gale-key.service", rep2, err2, ev3)
+        if not ok2:
             words2, passed2 = passed_controller(rep2, at_order2, n3)
-            if passed2:
-                c.result(RED_RESTART_PREFIX + PASSED_CONTROLLER_LINE + words2, reply=shown_core(rep2),
+            if words2 is not None and CONTROLLER_REFUSAL not in words2:
+                c.result(RED_RESTART_PREFIX + REFUSED_FOR + words2, reply=rep2, passed_controller_check=passed2,
                          controller_cgroup_at_order=at_order2)
         c.check("red: after systemctl restart gale-key.service, the same order from the core is accepted (a prepare id "
                 "and gale-key's confirm phrase)", ok2 and not new_refusals(n3, 0),
@@ -1467,6 +1525,10 @@ def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
     events = sorted({e for e, _f in gale_key_events()})
     c.check("gale-key's journal has no key, held port, grant, step or marker event",
             not [e for e in events if e in KEY_EVENTS], events=events)
+    # Auditor, fifth answer, 2: the order is never confirmed, so the dummy-load marker is as before the first order.
+    marker1 = marker_state()
+    c.note("the dummy-load marker at the end (gale-key's steps and status)", show=True, **marker1)
+    c.check(SIMRADIO_MARKER_CHECK, marker0 is not None and marker1 == marker0, before=marker0, after=marker1)
     if c.cannots:
         return EXIT_CANNOT
     return EXIT_FAIL if c.failed else EXIT_PASS

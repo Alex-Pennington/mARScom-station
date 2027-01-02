@@ -97,12 +97,15 @@ Three senders, chosen with --sender:
      passes (exit 0). Red fails at the accept check (exit 1) only when it is a valid red: gale-key's status stays
      unresolved 5 s after the late start, the core's order is refused with the old words and SIMRADIO_RED_LINE is
      written, and after systemctl restart gale-key.service the same order is accepted. Anything else is CANNOT RUN.
-     An order refused for any reason but the controller's control group (no PTT port, no SIS, the fixture ...) is
-     CANNOT RUN, with the exact words recorded. When gale-key had found the controller, logged no controller refusal
-     of the order, and the reply refuses it for other words (gale-key holds no PTT port and no PTT line here), the
-     named result line is "the order passed the controller check and was refused for: <exact words>" and the run ends
-     CANNOT RUN (awaiting the auditor's word), never PASS; in red the same order must be refused with the controller
-     reason. The guest half's docstring gives the sequence. Its limits: a VM, a
+     THE ORDER (auditor, fifth answer): the core's step_prepare of dummy_load_clear (the image's core is older than this
+     tree's gale-rx and has no ptt_line_clear step). Green passes only when the order is TAKEN: ok, a prepare id or
+     token, and the confirm shape of dummy_load_clear. Any other refusal in green is the named result
+     "refused for: <exact words>" and the run ends CANNOT RUN, never PASS. Red counts only gale-key's refusal with the
+     old file's exact sentence. gale-key's whole answer, as the core relays it, and its journal lines from the order
+     on are logged in both; the dummy-load marker (gale-key's steps and status) is logged before the first order and at
+     the end, and a required check says it is unchanged: the order is never confirmed. The results open with the
+     identities of the core, gale-rx and gale-key (install record pins, source commits, path and sha256 of each), also
+     in run.json "identities". The core-route and controller-cgroup modes keep the ptt_line_clear order. The guest half's docstring gives the sequence. Its limits: a VM, a
      simulated radio, gale-rx's identity checks partly off under --test-fakes (tools/gale_rx.py:11117), no reboot of
      the whole machine. Nothing transmits: no network device, no sound device and no USB in the VM, gale-key's PTT on
      a made-up serial, and the order never confirmed.
@@ -614,7 +617,9 @@ def prepare(o, work, share):
     shutil.copyfile(GUEST, os.path.join(share, os.path.basename(GUEST)))
     if o.sender == SENDER_SIMRADIO:
         shutil.copyfile(os.path.join(HERE, SIMRADIO), os.path.join(share, SIMRADIO))
+    key_commit = sh(["git", "-C", REPO, "rev-parse", o.red_ref if o.red else "HEAD"], check=False).stdout.decode().strip()
     conf = {"mode": "red" if o.red else "green", "commit": commit, "red_ref": o.red_ref if o.red else None,
+            "gale_key_commit": key_commit or None,
             "gale_key_sha256": hashlib.sha256(key).hexdigest(), "controller": o.controller, "sender": o.sender,
             "hosts": [h["name"] for h in hosts],  # names only: the addresses are in HOSTS_FILE, for the guest
             "base_image": {"size_bytes": size, "sha256": base_sha, "qemu_img_info_backing_chain": info_base}}
@@ -630,7 +635,7 @@ def prepare(o, work, share):
         conf["wider_conf_lines_added"] = list(WIDER_CONF_LINES)
     write_conf(share, conf)
     say(f"base image sha256 {base_sha}")
-    say(f"mode {conf['mode']}{', sender ' + o.sender if o.sender != SENDER_CORE else ''}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']}, controller {o.controller}"
+    say(f"mode {conf['mode']}{', sender ' + o.sender if o.sender != SENDER_CORE else ''}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']} (commit {conf['gale_key_commit']}), controller {o.controller}"
         + (f", uncommitted changes under tools, plans or scripts not shipped: {len([d for d in dirty if d])}"
            if any(dirty) else ""))
     if o.sender == SENDER_SIMRADIO:
@@ -723,6 +728,10 @@ WIDER_FIXTURE = ("the wider fixture (auditor, fourth answer; wider than the fixt
                  "(an unchanged copy of examples/plans/radios.json, with plans/radios beside it), as tests/rt_stand.py:663 "
                  "does; gale-key and the core stay as installed; the same fixture in red and green")
 PASSED_CONTROLLER_LINE = "the order passed the controller check and was refused for: "  # the guest's named result line
+REFUSED_FOR = "refused for: "  # the guest's named result of an order refused for words not the controller's (fifth answer)
+IDENTITY_NOTE = "installed versions (after the install)"  # the guest's record of the core, gale-rx and gale-key
+SIMRADIO_MARKER_CHECK = ("the dummy-load marker is unchanged: gale-key's steps dummy_load (ok, why, written, attested) and "
+                         "status interlock.dummy_load at the end are as before the first order (the order never confirmed)")
 SIMRADIO_LIMITS = ("a VM; a simulated radio (the far side of gale-rx only); gale-rx's identity checks partly off under "
                    "--test-fakes (tools/gale_rx.py:11117); no reboot of the whole machine")
 SIMRADIO_DROP_IN = ("/etc/systemd/system/gale-rx.service.d/90-lateproof-simradio.conf: ExecStart reset to the installed "
@@ -760,7 +769,8 @@ REQUIRED_CHECKS_SIMRADIO = tuple([_S + n for n in (
     "gale-key's journal has no key, held port, grant, step or marker event",                 # C5
     "the wider fixture: gale-rx's services-dir and radio-table are unchanged copies of the shipped "
     "tests/fixtures/test-services and of the radio table tests/rt_stand.py uses (every sha256 as run.json lists "
-    "it), and its fixture conf carries exactly those two added lines")]                      # fourth answer, 1-4
+    "it), and its fixture conf carries exactly those two added lines",                       # fourth answer, 1-4
+    SIMRADIO_MARKER_CHECK)]                                                                  # fifth answer, 2
     + [SIMRADIO_ACCEPT, SIMRADIO_RED_RESTART])                                               # C5; C4 (red)
 GREEN_ONLY_SIMRADIO = (_S + "5 s after gale-rx started, with no order sent: gale-key's status shows its control group "
                        "resolved, and why_not carries no reason about the controller",
@@ -781,6 +791,49 @@ def doc_states_cgroup_scope():
     return CGROUP_PROVES in flat and CGROUP_NOT_PROVEN in flat
 
 
+def identities(share):
+    """The header of the results: the core, gale-rx and gale-key as the guest found them installed (the install record's
+    pins, each source checkout's commit, each program's path and sha256), then every note the guest marks to show (gale-key's
+    whole answers, the dummy-load marker). The identities go into run.json too ("identities")."""
+    path = os.path.join(share, "result.jsonl")
+    shown, ident = [], None
+    for ln in open(path, encoding="utf-8") if os.path.exists(path) else []:
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if r.get("note") == IDENTITY_NOTE:
+            ident = r
+        if r.get("show"):
+            shown.append(r)
+    conf_path = os.path.join(share, "run.json")
+    try:
+        conf = json.load(open(conf_path, encoding="utf-8"))
+    except (OSError, ValueError):
+        conf = None
+    if ident is None:
+        say("identity: CANNOT: the guest recorded no installed versions")
+    else:
+        ids = {"core": {"path": ident.get("core"), "sha256": ident.get("core_sha256"),
+                        "execstart": ident.get("core_execstart")},
+               "gale-rx": {"path": ident.get("gale_rx"), "sha256": ident.get("gale_rx_sha256"),
+                           "execstart": ident.get("gale_rx_execstart")},
+               "gale-key": {"path": ident.get("gale_key"), "sha256": ident.get("gale_key_sha256"),
+                            "commit": (conf or {}).get("gale_key_commit")},
+               "install_record_pins": ident.get("install_record_pins"), "source_heads": ident.get("source_heads")}
+        for name in ("core", "gale-rx", "gale-key"):
+            say(f"identity: {name}: " + json.dumps(ids[name], sort_keys=True))
+        say("identity: install record pins: " + json.dumps(ids["install_record_pins"]))
+        say("identity: source checkouts' commits: " + json.dumps(ids["source_heads"], sort_keys=True))
+        if conf is not None:
+            conf["identities"] = ids
+            write_conf(share, conf)
+    for r in shown:
+        if r.get("note") != IDENTITY_NOTE:
+            say(f"note: {r.get('note')}: " + json.dumps({k: v for k, v in r.items() if k not in ("note", "show")},
+                                                        sort_keys=True, default=str))
+
+
 def report(share, red_mode=False, sender=SENDER_CORE):
     required, green_only, red_line = MODES[sender]
     red_only = RED_ONLY.get(sender, ())
@@ -789,8 +842,9 @@ def report(share, red_mode=False, sender=SENDER_CORE):
     red = False
     names = set()
     failed_names = set()
-    passed_other = []  # the guest's named result lines: the order passed the controller check, refused for other words
+    passed_other = []  # the guest's named result lines: the order refused for words not the controller's
     path = os.path.join(share, "result.jsonl")
+    identities(share)
     for ln in open(path, encoding="utf-8") if os.path.exists(path) else []:
         try:
             r = json.loads(ln)
@@ -806,7 +860,7 @@ def report(share, red_mode=False, sender=SENDER_CORE):
         elif r.get("result") == red_line:
             red = True
             say(red_line)
-        elif PASSED_CONTROLLER_LINE in str(r.get("result")):
+        elif REFUSED_FOR in str(r.get("result")):
             passed_other.append(r["result"])
             say(f"result: {r['result']}")
         elif r.get("note") == "cannot run":
