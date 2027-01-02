@@ -96,6 +96,15 @@ def pi_programs():
                                                           "draws-pi", "bin")
 
 
+def io_pressure():
+    """How long the work of this host waits for the disk: the kernel's own line."""
+    try:
+        with open("/proc/pressure/io") as f:
+            return f.readline().strip()
+    except OSError as e:
+        return f"not known ({type(e).__name__})"
+
+
 class RealCore(unittest.TestCase):
     """F11, a core that hangs and a core that dies, each in the middle of a frame that the radio head transmits."""
 
@@ -173,6 +182,8 @@ class RealCore(unittest.TestCase):
         self.fail(f"{what} did not come in {seconds} s{self.b.logs()}")
 
     def setUp(self):
+        print(f"io pressure at the start: {io_pressure()}", flush=True)
+        self.addCleanup(lambda: print(f"io pressure at the end: {io_pressure()}", flush=True))
         if self.ok(cmd="status")["emcon"]:
             self.release()
         for row in self.ok(cmd="queue", limit="100")["messages"]:
@@ -302,6 +313,21 @@ class RealCore(unittest.TestCase):
         with open(self.b.p("priv/gale-rx.log")) as f:
             return [x for x in map(json.loads, f) if x.get("event") == "ale-frame-done"]
 
+    def say_why_short(self, what, message, calls):
+        """Print the controller's own result of a counter-proof that was cut short, before the case fails."""
+        end, got = time.monotonic() + RESULT_S, []
+        while time.monotonic() < end and not any(x.get("why") for x in got):
+            try:
+                got = ([x for n, x in self.sends().items() if n not in self.before] if message
+                       else self.ale_frames_done()[calls:])
+            except Exception as e:
+                print(f"{what}: the controller's result could not be read ({type(e).__name__}: {e})", flush=True)
+            time.sleep(0.2)
+        for x in got:
+            print(f"{what}: SHORT: the controller's result: {x.get('result', x.get('ok'))}: {x.get('why')}", flush=True)
+        if not got:
+            print(f"{what}: SHORT: the controller gives no result in {RESULT_S} s", flush=True)
+
     def failed(self):
         """The core that got the result shows the message that was cut as failed."""
         self.until(lambda: self.state(self.msg) == "failed", RESULT_S, f"{self.msg} shown as failed")
@@ -310,6 +336,7 @@ class RealCore(unittest.TestCase):
     def whole(self, what, order, was_on):
         """The counter-proof: with EMCON off and the core there, the same order keys for its whole length."""
         self.at_rest()
+        calls = len(self.ale_frames_done())
         t0 = time.time()
         order()
         self.until(lambda: self.pin("dh", t0), 90, "PTT on of the counter-proof")
@@ -319,6 +346,8 @@ class RealCore(unittest.TestCase):
         with open(self.b.p("pi/aplay.log")) as f:
             sound = float(f.read().split()[-1])
         print(f"{what}: the same send after it keys {off - on:.2f} s for {sound:.2f} s of sound", flush=True)
+        if off - on < sound:  # a failure, whatever the cause is; the cause is only printed
+            self.say_why_short(what, order == self.message, calls)
         self.assertGreaterEqual(off - on, sound)
         self.assertLess(was_on, sound, "the cut came before the frame's own end")
         if order == self.message:
