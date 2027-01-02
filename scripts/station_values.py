@@ -1263,7 +1263,7 @@ def core(files, state_dir):
     elif call:  # a call is never replaced
         same = str(status.get("call", "")).upper() == call
         print("  station call: " + ("already there" if same else "the station keeps its call. Your files name another "
-                                                                 "one, and it is not in use"))
+                                                                 "one,\n                and it is not in use"))
     for rel, text in sorted(files.items()):
         if kind_of(rel) != "identity":
             continue

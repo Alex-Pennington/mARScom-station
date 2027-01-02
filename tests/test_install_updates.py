@@ -139,6 +139,30 @@ class Preflight(Base):
         self.assertEqual(self.check(dry=1)[0], 0)
 
 
+CHURN = """import fcntl, sys
+files = [open(sys.argv[1] + str(n), "w") for n in range(40)]
+print("ready", flush=True)
+while True:
+    for how in (fcntl.LOCK_EX, fcntl.LOCK_UN):
+        for f in files:
+            fcntl.lockf(f, how)
+"""
+
+
+class Holder(Base):
+    def test_a_held_lock_is_seen_while_other_programs_take_and_release_locks(self):
+        """The list of locks changes while it is read. A line must not be missed for that reason."""
+        churn = subprocess.Popen([sys.executable, "-c", CHURN, os.path.join(self.t, "churn")],
+                                 stdout=subprocess.PIPE, text=True)
+        self.addCleanup(churn.stdout.close)
+        self.addCleanup(churn.wait)
+        self.addCleanup(churn.kill)
+        self.assertEqual(churn.stdout.readline(), "ready\n")
+        self.program("apt-get", lock=True)
+        code, out, err = self.bash(FUNCTIONS + "\nfor n in {1..100}; do [[ -n $(lock_holder) ]] || echo MISSED; done")
+        self.assertEqual((code, out), (0, ""), err)
+
+
 class Waiting(Base):
     """The progress lines of a package command, while another program holds the lock."""
 
