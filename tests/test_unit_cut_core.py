@@ -242,6 +242,10 @@ class RealCore(unittest.TestCase):
             st = self.b.ctl({"cmd": "status"})
             return not st["waiting"] and not st["linked"] and not any(x["claim"] for x in st["radios"])
         self.until(rest, 120, "the radio head at rest")
+        # A core that started again connects to the controller's socket by itself, later. Its services_list gives
+        # voice_clip_max_bytes only when the operator's sender is bound; before that it refuses the operator's y.
+        self.until(lambda: any(x["service"] == self.rt.SERVICE and x.get("voice_clip_max_bytes")
+                               for x in self.ok(cmd="services_list")["services"]), 60, "the core's sender bound")
 
     def on_air(self, order, moment):
         """The order is given, PTT is on, and has been on for a moment. Returns the time of PTT on."""
