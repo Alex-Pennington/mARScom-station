@@ -11,8 +11,6 @@
 # Installer settings:
 #   --ptt-line rts|dtr   the PTT line on the SCU-17's Standard COM port. It must match switch S1001
 #                        inside the SCU-17. Required: there is no default
-#   --cat-ptt on|off     CAT PTT (08/88 on the CAT port) in place of the line. Off by default: CAT
-#                        PTT gets past a kill switch on the PTT line
 #   --cat-port PATH      the CAT port (the Enhanced COM port, USB interface 00): /dev/scu17-cat, the
 #                        rule's fixed name (default), or a /dev/serial/by-id/...-if00-... path
 #   --audio-card NAME    the ALSA card name of the radio's audio interface (CODEC), never an index
@@ -37,8 +35,8 @@
 #
 # Before anything is changed it refuses when python3-serial, python3-numpy or python3-scipy is not
 # installed, and prints the apt-get line as a root step. It never installs a package.
-# The PTT line and CAT PTT go into the host file as the installer's values. The operator's kiosk
-# settings, which the core writes to the station settings file, take their place once written.
+# The PTT line goes into the host file as the installer's value. The operator's kiosk
+# settings, which the core writes to the station settings file, take its place once written.
 #
 # What it does (with sudo -n); a file it replaces goes first to /var/backups/gale-key/<UTC>-<pid>/:
 #   1. the system group gale-ptt (groupadd --system). It refuses when the station user, or any
@@ -85,12 +83,11 @@ set -euo pipefail
 usage() { sed -n '3,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 SPOOL=/var/lib/gale-rx/outbox  # the station controller's spool (docs/station-controller.md, "The burst")
-AGROUP= OUTBOX=$SPOOL PTT_LINE= RETIRED_PLANS= CAT_PTT=off CAT_PORT=/dev/scu17-cat CARD= SUSER= SERIAL= DRY= ROOT= SHOME= NO_SYSTEMCTL=
+AGROUP= OUTBOX=$SPOOL PTT_LINE= RETIRED_PLANS= CAT_PORT=/dev/scu17-cat CARD= SUSER= SERIAL= DRY= ROOT= SHOME= NO_SYSTEMCTL=
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
     --ptt-line) PTT_LINE=${2-}; shift 2 ;;
-    --cat-ptt) CAT_PTT=${2-}; shift 2 ;;
     --cat-port) CAT_PORT=${2-}; shift 2 ;;
     --audio-card) CARD=${2-}; shift 2 ;;
     --user) SUSER=${2-}; shift 2 ;;
@@ -109,7 +106,6 @@ die() { echo "install_gale_key: $*" >&2; exit 2; }
 
 case $PTT_LINE in rts|dtr) ;; '') die "--ptt-line rts or dtr is required (it must match switch S1001 in the SCU-17)" ;;
   *) die "--ptt-line is rts or dtr, not '$PTT_LINE'" ;; esac
-case $CAT_PTT in on|off) ;; *) die "--cat-ptt is on or off" ;; esac
 case $CAT_PORT in /dev/scu17-cat) ;; /dev/serial/by-id/*-if00-*)
     [[ $CAT_PORT =~ ^/dev/serial/by-id/[A-Za-z0-9._:+-]+$ ]] || die "--cat-port holds characters a by-id name never has" ;;
   *) die "--cat-port is /dev/scu17-cat or a /dev/serial/by-id/ path of USB interface 00 (the Enhanced COM port, CAT)" ;; esac
@@ -192,12 +188,12 @@ trap '/bin/rm -rf "$WORK"' EXIT
 
 # ---- render ---------------------------------------------------------------------------------------
 cat > "$WORK/gale-key.conf" <<EOF
-# gale-key host file: host plumbing, and the installer's PTT line and CAT PTT
+# gale-key host file: host plumbing, and the installer's PTT line
 # (scripts/install_gale_key.sh, $STAMP). The kiosk's settings, in the station settings file the
 # core writes, take the place of ptt-line and cat-ptt once written. docs/gale-tx.md.
 ptt-port = /dev/scu17-ptt
 ptt-line = $PTT_LINE
-cat-ptt = $CAT_PTT
+cat-ptt = off
 cat-port = $CAT_PORT
 audio-card = $CARD
 station-dir = $SHOME/greybeard-ale
@@ -278,7 +274,7 @@ RestrictAddressFamilies=AF_UNIX
 WantedBy=multi-user.target
 EOF
 
-echo "install_gale_key: user $SUSER, home $SHOME, PTT line $PTT_LINE, CAT PTT $CAT_PTT, card $CARD, audio group $AGROUP"
+echo "install_gale_key: user $SUSER, home $SHOME, PTT line $PTT_LINE, card $CARD, audio group $AGROUP"
 # A reinstall that moves the outbox says so: gale-key keys only bursts in the outbox its host file
 # names, from its next start, and whatever still writes to the old one cannot send after that.
 if [ -f "$ROOT$CONF" ]; then
