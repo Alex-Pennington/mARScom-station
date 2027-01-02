@@ -163,6 +163,7 @@ class StuckTransmitter(SNK.NoKey):
     def held_sync_does_not_stall_audio(self, case):
         """Issue #99: the key-up line's sync is another process's, and the player starts while it is held."""
         self.a.wait(lambda: self.held_syncs()[self.held_at:], "the end of the held key-up sync")
+        self.a.wait(lambda: self.played()[self.played_at:], "the player's start")
         held = self.held_syncs()[self.held_at:]
         self.assertEqual(len(held), 1, held)
         pid = held[0]["keylog_sync_pid"]
