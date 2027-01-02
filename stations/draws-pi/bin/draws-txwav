@@ -1,0 +1,375 @@
+#!/bin/bash
+# draws-txwav: send one WAV out the DRAWS port in station.env.
+#
+#   draws-txwav [--ale-answer] BURST.wav
+#
+# Converts the WAV (gale-tx writes 8 kHz mono) to 48 kHz mono with sox, keys
+# PTT, plays it to the port's channel, and unkeys. Refuses to key (exit 3)
+# unless TX_ENABLE_FILE holds a current dummy-load interlock (below). PTT is
+# cut at TX_MAX_SECONDS whatever happens: by the exit trap, by timeout on
+# the player, and by a separate watchdog that outlives this script if it is
+# killed. One transmission at a time (flock).
+#
+# The player (Alex, 2026-12-01): the held-open device, draws-txplay, when its
+# socket (DRAWS_TXPLAY_SOCK, default /run/draws-txplay/txplay.sock) takes the
+# file before PTT is keyed. It starts the file PTT_LEAD_MS after PTT on, by
+# the device's own queue, and says when the first frame reached the DAC. When
+# it is down or refuses the file, this falls back to aplay, as before, and
+# logs that it did (stderr and syslog, and "player":"aplay" on the tx line).
+# A held player that fails after PTT on is not replaced by aplay: PTT drops
+# and the exit is 1 (the burst may have gone out in part).
+#
+# --ale-answer: the frame is an ALE answer (Har's gale-rx says so through
+# draws-send). Its PTT on skips draws-ptt's own second run of the check below
+# (Alex, 2026-12-01: the operator's DUMMY LOAD attestation, checked once
+# here, under the lock). Every other send keeps both runs.
+#
+# DRAWS_TXWAV_GO=1 (greybeard-ale#95; draws-send sets it for a 5066 frame): the
+# last act before PTT on prints "draws-txwav: go?" and keys only when the
+# next line on stdin is "go" within GO_WAIT_S; otherwise exit 4, PTT never
+# raised. The tx line then carries go_at, when the go was read.
+#
+# The tx line on stdout, last: {"event":"tx","port","file","audio_s",
+# "ptt_order","ptt_on","play_start","ptt_off","lead_ms","player"}, and "go_at" with DRAWS_TXWAV_GO.
+# ptt_order is taken just before PTT is asked on; ptt_on once draws-ptt on has
+# returned, PTT up (greybeard-ale docs/test-procedure.md, "The PTT lead": the
+# lead counts from it); lead_ms is the PTT_LEAD_MS this send used;
+# play_start is, with the held player, when its first frame
+# reached the DAC by the device's delay, and with aplay, when aplay was
+# started (its device open and buffer fill come after); player is "held" or
+# "aplay".
+# DRAWS_DRY_RUN=1 prints the key and play commands instead of running them;
+# the held player is then used only when DRAWS_TXPLAY_SOCK is set (tests).
+#
+#   draws-txwav --check
+#
+# runs the interlock check alone and exits, 0 when it holds, 3 with the reason
+# on stderr when not. It keys nothing and opens no audio. draws-ptt on runs
+# this same check, so both keying paths share one check.
+#
+# The interlock (gale-key's check_interlock, greybeard-ale tools/gale_key.py):
+# TX_ENABLE_FILE is 'key = value' lines, '#' starting a comment, written by
+# Har's gale-rx (greybeard-ale#30). It holds when the file is a plain file (not
+# a link) owned by TX_ENABLE_OWNER and not writable by group or other, and
+# names marker DUMMY_LOAD_CONFIRMED, radio TX_ENABLE_RADIO, host
+# TX_ENABLE_HOST, and carries a well-formed date (YYYY-MM-DD) and written
+# (YYYY-MM-DDTHH:MM:SSZ) of the same day, as gale-key's writer always writes
+# them. Anything else, a blank TX_ENABLE_RADIO or TX_ENABLE_HOST included,
+# refuses. The interlock does not expire by time (Alex, 2026-11-30; greybeard-ale
+# ROADMAP section 4.1 rule 8): it holds until the operator clears it on STEPS
+# or the antenna setup changes, and gale-rx removes the file then. No check
+# here reads the clock.
+set -euo pipefail
+
+ENV_FILE="${DRAWS_ENV:-/etc/draws-station/station.env}"
+# shellcheck source=/dev/null
+source "$ENV_FILE"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PTT="${DRAWS_PTT:-$HERE/draws-ptt}"
+DRY="${DRAWS_DRY_RUN:-0}"
+
+die() { echo "draws-txwav: $1" >&2; exit "${2:-1}"; }
+# The most the go? waits for its answer (greybeard-ale#95). draws-send answers at once from a file test on the
+# upstream host, over the ssh it is already running on: one line each way. Har's order to PTT on, two whole ssh
+# orders with the copy and its SHA-256, is 240 to 397 ms (greybeard-ale docs/station-controller.md, "The radio
+# path's turnaround"), so 2 s is five times the longest of those, and far inside the 5066 node's 9 s ACK wait.
+# It bounds a lost answer only: a go read at once adds nothing between PTT on and the audio.
+GO_WAIT_S=2
+
+# The interlock check. Exit 0 holds, 3 refused (the reason on stderr).
+# shellcheck disable=SC2016
+INTERLOCK_PY='
+import datetime, os, pwd, stat, sys
+path, radio, host, owner = sys.argv[1:5]
+NAME = "DUMMY_LOAD_CONFIRMED"
+FMT = "%Y-%m-%dT%H:%M:%SZ"
+def no(why):
+    sys.stderr.write("draws-txwav: keying is off: " + why + "\n")
+    sys.exit(3)
+if not path:
+    no("TX_ENABLE_FILE is not set in station.env")
+if not radio:
+    no("TX_ENABLE_RADIO is not set in station.env: no interlock file is believed")
+if not host:
+    no("TX_ENABLE_HOST is not set in station.env: no interlock file is believed")
+try:
+    uid = pwd.getpwnam(owner or "root").pw_uid
+except KeyError:
+    no("TX_ENABLE_OWNER %r is not a user here" % owner)
+try:
+    st = os.lstat(path)
+except FileNotFoundError:
+    no("no interlock file %s: the dummy load has not been confirmed" % path)
+except OSError as e:
+    no("interlock file %s: %s" % (path, e.strerror))
+if not stat.S_ISREG(st.st_mode):
+    no("interlock file %s is not a plain file: not believed" % path)
+if st.st_uid != uid:
+    no("interlock file %s is not owned by %s: not believed" % (path, owner or "root"))
+if st.st_mode & 0o022:
+    no("interlock file %s is writable by others: not believed" % path)
+kv = {}
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, encoding="utf-8") as f:
+        for ln in f:
+            ln = ln.split("#", 1)[0].strip()
+            if not ln:
+                continue
+            k, sep, v = ln.partition("=")
+            if not sep:
+                raise ValueError("not key = value: " + ln[:40])
+            kv[k.strip().lower()] = v.strip()
+except (OSError, ValueError, UnicodeDecodeError) as e:
+    no("interlock file %s unreadable: %s" % (path, e))
+if kv.get("marker") != NAME:
+    no("interlock file names marker %r, not %s: not believed" % (kv.get("marker"), NAME))
+if kv.get("radio") != radio:
+    no("interlock file names radio %r, not %r" % (kv.get("radio"), radio))
+if kv.get("host") != host:
+    no("interlock file names host %r, not %r" % (kv.get("host"), host))
+try:
+    date = datetime.datetime.strptime(kv.get("date", ""), "%Y-%m-%d").date()
+except ValueError:
+    no("interlock file has no date = YYYY-MM-DD line")
+try:
+    written = datetime.datetime.strptime(kv.get("written", ""), FMT)
+except ValueError:
+    no("interlock file has no written = YYYY-MM-DDTHH:MM:SSZ line")
+if written.date() != date:
+    no("interlock file is dated %s but written on %s: not one write, not believed" % (date, written.date()))
+'
+check_interlock() {
+    command -v python3 >/dev/null || die "keying is off: python3 is not installed, so the interlock cannot be checked" 3
+    python3 -IS -c "$INTERLOCK_PY" "${TX_ENABLE_FILE:-}" "${TX_ENABLE_RADIO:-}" \
+        "${TX_ENABLE_HOST:-}" "${TX_ENABLE_OWNER:-root}" || exit 3
+}
+
+if [[ $# -eq 1 && "$1" == --check ]]; then
+    check_interlock
+    echo "draws-txwav: the interlock holds"
+    exit 0
+fi
+
+PTT_ON_ARGS=()
+if [[ $# -eq 2 && "$1" == --ale-answer ]]; then
+    PTT_ON_ARGS=(--checked)
+    shift
+fi
+[[ $# -eq 1 && "$1" != -* ]] || die "usage: draws-txwav [--ale-answer] BURST.wav | draws-txwav --check" 2
+IN="$1"
+[[ -f "$IN" ]] || die "no such file: $IN" 2
+# Overlap the client's Python startup and imports with the interlock and
+# audio preparation. No lock fd exists yet for the client to inherit.
+TXPLAY_CHILD=""
+# The held player takes the file before anything is keyed, or it is not used.
+# shellcheck disable=SC2016
+TXPLAY_PY='
+import os, select, socket, sys
+path = sys.argv[1]
+# The parent writes a NUL-terminated path only after conversion. An early
+# refusal closes the pipe, so this client exits without touching the socket.
+wav = bytearray()
+while True:
+    c = sys.stdin.buffer.read(1)
+    if not c:
+        sys.exit(6)
+    if c == b"\0":
+        break
+    wav.extend(c)
+wav = bytes(wav)
+buf = b""
+def say(t):
+    sys.stdout.write(t + "\n")
+    sys.stdout.flush()
+def line(watch_stdin):
+    # one line from the player; None when it went away. With watch_stdin, an end of
+    # draws-txwav (stdin closed, even by kill -9) ends this client, and its socket with it,
+    # so the player drops the file.
+    global buf
+    while b"\n" not in buf:
+        r, _, _ = select.select([s, 0] if watch_stdin else [s], [], [])
+        if 0 in r and not os.read(0, 64):
+            sys.exit(6)
+        if s in r:
+            d = s.recv(4096)
+            if not d:
+                return None
+            buf += d
+    ln, buf = buf.split(b"\n", 1)
+    return ln.decode(errors="replace").strip()
+def end(code):
+    # stay until draws-txwav has read every line: it ends this process itself
+    try:
+        sys.stdin.readline()
+    except OSError:
+        pass
+    sys.exit(code)
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
+    s.connect(path)
+    fd = os.open(wav, os.O_RDONLY)
+    try:
+        socket.send_fds(s, [b"LOAD\n"], [fd])
+    except OSError:
+        pass  # a player that refused (busy) has said why and closed: its line is read below
+    os.close(fd)
+    s.settimeout(None)
+    r = line(False)
+except OSError as e:
+    say("NO it cannot be reached (%s)" % type(e).__name__)
+    end(0)
+if not r or not r.startswith("READY "):
+    say("NO " + (r[3:] if r and r.startswith("NO ") else "it gave no answer"))
+    end(0)
+say(r)
+go = sys.stdin.readline().strip()
+if not go.startswith("GO "):
+    sys.exit(4)
+s.sendall((go + "\n").encode())
+for want in ("START ", "DONE "):
+    r = line(True)
+    say(r or "NO the held player went away")
+    if not r or not r.startswith(want):
+        end(5)
+end(0)
+'
+HELD=0
+HELD_WHY=""
+TXPLAY_SOCK="${DRAWS_TXPLAY_SOCK:-/run/draws-txplay/txplay.sock}"
+if [[ "$DRY" == 1 && -z "${DRAWS_TXPLAY_SOCK:-}" ]]; then
+    HELD_WHY="a dry run uses no device"
+elif [[ ! -S "$TXPLAY_SOCK" ]]; then
+    HELD_WHY="no held player (no socket $TXPLAY_SOCK)"
+else
+    coproc TXPLAY { exec 9>&- timeout --signal=KILL "$(( TX_MAX_SECONDS + 15 ))" python3 -IS -c "$TXPLAY_PY" "$TXPLAY_SOCK"; }
+    # bash unsets TXPLAY_PID itself once it reaps the coprocess: keep our own copy
+    # shellcheck disable=SC2153  # set by coproc
+    TXPLAY_CHILD="$TXPLAY_PID"
+    TXPLAY_IN="${TXPLAY[1]}"
+    TXPLAY_OUT="${TXPLAY[0]}"
+fi
+
+check_interlock
+command -v sox >/dev/null || die "sox is not installed"
+command -v soxi >/dev/null || die "soxi is not installed (comes with sox)"
+
+case "${DRAWS_PORT:-left}" in
+    left)  PCM="${TX_PCM_LEFT:-draws_left_tx}" ;;
+    right) PCM="${TX_PCM_RIGHT:-draws_right_tx}" ;;
+    *) die "DRAWS_PORT must be left or right" 2 ;;
+esac
+
+# Length check before anything is keyed.
+DUR="$(soxi -D "$IN")"
+BUDGET_MS=$(( TX_MAX_SECONDS * 1000 - PTT_LEAD_MS - PTT_TAIL_MS ))
+DUR_MS="$(awk -v d="$DUR" 'BEGIN { printf "%d", d * 1000 + 0.5 }')"
+(( DUR_MS > 0 )) || die "$IN has no audio"
+(( DUR_MS <= BUDGET_MS )) || die "$IN is ${DUR}s; the limit is ${TX_MAX_SECONDS}s with PTT lead and tail"
+
+# One transmission at a time.
+LOCK="${DRAWS_LOCK:-/run/lock/draws-tx.lock}"
+exec 9>"$LOCK" || die "cannot open lock $LOCK"
+flock -n 9 || die "another transmission is running"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/draws-tx.XXXXXX")"
+TXFILE="$WORK/tx48k.wav"
+# High-quality resample to the card rate, mono; asound.conf routes it to the port.
+sox -q "$IN" -r 48000 -c 1 -b 16 -e signed-integer "$TXFILE" rate -v 48000
+
+WATCHDOG_PID=""
+unkey() {
+    "$PTT" off >&2 || true
+    if [[ -n "$WATCHDOG_PID" ]]; then kill "$WATCHDOG_PID" 2>/dev/null || true; fi
+    # the held player drops the file as soon as this client's socket closes
+    if [[ -n "${TXPLAY_CHILD:-}" ]]; then kill "$TXPLAY_CHILD" 2>/dev/null || true; fi
+    rm -rf "$WORK"
+}
+trap unkey EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+
+# Watchdog: its own session, so it survives a kill of this script. It must not
+# hold the lock (fd 9), or back-to-back sends would be refused. If a killed
+# send's watchdog is still waiting, it may cut the next send short: safe side.
+# shellcheck disable=SC2016  # $1 and $2 are for the inner bash
+setsid bash -c 'sleep "$1"; "$2" off' _ "$TX_MAX_SECONDS" "$PTT" </dev/null >/dev/null 2>&1 9>&- &
+WATCHDOG_PID=$!
+
+# Only now let the client connect and LOAD. Ignore a possible broken
+# pipe (client died during startup) during this write and use normal fallback.
+if [[ -n "$TXPLAY_CHILD" ]]; then
+    trap '' PIPE
+    printf '%s\0' "$TXFILE" >&"$TXPLAY_IN" || true
+    trap - PIPE
+    line=""
+    read -r -t 3 -u "$TXPLAY_OUT" line || true
+    if [[ "$line" == "READY "* ]]; then
+        HELD=1
+    else
+        HELD_WHY="the held player did not take the file: ${line#NO }"
+        [[ -n "$line" ]] || HELD_WHY="the held player did not answer"
+        kill "$TXPLAY_CHILD" 2>/dev/null || true
+        TXPLAY_CHILD=""
+    fi
+fi
+if (( ! HELD )); then
+    echo "draws-txwav: playing with aplay: $HELD_WHY" >&2
+    if [[ "$DRY" != 1 ]] && command -v logger >/dev/null; then
+        logger -t draws-txwav "playing with aplay: $HELD_WHY" 2>/dev/null || true
+    fi
+fi
+STAMP_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{3}Z$'
+
+# The go? (greybeard-ale#95): with DRAWS_TXWAV_GO=1 (draws-send sets it when the controller gave it a go file),
+# the last act before PTT on asks the controller, through draws-send, whether the frame still goes: "draws-txwav:
+# go?" on stdout, then one line on stdin. Only "go" keys; "stop", anything else, end of input or no answer within
+# GO_WAIT_S is exit 4 with PTT never raised. Everything before it (the checks, the conversion, the lock, the held
+# player taking the file) is done already, so the lead from PTT on to the audio is the same with it as without.
+GO_AT=""
+if [[ "${DRAWS_TXWAV_GO:-0}" == 1 ]]; then
+    echo "draws-txwav: go?"
+    ans=""
+    read -r -t "$GO_WAIT_S" ans || true
+    [[ "$ans" == go ]] || die "no go before PTT on (${ans:-no answer within ${GO_WAIT_S} s}): not keyed" 4
+    GO_AT="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+fi
+
+ORDER="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+"$PTT" on "${PTT_ON_ARGS[@]}"
+START="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+if (( HELD )); then
+    printf 'GO %d\n' "$PTT_LEAD_MS" >&"$TXPLAY_IN"
+    line=""
+    read -r -t "$(( PTT_LEAD_MS / 1000 + 2 ))" -u "$TXPLAY_OUT" line || true
+    [[ "$line" == "START "* ]] || die "the held player did not start the audio after PTT on (${line:-no answer}): unkeyed; the burst may have gone out in part" 1
+    PLAY_START="${line#START }"
+    if [[ "$DRY" == 1 ]]; then
+        echo "DRY: held player $TXPLAY_SOCK plays $TXFILE ($(soxi -r "$TXFILE") Hz, $(soxi -c "$TXFILE") ch) from $PLAY_START"
+    fi
+    line=""
+    read -r -t "$TX_MAX_SECONDS" -u "$TXPLAY_OUT" line || true
+    [[ "$line" == "DONE "* ]] || die "the held player did not finish the audio (${line:-no answer}): unkeyed; the burst may have gone out in part" 1
+    PLAYER=held
+else
+    sleep "$(awk -v m="$PTT_LEAD_MS" 'BEGIN { printf "%.3f", m / 1000 }')"
+    PLAY_START="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+    if [[ "$DRY" == 1 ]]; then
+        echo "DRY: aplay -q -D $PCM $TXFILE ($(soxi -r "$TXFILE") Hz, $(soxi -c "$TXFILE") ch)"
+    else
+        timeout --signal=KILL "$TX_MAX_SECONDS" aplay -q -D "$PCM" "$TXFILE"
+    fi
+    PLAYER=aplay
+fi
+[[ "$PLAY_START" =~ $STAMP_RE ]] || PLAY_START=""
+# No tail: the held player says DONE when its last frame has reached the DAC, and aplay returns once its output has
+# drained, so PTT drops with the last sample (MIL-STD-188-141B 5.3.5.2: release within 10 ms of keying off).
+# PTT_TAIL_MS only reserves time in the TX_MAX_SECONDS budget above.
+"$PTT" off
+END="$(date -u +%Y-%m-%dT%H:%M:%S.%3NZ)"
+
+printf '{"event":"tx","port":"%s","file":"%s","audio_s":%s,"ptt_order":"%s","ptt_on":"%s","play_start":%s,"ptt_off":"%s","lead_ms":%d,"player":"%s"%s}\n' \
+    "${DRAWS_PORT:-left}" "$(basename "$IN")" "$DUR" "$ORDER" "$START" \
+    "$( [[ -n "$PLAY_START" ]] && printf '"%s"' "$PLAY_START" || printf null )" "$END" "$PTT_LEAD_MS" "$PLAYER" \
+    "$( [[ -n "$GO_AT" ]] && printf ',"go_at":"%s"' "$GO_AT" )"

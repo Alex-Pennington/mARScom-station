@@ -1,0 +1,25 @@
+# Stable names for the terminal's USB devices (docs/terminal-plan.md section 2,
+# Device discovery). Never ttyACM0 or ALSA card 0.
+
+# The SDRplay receiver the scanner drives: an RSP2 (USB 1df7:3010), an RSPdx
+# (1df7:3030) or an RSPdxR2 (1df7:3060), the ids of the SDRplay API 3.15
+# installer (install_lib.sh). The SDRplay API (a build input, absent in the
+# prototype) finds it by serial (ale-scan --serial); its own 66-sdrplay.rules
+# comes with the API. This gives the gale group the node and a fixed link; the
+# link keeps the name gale-rsp2 whichever model it is (ale-scan-launch waits on it).
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1df7", ATTR{idProduct}=="3010", \
+  GROUP="gale", MODE="0660", SYMLINK+="gale-rsp2"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1df7", ATTR{idProduct}=="3030", \
+  GROUP="gale", MODE="0660", SYMLINK+="gale-rsp2"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1df7", ATTR{idProduct}=="3060", \
+  GROUP="gale", MODE="0660", SYMLINK+="gale-rsp2"
+
+# GPS Arduino (UNO R4 Minima), USB 2341:0069, CDC ACM: /dev/gale-gps.
+# tools/gps_pps.py takes --port /dev/gale-gps. ModemManager is not installed;
+# the flag keeps it away should it ever be.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2341", ATTRS{idProduct}=="0069", \
+  GROUP="dialout", MODE="0660", SYMLINK+="gale-gps", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# USB audio: ALSA card ids gale-radio (the radio's interface) and gale-op (the
+# operator's headset) are set by USB port path in 71-gale-audio.rules, which
+# scripts/build_image.sh writes from its --radio-usb and --op-usb inputs.

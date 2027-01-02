@@ -1,0 +1,166 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# MARSCOM alpha tester card, station @@LABEL@@.
+#
+# Put this file on the card's boot partition, named exactly vendor-data, after Raspberry Pi Imager
+# has written Raspberry Pi OS (not "Legacy"). cloud-init runs it once, as root, at the end of the
+# first boot. On a Pi that is already running, run it by hand instead: sudo bash vendor-data
+#
+# It sets up six things and changes nothing else:
+#   - ModemManager masked (its port probe can key a radio through RTS/DTR);
+#   - a user marscom with no password, reached only by saga's ssh key, in groups plugdev, dialout and audio;
+#   - sudo for marscom with no password, by the drop-in /etc/sudoers.d/marscom, checked by visudo first (a failed
+#     check leaves it out, says so and goes on);
+#   - openssh-server, with marscom by key only (other accounts as they were);
+#   - wireguard-tools and the station's tunnel, /etc/wireguard/marscom.conf, up at every boot;
+#   - rtl-sdr (rtl_test, rtl_sdr, rtl_power), whose udev rules give the dongle to plugdev.
+# It holds the station's tunnel key, so it removes the boot partition's copy when setup exits.
+# A user marscom that it did not make (by the GECOS "MARSCOM tester access", or the earlier card's marscom: empty
+# GECOS, in plugdev, holding this key) refuses it with exit 3, before anything is changed.
+#
+# Under cloud-init, a first boot with no network or a failed install is retried: the script copies
+# itself to /var/lib/marscom-setup/setup.sh (root only) with a oneshot unit, marscom-setup.service,
+# that runs it at every boot until it succeeds; then the unit and the copy remove themselves.
+# rtl-sdr's blacklist of the DVB driver takes effect at the next boot, so a first-boot run (from
+# cloud-init or from that unit) reboots the Pi once, a minute after it is done. A run by hand does
+# not reboot; it says to.
+#
+# Rendered by tools/tester_card.py from deploy/tester-card/vendor-data.in. Edit the template, not this.
+set -Eeuo pipefail
+umask 077
+
+# Empty on a station. tests/test_tester_card.py sets it to a scratch tree.
+R="${TESTER_CARD_ROOT:-}"
+
+say() { echo "marscom-card: $*"; }
+refuse() {
+    local code="$1"
+    shift
+    say "refused: $*. Setup did not proceed"
+    exit "$code"
+}
+
+if [ -z "$R" ] && [ "$(id -u)" -ne 0 ]; then
+    echo "marscom-card: run it as root: sudo bash $0" >&2
+    exit 2
+fi
+
+# Log unexpected failures without printing commands that may contain credentials.
+trap 'say "setup failed at line $LINENO (exit $?)" >&2' ERR
+cleanup_on_exit() {
+    local status=$?
+    rm -f -- "$R/boot/firmware/vendor-data" ||
+        say "could not remove vendor-data from the boot partition" >&2
+    exit "$status"
+}
+trap cleanup_on_exit EXIT
+
+# How it was started: by cloud-init at first boot, by the retry unit at a later boot, or by hand.
+SELF="$(readlink -f -- "$0")"
+ROOTP=""
+if [ -n "$R" ]; then
+    ROOTP="$(readlink -f -- "$R")"
+fi
+RETRY_DIR="/var/lib/marscom-setup"
+RETRY_UNIT="/etc/systemd/system/marscom-setup.service"
+REBOOTED="/var/lib/marscom-setup.rebooted"
+case "$SELF" in
+"$ROOTP"/var/lib/cloud/*) MODE=cloud-init ;;
+"$ROOTP$RETRY_DIR"/setup.sh) MODE=retry ;;
+*) MODE=hand ;;
+esac
+
+# A step that needs the network failed. By hand: say how to run it again. At boot: leave this
+# script and a unit that runs it at every boot until it succeeds, then stop.
+not_yet() {
+    if [ "$MODE" = hand ]; then
+        if [[ "$SELF" -ef "$R/boot/firmware/vendor-data" ]]; then
+            say "$1. Connect the Pi to the internet and rerun setup from a private copy"
+        else
+            say "$1. Connect the Pi to the internet and run: sudo bash $SELF"
+        fi
+        exit 1
+    fi
+    if [ "$MODE" = cloud-init ]; then
+        install -d -m 0700 "$R$RETRY_DIR"
+        install -m 0700 "$SELF" "$R$RETRY_DIR/setup.sh"
+        install -d -m 0755 "$R/etc/systemd/system"
+        cat >"$R$RETRY_UNIT" <<'MARSCOM_UNIT_EOF'
+[Unit]
+Description=MARSCOM alpha tester card: finish the first-boot setup
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/var/lib/marscom-setup/setup.sh
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /var/lib/marscom-setup/setup.sh
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target
+MARSCOM_UNIT_EOF
+        chmod 0644 "$R$RETRY_UNIT"
+        systemctl daemon-reload
+        systemctl enable marscom-setup.service
+        # The copy holds the tunnel key; the boot partition is readable by every user.
+        rm -f "$R/boot/firmware/vendor-data"
+    fi
+    say "$1. Connect the Pi to the internet and turn it off and on again: setup runs again at every start until it works"
+    exit 1
+}
+
+# @@COMMON@@
+
+# 4. Packages, once the network is up: up to 15 minutes.
+export DEBIAN_FRONTEND=noninteractive
+tries=0
+until apt-get update -q; do
+    tries=$((tries + 1))
+    if [ "$tries" -ge 90 ]; then
+        not_yet "no network after 15 minutes"
+    fi
+    sleep 10
+done
+if ! apt-get install -y -q openssh-server wireguard-tools rtl-sdr; then
+    not_yet "the software did not install"
+fi
+
+# 5. The tunnel. Its config is the station's own and holds its private key: root only.
+install -d -m 0700 "$R/etc/wireguard"
+cat >"$R/etc/wireguard/marscom.conf" <<'MARSCOM_WG_EOF'
+@@WG_CONF@@
+MARSCOM_WG_EOF
+chmod 0600 "$R/etc/wireguard/marscom.conf"
+
+systemctl enable ssh.service
+systemctl restart ssh.service
+systemctl enable wg-quick@marscom.service
+systemctl restart wg-quick@marscom.service
+say "ssh and tunnel up"
+
+# 6. The boot partition is readable by every user on the Pi, and this file holds the tunnel key.
+#    A retry's unit and copy go with it.
+rm -f "$R/boot/firmware/vendor-data"
+case "$0" in
+*/vendor-data | vendor-data) rm -f -- "$0" ;;
+esac
+if [ "$MODE" = retry ]; then
+    systemctl disable marscom-setup.service
+    rm -f "$R$RETRY_UNIT"
+    systemctl daemon-reload
+    rm -f -- "$R$RETRY_DIR/setup.sh"
+    rmdir -- "$R$RETRY_DIR"
+fi
+
+# 7. rtl-sdr's blacklist of dvb_usb_rtl28xxu takes effect at the next boot. A first-boot run
+#    reboots once, a minute from now, so cloud-init or the unit finishes first; never twice.
+if [ "$MODE" = hand ]; then
+    say "reboot once to finish"
+elif [ ! -e "$R$REBOOTED" ]; then
+    : >"$R$REBOOTED"
+    shutdown -r +1 "marscom-card: one reboot to finish the setup"
+    say "rebooting in a minute to finish"
+fi
+say "done"
+trap - EXIT

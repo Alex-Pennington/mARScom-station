@@ -1,0 +1,15 @@
+# Finish captures a power cut left without a sidecar, before the engine and the
+# scanner start (docs/terminal-plan.md section 2, Power cut).
+[Unit]
+Description=greybeard-ale: repair captures cut off by a power loss
+RequiresMountsFor=/var/lib/gale
+After=systemd-tmpfiles-setup.service
+Before=ale-engine.service ale-scan.service
+
+[Service]
+Type=oneshot
+User=gale
+ExecStart=/usr/bin/python3 -I /opt/greybeard-ale/tools/repair_captures.py /var/lib/gale/local/captures --idle-mins 0
+
+[Install]
+WantedBy=multi-user.target

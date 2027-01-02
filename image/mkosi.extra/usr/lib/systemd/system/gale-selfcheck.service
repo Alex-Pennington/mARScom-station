@@ -1,0 +1,24 @@
+# Reads the box's state once boot has finished and writes it to the serial console
+# and to /var/lib/gale/local/selfcheck/. It writes its own report, a probe file there
+# and the boot record, and one thing more: when the message core is not running but
+# left its -wal, the read-only read of its database rebuilds the database's -shm (the
+# WAL index), as any SQLite reader does there (libexec/gale-selfcheck's header).
+# scripts/test_image_qemu.sh reads it from QEMU's serial port.
+# It runs whether or not the data partition mounted: it waits for the mount, like
+# gale-term, but does not need it. Without it, the report goes to the console only
+# and says why (data_mounted: no); nothing is written under /var/lib/gale.
+[Unit]
+Description=greybeard-ale self-check report
+Wants=var-lib-gale.mount
+After=var-lib-gale.mount systemd-tmpfiles-setup.service
+
+[Service]
+# simple, not oneshot: its start job ends at once, so its wait for the end of
+# boot (systemctl is-system-running --wait) does not wait for itself.
+Type=simple
+ExecStart=/opt/greybeard-ale/libexec/gale-selfcheck
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

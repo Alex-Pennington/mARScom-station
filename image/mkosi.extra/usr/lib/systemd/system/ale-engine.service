@@ -1,0 +1,19 @@
+# The decode engine, on this box (one PC, no munin link). Adapted from the
+# ale-engine user unit in scripts/deploy_engine.sh. No --on-capture: the modem
+# receivers (m110a_rx, m110d_rx) are not in the prototype image.
+[Unit]
+Description=greybeard-ale decode engine (ALE words from ale-scan's channel audio)
+RequiresMountsFor=/var/lib/gale
+After=systemd-tmpfiles-setup.service gale-repair-captures.service
+
+[Service]
+User=gale
+ExecStart=/opt/greybeard-ale/bin/ale-engine --listen 127.0.0.1:7373 --status /var/lib/gale/local/engine_status.json --captures /var/lib/gale/local/captures
+# ale-scan writes every word the engine decodes to its own stdout, which is the word log.
+StandardOutput=null
+Restart=on-failure
+RestartSec=10
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

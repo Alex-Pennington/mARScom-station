@@ -1,0 +1,26 @@
+[Unit]
+Description=857Draws unit: live receive audio to the LAN as RTP (L16, 48 kHz, mono)
+# gpsd feeds chrony the GPS time and PPS that the RTCP sender reports carry.
+# Without it the Pi's clock is on the network pool only (README, "Time").
+Wants=gpsd.service network-online.target draws-ptt-safe.service
+After=gpsd.service network-online.target sound.target draws-ptt-safe.service
+# The transmit device held open (draws-txplay) comes up with the unit's always-on audio service:
+# Wants= starts it whenever this unit starts or restarts, and draws-rtp itself never opens the DAC.
+Wants=draws-txplay.service
+
+[Service]
+User=draws
+Group=audio
+Environment=DRAWS_ENV=/etc/draws-station/station.env DRAWS_RTP_ENV=/etc/draws-station/rtp.env
+# Receive only: it opens the shared capture (dsnoop), never PTT, CAT or the DAC.
+ExecStart=/usr/local/bin/draws-rtp send
+Restart=always
+RestartSec=5
+Nice=-5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

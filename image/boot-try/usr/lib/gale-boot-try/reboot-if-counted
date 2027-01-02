@@ -1,0 +1,32 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Rollback must hold when the box is out of reach (docs/factory-image.md, Updates). Run
+# before emergency.service and rescue.service, in the initrd and in the root
+# (image/boot-try/ goes into both, scripts/build_image.sh). When this boot is a counted
+# try of systemd-boot's boot counting, emergency or rescue would sit there and the counter
+# would never move: say why on the console, wait 15 s, reboot, so the next try, or with no
+# tries left the other slot, boots by itself. On a settled entry, exit 0 and change
+# nothing: emergency and rescue behave as before.
+# A counted try: systemd-boot set LoaderBootCountPath, or the selected entry's name
+# carries a +LEFT[-DONE] counter. Bash and coreutils only (the initrd has no python).
+#   reboot-if-counted WHAT
+set -u
+V=/sys/firmware/efi/efivars
+G=4a67b082-0a4c-41cf-b6c7-440b29bb8c4f
+entry=
+# Through cat: efivarfs refuses a seek, which tail -c +N on the file itself attempts
+# (measured in the initrd: "cannot seek to relative offset 4: Illegal seek").
+[ -r "$V/LoaderEntrySelected-$G" ] && entry=$(cat "$V/LoaderEntrySelected-$G" | tail -c +5 | tr -d '\0')
+counted=0
+[ -e "$V/LoaderBootCountPath-$G" ] && counted=1
+[[ $entry =~ \+[0-9]+(-[0-9]+)?\.(efi|conf)$ ]] && counted=1
+[ "$counted" = 1 ] || exit 0
+where=root; [ -e /etc/initrd-release ] && where=initrd
+msg="GALE-BOOT-TRY ${1:-emergency} in the $where on counted entry ${entry:-unknown}: rebooting in 15 s, so boot counting moves on"
+echo "$msg"
+echo "$msg" > /dev/console 2>/dev/null
+echo "$msg" > /dev/kmsg 2>/dev/null
+sleep 15
+systemctl --no-block reboot || systemctl --force reboot
+exit 0

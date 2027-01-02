@@ -1,0 +1,22 @@
+[Unit]
+Description=Station UPS monitor and ordered power loss shutdown
+After=local-fs.target nut-server.service
+Before=gale-key.service gale-rx.service appliance-core.service
+
+[Service]
+User=root
+RuntimeDirectory=gale-power
+RuntimeDirectoryPreserve=yes
+ExecStartPre=/usr/bin/mkdir -p /run/gale-power/public
+ExecStart=/usr/bin/python3 -I /usr/local/lib/greybeard-ale/gale_power.py $GALE_POWER_OPTIONS
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target

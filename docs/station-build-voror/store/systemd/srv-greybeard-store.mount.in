@@ -1,0 +1,19 @@
+# Mount unit for the greybeard data store (WD Black WD2003FZEX, serial WD-WMC6N0J48614,
+# internal SATA). Installed as /etc/systemd/system/srv-greybeard\x2dstore.mount: the unit
+# name must be the escaped path,
+#   systemd-escape -p --suffix=mount /srv/greybeard-store  ->  srv-greybeard\x2dstore.mount
+# scripts/store_first_run.sh installs it with the ext4 filesystem's UUID in place of
+# @STORE_UUID@.
+[Unit]
+Description=greybeard data store (internal SATA WD Black, ext4)
+
+[Mount]
+What=/dev/disk/by-uuid/@STORE_UUID@
+Where=/srv/greybeard-store
+Type=ext4
+# nofail: boot does not wait on the drive. noatime: no write per read.
+Options=noatime,nodev,nosuid,noexec,nofail,x-systemd.device-timeout=30s
+TimeoutSec=60
+
+[Install]
+WantedBy=multi-user.target

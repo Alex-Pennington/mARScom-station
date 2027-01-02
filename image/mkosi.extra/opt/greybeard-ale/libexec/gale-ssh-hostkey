@@ -1,0 +1,30 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The unit's ssh host key (gale-ssh-hostkey.service, as root, before ssh.service).
+# With the data partition mounted, the key lives in /var/lib/gale/ssh (root only) and is
+# made there once, at the first boot with sshd. It survives updates, which never write the
+# data partition. Without the partition, a key is made in /run for this boot only and
+# the console says so: munin's known_hosts will not match it.
+# sshd reads the key from /run/gale-ssh (etc/ssh/sshd_config.d/10-gale.conf).
+set -eu
+RUN=/run/gale-ssh
+KEEP=/var/lib/gale/ssh
+install -d -m 700 -o root -g root "$RUN"
+if mountpoint -q /var/lib/gale; then
+  install -d -m 700 -o root -g root "$KEEP"
+  if [ ! -s "$KEEP/ssh_host_ed25519_key" ]; then
+    ssh-keygen -q -t ed25519 -N '' -C "gale-terminal" -f "$KEEP/ssh_host_ed25519_key.new"
+    sync -d "$KEEP/ssh_host_ed25519_key.new" "$KEEP/ssh_host_ed25519_key.new.pub" 2>/dev/null || sync
+    mv -f "$KEEP/ssh_host_ed25519_key.new.pub" "$KEEP/ssh_host_ed25519_key.pub"
+    mv -f "$KEEP/ssh_host_ed25519_key.new" "$KEEP/ssh_host_ed25519_key"
+    sync
+    echo "gale-ssh-hostkey: made the unit's host key in $KEEP"
+  fi
+  install -m 600 -o root -g root "$KEEP/ssh_host_ed25519_key" "$RUN/ssh_host_ed25519_key"
+  install -m 644 -o root -g root "$KEEP/ssh_host_ed25519_key.pub" "$RUN/ssh_host_ed25519_key.pub"
+else
+  ssh-keygen -q -t ed25519 -N '' -C "gale-terminal-ephemeral" -f "$RUN/ssh_host_ed25519_key"
+  echo "gale-ssh-hostkey: data partition not mounted; host key for this boot only" >&2
+fi
+echo "gale-ssh-hostkey: $(ssh-keygen -l -f "$RUN/ssh_host_ed25519_key.pub")"

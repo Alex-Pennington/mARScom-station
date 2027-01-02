@@ -1,0 +1,95 @@
+#!/bin/bash
+# draws-chanload: run on the upstream host. Put the authorised channel list on the Pi.
+#
+#   draws-chanload LIST       LIST is a file, or - for stdin
+#
+# The list is made from the link controller's channel table of record on the
+# upstream host (greybeard-ale: tools/channels.py draws-list) and is the only
+# list draws-setfreq takes a frequency from. One line per channel:
+#   HZ LABEL SERVICE
+# Lines starting with # and blank lines are skipped. This helper:
+#   1. checks every line here, and refuses a list with no channel in it;
+#   2. copies it over ssh into a root-only temporary file in /etc/draws-station
+#      and reads its SHA-256 back;
+#   3. only if that matches: makes it root:audio 0640 and renames it to
+#      /etc/draws-station/channels, in one step. On a mismatch it deletes the
+#      copy and the list on the Pi stays as it was.
+# It never prints a frequency: it prints the number of channels and the
+# list's SHA-256. It needs passwordless sudo on the Pi (BatchMode ssh).
+#
+# Settings come from DRAWS_UPSTREAM_ENV (default
+# ~/.config/draws-station/upstream.env): DRAWS_PI_HOST, DRAWS_PI_SSH_OPTS, and
+# PI_CHANNELS (default /etc/draws-station/channels).
+# Exit codes: 0 installed, 1 the copy failed or did not verify (the Pi's list
+# is unchanged), 2 usage, config or a bad list, 255 ssh failed.
+# DRAWS_DRY_RUN=1 checks the list and prints the ssh commands instead.
+# DRAWS_SSH replaces ssh, for tests.
+set -euo pipefail
+
+die() { echo "draws-chanload: $1" >&2; exit "${2:-1}"; }
+
+CONF="${DRAWS_UPSTREAM_ENV:-$HOME/.config/draws-station/upstream.env}"
+[[ -r "$CONF" ]] || die "no settings file: $CONF" 2
+# shellcheck source=/dev/null
+source "$CONF"
+[[ -n "${DRAWS_PI_HOST:-}" ]] || die "DRAWS_PI_HOST is not set in $CONF" 2
+PI_CHANNELS="${PI_CHANNELS:-/etc/draws-station/channels}"
+[[ $# -eq 1 ]] || die "usage: draws-chanload LIST (a file, or - for stdin)" 2
+
+# Read the list once, into memory: it is small, and it is never written to disk here.
+if [[ "$1" == - ]]; then
+    LIST="$(cat)"
+else
+    [[ -f "$1" && -r "$1" ]] || die "no such file: $1" 2
+    LIST="$(cat -- "$1")"
+fi
+LIST="${LIST%$'\n'}"$'\n'
+
+n=0; lineno=0
+while IFS= read -r line; do
+    lineno=$((lineno + 1))
+    t="${line#"${line%%[![:space:]]*}"}"
+    [[ -z "$t" || "$t" == \#* ]] && continue
+    read -r -a f <<<"$t"
+    if (( ${#f[@]} != 3 )) || ! [[ "${f[0]}" =~ ^[1-9][0-9]*$ ]] || (( f[0] % 10 )); then
+        die "line $lineno is not HZ LABEL SERVICE with HZ a whole 10 Hz step; nothing was sent" 2
+    fi
+    n=$((n + 1))
+done <<<"$LIST"
+(( n > 0 )) || die "the list has no channel in it; nothing was sent" 2
+(( ${#LIST} <= 65536 )) || die "the list is over 64 KiB; nothing was sent" 2
+SUM="$(printf '%s' "$LIST" | sha256sum | cut -d' ' -f1)"
+
+SSH="${DRAWS_SSH:-ssh}"
+SSH_OPTS=(-T -o BatchMode=yes -o ConnectTimeout=10)
+read -r -a EXTRA_SSH_OPTS <<<"${DRAWS_PI_SSH_OPTS:-}"
+SSH_OPTS+=("${EXTRA_SSH_OPTS[@]}")
+
+q() { printf '%q' "$1"; }
+DEST="$(q "$PI_CHANNELS")"
+DIR="$(q "$(dirname -- "$PI_CHANNELS")")"
+# On the Pi: a root-only temporary file beside the list, its SHA-256 printed. The file is
+# root's 0600, so sha256sum reads it under sudo, by path, never by a redirect of this shell.
+# shellcheck disable=SC2016  # $t is for the Pi's shell
+REMOTE_COPY="t=\$(sudo -n mktemp $DIR/.channels.XXXXXX) && sudo -n tee \"\$t\" >/dev/null && echo \"\$t\" && sudo -n sha256sum -- \"\$t\""
+REMOTE_DROP() { echo "sudo -n rm -f -- $(q "$1")"; }
+REMOTE_PUT() { echo "sudo -n chown root:audio -- $(q "$1") && sudo -n chmod 0640 -- $(q "$1") && sudo -n mv -f -- $(q "$1") $DEST && sudo -n sha256sum -- $DEST"; }
+
+if [[ "${DRAWS_DRY_RUN:-0}" == 1 ]]; then
+    echo "DRY: list checked: $n channel(s), sha256 $SUM"
+    echo "DRY: $SSH ${SSH_OPTS[*]} $DRAWS_PI_HOST '$REMOTE_COPY' < LIST"
+    echo "DRY: compare the Pi's SHA-256; on a match: $SSH ${SSH_OPTS[*]} $DRAWS_PI_HOST '$(REMOTE_PUT TMP)'"
+    exit 0
+fi
+
+got="$(printf '%s' "$LIST" | "$SSH" "${SSH_OPTS[@]}" "$DRAWS_PI_HOST" "$REMOTE_COPY")" || die "the copy to $DRAWS_PI_HOST failed; the list on the Pi is unchanged" "$?"
+tmp="$(sed -n 1p <<<"$got")"
+pisum="$(sed -n 2p <<<"$got" | cut -d' ' -f1)"
+[[ "$tmp" == "$(dirname -- "$PI_CHANNELS")"/.channels.* ]] || die "the Pi did not name its temporary file; the list on the Pi is unchanged"
+if [[ "$pisum" != "$SUM" ]]; then
+    "$SSH" "${SSH_OPTS[@]}" "$DRAWS_PI_HOST" "$(REMOTE_DROP "$tmp")" </dev/null >/dev/null 2>&1 || true
+    die "the copy on $DRAWS_PI_HOST does not match; the list on the Pi is unchanged"
+fi
+final="$("$SSH" "${SSH_OPTS[@]}" "$DRAWS_PI_HOST" "$(REMOTE_PUT "$tmp")" </dev/null | cut -d' ' -f1)" || die "installing the list on $DRAWS_PI_HOST failed" "$?"
+[[ "$final" == "$SUM" ]] || die "$PI_CHANNELS on $DRAWS_PI_HOST does not match after the rename"
+echo "installed $n channel(s) as $DRAWS_PI_HOST:$PI_CHANNELS (root:audio 0640, sha256 $SUM)"

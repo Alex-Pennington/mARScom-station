@@ -1,0 +1,140 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The scanner launcher on the terminal image: unit ale-scan.service, run as root.
+# Adapted from scripts/ale_scan_gangleri.sh, with the engine on this box (127.0.0.1:7373,
+# unit ale-engine.service) and no munin link. ale-scan itself runs as user gale.
+#
+# In order:
+#   1. A replay recording, once: when local/replay/run exists, ale-scan --replay plays
+#      local/replay/iq.cs16 (CS16 I/Q, tuner at the Hz in local/replay/tuner_hz) through
+#      local/replay/replay.plan at the radio's pace, and run is renamed done.UNIX.
+#      This is how a recording is played on the box; scripts/test_image_qemu.sh puts a
+#      made-up fixture there (tests/make_iq.py, test-only frequencies).
+#   2. No radio: without the SDRplay API in the image (a build input, absent in the
+#      prototype: docs/factory-image.md) the unit stays up in a "no radio" state. It
+#      says so in local/ale-scan.log, local/radio.json and the unit's status text, and
+#      waits (sleep infinity), so the unit stays active and is not restarted.
+#      The API is in a PRIVATE image only (scripts/build_image.sh --sdrplay): ale-scan
+#      linked against libsdrplay_api.so.3 and the library found, and sdrplay.service.
+#   3. No plan: with the API but no local/plans/scan.plan, the same, as "no plan".
+#   4. The radio: sdrplay.service started, then ale-scan on the SDRplay receiver (an RSP2,
+#      RSPdx or RSPdxR2: 70-gale.rules links each to /dev/gale-rsp2) with
+#      local/plans/scan.plan. When ale-scan finds none ("no RSP2 found", on any model), the
+#      launcher stops sdrplay.service and waits in a "no radio" state with that why,
+#      without exiting, so nothing restarts. It looks for /dev/gale-rsp2 (70-gale.rules)
+#      every 5 s, and tries again once the link is there and at least 30 s have
+#      passed since the last try.
+#
+# Restarts: the unit has Restart=on-failure, RestartSec=30. It restarts the launcher
+# only when it exits non-zero: ale-scan on the radio exiting non-zero for any other
+# reason (step 4), or local/ missing (the cd below). systemd's default start limit (5 starts in 10 s) is
+# never reached at one start per 30 s, so a scanner that keeps failing is restarted
+# every 30 s for as long as it fails. Without the data partition the unit is never
+# started (RequiresMountsFor=), so it is not restarted either.
+#
+# Log lines use scripts/ale_scan_gangleri.sh's "[ale_scan_gangleri] UTC message" form,
+# because gale-term reads the scanner's start and stop from it (tools/gale_term.py:445).
+# Words (JSON lines) go to local/words.jsonl, ale-scan's log to local/ale-scan.log.
+set -u
+
+G=/opt/greybeard-ale
+L=/var/lib/gale/local
+LOG=$L/ale-scan.log
+CONTROL=/run/gale/ale-scan.sock
+ENGINE=127.0.0.1:7373
+COMMIT=$(cat "$G/COMMIT" 2>/dev/null || echo unknown)
+cd "$L" || exit 1
+
+say() {
+  echo "[ale_scan_gangleri] $(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$LOG"
+  echo "$*"
+}
+status() {  # TEXT: the unit's status line (systemctl status ale-scan)
+  systemd-notify --status="$1" 2>/dev/null || true
+}
+radio_json() {  # STATE WHY
+  printf '{"t": %s, "radio": "%s", "why": "%s", "commit": "%s"}\n' "$(date +%s)" "$1" "$2" "$COMMIT" > "$L/radio.json.new"
+  chown gale:gale "$L/radio.json.new"
+  mv -f "$L/radio.json.new" "$L/radio.json"
+}
+as_gale() { setpriv --reuid=gale --regid=gale --init-groups -- "$@"; }
+wait_here() {  # STATE WHY: stay up, doing nothing, in a clear state
+  say "stopped; $1: $2"
+  radio_json "$1" "$2"
+  status "$1: $2"
+  exec sleep infinity
+}
+
+# 1. A replay recording, once.
+R=$L/replay
+if [ -f "$R/run" ]; then
+  HZ=$(cat "$R/tuner_hz")
+  chown -R gale:gale "$R"
+  say "starting ale-scan: replay of local/replay (recording), engine $ENGINE, control $CONTROL, $COMMIT"
+  status "replay: local/replay"
+  radio_json replay "playing local/replay/iq.cs16"
+  as_gale "$G/bin/ale-scan" --plan "$R/replay.plan" --replay "$HZ=$R/iq.cs16" --replay-realtime \
+    --engine "$ENGINE" --control "$CONTROL" --wwv-dir "$L/wwv" --hold-secs 1 -v 2>> "$LOG" >> "$L/words.jsonl"
+  rc=$?
+  mv -f "$R/run" "$R/done.$(date +%s)"
+  sync
+  say "stopped; replay ended (ale-scan exit $rc)"
+fi
+
+# 2. The radio needs the SDRplay API: ale-scan linked against it, the library found
+#    ("=> /path", not "=> not found"), and its service.
+if ! ldd "$G/bin/ale-scan" 2>/dev/null | grep -q 'libsdrplay_api\.so\.[0-9]* => /' \
+   || ! systemctl cat sdrplay.service >/dev/null 2>&1; then
+  wait_here "no radio" "SDRplay API not in this image"
+fi
+
+# 3. A plan, from the data partition (plans carry frequencies: never in the image).
+PLAN=$L/plans/scan.plan
+[ -f "$PLAN" ] || wait_here "no plan" "no local/plans/scan.plan"
+
+# 4. The radio.
+SDR_INPUT=$(python3 -I "$G/tools/sdr_input.py" 2>&1) || {
+  why="the radio table's SDR input: ${SDR_INPUT#sdr_input: }"
+  say "refused: $why" >&2
+  exit 2
+}
+ANTENNA=()
+[ -n "$SDR_INPUT" ] && ANTENNA=(--antenna "$SDR_INPUT")
+
+api_stop() {  # sdrplay.service down, and not left failed (it dumps core on SIGTERM)
+  systemctl stop sdrplay.service
+  [ "$(systemctl is-active sdrplay.service)" = failed ] && systemctl reset-failed sdrplay.service
+  say "stopped; sdrplay.service $(systemctl is-active sdrplay.service)"
+}
+trap 'exit 143' INT TERM
+while :; do
+  systemctl reset-failed sdrplay.service 2>/dev/null
+  systemctl start sdrplay.service || wait_here "no radio" "sdrplay.service did not start"
+  trap api_stop EXIT
+  sleep 2
+  radio_json rsp2 "scanning local/plans/scan.plan"
+  status "scanning"
+  say "starting ale-scan: plan local/plans/scan.plan, engine $ENGINE, control $CONTROL, $COMMIT"
+  at=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+  tried=$(date +%s)
+  as_gale "$G/bin/ale-scan" --plan "$PLAN" --engine "$ENGINE" --control "$CONTROL" --wwv-dir "$L/wwv" --max-hold-secs 600 "${ANTENNA[@]}" -v \
+    2>> "$LOG" >> "$L/words.jsonl"
+  rc=$?
+  say "ale-scan exited $rc"
+  # ale-scan's own last error line from this run (src/sdrplay_source.cpp: "no RSP2 found").
+  why=$(tail -c +$((at + 1)) "$LOG" | grep -a '^ale-scan: ' | tail -n 1 | cut -c11- | tr -d '"\\')
+  case $why in
+    "no RSP2 found"*) ;;
+    *) exit "$rc" ;;
+  esac
+  # No radio on the USB: wait here, with nothing restarting, until one is plugged in.
+  trap - EXIT
+  api_stop
+  why="$why (plug in the RSP2)"
+  say "stopped; no radio: $why"
+  radio_json "no radio" "$why"
+  status "no radio: $why"
+  until [ -e /dev/gale-rsp2 ] && [ $(( $(date +%s) - tried )) -ge 30 ]; do sleep 5; done
+  say "/dev/gale-rsp2 is there: trying the radio again"
+done

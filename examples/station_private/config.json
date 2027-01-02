@@ -1,0 +1,15 @@
+{
+  "repo_dir": "/example/repos",
+  "suite_url": "https://example.invalid/suite.git",
+  "core_archive": "example.invalid:/example/core",
+  "worker_host": "worker.example.invalid",
+  "bin_from": "decoder.example.invalid",
+  "store": "fixture:radio",
+  "wwv": "~/example/build/wwv_live",
+  "alpha_user": "operatora",
+  "bravo_user": "operatorb",
+  "alpha_bin": ".local/lib/greybeard-ale/rx-sched/bin",
+  "bravo_bin": "greybeard-ale/build/rx-bin",
+  "alpha_recording": "key ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf recorded-decode-worker no\nkey ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf recorded-decode-services example",
+  "bravo_recording": "key ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf recorded-decode-worker no\nkey ~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf recorded-decode-services example"
+}
