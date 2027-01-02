@@ -259,7 +259,9 @@ ours() {  # ours PID: this run started it
     return 1
 }
 lock_holder() {  # the name of a program, not of this run, that holds a package lock; empty when none does
-    local f maj min ino pid at _n _kind _how _mode
+    local f maj min ino pid at table _n _kind _how _mode
+    # In one piece: bash goes back in the file after each line, and the list can change between two lines.
+    table=$(</proc/locks)
     for f in "${LOCKS[@]}"; do
         read -r maj min ino < <(stat -c '%Hd %Ld %i' "$f" 2>/dev/null) || continue
         # A line "-> ..." is a program that waits. Its fields are shifted and never match.
@@ -269,7 +271,7 @@ lock_holder() {  # the name of a program, not of this run, that holds a package 
             ((pid > 0)) && ! ours "$pid" || continue
             program_name "$pid"
             return
-        done </proc/locks
+        done <<<"$table"
     done
 }
 update_window() {  # the name of an update program that runs, with or without a window; empty when none does
