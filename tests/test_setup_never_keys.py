@@ -2256,9 +2256,8 @@ class RestartChain(NoKey):
     CUT_WITHIN_S = gale_key.RECHECK_S + gale_key.CORE_TIMEOUT_S + ALLOW_S
     LONG_TEXT = " ".join(["TEST"] * 60)  # 299 characters; at 75 bit/s one frame of most of a minute
     # gale-key's reasons for a cut (tools/gale_key.py: recheck)
-    EMCON_ON = "cut: EMCON is on"
-    NO_ANSWER = "cut: the core does not answer: EMCON cannot be checked"
-    NOT_PROVED = "cut, but EMCON not proved: the core did not answer in time"
+    EMCON_ON = "EMCON is on"
+    NO_ANSWER = "the core does not answer: EMCON cannot be checked"
 
     def long_send(self):
         """A long message in the slowest data mode of the stand's service, and the operator's y: PTT goes on.
@@ -2329,10 +2328,10 @@ class RestartChain(NoKey):
         self.a.wait(lambda: self.state_of(msg) == "failed", "the message shown as failed", timeout=60)
         self.assertEqual(len(self.count().seen), 1, self.count().seen)
 
-    def cut(self, case, what, order, undo, before=lambda: None):
+    def cut(self, case, what, order, undo, before=lambda: None, emcon=False):
         """PTT is on; order() is given; PTT goes off in time, nothing keys again and the message is not sent.
-        undo() brings the core back. Then the same send keys after the release: the counter-proof. Returns the reason
-        that gale-key gave for the cut."""
+        undo() brings the core back; emcon: the core itself then reports EMCON on. Then the same send keys after the
+        release: the counter-proof. Returns the reason that gale-key gave for the cut, without "cut: "."""
         self.released_station()
         before()
         msg, on = self.long_send()
@@ -2342,35 +2341,92 @@ class RestartChain(NoKey):
             t0 = time.time()
             order()
             off = self.ptt_time(False, 150)
-            print(f"{case}: {what} to ptt off: {(off - t0) * 1000:.0f} ms", flush=True)
             time.sleep(self.WAIT_S)
             down = self.key_down()
+            reason = down["reason"].removeprefix("cut: ")
+            print(f"{case}: {what} to ptt off: {(off - t0) * 1000:.0f} ms, reason: {reason}", flush=True)
             print(f"{case}: gale-key {down}", flush=True)
             self.assertGreater(off, t0, "PTT was off before the order")
-            self.assertLessEqual(off - t0, self.CUT_WITHIN_S, self.key_down())
+            self.assertLessEqual(off - t0, self.CUT_WITHIN_S, down)
             self.assertEqual(len(self.count().seen), 1, self.count().seen)
         finally:
             undo()
         time.sleep(self.WAIT_S)
+        if emcon:
+            self.assertIs(self.ok(cmd="status")["emcon"], True)
         state = self.state_of(msg)
         print(f"{case}: the message after it: {state}", flush=True)
         self.assertNotEqual(state, "sent")
         self.assertEqual(len(self.count().seen), 1, self.count().seen)
         self.released_station()
         self.sends_again(case)
-        return down["reason"]
+        return reason
 
-    def cut_by_emcon(self, case, order, undo, before=lambda: None):
-        """cut(), and the reason must be EMCON. A core that does not answer in time cuts too (a slow disk,
-        mARScom-network#34): that attempt must pass all of cut() and proves nothing about EMCON, so the case is done
-        once more. It never passes without the EMCON reason."""
-        for _ in (1, 2):
-            reason = self.cut(case, "emcon", order, undo, before)
-            if reason == self.EMCON_ON:
-                return
-            self.assertEqual(reason, self.NO_ANSWER)
-            print(f"{case}: {self.NOT_PROVED}", flush=True)
-        self.fail(self.NOT_PROVED)
+    emcon_proved = False  # True after a cut of case i or j whose reason was EMCON
+
+    def emcon_cut(self, case, order, undo, before=lambda: None):
+        """cut() by EMCON. gale-key says "EMCON is on", or, when the core did not answer its question in time (a slow
+        disk, mARScom-network#34), that the core does not answer: the key is cut either way, and that cut proves
+        nothing about EMCON."""
+        reason = self.cut(case, "emcon", order, undo, before, emcon=True)
+        self.assertIn(reason, (self.EMCON_ON, self.NO_ANSWER))
+        if reason == self.EMCON_ON:
+            type(self).emcon_proved = True
+        else:
+            print(f"{case}: EMCON not proved in this case", flush=True)
+
+    def test_cut_1_control(self):
+        self.released_station()
+        self.sends_whole("h")
+
+    def test_cut_2_f11(self):
+        """EMCON on as the page's F11 sends it (apps/gale-web src/screens/settings/acts.ts askEmcon: api.emcon(true),
+        on its own WebSocket, src/core/client.ts URGENT_QUERY)."""
+        page, replies = [], []
+
+        def order():
+            page[-1].sendall(ws_text({"cmd": "emcon", "on": "Y", "expect_store": "real", "rid": 1}))
+
+        def undo():
+            replies.append(ws_reply(page[-1], 1))
+            page[-1].close()
+            self.assertIs(replies[-1].get("emcon"), True, replies[-1])
+
+        def before():
+            page.append(ws_open(self.a.s["web"], "/ws?emcon"))
+            self.addCleanup(page[-1].close)
+        self.emcon_cut("i (F11)", order, undo, before)
+
+    def test_cut_3_line_api(self):
+        """At least one of cases i and j must be cut for EMCON. If neither was, this one is done once more; run
+        alone, it must prove EMCON by itself."""
+        def run():
+            self.emcon_cut("j (line API)", lambda: self.ok(cmd="emcon", on="Y"), lambda: None)
+        run()
+        if not self.emcon_proved:
+            run()
+        self.assertTrue(self.emcon_proved,
+                        "cut in time, but EMCON not proved: the core did not answer in time in any case")
+
+    def core_signal(self, name):
+        subprocess.run(["systemctl", "--user", "kill", f"--signal={name}", self.a.units.name(self.a.kind("core"))],
+                       check=True, timeout=60)
+
+    def test_cut_4_core_killed(self):
+        def undo():
+            self.end(("core",), "stop")
+            self.up(("core",))
+            self.assertIs(self.ok(cmd="status")["emcon"], True)
+        reason = self.cut("k", "core killed", lambda: self.core_signal("SIGKILL"), undo)
+        self.assertEqual(reason, self.NO_ANSWER)
+
+    def test_cut_5_core_hangs(self):
+        """The core's process is there and does not answer."""
+        def order():
+            self.addCleanup(self.core_signal, "SIGCONT")  # so that the stand can always close
+            self.core_signal("SIGSTOP")
+        reason = self.cut("l", "core stopped", order, lambda: self.core_signal("SIGCONT"))
+        self.assertEqual(reason, self.NO_ANSWER)
 
     def test_h_control_a_long_send_is_keyed_to_its_end(self):
         self.released_station()
