@@ -71,7 +71,8 @@
   "sources/forks/dl3hc__openALE/nets/UK.ale",
   "plans/amateur/**",
   "plans/radios/**",
-  "plans/*"
+  "plans/*",
+  "tools/idle_cpu_leg.py"
  ],
  "run_everything": [
   "tests/check_layers.py", "tests/layers.json", "tests/route_scratch.py",
