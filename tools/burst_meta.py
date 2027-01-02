@@ -23,6 +23,12 @@ FIELDS = ("id", "utc", "source", "direction", "mode", "service", "recording", *T
 # The receiver that heard a burst and the S-meter (bars, 0-15) of the controller's own CAT poll taken during
 # it: a table of their own beside bursts, one row per received burst, so the bursts row and schema v2 stay.
 HEARD = ("receiver", "smeter")
+# A sent burst's ALC or SWR of 0 is the radio's own keyed reply (transmit takes only reads whose F7 says
+# transmitting): the meter's lowest step, a true reading and not a missing one. The row keeps the 0 and its
+# reasons carry "<field>_note", a key that is never a field's name, so a field's own key still means missing.
+# The FT-897D's BD into a dummy load answered 20 00 keyed (docs/yaesu-cat-undocumented.md, greybeard-ale#88).
+ZERO_NOTES = {"alc": "the radio's ALC meter reads its lowest step: below the ALC threshold that is expected",
+              "swr": "the radio's SWR meter reads its lowest step: into a matched load that is expected"}
 SMETER_KEEP = 256  # S-meter reads kept for the bursts still to be built (one a minute by default)
 LQA_FIELDS = ("id", "utc", "service", "peer", "channel", "dial_hz", "kind",
               "rx_ber", "rx_sinad", "tx_ber", "tx_sinad")
@@ -275,6 +281,10 @@ def record(t, direction, mode, service, recording, values, source="live", reason
     for k in ("mode", "service", "recording", *(TX if direction == "tx" else RX)):
         if row[k] is None:
             missing[k] = (reason or "no keyed meter sample") if k in TX[:3] else "unavailable"
+    if direction == "tx":
+        for k, note in ZERO_NOTES.items():
+            if row[k] == 0:  # a keyed reply at the meter's lowest step: kept, and said so (never a bare 0)
+                missing[k + "_note"] = note
     if source == "backfill":
         missing.update(dict.fromkeys(TX, "not recorded at the time"))
         row["id"] = uuid.uuid5(uuid.NAMESPACE_URL, f"{recording}/{row['utc']}/{mode}").hex

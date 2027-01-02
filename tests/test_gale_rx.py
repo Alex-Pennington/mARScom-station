@@ -7706,6 +7706,87 @@ for _n in [n for n in vars(Controller) if n.startswith("test_")]:
     setattr(BurstReceiver, _n, None)  # the controller's own tests run once, in Controller
 
 
+ALC_NOTE = "the radio's ALC meter reads its lowest step: below the ALC threshold that is expected"
+SWR_NOTE = "the radio's SWR meter reads its lowest step: into a matched load that is expected"
+
+
+class BurstMeterZero(unittest.TestCase):
+    """station#4: a sent burst's ALC and SWR of 0 are the radio's lowest meter step, a true reading. The row keeps
+    the 0 and says so in its reasons ("alc_note", "swr_note"); a meter the radio does not answer is null with its
+    reason, never 0. The real FT-897D driver (radio_drivers.Yaesu5, its F7 and BD reads) and the real burst_meta
+    Collector, from the passive meter read through the private queue to the sqlite store. The radio is simulated
+    (tests/radio_sims.py on an in-memory port): keyed, F7 02 and BD 20 00, the bytes Gangleri's FT-897D answered
+    into the dummy load (docs/yaesu-cat-undocumented.md, greybeard-ale#88). No gale-rx process and no key: the
+    collector's start, two radio reports, the read and the finish are called as gale-rx calls them."""
+
+    def setUp(self):
+        from radio_sims import SimPort, SimYaesu5
+        tmp = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR"))
+        self.addCleanup(tmp.cleanup)
+        self.conf = dict(gale_rx.DEFAULTS, store=tmp.name, terminal="testterm",
+                         **{"min-free-gb": "0", "radio-table": os.path.join(tmp.name, "absent")})
+        os.makedirs(os.path.join(tmp.name, "greybeard-ale", "testterm"))
+        day = os.path.join(gale_rx.recordings_dir(self.conf), "rec", "2027-01-02")
+        os.makedirs(day)
+        self.wav = os.path.join(day, "20270102T070000Z_park.wav")
+        self.db = os.path.join(tmp.name, "greybeard-ale", "testterm", "burst-meta.sqlite")
+        # The store's mount test only (as --test-fakes' GALE_RX_TEST_STORE_USABLE=1 does for the process).
+        patcher = unittest.mock.patch.object(gale_rx, "_fake_mounted", return_value=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.sim = SimYaesu5()
+        spec = radio_drivers.parse_radio_file(pathlib.Path(RADIO_FILES, "ft897d.json").read_bytes(), "ft897d.json")
+        self.cat = radio_drivers.open_driver(spec, port=SimPort(self.sim))
+        self.cat._idle_until = 0.0
+        pdir = os.path.join(tmp.name, "private")
+        os.makedirs(pdir)
+        self.runner = types.SimpleNamespace(pdir=pdir, conf=self.conf, cat=self.cat, cat_stopped=False,
+                                            seg=types.SimpleNamespace(path=self.wav), unit=lambda: False,
+                                            log=lambda *a, **k: None, channels=1)
+        with unittest.mock.patch.object(threading.Thread, "start"):  # its threads are run here, one at a time
+            self.c = burst_meta.Collector(gale_rx, self.runner)
+
+    def send(self, n, status, meter):
+        """One sent burst: the radio keyed with F7 status and BD meter; returns the reasons stored for it."""
+        self.sim.tx_status, self.sim.tx_meter = status, meter
+        key = ("ale", n)
+        self.c.start(key, "ALE", "svc", self.wav, observe=True, claim=f"claim{n}")
+        self.c.radio_report(f"claim{n}")
+        self.c.radio_report(f"claim{n}")  # gale-key's two CAT reports: the passive read may start now
+        self.c.meters.put(None)
+        self.c.observe()
+        self.c.finish(key, dict(keyed=True, keyed_s=2.0, ptt_on=1_800_000_000 + n))
+        self.c.jobs.put(None)
+        self.c.process()
+        self.c.flush_once()
+
+    def rows(self):
+        import sqlite3
+        db = sqlite3.connect(pathlib.Path(self.db).as_uri() + "?mode=ro", uri=True)
+        try:
+            # The meters' own reasons and notes; drive_dbfs and keyed_s have theirs, which this does not test.
+            meter = ("alc", "po", "swr", "alc_note", "po_note", "swr_note")
+            return [(alc, po, swr, {k: v for k, v in json.loads(reasons).items() if k in meter})
+                    for alc, po, swr, reasons in db.execute(
+                        "SELECT alc, po, swr, reasons FROM bursts WHERE direction='tx' ORDER BY utc")]
+        finally:
+            db.close()
+
+    def test_a_zero_meter_is_kept_and_explained_and_a_silent_meter_is_null_with_its_reason(self):
+        self.send(1, 0x02, b"\x20\x00")  # Gangleri's keyed reply: PO 2, ALC 0, SWR 0
+        self.send(2, 0x02, b"\x23\x00")  # ALC above its lowest step, SWR 0 (as Har's records read)
+        self.send(3, 0x02, b"")          # keyed, and BD gives nothing
+        rows = self.rows()
+        self.assertEqual(len(rows), 3, "three sent rows in the burst store")
+        gangleri, alc_up, silent = rows
+        self.assertEqual(gangleri, (0.0, 2.0, 0.0, {"alc_note": ALC_NOTE,
+                                                    "swr_note": SWR_NOTE}))
+        self.assertEqual(alc_up, (3.0, 2.0, 0.0, {"swr_note": SWR_NOTE}))
+        self.assertEqual(silent, (None, None, None, {"alc": "TX meter read failed", "po": "TX meter read failed",
+                                                     "swr": "TX meter read failed"}))
+        self.assertNotIn(0x08, bytes(self.sim.wire), "no PTT byte was written")
+
+
 class TxState(unittest.TestCase):
     """cpu_activity's tx block (the screen's TX indicator), on a runner with only what it reads."""
 
