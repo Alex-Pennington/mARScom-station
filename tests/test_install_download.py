@@ -160,6 +160,8 @@ class Base(unittest.TestCase):
                     "version": "1.0.0", "resolved": f"{self.registry.url}/invented/-/invented-1.0.0.tgz",
                     "integrity": integrity}}}),
         }
+        for name in ("NIFOG-2.02-2025-01.pdf", "AUXFOG-1.1.pdf"):  # stage 5 copies the field guides
+            web["docs/references/cisa/" + name] = "invented\n"
         pins = [f"{r} {self.origin(r, web if r == 'mARScom-web' else {'file': r})}" for r in REPOS]
         helper = 'download_source() { git "$@" || git "$@"; }\n'
         self.origin("mARScom", {"station-pins.txt": "\n".join(pins) + "\n", "station-files.txt": "\n",
@@ -167,7 +169,8 @@ class Base(unittest.TestCase):
 
     def install_old(self):
         """An installation that works, and its snapshot."""
-        for rel in ("src/mARScom-web/old", "core/old", "web/index.html", "station/tools/gale_rx.py"):
+        for rel in ("src/mARScom-web/old", "core/old", "web/index.html", "station/tools/gale_rx.py",
+                    "web/references/NIFOG-2.02-2025-01.pdf", "web/references/AUXFOG-1.1.pdf"):
             self.put(os.path.join("home/.local/share/marscom-install", rel), "old\n")
         self.put("home/.local/state/marscom-install/web.pin", "old\n")
         return self.snapshot()
@@ -483,7 +486,11 @@ screen_plan() { :; }
     def assert_refused(self, got, folder, listed, before=None):
         code, out, stages = got
         self.assertEqual((code, stages), (2, []), out)
-        self.assertIn("REFUSED: This folder and the version list are not of the same version. Nothing was changed.", out)
+        self.assertIn("REFUSED: This folder and the version list are not of the same version.\n  Nothing was changed.", out)
+        # A command, and a line that ends in a folder's name, stay whole.
+        long = [x for x in out.splitlines() if len(x) > 80 and self.t not in x and not x.lstrip().startswith(
+            ("export ", "git ", "cd ", "MARSCOM_INDEX_REF=", "scripts/"))]
+        self.assertEqual(long, [], out)
         self.assertIn(f"version {folder[:12]} of mARScom-station: {self.checkout}", out)
         self.assertIn(f"The version list names version {listed[:12]}.", out)
         if before is not None:
@@ -677,9 +684,10 @@ finish() { end_report "" 0; }
         self.folder(self.b)
         code, out = self.run_install("verify", extra=stubs)
         self.assertEqual(code, 1, out)
-        said = (f"The versions do not agree. This folder is version {self.b[:12]}. The installed version list names "
-                f"version {self.a[:12]}.")
+        said = (f"The versions do not agree. This folder is version {self.b[:12]}.\n"
+                f"The installed version list names version {self.a[:12]}.")
         self.assertIn(said, out)
+        self.assertEqual([ln for ln in out.split("\n") if len(ln) > 80], [])
         with open(cause, encoding="utf-8") as f:
             self.assertIn(said, f.read())
         self.assertIn("Verify: FAILED. The cause is above.", out)

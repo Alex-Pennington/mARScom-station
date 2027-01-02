@@ -951,47 +951,6 @@ class Driver(unittest.TestCase):
         self.assertEqual(os.listdir(os.path.join(self.pi.pi, "spool")), [], "its trap removed the file")
 
 
-class ControllerCall(unittest.TestCase):
-    """An ALE call's frame, through gale-rx's own order (unit_ale_order), its watch and its end."""
-
-    def setUp(self):
-        T.UnitAleGrant.setUp(self)
-        self.pi = FakePi(self, self.d)
-        self.r.cat = radio_head.DrawsUnit(self.pi.envfile, send_bin=self.pi.send, env={"DRAWS_SSH": self.pi.ssh})
-
-    call = T.UnitAleGrant.call
-    call_claim = T.UnitAleGrant.call_claim
-    call_order = T.UnitAleGrant.call_order
-    frame = T.UnitAleGrant.frame
-    OWN = T.UnitAleGrant.OWN
-
-    def order(self, state="calling"):
-        f = self.frame()
-        self.r.ale.frames = {7: {"state": state}}
-        self.call("unit_ale_order", 7, dict(self.call_claim(), claim="C1"), self.call_order(f))
-        return f
-
-    grant = T.UnitAleGrant.grant
-    answer_order = T.UnitAleGrant.order
-    claim = T.UnitAleGrant.claim
-
-    def answer(self):
-        """The answer to a call to this station, under the ale grant."""
-        self.grant()
-        f = self.frame()
-        self.r.ale.frames = {7: {"state": "responding"}}
-        self.call("unit_ale_order", 7, dict(self.claim(), claim="C1"), self.answer_order(f))
-        return f
-
-    def sent(self):
-        with open(os.path.join(self.pi.pi, "send.log")) as f:
-            return json.loads(f.readline())
-
-    def patch_every(self, value):
-        p = unittest.mock.patch.object(gale_rx, "UNIT_CUT_EVERY_S", value)
-        p.start()
-        self.addCleanup(p.stop)
-
 @unittest.skipUnless(os.environ.get("DRAWS_PI_BIN"), "DRAWS_PI_BIN: the directory of the Pi's own programs")
 class RealGo(unittest.TestCase):
     """The real draws-send, draws-txwav and draws-ptt, with the go? through the go FIFO, and the cut script.

@@ -53,7 +53,6 @@ EXAMPLE = example_tree()
 REPO = os.path.dirname(HERE)
 TMP = os.environ.get("TMPDIR") or os.path.join(REPO, ".tmp")
 sys.path.insert(0, os.path.join(REPO, "tools"))
-import gale_term  # noqa: E402
 import lqa_db  # noqa: E402
 import merge_plan  # noqa: E402
 import qrg_plan  # noqa: E402
@@ -424,10 +423,8 @@ class Lqa(unittest.TestCase):
                 self.assertIn(c, r.stdout)
             for c in other:
                 self.assertNotIn(c, r.stdout)
-            t = gale_term.LqaDb(self.db, world)
-            t.poll(time.time())
-            self.assertIsNone(t.err)
-            self.assertEqual(sorted(x[0] for x in t.rows), list(mine))
+            # One service's callers, read by the service column: never another service's.
+            self.assertEqual(sorted(r[0] for r in self.rows(SERVICE_CALLERS, world)), list(mine))
 
     def old_db(self):
         """A database from before worlds (no world column), two MARS rows and one HFN row."""
@@ -446,12 +443,8 @@ class Lqa(unittest.TestCase):
 
     def test_migration_counts_and_is_idempotent(self):
         self.old_db()
-        t = gale_term.LqaDb(self.db, "mars")
-        t.poll(time.time())
-        self.assertIn("no service column", t.err)          # unmigrated: read as no data, never both
-        t = gale_term.LqaDb(self.db, None)
-        t.poll(time.time())
-        self.assertIn("no service named", t.err)            # no service named: nothing is read
+        # Unmigrated: no service column, so no reader can pick one service's rows from it.
+        self.assertNotIn("world", {r[1] for r in self.rows("PRAGMA table_info(transmissions)")})
         station, svcs = self.tables()
         run = lambda: json.loads(subprocess.run([sys.executable, "-I", os.path.join(REPO, "tools", "lqa_db.py"),
                                                  "--db", self.db, "--migrate-service", "--station-dir", station,
@@ -517,6 +510,11 @@ class Lqa(unittest.TestCase):
         for bad in ("both", "Mars", "a b", None):
             with self.assertRaises(ValueError):
                 proofs_onair.lqa_code(bad)
+
+
+# One service's callers from transmissions (the service column is still named world).
+SERVICE_CALLERS = ("SELECT caller FROM transmissions WHERE world = ? AND caller IS NOT NULL AND caller != '' "
+                   "GROUP BY caller")
 
 
 def sqlite3_rows(path, sql, args):

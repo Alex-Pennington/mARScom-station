@@ -7893,6 +7893,62 @@ def fail_on_thread_errors(case):
     case.addCleanup(check)
 
 
+class EmconCore:
+    """The real message core on loopback, for a runner that asks it about EMCON. Nothing here answers in its place:
+    it starts in EMCON, as on a station, and its own commands release it. GALE_REHEARSE_CORE names the program."""
+
+    def __init__(self, case):
+        import emcon_start
+        core = os.environ.get("GALE_REHEARSE_CORE") or ""
+        if not os.access(core, os.X_OK):
+            raise AssertionError(f"no message core at {core!r}: set GALE_REHEARSE_CORE to a built appliance-core")
+        d = tempfile.mkdtemp(prefix="gale-rx-core-", dir=os.environ.get("TMPDIR"))
+        case.addClassCleanup(shutil.rmtree, d, True)
+        services = os.path.join(d, "services")
+        shutil.copytree(os.path.join(HERE, "fixtures", "services"), services)
+        os.chmod(services, 0o755)
+        for name in os.listdir(services):
+            os.chmod(os.path.join(services, name), 0o644)
+        os.mkdir(os.path.join(d, "db"))
+        ports = []
+        for _ in range(2):
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                ports.append(s.getsockname()[1])
+        self.port = ports[0]
+        self.proc = subprocess.Popen([os.path.abspath(core), "--db-dir", os.path.join(d, "db"), "--station", "A",
+                                      "--api-port", str(self.port), "--link", "appa", "--appa-port", str(ports[1]),
+                                      "--gale-dir", d, "--services-dir", services, "--services-unlocked",
+                                      "--controller-socket", "none"],
+                                     cwd=d, env=dict(os.environ, HOME=d), stdout=subprocess.DEVNULL)
+        case.addClassCleanup(self.stop)
+        end = time.monotonic() + 20
+        while True:
+            if self.proc.poll() is not None or time.monotonic() > end:
+                raise AssertionError("the message core did not start")
+            try:
+                if self.ask({"cmd": "status"})["emcon"] is not True:
+                    raise AssertionError("the message core did not start in EMCON")
+                break
+            except OSError:
+                time.sleep(0.05)
+        emcon_start.release(self.ask, lambda *a: None, "the test core")
+
+    def ask(self, req):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as c:
+            c.sendall(json.dumps(req).encode() + b"\n")
+            with c.makefile("rb") as f:
+                return json.loads(f.readline())
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
 class UnitAleGrant(unittest.TestCase):
     """A radio head's grant of ale (Alex, 2026-12-01): the controller makes ALE ANSWER and holds the grant,
     gated by the operator's DUMMY LOAD attestation read back from the Pi, the held-open ssh connection, the
@@ -7906,11 +7962,16 @@ class UnitAleGrant(unittest.TestCase):
     INVALID_TARGETS = ("TEST?", "test1", "A" * 16, "@@@", "?@?", "@A?", "TEST1,@A@", "@@A,@B@",
                        "@?@,@A@", "@@?,@AB")
 
+    @classmethod
+    def setUpClass(cls):
+        cls.core = EmconCore(cls)
+
     def setUp(self):
         fail_on_thread_errors(self)
         self.d = tempfile.mkdtemp(prefix="gale-rx-ale-unit-", dir=os.environ.get("TMPDIR"))
         self.addCleanup(shutil.rmtree, self.d, True)
         r = StepsOnARadioHead.runner(self, "radios-har.json")
+        r.host = {"core-api": f"127.0.0.1:{self.core.port}"}  # EMCON is asked of the real core
         r.pdir = os.path.join(self.d, "private")
         os.makedirs(r.pdir, mode=0o700)
         r.lock = threading.Lock()
@@ -7950,6 +8011,13 @@ class UnitAleGrant(unittest.TestCase):
         self.assertIn("draws-ssh-hold", self.call("unit_ale_gate", SVC_A))
 
     # ---- each gate ----
+    def test_emcon_in_the_core_refuses_the_grant(self):
+        import emcon_start
+        self.assertIsNone(self.call("unit_ale_gate", SVC_A))
+        self.addCleanup(emcon_start.release, self.core.ask, lambda *a: None, "the test core")
+        self.assertIs(self.core.ask({"cmd": "emcon", "on": "Y"}).get("emcon"), True)
+        self.assertEqual(self.call("unit_ale_gate", SVC_A), gale_rx.EMCON_ON_WHY)
+
     def test_long_frame_passes_unit_gate(self):
         # no quota counts frames together (greybeard-ale#254); only the Pi's fixed limit on one frame refuses
         for seconds in (9.0, 119.0, 119.0, 119.0, 119.0, 119.0):
@@ -12826,6 +12894,24 @@ class AleLinkControl(AleLinkBase):
                       {"confirmed": True, "follow_on": "data"}, {"confirmed": True, "to": None}):
             self.assertFalse(self.ask(dict(req, **extra))["ok"])
         self.assertFalse(self.keys())
+
+    def test_a_second_service_calls_by_ale_on_its_own_channel(self):
+        """mARScom-station#144: an added service has its table, its address and its channels, and no more. The claim
+        that the core sends for a call (a channel and `to`) is granted on a channel of that service; with no
+        park_channel in its table and the radio elsewhere the controller names no send channel for it."""
+        t = service_table(SVC_B, **SERVICES[SVC_B])
+        t["radio"]["waveforms"] = ["110a", "ale"]
+        write(os.path.join(self.services, SVC_B + ".json"), json.dumps(t), 0o644)
+        write(self.core_plan, plan_rows(BASE_ROWS + (("C1", NET2_HZ + 2000, SVC_B),)))
+        self.go()
+        self.assertIsNone(self.status()["send_channel"].get(SVC_B))
+        rep = self.ask({"cmd": "claim", "service": SVC_B, "kind": "operator", "to": self.PEER, "channel": "C1",
+                        "confirmed": True})
+        self.assertTrue(rep.get("granted"), rep)
+        self.wait(lambda: [l["to"] for l in self.status()["linked"]] == [self.PEER], "status.linked")
+        link = self.status()["linked"][0]
+        self.assertEqual((link["service"], link["channel"]), (SVC_B, "C1"))
+        self.assertEqual(len([o for o in self.keys() if o["claim"] == rep["claim"]]), 2)
 
     def test_a_link_by_claim_with_to_is_made_used_by_a_message_and_released(self):
         self.go()

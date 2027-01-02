@@ -31,13 +31,7 @@ T0 uses the harness worker setting and checks the same host-local load limit bef
 check, including checks that share a worker. With neither environment variable set, a direct
 `agent_walk.py t0` run keeps four workers and skips the load guard.
 
-The harness passes the effective `GALE_LOAD_LIMIT` to units. Just before starting the
-audio-gap stress case, `unit:ale` subtracts the current one-minute load and one CPU
-for the stations and relay from that limit. It rounds down, starts at least one busy
-process and prints the count. This caps the default of twice the CPU count.
-Direct runs and a gate running `unit:ale` on a do-compute host (`ondemand-N`) use
-full stress. With `--remote`, units run on that host, so they get full stress too.
-An explicit `ALE_GAP_LOAD_PROCS` overrides the count everywhere.
+No test loads the computer on purpose (Alex, 2027-01-02).
 
 Add `--remote` to `run` or `gate` to send all selected T0 checks, units and T1 cases to that host.
 For example, `python3 -I tools/harness.py run t0:mode-table unit:harness --remote` runs both there.

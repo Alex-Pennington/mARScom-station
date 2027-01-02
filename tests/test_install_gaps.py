@@ -493,6 +493,48 @@ sudo() {
         self.assertNotEqual(self.check("10" * 30 + "0"), 0)
 
 
+class WebScreen(Base):
+    """install.sh stage 5: the two field guides that the GUIDE screen opens lie below the web folder."""
+
+    GUIDES = ("NIFOG-2.02-2025-01.pdf", "AUXFOG-1.1.pdf")
+    STUBS = r'''
+WEB=$T/web SRC=$T/src DRY=0
+at_pin() { true; }
+npm_ci() { :; }
+npm() { mkdir -p "$SRC/mARScom-web/dist" && echo page >"$SRC/mARScom-web/dist/index.html"; }
+must() { "$@" || die "This command failed: $*"; }
+'''
+
+    def setUp(self):
+        super().setUp()
+        for name in self.GUIDES:
+            self.put("src/mARScom-web/docs/references/cisa/" + name, "invented " + name)
+
+    def stage(self, body):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            part = f.read().split("\n# ---- Stage 5: ")[1].split("\n# ---- Stage 6: ")[0]
+        return self.sh(self.STUBS + part.partition("\n")[2] + "\n" + body + "\n")
+
+    def guide(self, name):
+        with open(os.path.join(self.t, "web/references", name), encoding="utf-8") as f:
+            return f.read()
+
+    def test_both_guides_are_installed(self):
+        self.assertEqual(self.stage("work_5 && check_5")[0], 0)
+        for name in self.GUIDES:
+            self.assertEqual(self.guide(name), "invented " + name)
+
+    def test_the_same_command_repairs_a_missing_guide(self):
+        self.assertEqual(self.stage("work_5")[0], 0)
+        for name in self.GUIDES:
+            path = os.path.join(self.t, "web/references", name)
+            if os.path.exists(path):
+                os.remove(path)
+            self.assertNotEqual(self.stage("check_5")[0], 0, name)
+            self.assertEqual(self.stage("check_5 || work_5; check_5")[0], 0, name)
+            self.assertEqual(self.guide(name), "invented " + name)
+
+
 class InstalledCopy(unittest.TestCase):
     """install.sh started from the tree that it installs, which stage 8 deletes and copies from its own source. Only the
     part of the script before its first function runs here, then a line that says that the run would go on."""
@@ -555,6 +597,41 @@ class InstalledCopy(unittest.TestCase):
     def test_a_checkout_goes_on(self):
         checkout = self.copy(os.path.join(self.home, "station"))
         self.assertEqual(self.start(checkout)[:2], (0, "GOES ON\n"))
+
+
+# The station files that hold a station's identity (scripts/station_values.py, PLACES).
+IDENTITY = {"appliance.conf", "book.csv", "core-channels.csv", "own_address.txt", "own_5066_address.txt",
+            "peer_5066_addresses.txt", "upstream.env", "pi_known_hosts"}
+
+
+class ReleaseFolder(Base):
+    """mARScom#65: the installer takes no station's values and no identity from its source folder. build_tree is that
+    of scripts/install.sh; the values folder is put in the release folder, where it does not belong."""
+
+    @staticmethod
+    def identity(top):
+        return sorted(os.path.relpath(os.path.join(d, n), top) for d, _, names in os.walk(top) for n in names
+                      if n in IDENTITY)
+
+    def build(self):
+        with open(os.path.join(REPO, "scripts", "install.sh"), encoding="utf-8") as f:
+            function = "\nbuild_tree() {" + f.read().split("\nbuild_tree() {")[1].split("\n}\n")[0] + "\n}\n"
+        code, out = self.sh('must() { "$@"; }\nDRY=1 STATION_SRC=$T/release IDLE_SRC=$T/none\n' + function + "build_tree\n")
+        self.assertEqual(code, 0, out)
+        return self.identity(os.path.join(self.t, "tree"))
+
+    def test_a_values_folder_and_an_identity_are_not_taken(self):
+        release = os.path.join(self.t, "release")
+        for folder in ("tools", "plans", "scripts"):
+            shutil.copytree(os.path.join(REPO, folder), os.path.join(release, folder),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        self.assertEqual(self.identity(release), [], "the release folder holds an identity")
+        for rel in ("appliance.conf", "book.csv", "identity/amateur/own_address.txt"):
+            self.put(f"release/{rel}", "made up\n")
+            self.put(f"release/station-files/{rel}", "made up\n")
+        self.assertEqual(self.build(), [])
+        self.put("release/plans/identity/amateur/own_address.txt", "made up\n")  # the search does find one
+        self.assertEqual(self.build(), ["plans/identity/amateur/own_address.txt"])
 
 
 @unittest.skipUnless(os.path.isfile(os.path.join(REPO, "tools", "agent_walk.py")), "not the assembled tree")

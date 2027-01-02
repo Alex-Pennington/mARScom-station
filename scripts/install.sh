@@ -181,9 +181,12 @@ done
 if ((!VERIFY && !DRY && !UNDO)) && [[ $(realpath -m -- "$STATION_SRC")/ == "$(realpath -m -- "$TREE")"/* ]]; then
     again="the mARScom-station folder that you installed from"
     [[ ! -f $SRC/mARScom-station/scripts/install.sh ]] || again=$SRC/mARScom-station
-    echo "REFUSED: This is the installed copy of the program. An installation from it deletes its own files." >&2
-    echo "Nothing was changed. Start scripts/install.sh in $again." >&2
-    echo "If you do not have that folder: git clone $GIT_BASE/mARScom-station.git" >&2
+    echo "REFUSED: This is the installed copy of the program." >&2
+    echo "An installation from it deletes its own files." >&2
+    echo "Nothing was changed. Start scripts/install.sh in" >&2
+    echo "$again." >&2
+    echo "If you do not have that folder, get it with this command:" >&2
+    echo "  git clone $GIT_BASE/mARScom-station.git" >&2
     exit 2
 fi
 
@@ -226,6 +229,57 @@ die() {  # die WHY [LINES]; LINES are a command or settings to copy, and each st
 }
 would() { printf '  would %s\n' "$*"; }
 
+# Another program can hold the package system, and an update window takes the keyboard while a password is typed.
+# Both are looked for, read only. Nothing here stops or changes a program.
+LOCKS=(/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock)
+LOCK_LOOK=2  # seconds between two looks while a package command runs
+program_name() {  # program_name PID: what the person knows the program as
+    local a argv=()
+    { mapfile -d '' -t argv <"/proc/$1/cmdline"; } 2>/dev/null
+    for a in "${argv[@]:0:4}"; do
+        case ${a##*/} in
+            mintUpdate | mintUpdate.py | mintupdate) echo "the Update Manager"; return ;;
+            update-manager) echo "the Software Updater"; return ;;
+            unattended-upgrade | unattended-upgrades) echo "the work of the automatic updates"; return ;;
+            synaptic) echo "the Synaptic Package Manager"; return ;;
+            apt | apt-get | aptitude | dpkg) echo "another installation program"; return ;;
+        esac
+    done
+    echo "another program"
+}
+ours() {  # ours PID: this run started it
+    local p=$1 key value
+    while ((p > 1)); do
+        ((p != $$)) || return 0
+        value=0
+        while read -r key value _; do [[ $key != PPid: ]] || break; done 2>/dev/null <"/proc/$p/status"
+        [[ $key == PPid: ]] || return 1
+        p=$value
+    done
+    return 1
+}
+lock_holder() {  # the name of a program, not of this run, that holds a package lock; empty when none does
+    local f maj min ino pid at _n _kind _how _mode
+    for f in "${LOCKS[@]}"; do
+        read -r maj min ino < <(stat -c '%Hd %Ld %i' "$f" 2>/dev/null) || continue
+        # A line "-> ..." is a program that waits. Its fields are shifted and never match.
+        while read -r _n _kind _how _mode pid at _; do
+            # A btrfs folder shows a device of its own (major 0) that the list of locks does not have.
+            [[ $at == "$(printf '%02x:%02x:%d' "$maj" "$min" "$ino")" || ($maj == 0 && $at == *:"$ino") ]] || continue
+            ((pid > 0)) && ! ours "$pid" || continue
+            program_name "$pid"
+            return
+        done </proc/locks
+    done
+}
+update_window() {  # the name of an update program that runs, with or without a window; empty when none does
+    local d name
+    for d in /proc/[0-9]*; do
+        name=$(program_name "${d#/proc/}")
+        case $name in "the Update Manager" | "the Software Updater") echo "$name"; return ;; esac
+    done
+}
+
 # While a command runs for a long time, the screen says so: after PROGRESS_FIRST seconds, then each GAP seconds. Only a
 # run on a terminal does this, and only on the screen: the log and the output that a program reads do not change.
 PROGRESS=0 PROGRESS_FIRST=30 TICKER='' GAP=0
@@ -245,12 +299,25 @@ progress_what() {  # progress_what COMMAND...: what it does, in plain words
 # The lines of one command, until its input ends. No process of its own waits: read does, so nothing can stay behind,
 # also when the installer is killed. A sudo command can wait for a password, and then it does not work yet.
 progress_lines() {  # progress_lines WHAT FIRST_WORD
-    local start=$SECONDS s t ask=0
+    local start=$SECONDS s t ask=0 next wait held seen=''
     [[ $2 != sudo ]] || ask=1
     GAP=$PROGRESS_FIRST
+    next=$((start + GAP))
     while true; do
-        read -r -t "$GAP"
+        wait=$GAP
+        [[ $1 != packages ]] || wait=$LOCK_LOOK
+        read -r -t "$wait"
         (($? > 128)) || return 0
+        if [[ $1 == packages ]]; then
+            held=$(lock_holder)
+            if [[ -n $held && $held != "$seen" ]]; then
+                printf '  The installer waits: %s holds the package system.\n' "$held"
+                printf '  Close it, or wait until it has ended. The installer then goes on by itself.\n'
+                printf '  It waits at most 10 minutes.\n'
+            fi
+            seen=$held
+            ((SECONDS >= next)) || continue
+        fi
         s=$((SECONDS - start))
         if ((s < 60)); then t="$s seconds"
         elif ((s < 3600)); then t="$((s / 60)) min"
@@ -263,6 +330,7 @@ progress_lines() {  # progress_lines WHAT FIRST_WORD
             printf '  The installer still works: %s. Time: %s.\n' "$1" "$t"
         fi
         progress_gap "$s"
+        next=$((SECONDS + GAP))
     done
 }
 # The command gets 7>&-: the lines end when the installer closes 7. Its standard input does not change.
@@ -514,10 +582,11 @@ version_refused() {  # version_refused PIN LAST_SENTENCE
     local head index=''
     head=$(own_head) || head=''
     [[ -n $INDEX_GIVEN || -z $head ]] || index=$(index_of "$head")
-    echo "REFUSED: This folder and the version list are not of the same version. $2"
+    echo "REFUSED: This folder and the version list are not of the same version."
+    echo "  $2"
     echo "  This folder is $(own_name) of mARScom-station: $OWN"
     echo "  The version list names version ${1:0:12}."
-    [[ -z $INDEX_GIVEN ]] || echo "  You gave this list with MARSCOM_INDEX_REF=$INDEX_GIVEN."
+    [[ -z $INDEX_GIVEN ]] || printf '  You gave this list with\n    MARSCOM_INDEX_REF=%s\n' "$INDEX_GIVEN"
     if [[ -n $index ]]; then
         echo "To install the version of this folder, type:"
         version_lines "export MARSCOM_INDEX_REF=$index"
@@ -528,8 +597,8 @@ version_refused() {  # version_refused PIN LAST_SENTENCE
     echo "To install the version that the list names, type:"
     version_of_list "$1"
     [[ -z $INDEX_GIVEN ]] || return 0  # a folder with no version gets this choice too
-    echo "To install the version of this folder, type this. Put the index version that came with your station"
-    echo "version in place of INDEX_VERSION:"
+    echo "To install the version of this folder, type this. Put the index version that"
+    echo "came with your station version in place of INDEX_VERSION:"
     version_lines "export MARSCOM_INDEX_REF=INDEX_VERSION"
 }
 # Compare this folder with the version that the list names. The run goes on, or ends here with exit 2.
@@ -600,13 +669,16 @@ version_verify() {
     VERSION_SKIP=$(other_files "$SRC/mARScom/station-files.txt")
     [[ -n $pin && $(own_head) != "$pin" ]] || return 0
     if ! own_has "$pin"; then
-        echo "Version: this folder is $(own_name). The installed version list names version ${pin:0:12}."
+        echo "Version: this folder is $(own_name)."
+        echo "The installed version list names version ${pin:0:12}."
         echo "  This folder does not hold that version, so the two are not compared."
         return 0
     fi
     ! same_files "$OWN" "$pin" || return 0
-    { echo "The versions do not agree. This folder is $(own_name). The installed version list names version ${pin:0:12}."
-      echo "To update the station, see \"Update a station\" in docs/operator-setup.md."
+    { echo "The versions do not agree. This folder is $(own_name)."
+      echo "The installed version list names version ${pin:0:12}."
+      echo "To update the station, see \"Update a station\" in"
+      echo "docs/operator-setup.md."
     } | tee "$STATE/version.cause"
     return 1
 }
@@ -623,9 +695,28 @@ receiver_preflight() {
         die "The SDRplay installer file is not the pinned API 3.15.2 for Linux. Nothing was changed."
 }
 
+updates_preflight() {  # before the first change and before the first password question
+    local name hint=''
+    name=$(lock_holder)
+    if [[ -n $name ]]; then
+        [[ $name != "the Update Manager" ]] || hint=" It can also run as a small icon next to the clock."
+        die "${name^} is open or at work.$hint Close it, or wait until it has ended. Then run the installer again. Nothing was changed."
+    fi
+    name=$(update_window)
+    [[ -n $name ]] || return 0
+    # No stop: on Linux Mint the Update Manager runs as a small icon after each login.
+    [[ $name != "the Update Manager" ]] || hint=", also the small icon next to the clock"
+    say ""
+    say "NOTICE: ${name^} is running."
+    say "Its window can open during the installation and take the keyboard. A password that you type then goes into that window."
+    say "Close it now$hint. Never type your password into another window."
+    say ""
+}
+
 check_0() {
     local id version
     ((EUID != 0)) || die "Do not run this script as root. Run it as the station user."
+    ((DRY)) || updates_preflight  # before take_tx_start: that can ask for the password
     take_tx_start
     [[ $HOME =~ ^[A-Za-z0-9_./-]+$ ]] || die "The home folder path has a space or a special character. Use an account without one."
     # shellcheck source=/dev/null
@@ -986,13 +1077,18 @@ work_4() {
 
 # ---- Stage 5: web screen ----
 
-check_5() { [[ $(cat "$STATE/web.pin" 2>/dev/null) == "$(pin mARScom-web)" && -f $WEB/index.html ]]; }
+check_5() {  # with the two field guides that the GUIDE screen opens
+    [[ $(cat "$STATE/web.pin" 2>/dev/null) == "$(pin mARScom-web)" && -f $WEB/index.html &&
+       -f $WEB/references/NIFOG-2.02-2025-01.pdf && -f $WEB/references/AUXFOG-1.1.pdf ]]
+}
 work_5() {
     ((DRY)) || at_pin mARScom-web || die "The sources are not there. Run stage 3 first."
     npm_ci "$SRC/mARScom-web"
     must npm --prefix "$SRC/mARScom-web" run build  # ends with scripts/check-offline.mjs
     must rm -rf "$WEB"
     must cp -r "$SRC/mARScom-web/dist" "$WEB"
+    must mkdir -p "$WEB/references"
+    must cp "$SRC/mARScom-web/docs/references/cisa/"{NIFOG-2.02-2025-01,AUXFOG-1.1}.pdf "$WEB/references/"
     record "$STATE/web.pin" "$(pin mARScom-web)"
 }
 
@@ -2213,7 +2309,7 @@ end_report() {  # end_report STAGE OLD: the stage that was cut, or empty; 1 when
 }
 
 finish() {
-    local rc=$? n call="manual" cut=$CURRENT old=0
+    local rc=$? n call="not set" cut=$CURRENT old=0
     trap - EXIT
     trap '' INT TERM HUP PIPE
     ((rc || !RUNNING)) || rc=1  # status 0 before the end of the run is not a success
@@ -2257,19 +2353,19 @@ finish() {
     "$BIN/appliance-cli" api setup_status 2>/dev/null | grep -q '"setup_needed": *false' && call="already there"
     say "$(printf '      %-22s %s' "Station call" "$call")"
     local side="manual"
-    [[ ! -e $STATE/radio-side.done ]] || side="radio installed; receiver manual"
+    [[ ! -e $STATE/radio-side.done ]] || side="radio installed; set up the receiver by hand"
     say "$(printf '      %-22s %s' "Radio and receiver" "$side")"
     local own chans=manual
     ((!APPLIED)) || chans="plan from the station values and the service channel tables; check your licence"
     for n in $(all_services); do
-        own="manual (sends are refused without it)"
+        own="not set (sends are refused without it)"
         ! grep -qs '^[[:space:]]*[^#[:space:]]' "$HOME/greybeard-ale/local/$n/own_address.txt" || own="already set"
         ((!APPLIED)) || [[ ! -f $VALUES/identity/$n/own_address.txt ]] || own="from the station values"
         say "$(printf '      %-22s %s' "$(service_label "$n") own address" "$own")"
     done
     say "$(printf '      %-22s %s' "Channels and licence" "$chans")"
     ((DRY)) || [[ ! -d $TABLES/services || ! -f $VALUES_PY ]] || ! command -v python3 >/dev/null || values peer-notes
-    if [[ $call == manual ]]; then
+    if [[ $call == "not set" ]]; then
         say "This station has no call yet. Start the guided setup. It asks for each value of your station:"
         say "python3 $STATION_SRC/scripts/guided_setup.py"
         say "Or give only the call in a browser on this computer: $URL"
@@ -2304,7 +2400,7 @@ finish() {
         say "(docs/guided-setup.md)."
     fi
     local m
-    for m in "${NOTES[@]}"; do say "      manual: $m"; done
+    for m in "${NOTES[@]}"; do say "      by hand: $m"; done
     # A run that did no work keeps the record, so that --verify still shows what changed since.
     if ((!DRY && !rc)) && [[ -e $STATE/owns-core ]] && { ((CHANGED)) || [[ ! -e $STATE/installed.record ]]; }; then
         save_record

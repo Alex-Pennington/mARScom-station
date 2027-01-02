@@ -184,9 +184,9 @@ arg_of() {
 
 # launcher_arg NAME < appliance-core-launch: the value the launcher passes for NAME, with every
 # simple VAR=value assignment in the file expanded. The current launcher form is install_core.sh's
-# (install_gale_term.sh is frozen, and its launcher form is read as well):
+# (the older launcher form, written by the retired install_gale_term.sh, is read as well):
 #   install_core.sh           L=... DB=... CAPS=... OUTBOX=...  FIXED=(--db-dir "$DB" ...)
-#   install_gale_term.sh      L=...  FIXED=(--db-dir "$L/core" --captures "$L/captures" ...)
+#   older launchers           L=...  FIXED=(--db-dir "$L/core" --captures "$L/captures" ...)
 # A value naming a variable the file does not set simply is printed with its $ left in;
 # the caller reads that as unknown. Arrays and $(...) are not assignments it follows.
 launcher_arg() {
@@ -1134,7 +1134,6 @@ s4_app_info() {
   home=$(station_home)
   local scan=("$home/greybeard-ale/scripts/ale_scan_alpha.sh" "$home/.config/systemd/user/ale-scan.service"
               "$home"/.config/systemd/user/ale-scan.service.d/*.conf)
-  local term=(/etc/systemd/system/getty@tty1.service.d/gale-term.conf)
   say "  where the apps write now (information only; nothing is changed):"
   info() {  # WHAT DIR FILES...
     local what=$1 dir=$2; shift 2
@@ -1143,12 +1142,6 @@ s4_app_info() {
   }
   info "the scanner's words (ale-scan launcher and unit)" "$base/words" "${scan[@]}"
   info "the scanner's log (ale-scan launcher and unit)" "$base/scan-log" "${scan[@]}"
-  if kiosk_on /; then
-    say "    note  tty1 is the gale-web kiosk's: gale-term's tty1 drop-in is not checked"
-  else
-    info "gale-term's words (tty1 drop-in)" "$base/words" "${term[@]}"
-    info "gale-term's scan log (tty1 drop-in)" "$base/scan-log" "${term[@]}"
-  fi
   core_info() {  # WHAT NAME WANT
     local v; v=$(core_path "$2")
     case ${v% (*} in

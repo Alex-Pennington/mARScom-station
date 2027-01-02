@@ -226,7 +226,7 @@ class Kiosk(unittest.TestCase):
             with self.subTest(root=name):
                 self.assertEqual(sh(f'BECOME={BECOME}; kiosk_on {self.roots[name]}')[0], want)
 
-    def test_become_leaves_tty1_when_the_kiosk_is_there(self):
+    def test_become_leaves_tty1_alone(self):
         with open(BECOME) as f:
             src = f.read()
         units = src.split("step units", 1)[1].split("end_step", 1)[0]
@@ -234,9 +234,11 @@ class Kiosk(unittest.TestCase):
         kiosk_side, term_side = branch.split("\nelse\n", 1)
         self.assertIn('say "tty1 belongs to the gale-web kiosk; left alone"', kiosk_side)
         self.assertNotIn("getty@tty1", kiosk_side)
-        self.assertIn("put_text /etc/systemd/system/getty@tty1.service.d/gale-term.conf", term_side)
-        # The drop-in is written nowhere else, and getty@tty1 is never enabled or restarted.
-        self.assertEqual(src.count("put_text /etc/systemd/system/getty@tty1.service.d/gale-term.conf"), 1)
+        self.assertIn('say "no gale-web kiosk; tty1 left alone"', term_side)
+        self.assertNotIn("getty@tty1", term_side)
+        # No getty@tty1 drop-in is written anywhere, and getty@tty1 is never enabled or restarted.
+        self.assertIsNone(re.search(r"put_text\s+\S*getty@tty1", src))
+        self.assertNotIn("getty@tty1.service.d", src.split("set -euo pipefail", 1)[1])
         self.assertIsNone(re.search(r"systemctl\s+\S*\s*(enable|disable|start|stop|restart|mask)\S*\s+[^\n]*getty@tty1", src))
 
     def test_station_setup_never_touches_tty1(self):
