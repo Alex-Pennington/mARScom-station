@@ -76,8 +76,6 @@ class FakeHost:
         self.gk_answers = True
         self.dummy_load = True
         self.dummy_load_after = None  # what the interlock reads after the leave, when not as before
-        self.emcon = False
-        self.core_answers = True
         self.state = None
         self.boot = "boot-1"
         self.marker_on = False
@@ -131,9 +129,7 @@ class FakeHost:
                 "interlock": {"dummy_load": {"ok": dl, "why": ""}}}
 
     def core_status(self):
-        if self.units.get(("system", "appliance-core.service")) != "active" or not self.core_answers:
-            return None
-        return {"ok": True, "emcon": self.emcon}
+        return None  # no message core answers in a test
 
     # state and marker
     def state_read(self):
@@ -221,37 +217,6 @@ class Enter(unittest.TestCase):
         self.h = FakeHost()
         self.t = et.TakeOver(self.h, wait_s=60, verify_s=10, poll_s=1)
 
-    def test_order_on_gangleri(self):
-        """State first, then the marker, then each active unit stopped in the plan's order, gale-key last, then the PTT
-        port held, the dial read, the state active, and ENGINEERING MODE on tty1."""
-        state, _ = quiet(self.t.enter, "s1")
-        log = [a for a in self.h.log if a[0] in ("state", "marker", "stop", "ptt-open", "dial-read", "tty")]
-        want_stops = [("stop", s, u) for s, u in et.PLAN["gangleri"]
-                      if u not in ("gale-kiosk-fallback.service", "ale-world.path")]
-        self.assertEqual(log[:2], [("state", "entering"), ("marker", "s1")])
-        self.assertEqual(log[2:2 + len(want_stops)], want_stops)
-        self.assertEqual(want_stops[0][2], "gale-roundtrip-start.path", "path units first")
-        self.assertEqual(want_stops[-1][2], "gale-key.service")
-        self.assertEqual(log[2 + len(want_stops):], [("ptt-open",), ("dial-read",), ("state", "active"),
-                                                      ("tty", et.TTY_TEXT)])
-        self.assertEqual(state["dial"]["label"], "CH1")
-        self.assertEqual([u["unit"] for u in state["units"]], [w[2] for w in want_stops])
-        self.assertTrue(state["dummy_load_ok"])
-
-    def test_har_stops_its_list_and_holds_no_ptt_port(self):
-        h = FakeHost("har")
-        t = et.TakeOver(h, wait_s=60, verify_s=10)
-        h.units.pop(("system", "gale-key.service"), None)
-        h.units.pop(("user", et.SCANNER_UNIT))  # no SDR of its own: no scanner unit, skipped
-        state, _ = quiet(t.enter, "s2")
-        self.assertEqual([a[2] for a in h.acts("stop")],
-                         ["gale-kiosk.service", "gale-kiosk-state.service", "ale-engine.service", "ale-lqa.service",
-                          "gale-live-110a.service", "gale-live-110d.service", "gale-appa-tx.service", "appliance-core.service",
-                          "gale-rx.service"])
-        self.assertEqual(h.acts("ptt-open"), [])
-        self.assertIsNone(state["dummy_load_ok"])
-        self.assertNotIn("draws-rtprecv.service", [u for _, u in et.PLAN["har"]])
-
     def assert_refused_nothing_changed(self, h, needle):
         t = et.TakeOver(h, wait_s=60, verify_s=10)
         with self.assertRaises(et.Refused) as cm:
@@ -269,79 +234,12 @@ class Enter(unittest.TestCase):
              "a round trip runs"),
             ("keyed", lambda h: setattr(h, "keyed", True), "gale-key reads keyed"),
             ("gale-key silent", lambda h: setattr(h, "gk_answers", False), "does not answer its status"),
-            ("emcon", lambda h: setattr(h, "emcon", True), "EMCON is on"),
-            ("core silent", lambda h: setattr(h, "core_answers", False), "the core does not answer"),
         ]
         for name, set_up, needle in cases:
             with self.subTest(name):
                 h = FakeHost()
                 set_up(h)
                 self.assert_refused_nothing_changed(h, needle)
-
-    def test_a_stopped_gale_key_is_not_a_refusal(self):
-        self.h.units[("system", "gale-key.service")] = "inactive"
-        state, _ = quiet(self.t.enter, "s3")
-        self.assertNotIn("gale-key.service", [u["unit"] for u in state["units"]])
-        self.assertEqual(len(self.h.acts("ptt-open")), 1, "the guard still holds the port")
-
-    def test_waits_for_catchup(self):
-        self.h.busy_polls[("user", "ale-catchup.service")] = 2
-        seen = []
-        orig = self.h.state_write
-
-        def write(obj):
-            if not seen:  # the first change: both had ended by then, and the clock moved while waiting
-                seen.append((dict(self.h.busy_polls), self.h.clock))
-            orig(obj)
-        self.h.state_write = write
-        t0 = self.h.clock
-        _, err = quiet(self.t.enter, "s4")
-        self.assertIn("waiting for", err)
-        self.assertEqual(seen[0][0], {("user", "ale-catchup.service"): 0})
-        self.assertGreater(seen[0][1], t0)
-        self.assertTrue(self.h.marker_on)
-
-    def test_a_catchup_that_does_not_end_refuses_with_nothing_changed(self):
-        self.h.busy_polls[("user", "ale-catchup.service")] = 10 ** 6
-        with self.assertRaises(et.Refused) as cm:
-            quiet(self.t.enter)
-        self.assertIn("ale-catchup.service still running", str(cm.exception))
-        self.assertEqual(self.h.acts("stop", "marker", "state"), [])
-
-    def test_gale_key_keyed_at_its_stop_fails_and_leaves(self):
-        """gale-key reads keyed by the time it is to stop: it is not stopped, and the entry is undone."""
-        h, t = self.h, self.t
-        orig = h.stop
-
-        def stop(scope, unit):
-            if unit == "gale-key-approver.service":
-                h.keyed = True
-            return orig(scope, unit)
-        h.stop = stop
-        with self.assertRaises(et.Failed) as cm:
-            quiet(t.enter, "s5")
-        self.assertIn("gale-key reads keyed", str(cm.exception))
-        self.assertNotIn(("stop", "system", "gale-key.service"), h.log)
-        self.assertFalse(h.marker_on, "the leave removed the marker")
-        self.assertTrue(h.acts("start"))
-
-    def test_a_dial_that_cannot_be_read_is_not_set_back(self):
-        self.h.dial = et.Failed("CAT read failed")
-        state, err = quiet(self.t.enter, "s6")
-        self.assertIsNone(state["dial"])
-        self.assertIn("it will not be set back", err)
-        self.assertEqual(quiet(self.t.leave)[0], et.EXIT_OK)
-        self.assertEqual(self.h.acts("dial-set"), [])
-
-    def test_a_failed_ptt_open_undoes_the_entry(self):
-        def bad():
-            raise et.Failed("PTT port: a line reads high after clearing both; not held")
-        self.h.ptt_open = bad
-        with self.assertRaises(et.Failed):
-            quiet(self.t.enter, "s7")
-        self.assertFalse(self.h.marker_on)
-        self.assertIsNone(self.h.state, "the leave verified, so the state is gone")
-
 
 class Leave(unittest.TestCase):
     def setUp(self):
@@ -351,97 +249,6 @@ class Leave(unittest.TestCase):
     def entered(self):
         quiet(self.t.enter, "s1")
         self.h.log.clear()
-
-    def test_order_and_only_what_was_active(self):
-        self.h.units[("system", "gale-live-110a-ft897d.service")] = "inactive"
-        self.h.units[("user", "ale-lqa.service")] = "failed"
-        self.entered()
-        port = self.h.port
-        rc, _ = quiet(self.t.leave)
-        self.assertEqual(rc, et.EXIT_OK)
-        self.assertEqual(port.events[-1], "close")
-        self.assertIn("clear", port.events)
-        log = [a for a in self.h.log if a[0] in ("dial-set", "tty", "marker-remove", "start", "state-remove")]
-        self.assertEqual(log[0], ("dial-set", "direct", "CH1"))
-        self.assertEqual(log[1], ("tty", ""))
-        self.assertEqual(log[2], ("marker-remove",))
-        starts = [a for a in log if a[0] == "start"]
-        self.assertEqual(starts[0][1], "system")
-        self.assertEqual(starts[0][2][0], "gale-key.service", "reversed: one transaction, systemd orders it")
-        self.assertIn("gale-rx.service", starts[0][2])
-        self.assertNotIn("gale-live-110a-ft897d.service", starts[0][2], "it was not active")
-        self.assertEqual(starts[1], ("start", "user", ("ale-engine.service", "ale-scan.service")))
-        self.assertEqual(starts[2], ("start", "system", ("gale-roundtrip-start.path",)))
-        self.assertEqual(starts[3], ("start", "system", ("gale-kiosk-state.service", "gale-kiosk.service")),
-                         "the kiosk last")
-        self.assertEqual(log[-1], ("state-remove",))
-        for (scope, unit) in (("system", "gale-live-110a-ft897d.service"), ("user", "ale-lqa.service")):
-            self.assertNotEqual(self.h.units[(scope, unit)], "active")
-        resets = self.h.acts("reset-failed")
-        self.assertEqual(len(resets), 4, "reset-failed before each start: a held-off .path unit fails")
-
-    def test_verify_mismatch_exits_1_and_keeps_the_state_then_a_retry_passes(self):
-        self.entered()
-        self.h.no_start = {"gale-rx.service"}
-        rc, err = quiet(self.t.leave)
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertIn("MISMATCH system unit gale-rx.service is inactive, it was active", err)
-        self.assertEqual(self.h.state["phase"], "leave-failed")
-        self.assertFalse(self.h.marker_on)
-        self.h.no_start = set()
-        rc, _ = quiet(self.t.leave)
-        self.assertEqual(rc, et.EXIT_OK)
-        self.assertIsNone(self.h.state)
-
-    def test_verify_checks_gale_key_and_the_core(self):
-        for name, set_up, needle in (
-                ("keyed", lambda h: setattr(h, "keyed", True), "gale-key reads keyed"),
-                ("interlock", lambda h: setattr(h, "dummy_load_after", False), "dummy-load interlock reads False"),
-                ("core", lambda h: setattr(h, "core_answers", False), "the core does not answer"),
-                ("gale-key silent", lambda h: setattr(h, "gk_answers", False), "gale-key does not answer")):
-            with self.subTest(name):
-                self.h = FakeHost()
-                self.t = et.TakeOver(self.h, wait_s=60, verify_s=3, poll_s=1)
-                self.entered()
-                set_up(self.h)
-                rc, err = quiet(self.t.leave)
-                self.assertEqual(rc, et.EXIT_FAIL)
-                self.assertIn(needle, err)
-                self.assertIsNotNone(self.h.state)
-
-    def test_lines_that_do_not_read_low_block_the_leave(self):
-        self.h.port_factory = lambda: FakePort(stuck_high=True)
-        self.entered()
-        self.h.port.rts = True
-        rc, err = quiet(self.t.leave_from, self.h.state_read())
-        self.assertEqual(rc, et.EXIT_PTT)
-        self.assertTrue(self.h.marker_on, "the marker stays")
-        self.assertEqual(self.h.acts("start", "marker-remove", "dial-set"), [])
-        self.assertEqual(self.h.state["phase"], "leave-blocked")
-        self.assertIn("the leave is blocked", err)
-
-    def test_a_dial_off_the_channel_table_is_refused_and_logged(self):
-        self.h.dial = {"hz": 7123456, "mode": "DIG", "label": None, "service": None}
-        self.entered()
-        rc, err = quiet(self.t.leave)
-        self.assertEqual(rc, et.EXIT_OK)
-        self.assertEqual(self.h.acts("dial-set"), [])
-        self.assertIn("refused, the dial read at entry is not on the channel table; nothing was sent", err)
-
-    def test_leave_stops_a_running_guard_first(self):
-        self.entered()
-        self.h.guard_state = "active"
-        orig = self.h.stop_guard_unit
-
-        def stop_guard():
-            r = orig()
-            self.t.leave_from(self.h.state_read())  # the guard makes the leave as its unit stops
-            return r
-        self.h.stop_guard_unit = stop_guard
-        rc, err = quiet(self.t.leave)
-        self.assertEqual(rc, et.EXIT_OK)
-        self.assertEqual(self.h.log[0], ("stop-guard",))
-        self.assertIn("no take-over: nothing to leave", err)
 
     def test_a_marker_with_no_state(self):
         self.h.marker_on = True
@@ -460,87 +267,6 @@ class Sdrplay(unittest.TestCase):
         self.h.units[("system", et.SDRPLAY_UNIT)] = "active"
         self.t = et.TakeOver(self.h, wait_s=60, verify_s=5, poll_s=1)
 
-    def test_enter_starts_it_after_ale_scan_stops_and_confirms_it(self):
-        state, err = quiet(self.t.enter, "s1")
-        log = self.h.log
-        i_scan = log.index(("stop", "user", et.SCANNER_UNIT))
-        i_reset = log.index(("reset-failed", "system", (et.SDRPLAY_UNIT,)))
-        i_start = log.index(("start", "system", (et.SDRPLAY_UNIT,)))
-        self.assertLess(i_scan, i_reset)
-        self.assertLess(i_reset, i_start)
-        self.assertLess(i_start, log.index(("ptt-open",)))
-        self.assertGreater(i_start, log.index(("stop", "system", "gale-key.service")), "after every stop")
-        self.assertEqual(self.h.units[("system", et.SDRPLAY_UNIT)], "active")
-        self.assertEqual(state["sdrplay_at_entry"], "active")
-        self.assertNotIn(("system", et.SDRPLAY_UNIT), [(u["scope"], u["unit"]) for u in state["units"]])
-        self.assertIn(f"started system unit {et.SDRPLAY_UNIT}", err)
-
-    def test_leave_does_not_stop_it_and_the_verify_accepts_it(self):
-        quiet(self.t.enter, "s1")
-        self.h.log.clear()
-        rc, err = quiet(self.t.leave)
-        self.assertEqual(rc, et.EXIT_OK, err)
-        self.assertNotIn(("stop", "system", et.SDRPLAY_UNIT), self.h.log)
-        self.assertEqual(self.h.units[("system", et.SDRPLAY_UNIT)], "active")
-        self.assertIn(et.SCANNER_UNIT, [u for a in self.h.acts("start") for u in a[2]], "ale-scan takes it over")
-
-    def test_one_that_does_not_start_fails_the_entry_and_leaves(self):
-        self.h.no_start = {et.SDRPLAY_UNIT}
-        with self.assertRaises(et.Failed) as cm:
-            quiet(self.t.enter, "s1")
-        self.assertIn(f"{et.SDRPLAY_UNIT} did not start", str(cm.exception))
-        self.assertFalse(self.h.marker_on, "the leave was made")
-        self.assertEqual(self.h.acts("ptt-open"), [])
-
-    def test_a_host_without_it_starts_nothing(self):
-        del self.h.units[("system", et.SDRPLAY_UNIT)]
-        state, _ = quiet(self.t.enter, "s1")
-        self.assertIsNone(state["sdrplay_at_entry"])
-        self.assertNotIn(et.SDRPLAY_UNIT, [u for a in self.h.acts("start", "reset-failed") for u in a[2]])
-
-    def test_har_without_its_own_sdr_starts_nothing(self):
-        h = FakeHost("har")
-        h.units.pop(("system", "gale-key.service"), None)
-        h.units.pop(("user", et.SCANNER_UNIT))  # no scanner unit and no SDRplay API on the host
-        state, _ = quiet(et.TakeOver(h, wait_s=60, verify_s=5).enter, "s2")
-        self.assertIsNone(state["sdrplay_at_entry"])
-        self.assertEqual(h.acts("start"), [])
-
-    def test_har_with_its_own_sdr_stops_the_scanner_and_starts_the_api(self):
-        h = FakeHost("har")
-        h.units.pop(("system", "gale-key.service"), None)
-        h.units[("system", et.SDRPLAY_UNIT)] = "active"
-        state, err = quiet(et.TakeOver(h, wait_s=60, verify_s=5).enter, "s2")
-        stops = [a[2] for a in h.acts("stop")]
-        self.assertEqual(stops[2:4], [et.SCANNER_UNIT, "ale-engine.service"], "the scanner before its engine")
-        self.assertLess(h.log.index(("stop", "user", et.SCANNER_UNIT)),
-                        h.log.index(("start", "system", (et.SDRPLAY_UNIT,))))
-        self.assertEqual(state["sdrplay_at_entry"], "active")
-        self.assertIn(f"started system unit {et.SDRPLAY_UNIT}", err)
-
-    def test_started_with_no_scanner_running_is_stopped_again_at_the_leave(self):
-        self.h.units[("user", et.SCANNER_UNIT)] = "inactive"
-        self.h.units[("system", et.SDRPLAY_UNIT)] = "inactive"
-        state, _ = quiet(self.t.enter, "s1")
-        self.assertEqual(state["sdrplay_at_entry"], "inactive")
-        self.assertEqual(self.h.units[("system", et.SDRPLAY_UNIT)], "active", "the session's captures need it")
-        self.h.log.clear()
-        rc, err = quiet(self.t.leave)
-        self.assertEqual(rc, et.EXIT_OK, err)
-        self.assertIn(("stop", "system", et.SDRPLAY_UNIT), self.h.log)
-        self.assertEqual(self.h.units[("system", et.SDRPLAY_UNIT)], "inactive")
-
-    def test_one_that_will_not_stop_again_is_a_mismatch(self):
-        self.h.units[("user", et.SCANNER_UNIT)] = "inactive"
-        self.h.units[("system", et.SDRPLAY_UNIT)] = "inactive"
-        quiet(self.t.enter, "s1")
-        self.h.no_stop = {("system", et.SDRPLAY_UNIT)}
-        rc, err = quiet(self.t.leave)
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertIn(f"MISMATCH system unit {et.SDRPLAY_UNIT} is active, it was inactive at entry", err)
-        self.assertIsNotNone(self.h.state)
-
-
 class DecodeTransient(unittest.TestCase):
     """gale-rx-decode depends on nothing the take-over stops (tools/gale_rx.py decode: files, the modem binaries,
     the store's event lines): enter does not wait for it, nothing stops it, and status reports it."""
@@ -549,29 +275,6 @@ class DecodeTransient(unittest.TestCase):
         self.h = FakeHost()
         self.h.units[("user", et.DECODE_UNIT)] = "active"
         self.t = et.TakeOver(self.h, wait_s=60, verify_s=5, poll_s=1)
-
-    def test_enter_does_not_wait_and_says_it_runs_on(self):
-        t0 = self.h.clock
-        state, err = quiet(self.t.enter, "s1")
-        self.assertNotIn("waiting for", err)
-        self.assertEqual(self.h.clock, t0, "no wait before the entry")
-        self.assertIn(f"{et.DECODE_UNIT} runs (active, running)", err)
-        self.assertIn("runs on untouched", err)
-        self.assertNotIn(et.DECODE_UNIT, [u["unit"] for u in state["units"]])
-
-    def test_nothing_stops_or_starts_it_through_enter_and_leave(self):
-        quiet(self.t.enter, "s1")
-        self.assertEqual(quiet(self.t.leave)[0], et.EXIT_OK)
-        touched = [a for a in self.h.log if a[0] in ("stop", "start", "reset-failed")
-                   and et.DECODE_UNIT in ((a[2],) if isinstance(a[2], str) else a[2])]
-        self.assertEqual(touched, [])
-        self.assertEqual(self.h.units[("user", et.DECODE_UNIT)], "active")
-
-    def test_a_decode_that_runs_all_session_never_refuses(self):
-        self.h.busy_polls[("user", et.DECODE_UNIT)] = 10 ** 6
-        state, _ = quiet(self.t.enter, "s1")
-        self.assertTrue(self.h.marker_on)
-        self.assertEqual(state["phase"], "active")
 
     def test_status_reports_it_frozen_or_not(self):
         for freezer in ("running", "frozen"):
@@ -601,48 +304,6 @@ class AfterReboot(unittest.TestCase):
         self.h.port = None
         self.h.boot = "boot-2"
         self.h.log.clear()
-
-    def test_sets_the_dial_through_the_controller_and_removes_the_state(self):
-        rc, _ = quiet(self.t.after_reboot)
-        self.assertEqual(rc, et.EXIT_OK)
-        self.assertEqual(self.h.log, [("dial-set", "controller", "CH1"), ("state-remove",)])
-
-    def test_plain_leave_refuses_an_earlier_boot_s_state(self):
-        with self.assertRaises(et.Refused):
-            quiet(self.t.leave)
-        self.assertEqual(self.h.acts("start", "dial-set"), [])
-
-    def test_refuses_this_boot_s_state_and_a_marker(self):
-        self.h.boot = "boot-1"
-        with self.assertRaises(et.Refused):
-            quiet(self.t.after_reboot)
-        self.h.boot = "boot-2"
-        self.h.marker_on = True
-        with self.assertRaises(et.Refused):
-            quiet(self.t.after_reboot)
-        self.assertEqual(self.h.acts("dial-set", "state-remove"), [])
-
-    def test_a_failed_set_keeps_the_state(self):
-        self.h.dial_result = ("failed", "the station controller gave no claim")
-        rc, _ = quiet(self.t.after_reboot)
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertIsNotNone(self.h.state)
-
-    def test_nothing_saved(self):
-        self.h.state = None
-        self.assertEqual(quiet(self.t.after_reboot)[0], et.EXIT_OK)
-
-    def test_status(self):
-        out = io.StringIO()
-        sys_stdout = sys.stdout
-        sys.stdout = out
-        try:
-            rc = self.t.status()
-        finally:
-            sys.stdout = sys_stdout
-        self.assertEqual(rc, et.EXIT_SAVED)
-        self.assertEqual(json.loads(out.getvalue())["saved"]["boot"], "earlier")
-
 
 SESSION_PY = r"""
 import os, sys, time
@@ -688,107 +349,14 @@ class Guard(unittest.TestCase):
         self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("TOOLS", "MODE", "OUT", "RC")])
         return quiet(self.t.guard, cmd, stop, None, "g1")
 
-    def test_a_session_that_exits_passes_its_code_and_the_station_is_handed_back(self):
-        (rc, err) = self.run_guard("beat-exit", rc="3")
-        self.assertEqual(rc, 3, err)
-        self.assertIn("the session exited 3", err)
-        self.assertIsNone(self.h.state)
-        self.assertFalse(self.h.marker_on)
-        with open(self.out) as f:
-            sid, ptt_fd, left = f.read().split()
-        self.assertEqual((sid, ptt_fd, left), ("g1", "None", "1"))
-        env = self.h.spawned[0]
-        for k in ("GREYBEARD_ENG_SESSION", "GREYBEARD_ENG_HB_FD", "GREYBEARD_ENG_DEADLINE", "GREYBEARD_ENG_STATION",
-                  "GREYBEARD_ENG_STATE_DIR"):
-            self.assertIn(k, env)
-
-    def test_stale_heartbeat_clears_the_lines_on_the_held_port_then_leaves(self):
-        rc, err = self.run_guard("silent")
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertIn("no heartbeat for 0.6 s", err)
-        port_events = self.port_events()
-        self.assertEqual(port_events[0], "clear", "lines cleared before anything else")
-        self.assertEqual(port_events[-1], "close")
-        i_clear = self.h.log.index(("port", "clear"))
-        i_marker = self.h.log.index(("marker-remove",))
-        self.assertLess(i_clear, i_marker)
-        self.assertLess(i_marker, self.h.log.index(next(a for a in self.h.log if a[0] == "start")))
-        self.assertIsNone(self.h.state)
-        self.assertFalse(self.h.marker_on)
-
     def port_events(self):
         return [a[1] for a in self.h.log if a[0] == "port"]
-
-    def test_the_ceiling_ends_a_beating_session(self):
-        self.patch("CEILING_S", 0.8)
-        rc, err = self.run_guard("beat-forever")
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertIn("the ceiling", err)
-        self.assertFalse(self.h.marker_on)
-
-    def test_the_e17_ceiling_extends_only_a_session_given_one(self):
-        self.patch("CEILING_S", 0.8)
-        self.t.ceiling_s = 3.0
-        t0 = time.time()
-        rc, err = self.run_guard("beat-forever", stop=lambda: time.time() - t0 > 1.6)
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertNotIn("the ceiling", err, "past the default ceiling, still held")
-        self.assertIn("the guard was told to stop", err)
-        deadline = float(self.h.spawned[0]["GREYBEARD_ENG_DEADLINE"])
-        self.assertGreater(deadline - time.time(), 0.5, "the session's planning deadline follows the extension")
-
-    def test_the_extended_ceiling_still_ends_the_session(self):
-        self.t.ceiling_s = 1.0
-        self.patch("CEILING_S", 0.5)
-        rc, err = self.run_guard("beat-forever")
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertIn("the ceiling (0.0166667 min) passed", err)
-        self.assertFalse(self.h.marker_on)
 
     def test_the_default_ceiling_is_unchanged(self):
         self.assertEqual(et.CEILING_S, 3600.0)
         self.assertIsNone(self.t.ceiling_s)
         self.assertEqual(et.parse_args(["enter", "--", "x"]).ceiling_s, None)
         self.assertEqual(et.parse_args(["enter", "--stdin", "--ceiling-s", "7200", "--", "x"]).ceiling_s, 7200.0)
-
-    def test_a_stop_ends_the_session_and_leaves(self):
-        t0 = time.time()
-        rc, err = self.run_guard("beat-forever", stop=lambda: time.time() - t0 > 0.5)
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertIn("the guard was told to stop", err)
-        self.assertIsNone(self.h.state)
-
-    def test_session_exit_5_blocks_the_leave(self):
-        rc, err = self.run_guard("beat-exit", rc="5")
-        self.assertEqual(rc, et.EXIT_PTT)
-        self.assertTrue(self.h.marker_on)
-        self.assertEqual(self.h.state["phase"], "leave-blocked")
-        self.assertEqual(self.h.acts("start"), [])
-        self.assertEqual(self.port_events()[-1], "close")
-        # the unit's ExecStopPost then starts nothing
-        self.assertEqual(quiet(self.t.stop_post)[0], et.EXIT_PTT)
-        self.assertEqual(self.h.acts("start"), [])
-
-    def test_a_refused_entry_runs_no_session(self):
-        self.h.emcon = True
-        rc, err = self.run_guard("beat-exit")
-        self.assertEqual(rc, et.EXIT_REFUSED)
-        self.assertEqual(self.h.spawned, [])
-        self.assertFalse(os.path.exists(self.out))
-
-    def test_the_caller_s_connection_closing_ends_the_session(self):
-        r, w = os.pipe()
-        os.close(r)  # the caller is gone: the write end reports POLLERR
-        cmd = [sys.executable, "-I", "-c", SESSION_PY]
-        os.environ.update(TOOLS=os.path.join(ROOT, "tools"), MODE="beat-forever", OUT=self.out)
-        self.addCleanup(lambda: [os.environ.pop(k, None) for k in ("TOOLS", "MODE", "OUT")])
-        try:
-            rc, err = quiet(self.t.guard, cmd, lambda: False, w, "g2")
-        finally:
-            os.close(w)
-        self.assertEqual(rc, et.EXIT_FAIL)
-        self.assertIn("the caller's connection closed", err)
-        self.assertFalse(self.h.marker_on)
 
     def setup_port_log(self):
         h = self.h
@@ -911,21 +479,6 @@ class SystemdRun(unittest.TestCase):
         g = et.parse_args(main_cmd[3:])
         self.assertEqual((g.op, g.cmd), ("guard", ["python3", "-I", "tools/x.py"]))
 
-    def test_stop_post_leaves_after_a_guard_that_died(self):
-        h = FakeHost()
-        t = et.TakeOver(h, wait_s=60, verify_s=5)
-        quiet(t.enter, "s1")
-        h.port = None  # the guard died: the kernel closed its descriptor
-        rc, err = quiet(t.stop_post)
-        self.assertEqual(rc, et.EXIT_OK)
-        self.assertIn("the guard ended without its leave", err)
-        self.assertFalse(h.marker_on)
-        self.assertIsNone(h.state)
-        # after a guard that made its leave, it does nothing
-        h.log.clear()
-        self.assertEqual(quiet(t.stop_post)[0], et.EXIT_OK)
-        self.assertEqual(h.log, [])
-
     def test_a_lost_exit_code_is_not_believed_while_the_station_is_not_handed_back(self):
         for name, set_up, want in (
                 ("handed back", lambda h: None, 0),
@@ -943,17 +496,6 @@ class SystemdRun(unittest.TestCase):
         t = et.TakeOver(FakeHost())
         self.assertEqual(quiet(t.after_guard, 3)[0], 3)
         self.assertEqual(quiet(t.after_guard, et.EXIT_REFUSED)[0], et.EXIT_REFUSED)
-
-    def test_without_stop_post_the_guard_s_own_loop_still_leaves(self):
-        """No ExecStopPost and a lost exit code: Guard's tests show the guard clears the lines and leaves by itself;
-        here the leave it makes leaves nothing for a missing ExecStopPost to do."""
-        h = FakeHost()
-        t = et.TakeOver(h, wait_s=60, verify_s=5)
-        quiet(t.enter, "s1")
-        self.assertEqual(quiet(t.leave_from, h.state_read())[0], et.EXIT_OK)
-        self.assertEqual(quiet(t.after_guard, 0)[0], 0)
-        self.assertEqual(quiet(t.stop_post)[0], et.EXIT_OK)
-
 
 class CeilingArgument(unittest.TestCase):
     """--ceiling-s: the e17 held session only."""

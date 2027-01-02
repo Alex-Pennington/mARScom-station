@@ -6,8 +6,8 @@ unnumbered cases need their subtest numbers checked against the original.
 
 | Subtest / step or case | Observation | Harness evidence |
 |---|---|---|
-| 35 / 5 | Protocols, individual call, both operators see `up` (A.5.5.3.4) | T1 `tools/agent_walk.py::run_ale_case`, station `tools/ale_leg.py::after_grant`, stub `apps/gale-web/src/screens/main/link.test.tsx` |
-| 35 / 6 | Manual release, both operators see `ended` (A.5.5.3.5) | T1 `tools/agent_walk.py::run_ale_case`, station `tools/ale_leg.py::after_grant`, stub `apps/gale-web/src/screens/main/link.test.tsx` |
+| 35 / 5 | Protocols, individual call, both operators see `up` (A.5.5.3.4) | T1 `tools/agent_walk.py::run_ale_case`, station `tools/ale_leg.py::after_grant` |
+| 35 / 6 | Manual release, both operators see `ended` (A.5.5.3.5) | T1 `tools/agent_walk.py::run_ale_case`, station `tools/ale_leg.py::after_grant` |
 | Scan | Ten channels at both 2 and 5 channels per second | Partial (offline) — `tests/test_ale_scan_source.py::Source.test_jitc_ten_channel_scan`, `tests/control_socket_test.cpp::cue`, `tests/test_gale_rx.py::ScanCue.test_jitc_scan_release`; station test `tools/jitc_scan.py`, `tools/jitc_call.py` (engineering choice e19), not yet run |
 | Group call | Each response in its assigned slot | Tested at T0 `tests/ale_link_test.cpp::test_star_group` |
 | AllCall | Reception without a keyed response | Tested at T0 `tests/ale_link_test.cpp::test_allcall` |
@@ -17,7 +17,7 @@ unnumbered cases need their subtest numbers checked against the original.
 Table C-35.1. Steps 5 and 6 provide the observation points. The result column
 does not specify an alert, and the table lists 135 under step 16. These are
 partial checks of Subtest 35. Both harness paths use `main_link_check` to
-compare MAIN with the core. The stub checks display behavior only.
+compare MAIN with the core.
 
 ## Scan (unnumbered)
 

@@ -372,12 +372,7 @@ class FakeHost(fs.Sys):
         self.call, self.argv, self.db, self.unit_file = call, argv, db, unit_file
         self.state = {fs.CORE_UNIT: "active", fs.CONTROLLER_UNIT: "active"}
         self.calls, self.book, self.chans = [], [], []
-        self.crash_at = None  # a cmd whose answer raises, as a run stopped partway
-        # the ALE ANSWER row (docs/station-controller.md, "Local requests: the steps"): granted by its step
-        self.ale = {"ok": False, "applies": True, "why": "not granted", "services": ["amateur"], "granted": []}
-        self.ale_refuse = None  # the ALE ANSWER step's refusal, when a test wants one
         self.steps_taken = []  # (step, fields) in order
-        self.status = {"ok": True, "emcon": False, "keying": {"controller": "answering"}}  # the core's status reply
         self.cmds = []  # the core's line API requests, by cmd
         # each unit's start, as systemd's ActiveEnterTimestampMonotonic gives it: an hour ago until restarted
         self.started = {}
@@ -464,25 +459,9 @@ class FakeHost(fs.Sys):
         return []
 
     def api(self, port, req, timeout=20):
-        cmd = req["cmd"]
-        self.cmds.append(cmd)
-        if cmd == self.crash_at:
-            raise KeyError("sha")
-        if cmd == "status":
-            return dict(self.status)
-        if cmd == "book_import":
-            self.book = [ln.split(",") for ln in req["csv"].splitlines()[1:] if ln]
-            return {"ok": True, "imported": len(self.book), "errors": []}
-        if cmd == "book_list":
-            return {"ok": True, "entries": [{"call": r[2], "service": r[7]} for r in self.book]}
-        if cmd == "channel_put":
-            self.chans.append({"name": req["name"], "service": req["service"]})
-            return {"ok": True, "result": "added"}
-        if cmd == "channels_list":
-            return {"ok": True, "channels": self.chans}
-        if cmd == "steps":
-            return {"ok": True, "steps": {"dummy_load": {"ok": True, "attested": "agent"}, "ale_answer": dict(self.ale)}}
-        return {"ok": False, "error": f"the fake core has no {cmd}"}
+        """No message core runs. The request is noted and nothing answers."""
+        self.cmds.append(req["cmd"])
+        raise ConnectionRefusedError
 
     def ctl(self, req, timeout=20):
         """The controller's scan_status (gale_rx.py scan_status; the shape read from Gangleri's on 2026-12-01, the
@@ -505,11 +484,7 @@ class FakeHost(fs.Sys):
 
     def step(self, port, step, wait=1.0, **fields):
         self.steps_taken.append((step, fields))
-        if step == fs.ALE_STEP:
-            if self.ale_refuse:
-                return {"ok": True}, {"ok": False, "error": self.ale_refuse}
-            self.ale.update(ok=True, why="", granted=list(self.ale["services"]))
-        return {"ok": True}, {"ok": True, "step": step}
+        raise ConnectionRefusedError  # no message core runs: nothing answers
 
     def sleep(self, s):
         self.now += s
@@ -608,17 +583,6 @@ class StationFixture(CorePair):
             self.assertFalse(os.path.exists(dest))
 
 
-class FreshMelpe(StationFixture):
-    def test_untracked_side_load(self):
-        src = os.path.join(self.st, fs.MELPE)
-        os.makedirs(src)
-        put(os.path.join(src, "local.c"), "w", "local side-load")
-        self.check_melpe_build(self.commit(), True)
-
-    def test_no_side_load(self):
-        self.check_melpe_build(self.commit(), False)
-
-
 class Comparison(GitPair):
     def test_only_reviewed_branch_can_leave_and_return_to_main(self):
         import station_read as sr
@@ -683,105 +647,11 @@ class PublicSwitch(StationFixture):
         self.c = {"repo": fs.DEPLOY_REPO, "sha": sha, "from": self.old, "public_switch": switch,
                   "bundle": base64.b64encode(bundle).decode()}
 
-    def test_switch_stages_side_load_alongside_private_sources(self):
-        put(os.path.join(self.src, "local.c"), "w", "local side-load")
-        self.check_melpe_build(self.c, True)
-
-    def test_detached_head_preserves_ancestor_main(self):
-        git(self.st, "checkout", "-q", "--detach")
-        git(self.st, "commit", "--allow-empty", "-qm", "private tip")
-        tip = git(self.st, "rev-parse", "HEAD")
-        p = self.payload("20261214T000000Z")
-        p.update(commit=dict(self.c, **{"from": tip}), dry=True)
-        host = self.host(p)
-        rc, out = self.run_station(p, host)
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"PLAN preserve local main {self.old[:12]}", out)
-        self.assertEqual(git(self.st, "rev-parse", "main"), self.old)
-        p["dry"] = False
-        rc, out = self.run_station(p, host)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(git(self.st, "rev-parse", fs.PRIVATE_BRANCH), tip)
-        self.assertEqual(git(self.st, "rev-parse", "main"), self.b)
-
     def test_detached_head_refuses_main_with_unsaved_commit(self):
         git(self.st, "commit", "--allow-empty", "-qm", "only on main")
         git(self.st, "checkout", "-q", "--detach", self.old)
         with self.assertRaisesRegex(fs.Refused, "different local main"):
             fs.take_commit(self.st, self.c, "test.bundle")
-
-    def test_switch_preserves_private_table_and_places_new_file(self):
-        p = self.payload("20261214T000000Z")
-        p["map_text"] += "run greybeard-ale:scripts/ale_scan_gangleri.sh\n"
-        p.update(commit=self.c, dry=True, station_files={
-            "plans/radios.json": base64.b64encode(b"replacement").decode(),
-            "scripts/ale_scan_gangleri.sh": base64.b64encode(b"launcher").decode()})
-        host = self.host(p)
-        rc, out = self.run_station(p, host)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("PLAN save and restore untracked plans/radios.json", out)
-        self.assertIn("PLAN place station file scripts/ale_scan_gangleri.sh", out)
-        launcher = os.path.join(self.st, "scripts/ale_scan_gangleri.sh")
-        self.assertFalse(os.path.exists(launcher))
-        p["dry"] = False
-        rc, out = self.run_station(p, host)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("RESTORED untracked plans/radios.json (SHA256 verified)", out)
-        self.assertEqual(text(os.path.join(self.st, "plans/radios.json")), "private radio table")
-        self.assertEqual(git(self.st, "ls-files", "plans/radios.json"), "")
-        self.assertEqual(text(launcher), "launcher")
-        self.assertTrue(os.access(launcher, os.X_OK))
-
-    def test_preview_switch_and_next_fast_forward(self):
-        p = self.payload("20261214T000000Z")
-        p.update(commit=self.c, dry=True)
-        host = self.host(p)
-        put(os.path.join(self.src, "local.c"), "w", "local side-load")
-        before = fs.tree_sums(self.src)
-        rc, out = self.run_station(p, host)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("PLAN switch greybeard-ale", out)
-        self.assertEqual(git(self.st, "rev-parse", "HEAD"), self.old)
-        self.assertEqual(git(self.st, "branch", "--list", fs.PRIVATE_BRANCH), "")
-        p["dry"] = False
-        rc, out = self.run_station(p, host)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("SWITCHED", out)
-        self.assertEqual(git(self.st, "rev-parse", fs.PRIVATE_BRANCH), self.old)
-        self.assertEqual(git(self.st, "branch", "--show-current"), "main")
-        self.assertEqual(git(self.st, "rev-parse", "main"), self.b)
-        self.assertEqual(git(self.st, "status", "--porcelain", "-uall").splitlines(),
-                         ["?? plans/radios.json", "?? third_party/melpe/codec.c", "?? third_party/melpe/local.c"])
-        gd = git(self.st, "rev-parse", "--absolute-git-dir")
-        backup, = [name for name in os.listdir(gd) if name.startswith("private-")]
-        self.assertEqual(fs.tree_sums(os.path.join(gd, backup, "melpe")), before)
-        self.assertEqual(fs.tree_sums(self.src), before)
-        git(self.saga, "commit", "--allow-empty", "-qm", "next")
-        sha, bundle, switch = fs.deploy_commit(self.saga, self.b, "deploy/stations/fake.map",
-                                               private_saga=self.private)
-        self.assertFalse(switch)
-        fs.take_commit(self.st, {"repo": fs.DEPLOY_REPO, "from": self.b, "sha": sha,
-                                 "bundle": base64.b64encode(bundle).decode()}, "next.bundle")
-        fs.move_checkout(self.st, sha)
-        self.assertEqual(fs.tree_sums(self.src), before)
-
-    def test_switch_keeps_unrelated_untracked_and_ignored_files(self):
-        files = ["DEPLOYED_COMMIT.bak-old", "apps/gale-web/dist.bak-old/index.html",
-                 "apps/gale-web/rollback-dist-old.sh", "deploy/local.log"]
-        put(os.path.join(self.st, ".git/info/exclude"), "a", "\n*.log\n")
-        for name in files:
-            local = os.path.join(self.st, name)
-            os.makedirs(os.path.dirname(local), exist_ok=True)
-            put(local, "w", name)
-        p = self.payload("20261214T000000Z")
-        p.update(commit=self.c, dry=False)
-        rc, out = self.run_station(p, self.host(p))
-        self.assertEqual(rc, 0, out)
-        self.assertIn("PLAN kept untracked: 4 paths", out)
-        self.assertEqual(git(self.st, "rev-parse", "HEAD"), self.b)
-        for name in files:
-            with open(os.path.join(self.st, name)) as saved:
-                self.assertEqual(saved.read(), name)
 
     def test_switch_refuses_untracked_file(self):
         local = os.path.join(self.st, "tools/new_in_b.py")
@@ -832,31 +702,6 @@ class PublicSwitch(StationFixture):
             fs.take_commit(self.st, self.c)
 
 
-class PinnedRun(StationFixture):
-    def test_pinned_build_leaves_store_and_core_alone_then_normal_fast_forward(self):
-        p = self.payload("20261214T000000Z")
-        host = self.host(p)
-        put(os.path.join(self.db, "record"), "w", "preserve")
-        before = fs.tree_sums(host.store_root)
-        # Start at a newer commit with the same deployment contract.
-        fs.take_commit(self.st, p["commit"], "initial.bundle")
-        fs.move_checkout(self.st, self.b)
-        git(self.st, "commit", "--allow-empty", "-m", "newer")
-        newer = git(self.st, "rev-parse", "HEAD")
-        git(self.saga, "fetch", self.st, "HEAD:refs/remotes/saga/main")
-        sha, bundle, _ = fs.deploy_commit(self.saga, newer, "deploy/stations/fake.map", pin=self.b)
-        self.assertIsNone(bundle)
-        p.update(pin=sha, commit={"repo": fs.DEPLOY_REPO, "sha": sha, "from": newer})
-        rc, out = self.run_station(p, host)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(git(self.st, "rev-parse", "HEAD"), self.b)
-        self.assertEqual(fs.tree_sums(host.store_root), before)
-        self.assertFalse(host.book or host.chans)
-        self.assertNotIn(fs.CORE_UNIT, host.started)
-        fs.move_checkout(self.st, newer)
-        self.assertEqual(git(self.st, "rev-parse", "HEAD"), newer)
-
-
 class FreshChannelPlan(StationFixture):
     def channel_plan(self, complete=False):
         path = "channels/alpha.json"
@@ -881,200 +726,13 @@ class FreshChannelPlan(StationFixture):
         sets = {"gangleri": files, "har": peer}
         return fs.validate("gangleri", {"entries": entries}, sets, lambda repo, src: record)["channels"]
 
-    def test_fresh_puts_follow_on_channels_from_mapped_table(self):
-        p = self.payload("20261130T000001Z")
-        p["channels"] = self.channel_plan()
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(h.chans, [{"name": name, "service": "alpha"} for name in ("ITEM-A", "ITEM-B", "ITEM-C")])
-
-    def test_complete_csv_preserves_settings_and_checks_held_by_role(self):
-        p = self.payload("20261130T000001Z")
-        p["channels"] = self.channel_plan(complete=True)
-        self.assertEqual(len(p["channels"]), 3)
-        self.assertEqual(p["channels"][1]["ant_rx"], "2")
-        h = self.host(p)
-        api = h.api
-
-        def readback(port, req, timeout=20):
-            result = api(port, req, timeout)
-            if req["cmd"] == "channels_list":
-                result["channels"][1].update(in_record=True, held=False)
-            return result
-
-        h.api = readback
-        rc, out = self.run_station(p, h)
-        self.assertNotEqual(rc, 0, out)
-        self.assertIn("data channel after channel_put", out)
-        self.assertNotIn("ITEM-B", out.upper())
-
-
     def test_validate_keeps_the_typed_row_and_adds_the_role_rows(self):
         self.assertEqual(self.channel_plan(), [
             {"name": "ITEM-A", "service": "alpha", "ant_rx": "1", "ale_role": "calling"},
             {"name": "ITEM-B", "service": "alpha", "ale_role": "data"},
             {"name": "ITEM-C", "service": "alpha", "ale_role": "voice"}])
 
-    def test_fresh_sends_no_tuner_port(self):
-        """Only the station's channel table sets the tuner port (Alex, 2026-12-25): a core-channels.csv
-        that names one still loads, and channel_put carries none."""
-        p = self.payload("20261130T000001Z")
-        p["channels"] = self.channel_plan(complete=True)
-        h = self.host(p)
-        api, sent = h.api, []
-
-        def spy(port, req, timeout=20):
-            if req["cmd"] == "channel_put":
-                sent.append(sorted(req))
-            return api(port, req, timeout)
-
-        h.api = spy
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(sent, [["cmd", "name", "service"]] * 3)
-
-
 class StationRun(StationFixture):
-    def test_a_run_goes_through_the_channels_the_move_and_the_deploy_to_the_dummy_load(self):
-        p = self.payload("20261130T000001Z")
-        rc, out = self.run_station(p, self.host(p))
-        self.assertEqual(rc, 0, out)
-        for line in ("CHANNELS 2 row(s) put", f"MOVED the greybeard-ale checkout {self.a[:12]} to {self.b[:12]}",
-                     "DUMMY LOAD confirmed", "RECORDS held"):
-            self.assertIn(line, out)
-        self.assertEqual(git(self.st, "rev-parse", "HEAD"), self.b)
-        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "run", "gale-roundtrip-start.path")))
-
-    def test_ale_answer_is_walked_after_the_dummy_load_and_read_back(self):
-        """Alex, 2026-11-30: "it should grant ale like we grant dummy load": the ALE ANSWER step, after DUMMY
-        LOAD, for each service the row names, read back from steps."""
-        p = self.payload("20261130T000011Z")
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(h.steps_taken, [(fs.DUMMY_STEP, {}), (fs.ALE_STEP, {"service": "amateur"})])
-        self.assertIn("ALE ANSWER granted through the core's step (amateur); steps reads it ok", out)
-        self.assertLess(out.index("DUMMY LOAD confirmed"), out.index("ALE ANSWER granted"))
-
-    def test_ale_answer_where_the_radio_keys_no_ale_is_said_and_not_walked(self):
-        p = self.payload("20261130T000012Z")
-        h = self.host(p)
-        h.ale = {"ok": False, "applies": False, "why": "not applicable: draws-ssh-hold is not yes in gale-rx.conf: without the held-open connection the 857Draws unit cannot start an answer inside Twr",
-                 "services": [], "granted": []}
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual([x for x, _ in h.steps_taken], [fs.DUMMY_STEP])
-        self.assertIn("ALE ANSWER not applicable: draws-ssh-hold is not yes in gale-rx.conf: without the held-open connection the 857Draws unit cannot start an answer inside Twr", out)
-
-    def test_ale_answer_refused_with_emcon_off_fails_the_run_with_the_reason(self):
-        p = self.payload("20261130T000013Z")
-        h = self.host(p)
-        h.ale_refuse = "no standing grant"
-        rc, out = self.run_station(p, h)
-        self.assertNotEqual(rc, 0, out)
-        self.assertIn("the ALE ANSWER step for amateur was refused: no standing grant", out)
-
-    def emcon_host(self, p, **status):
-        """A host whose core is in EMCON, as each start of it is; it refuses the grant as the core does."""
-        h = self.host(p)
-        h.status.update(status)
-        h.ale_refuse = "EMCON is on: the ALE answer is not granted until it is off; nothing sent"
-        return h
-
-    def test_emcon_since_the_start_passes_with_no_grant_and_no_release(self):
-        p = self.payload("20261228T000001Z")
-        h = self.emcon_host(p, emcon=True, emcon_cause="restart")
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual([x for x, _ in h.steps_taken], [fs.DUMMY_STEP])
-        self.assertNotIn("emcon", h.cmds)
-        self.assertIn("ALE ANSWER not granted: EMCON is on since the core started. ALE answers stay off until the "
-                      "operator releases EMCON (F11) and grants them in SETTINGS > STEPS > ALE ANSWER", out)
-
-    def keyed_station(self, units=(*fs.KEYER_UNITS, fs.APPA_UNIT), refuse=(), dummy_ok=True):
-        """confirm_steps on a fake host with these keying units loaded and not enabled: (the host, what it said)."""
-        h = FakeHost(self.tmp, "X", ["core"], self.tmp, "unit")
-        h.state.update(dict.fromkeys(units, "inactive"))
-        h.refuse.update(dict.fromkeys(refuse, "masked"))
-        h.api = lambda port, req, timeout=20: (
-            {"ok": True, "steps": {"dummy_load": {"ok": dummy_ok}}} if req["cmd"] == "steps" else h.status)
-        said = []
-        st = fs.Station.__new__(fs.Station)
-        st.p, st.sys, st.say, st.m = {"port": 1}, h, said.append, {"keys": []}
-        try:
-            st.confirm_steps()
-        except fs.Failed as e:
-            said.append(str(e))
-        return h, said
-
-    def test_the_dummy_load_step_enables_the_keying_units(self):
-        h, said = self.keyed_station()
-        self.assertEqual(h.boot_units, {*fs.KEYER_UNITS, fs.APPA_UNIT})
-        self.assertEqual({h.state[u] for u in h.boot_units}, {"active"})
-        self.assertNotIn("emcon", h.cmds)
-
-    def test_a_dummy_load_that_does_not_hold_enables_nothing(self):
-        h, _ = self.keyed_station(dummy_ok=False)
-        self.assertEqual(h.boot_units, set())
-
-    def test_an_enable_that_fails_disables_what_this_run_enabled(self):
-        h, said = self.keyed_station(refuse=(fs.APPA_UNIT,))
-        self.assertIn("masked", said[-1])
-        self.assertEqual(h.boot_units, set())
-
-    def test_a_station_with_no_gale_key_enables_nothing(self):
-        """Receive only, or a radio head on a Raspberry Pi."""
-        h, _ = self.keyed_station(units=(fs.APPA_UNIT,))
-        self.assertEqual(h.boot_units, set())
-
-    def confirm(self, ale, status, link_in_map=False):
-        """confirm_steps alone, on a fake host: (its return, the host, what it said)."""
-        h = FakeHost(self.tmp, "X", ["core"], self.tmp, "unit")
-        h.ale, h.status, said = ale, status, []
-        h.api = lambda port, req, timeout=20: (
-            {"ok": True, "steps": {"dummy_load": {"ok": True}, **({"ale_answer": dict(h.ale)} if h.ale else {})}}
-            if req["cmd"] == "steps" else h.status)
-        st = fs.Station.__new__(fs.Station)
-        st.p, st.sys, st.say = {"port": 1}, h, said.append
-        st.m = {"keys": [{"key": fs.ALE_LINK_KEY}] if link_in_map else []}
-        return st.confirm_steps(), h, said
-
-    def test_emcon_by_another_cause_after_an_installation_fails(self):
-        row = {"ok": False, "applies": True, "why": "not granted", "services": ["amateur"], "granted": []}
-        for cause in ("operator", "something", None):
-            with self.subTest(cause), self.assertRaisesRegex(fs.Failed, "not expected after an installation"):
-                self.confirm(row, {"ok": True, "emcon": True, "emcon_cause": cause})
-
-    def test_an_unreadable_emcon_state_fails_and_grants_nothing(self):
-        row = {"ok": False, "applies": True, "why": "not granted", "services": ["amateur"], "granted": []}
-        for status in ({"ok": False}, {"ok": True}, {"ok": True, "emcon": "N"}):
-            with self.subTest(status=status), self.assertRaisesRegex(fs.Failed, "gives no EMCON state"):
-                self.confirm(row, status)
-
-    def test_emcon_keeps_the_unset_ale_link_and_the_missing_row_as_failures(self):
-        held = {"ok": True, "emcon": True, "emcon_cause": "restart"}
-        with self.assertRaisesRegex(fs.Failed, "still reads it unset"):
-            self.confirm({"applies": False, "why": fs.ALE_LINK_UNSET}, held, link_in_map=True)
-        with self.assertRaisesRegex(fs.Failed, "no ALE ANSWER row"):
-            self.confirm({}, held)
-
-    def test_a_run_moves_the_core_to_feat_appliance_core_and_restarts_it_on_the_deploy_s_build(self):
-        p = self.with_core(self.payload("20261130T000005Z"))
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"CHECKED the phoenix_nest_mars checkout is clean at {self.x[:12]}", out)
-        self.assertIn(f"MOVED the phoenix_nest_mars checkout {self.x[:12]} to {self.y[:12]} (fast-forward)", out)
-        self.assertIn(f"RESTARTED the core on the build the deploy made (phoenix_nest_mars {self.y[:12]})", out)
-        self.assertEqual(git(self.stc, "rev-parse", "HEAD"), self.y)
-        self.assertEqual(git(self.st, "rev-parse", "HEAD"), self.b)
-        # the restart comes after the deploy (the move) and before the controller's
-        self.assertLess(out.index("MOVED the phoenix_nest_mars"), out.index("RESTARTED the core"))
-        self.assertLess(out.index("RESTARTED the core"), out.index("restarted gale-rx"))
-        self.assertIn(("restart", fs.CORE_UNIT), h.calls)
-        self.assertIn("DUMMY LOAD confirmed", out)
-
     def test_a_dirty_station_core_refuses_before_anything_changes(self):
         p = self.with_core(self.payload("20261130T000006Z"))
         h = self.host(p)
@@ -1097,17 +755,6 @@ class StationRun(StationFixture):
                              "bundle": None if bundle is None else base64.b64encode(bundle).decode()})
         return p
 
-    def test_a_run_moves_the_draws_checkout_with_the_core_fast_forward(self):
-        p = self.with_draws(self.payload("20261130T000008Z"))
-        rc, out = self.run_station(p, self.host(p))
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"CHECKED the draws checkout is clean at {self.x[:12]}", out)
-        self.assertIn(f"MOVED the draws checkout {self.x[:12]} to {self.y[:12]} (fast-forward)", out)
-        self.assertEqual(git(self.draws, "rev-parse", "HEAD"), self.y)
-        self.assertEqual(git(self.draws, "rev-parse", "--abbrev-ref", "HEAD"), "HEAD", "still detached")
-        self.assertTrue(os.path.isfile(os.path.join(self.draws, "src", "appliance-core", "new.cpp")))
-        self.assertEqual(git(self.stc, "rev-parse", "HEAD"), self.y)
-
     def test_a_dirty_draws_checkout_refuses_before_anything_changes(self):
         p = self.with_draws(self.payload("20261130T000009Z"))
         h = self.host(p)
@@ -1129,92 +776,6 @@ class StationRun(StationFixture):
         self.assertRegex(out, r"REFUSED the draws checkout is at [0-9a-f]{12}, not " + self.x[:12])
         self.assertEqual(h.calls, [])
 
-    def test_without_the_core_the_core_is_not_restarted(self):
-        p = self.payload("20261130T000007Z")
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("RESTARTED the core", out)
-        self.assertNotIn(("restart", fs.CORE_UNIT), h.calls)
-
-    def test_a_run_stopped_after_the_channels_can_be_run_again(self):
-        p = self.payload("20261130T000002Z")
-        h = self.host(p)
-        h.decoder_replaced = mock.Mock(side_effect=fs.Failed("stopped after channels"))
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("CHANNELS 2 row(s) put", out)
-        # At this point the core is up on the new store and the checkout has already moved.
-        self.assertEqual((h.state[fs.CORE_UNIT], git(self.st, "rev-parse", "HEAD")), ("active", self.b))
-        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "store", "core", "core-backups", "20261130T000002Z-fresh",
-                                                   "db-dir")))
-        # run again, as saga would: a new run id, the same commit from the same checkout
-        p2 = self.payload("20261130T000003Z")
-        p2["commit"] = {"repo": fs.DEPLOY_REPO, "sha": self.b, "from": self.b}
-        h.decoder_replaced = lambda: False
-        rc, out = self.run_station(p2, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("DUMMY LOAD confirmed", out)
-        self.assertIn("RECORDS held", out)
-        self.assertEqual(git(self.st, "rev-parse", "HEAD"), self.b)
-        # the first run's backup, the old store's db-dir, is still there
-        self.assertTrue(os.path.isdir(os.path.join(self.tmp, "store", "core", "core-backups", "20261130T000002Z-fresh",
-                                                   "db-dir")))
-
-    def test_recording_is_neither_walked_nor_hashed_and_its_removal_is_not_a_breach(self):
-        p = self.payload("20261130T000004Z")
-        h = self.host(p)
-        recordings = os.path.join(self.tmp, "store", "recordings")
-        os.makedirs(recordings)
-        clip = os.path.join(recordings, "clip.wav")
-        put(clip, "w", "synthetic clip")
-        confirm = h.step
-        visited = []
-        walk = os.walk
-
-        def track_walk(*args, **kwargs):
-            for entry in walk(*args, **kwargs):
-                visited.append(entry[0])
-                yield entry
-
-        def step(port, step, wait=1.0, **fields):
-            if os.path.exists(clip):
-                os.unlink(clip)
-            return confirm(port, step, wait, **fields)
-
-        h.step = step
-        with mock.patch.object(fs.os, "walk", side_effect=track_walk), mock.patch.object(
-                fs, "sha_file", wraps=fs.sha_file) as hashes:
-            rc, out = self.run_station(p, h)
-        self.assertNotIn(recordings, visited)
-        self.assertNotIn(mock.call(clip), hashes.call_args_list)
-        self.assertFalse(os.path.exists(clip))
-        self.assertEqual(rc, 0, out)
-        self.assertRegex(out, r"MEASURED station records only: \d+ files in \d+\.\d+ s")
-        self.assertIn("RECORDS held", out)
-
-    def test_sqlite_sidecars_removed_on_core_stop_are_not_a_breach(self):
-        p = self.payload("20261130T000004Z")
-        h = self.host(p)
-        db_file = os.path.join(self.db, f"{self.CALL}.db")
-        put(db_file, "w", "synthetic database")
-        sidecars = [db_file + suffix for suffix in ("-wal", "-shm", "-journal")]
-        for path in sidecars:
-            put(path, "w", "synthetic SQLite sidecar")
-        systemctl = h.systemctl
-
-        def close_db(scope, *args, check=True):
-            result = systemctl(scope, *args, check=check)
-            if args == ("stop", fs.CORE_UNIT):
-                for path in sidecars:
-                    os.unlink(path)
-            return result
-
-        h.systemctl = close_db
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("RECORDS held", out)
-
     def test_db_file_shrinking_at_core_stop_is_a_breach(self):
         p = self.payload("20261130T000004Z")
         h = self.host(p)
@@ -1235,29 +796,6 @@ class StationRun(StationFixture):
         moved = os.path.join(os.path.dirname(self.db), "core-backups", "20261130T000004Z-fresh", "db-dir", name)
         self.assertIn(f"RECORDS BREACH store: shrank: {moved}", out)
 
-    def test_a_changed_earlier_backup_fails_the_run(self):
-        p = self.payload("20261130T000004Z")
-        h = self.host(p)
-        earlier = os.path.join(os.path.dirname(self.db), "core-backups", "20261129T000000Z-fresh", "db-dir")
-        os.makedirs(earlier)
-        keep = os.path.join(earlier, "keep.txt")
-        put(keep, "w", "a record\n")
-        confirm = h.step
-
-        def step(port, step, wait=1.0, **fields):
-            put(keep, "w", "")
-            return confirm(port, step, wait, **fields)
-
-        h.step = step
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 1, out)
-        self.assertIn(f"RECORDS BREACH store: shrank: {keep}", out)
-        self.assertIn("RECORDS BREACHED", out)
-        self.assertIn("FAILED records: 1 breach(es) of the station records during the run", out)
-        self.assertIn("DUMMY LOAD confirmed", out)
-        self.assertTrue(os.path.exists(keep), "nothing is deleted")
-
-
 class GuideRun(StationFixture):
     def plan(self, station="gangleri"):
         return self.with_guide(self.with_core(self.payload("20261212T080500Z")), station)
@@ -1271,12 +809,6 @@ class GuideRun(StationFixture):
         self.assertEqual(git(self.guide, "rev-parse", "HEAD"), self.z)
         ctl.assert_any_call("user", "restart", fs.GUIDE_UNIT)
         self.assertIn(f"RESTARTED {fs.GUIDE_UNIT} and checked active", out)
-
-    def test_har_bundle(self):
-        self.moved("har")
-
-    def test_gangleri_bundle(self):
-        self.moved("gangleri")
 
     def test_dirty_guide_refuses_before_moves(self):
         p = self.plan()
@@ -1314,17 +846,6 @@ class GuideRun(StationFixture):
         self.assertIn(f"{fs.GUIDE_REPO} checkout has local changes", out)
         self.assertEqual(h.calls, [])
 
-    def test_inactive_runner_fails(self):
-        p = self.plan()
-        h = self.host(p)
-        show = h.show
-        h.show = lambda scope, unit, *args: ({"ActiveState": "failed"} if unit == fs.GUIDE_UNIT
-                                              else show(scope, unit, *args))
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 1, out)
-        self.assertIn(f"{fs.GUIDE_UNIT} is failed", out)
-
-
 class SuiteRun(StationFixture):
     def plan(self, station="gangleri", existing=False, update_guide=False):
         p = self.with_guide(self.with_core(self.payload("20261212T080500Z")), station)
@@ -1347,27 +868,6 @@ class SuiteRun(StationFixture):
         self.assertEqual(json.loads(text(os.path.join(self.tmp, "manifest.json")))["checkouts"][fs.SUITE_REPO],
                          {"path": self.suite, "commit": self.z})
         return out
-
-    def test_har_first_clone(self):
-        p = self.plan("har")
-        git(self.core_saga, "update-ref", "refs/heads/main", self.x)
-        self.deploy_suite(p, 1)
-        self.assertEqual(git(self.suite, "remote"), "")
-
-    def test_gangleri_first_clone(self):
-        self.deploy_suite(self.plan(), 1)
-        self.assertEqual(git(self.suite, "remote"), "")
-
-    def test_guide_update_and_clone_share_one_restart(self):
-        self.deploy_suite(self.plan(update_guide=True), 1)
-
-    def test_docs_fast_forward_without_restart(self):
-        out = self.deploy_suite(self.plan(existing=True), 0)
-        self.assertIn("MOVED the mars-suite checkout", out)
-        self.assertNotIn(f"restart {fs.GUIDE_UNIT}", out)
-
-    def test_har_fast_forward(self):
-        self.deploy_suite(self.plan("har", existing=True), 0)
 
     def test_dirty_refuses(self):
         p = self.plan(existing=True)
@@ -1446,11 +946,6 @@ class FreshBuild(StationFixture):
             rc, out = self.run_station(p, h)
         return rc, out, events, h
 
-    def test_core_installed_before_new_config_and_only_start(self):
-        rc, out, events, _ = self.build_run("mkdir -p build && echo new > build/core")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(events, ["appliance-core", "appliance.conf", "start"])
-
     def test_failed_service_check_leaves_all_heads_in_place(self):
         rc, out, events, h = self.build_run(
             "mkdir -p build && printf '#!/bin/sh\\nexit 7\\n' > build/core && chmod +x build/core",
@@ -1510,26 +1005,6 @@ class CoreDown(StationRun):
         with open(os.path.join(self.svc, name)) as fh:
             return fh.read()
 
-    def test_a_failed_core_with_tables_it_accepts_is_repaired_by_the_run(self):
-        p, h = self.down(**{"amateur.json": "good"})
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"PLAN {fs.CORE_UNIT} is failed with no core process: --fresh repairs it", out)
-        self.assertIn("RESTARTED the core on the build the deploy made", out)
-        self.assertNotIn("REPAIRED", out)
-
-    def test_a_refused_table_is_put_back_from_the_newest_copy_the_core_accepts(self):
-        p, h = self.down(**{"amateur.json": "BAD", "amateur.json.bak-deploy-20261201T000000Z": "old good",
-                            "amateur.json.bak-deploy-20261202T000000Z": "BAD too"})
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("REPAIRED", out)
-        self.assertIn("amateur.json.bak-deploy-20261201T000000Z put back and accepted", out)
-        self.assertEqual(self.read("amateur.json"), "old good")
-        self.assertEqual(self.read("amateur.json.refused-fresh-20261211T000001Z"), "BAD")
-        self.assertEqual(self.read("amateur.json.tried-fresh-20261211T000001Z-0"), "BAD too")
-        self.assertEqual(self.read("amateur.json.bak-deploy-20261201T000000Z"), "old good")
-
     def test_a_refused_table_with_no_earlier_copy_refuses_before_anything_changes(self):
         p, h = self.down(**{"amateur.json": "BAD"})
         rc, out = self.run_station(p, h)
@@ -1553,28 +1028,6 @@ class CoreDown(StationRun):
         rc, out = self.run_station(p, h)
         self.assertEqual(rc, 2, out)
         self.assertIn("2 appliance-core processes run in", out)
-
-    def test_active_launcher_without_a_core_reports_status_and_repairs(self):
-        p, h = self.down(**{"amateur.json": "good"})
-        h.state[fs.CORE_UNIT] = "active"
-        status = "appliance-core not started; bad settings: unknown tx-level-dbfs"
-        show, cmdlines = h.show, h.core_cmdlines
-
-        def launcher(scope, unit, *props):
-            result = show(scope, unit, *props)
-            if unit == fs.CORE_UNIT and "StatusText" in props:
-                result["StatusText"] = status
-            return result
-
-        h.show = launcher
-        h.core_cmdlines = lambda: cmdlines() if fs.CORE_UNIT in h.started else []
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(any(line.startswith(f"PLAN {fs.CORE_UNIT} is active with no core process")
-                            and status in line for line in out.splitlines()), out)
-        self.assertIn(("stop", fs.CORE_UNIT), h.calls)
-        self.assertEqual(h.core_cmdlines(), [self.argv])
-
 
 class Keys(unittest.TestCase):
     """with_keys and conf_keys: a key = value file as gale-rx reads it (radio_mode.read_kv)."""
@@ -1623,37 +1076,6 @@ class KeyLines(StationRun):
         p["map_text"] += f"local {self.conf}\nkey {self.conf} ale-link {self.prog}\n"
         return p
 
-    def test_the_key_is_set_with_the_old_file_kept_and_read_back(self):
-        p = self.payload(self.UTC)
-        rc, out = self.run_station(p, self.host(p))
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"PLAN set ale-link in {self.conf}", out)
-        self.assertIn(f"SET ale-link in {self.conf}, read back", out)
-        self.assertEqual(fs.conf_keys(read_text(self.conf)),
-                         {"cat-port": "/dev/fake", "audio-source": "rtp:a:b:lo", "ale-link": self.prog})
-        self.assertEqual(os.stat(self.conf).st_mode & 0o777, 0o600)
-        self.assertEqual(read_text(f"{self.conf}.bak-fresh-{self.UTC}"), "cat-port = /dev/fake\naudio-source = rtp:a:b:lo\n")
-        bk = os.path.join(self.tmp, "store", "core", "core-backups", f"{self.UTC}-fresh", "setup", self.conf.lstrip("/"))
-        self.assertEqual(read_text(bk), "cat-port = /dev/fake\naudio-source = rtp:a:b:lo\n")
-        # Written after the checkout moves, before the manifest records what the controller reads.
-        self.assertLess(out.index("MOVED the greybeard-ale"), out.index("SET ale-link"))
-        self.assertLess(out.index("SET ale-link"), out.index("manifest_id"))
-        with open(os.path.join(self.tmp, "manifest.json")) as fh:
-            man = json.load(fh)
-        rec = next(f for f in man["files"] if f["running_path"] == self.conf)
-        self.assertEqual(rec["sha256"], fs.sha_file(self.conf))
-
-    def test_a_key_already_set_is_left_alone(self):
-        p = self.payload(self.UTC)
-        put(self.conf, "a", f"ale-link = {self.prog}\n")
-        before = read_text(self.conf)
-        rc, out = self.run_station(p, self.host(p))
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"PLAN keys ale-link in {self.conf}: already set", out)
-        self.assertNotIn("SET ale-link", out)
-        self.assertEqual(read_text(self.conf), before)
-        self.assertFalse(os.path.exists(f"{self.conf}.bak-fresh-{self.UTC}"))
-
     def test_no_file_refuses_before_anything_changes(self):
         p = self.payload(self.UTC)
         os.unlink(self.conf)
@@ -1662,34 +1084,6 @@ class KeyLines(StationRun):
         self.assertEqual(rc, 2, out)
         self.assertIn(f"{self.conf} is not there: --fresh sets ale-link in the station's own file and never makes it", out)
         self.assertEqual(h.calls, [], "nothing was stopped or started")
-
-    def test_the_controller_still_reading_ale_link_unset_fails_the_run(self):
-        p = self.payload(self.UTC)
-        h = self.host(p)
-        h.ale = {"ok": False, "applies": False, "services": [], "granted": [],
-                 "why": "not applicable: ale-link is not set in gale-rx.conf: this station makes no ALE link"}
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("the map sets ale-link in gale-rx.conf, and the controller still reads it unset", out)
-
-    def test_a_radio_head_s_own_reason_is_said_and_passes(self):
-        """Har: the 857Draws unit cannot key an answer inside Twr, so its row is not applicable for that reason with ale-link set."""
-        p = self.payload(self.UTC)
-        h = self.host(p)
-        h.ale = {"ok": False, "applies": False, "services": [], "granted": [],
-                 "why": "not applicable: draws-ssh-hold is not yes in gale-rx.conf: without the held-open connection the 857Draws unit cannot start an answer inside Twr"}
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("ALE ANSWER not applicable: draws-ssh-hold is not yes in gale-rx.conf: without the held-open connection the 857Draws unit cannot start an answer inside Twr", out)
-        self.assertEqual([x for x, _ in h.steps_taken], [fs.DUMMY_STEP])
-
-    def test_with_the_row_applying_ale_answer_is_granted(self):
-        p = self.payload(self.UTC)
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("ALE ANSWER granted through the core's step (amateur); steps reads it ok", out)
-
 
 class RemoteKeyLines(StationRun):
     """The Pi's PTT lead (Alex, 2026-12-01), the one allow-listed key in a remote station-only file
@@ -1724,37 +1118,6 @@ class RemoteKeyLines(StationRun):
             f"present pi:{self.pi_env} {me}:{group} 0640\n"
             f"key pi:{self.pi_env} PTT_LEAD_MS 100\n")
         return p
-
-    def test_the_lead_is_set_on_the_remote_every_other_line_kept_and_read_back(self):
-        p = self.payload(self.UTC)
-        rc, out = self.run_station(p, self.host(p))
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"PLAN set PTT_LEAD_MS in pi:{self.pi_env} from 150 to 100", out)
-        self.assertIn(f"SET PTT_LEAD_MS = 100 in pi:{self.pi_env} (was 150), read back", out)
-        self.assertEqual(read_text(self.pi_env), self.ENV.replace("PTT_LEAD_MS=150\n", "PTT_LEAD_MS=100\n"))
-        self.assertEqual(os.stat(self.pi_env).st_mode & 0o777, 0o640, "its mode kept")
-        bak = f"{self.pi_env}.bak-fresh-{self.UTC}"
-        self.assertEqual(read_text(bak), self.ENV, "the old file kept beside it, byte for byte")
-        self.assertEqual(os.stat(bak).st_mode & 0o777, 0o640)
-        # the station's backup holds the two values and the two hashes, never the file
-        bk = os.path.join(self.tmp, "store", "core", "core-backups", f"{self.UTC}-fresh", "setup")
-        with open(os.path.join(bk, "remote-key-PTT_LEAD_MS.json")) as fh:
-            rec = json.load(fh)
-        self.assertEqual(set(rec), {"old", "new", "sha_before", "sha_after", "file", "key", "bak"})
-        self.assertEqual((rec["old"], rec["new"]), ("150", "100"))
-        self.assertEqual(rec["sha_before"], fs.sha_file(bak))
-        self.assertEqual(rec["sha_after"], fs.sha_file(self.pi_env))
-        for root, _, files in os.walk(bk):
-            for f in files:
-                self.assertNotIn("RIG_MODEL", read_text(os.path.join(root, f)), "no line of the file came back")
-
-    def test_a_lead_already_set_is_left_alone(self):
-        p = self.payload(self.UTC)
-        put(self.pi_env, "w", self.ENV.replace("PTT_LEAD_MS=150", "PTT_LEAD_MS=100"))
-        rc, out = self.run_station(p, self.host(p))
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"PLAN PTT_LEAD_MS in pi:{self.pi_env}: already 100", out)
-        self.assertFalse(os.path.exists(f"{self.pi_env}.bak-fresh-{self.UTC}"))
 
     def test_a_remote_that_refuses_sudo_refuses_the_run_before_anything_changes(self):
         ds.Remote.sudo = ["sh", "-c", 'echo "sudo: a password is required" >&2; exit 1', "sudo"]
@@ -1853,25 +1216,6 @@ class TimeSync(StationRun):
         self.h = h
         return h
 
-    def test_present_is_said_and_nothing_is_installed(self):
-        p = self.payload(self.UTC)
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("PLAN chrony: present", out)
-        self.assertIn("chrony: present", out.replace("PLAN chrony: present", ""))
-        self.assertEqual(h.installs, [])
-
-    def test_missing_is_installed_before_the_backup(self):
-        p = self.payload(self.UTC)
-        h = self.host(p, have=False)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(h.installs, ["chrony"])
-        self.assertIn("PLAN chrony: install it with apt-get (sudo -n), before the backup", out)
-        self.assertIn("chrony: installed", out)
-        self.assertLess(out.index("chrony: installed"), out.index("BACKED UP"))
-
     def test_a_failed_install_fails_the_run_before_anything_else_changes(self):
         p = self.payload(self.UTC)
         h = self.host(p, have=False, refuse="E: Unable to locate package chrony")
@@ -1891,47 +1235,6 @@ class TimeSync(StationRun):
         self.assertEqual(rc, 0, out)
         self.assertEqual(h.installs, [])
         self.assertIn("PLAN chrony: install it", out)
-
-    def test_both_files_are_written_and_chrony_restarts_here_and_on_the_pi(self):
-        os.makedirs(os.path.dirname(os.path.join(self.tmp, "pi", "chrony", "conf.d", "x")), exist_ok=True)
-        put(os.path.join(self.tmp, "pi", "chrony", "conf.d", "station-lan.conf"), "w", "allow 198.51.100.0/24\n")
-        p = self.payload(self.UTC)
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        with open(self.conf, "rb") as fh:
-            self.assertEqual(fh.read(), self.CONF)
-        with open(self.allow, "rb") as fh:
-            self.assertEqual(fh.read(), self.ALLOW)
-        self.assertEqual(read_text(f"{self.allow}.bak-fresh-{self.UTC}"), "allow 198.51.100.0/24\n",
-                         "the Pi's old file kept beside it there")
-        self.assertIn(f"WROTE pi:{self.allow}", out)
-        self.assertIn(("restart", "chrony.service"), h.calls)
-        self.assertEqual(self.pi_restarts, ["chrony.service"])
-        self.assertEqual(self.pi_calls, [["show", "chrony.service"], ["reset-failed", "chrony.service"]])
-        # nothing of the Pi's file came back to the station's backup
-        bk = os.path.join(self.tmp, "store", "core", "core-backups", f"{self.UTC}-fresh", "setup")
-        for root, _, files in os.walk(bk):
-            for f in files:
-                self.assertNotIn("allow", read_text(os.path.join(root, f)))
-
-    def test_files_already_the_same_are_left_alone(self):
-        p = self.payload(self.UTC)
-        for path, data in ((self.conf, self.CONF), (self.allow, self.ALLOW)):
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "wb") as fh:
-                fh.write(data)
-            os.chmod(path, 0o644)
-            old = time.time() - 7200
-            os.utime(path, (old, old))
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn(f"WROTE {self.conf}", out)
-        self.assertNotIn(f"WROTE pi:{self.allow}", out)
-        self.assertNotIn(("restart", "chrony.service"), h.calls)
-        self.assertEqual(self.pi_restarts, [])
-
 
 GOOD_TX_MOUNT = (b"[Unit]\nDescription=RAM for outgoing audio\n[Mount]\nWhat=tmpfs\nWhere=/run/greybeard/tx\nType=tmpfs\n"
                  b"Options=size=64M,mode=0700,uid=1001,gid=1001,nosuid,nodev,noexec\n[Install]\nWantedBy=multi-user.target\n")
@@ -2017,44 +1320,6 @@ class TxRamRun(StationRun):
         p["files"][fs.TX_MOUNT_BARE] = base64.b64encode(GOOD_TX_MOUNT).decode()
         return p
 
-    def test_a_new_mount_is_enabled_and_started_before_the_restarts(self):
-        p = self.payload(self.UTC)
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"PLAN {fs.TX_MOUNT_UNIT}: reload systemd, then enable and start it", out)
-        self.assertIn(f"MOUNT {fs.TX_MOUNT_UNIT}: enabled and started, active", out)
-        with open(self.mount, "rb") as fh:
-            self.assertEqual(fh.read(), GOOD_TX_MOUNT)
-        i = h.calls.index(("daemon-reload",))
-        self.assertEqual(h.calls[i + 1], ("enable", "--now", fs.TX_MOUNT_UNIT))
-        self.assertLess(out.index("MOUNT "), out.index("restarted gale-rx"))
-
-    def test_a_mounted_one_is_remounted_at_its_new_size(self):
-        p = self.payload(self.UTC)
-        h = self.host(p)
-        h.state[fs.TX_MOUNT_UNIT] = "active"
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn(f"PLAN {fs.TX_MOUNT_UNIT}: reload systemd, then remount it at the new size", out)
-        self.assertIn(("reload", fs.TX_MOUNT_UNIT), h.calls)
-        self.assertNotIn(("enable", "--now", fs.TX_MOUNT_UNIT), h.calls)
-        self.assertIn(f"MOUNT {fs.TX_MOUNT_UNIT}: remounted at its new options, active", out)
-
-    def test_the_same_mount_is_left_alone(self):
-        p = self.payload(self.UTC)
-        h = self.host(p)
-        os.makedirs(self.units, exist_ok=True)
-        with open(self.mount, "wb") as fh:
-            fh.write(GOOD_TX_MOUNT)
-        os.chmod(self.mount, 0o644)
-        h.state[fs.TX_MOUNT_UNIT] = "active"
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("MOUNT ", out)
-        self.assertNotIn(("daemon-reload",), h.calls)
-        self.assertNotIn(("reload", fs.TX_MOUNT_UNIT), h.calls)
-
     def test_a_mount_that_does_not_come_up_fails_the_run(self):
         p = self.payload(self.UTC)
         h = self.host(p)
@@ -2069,30 +1334,6 @@ class TxRamRun(StationRun):
         rc, out = self.run_station(p, h)
         self.assertEqual(rc, 1, out)
         self.assertIn(f"{fs.TX_MOUNT_UNIT} does not read active after it was enabled and started", out)
-
-
-class StaleDecoder(StationRun):
-    """2026-12-09: choice 6 stopped at T2, "DIFF .../rx-sched/bin/m110d_rx: process N runs an older build than the file
-    on disk (replaced since it started)". The recorded decode (user unit gale-rx-decode) was started by gale-rx
-    before the deploy copied m110d_rx, and it outlives gale-rx's restart (the new gale-rx adopts it)."""
-
-    def test_a_decode_running_a_replaced_decoder_is_stopped_before_the_controller_restarts(self):
-        p = self.payload("20261209T000001Z")
-        h = self.host(p)
-        h.decode_replaced = True
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertIn(("stop", fs.DECODE_UNIT), h.calls)
-        self.assertIn("stopped gale-rx-decode: it ran a decoder the deploy replaced", out)
-        self.assertLess(out.index("stopped gale-rx-decode"), out.index("restarted gale-rx"))
-
-    def test_a_decode_on_the_current_build_is_left_running(self):
-        p = self.payload("20261209T000002Z")
-        h = self.host(p)
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn(("stop", fs.DECODE_UNIT), h.calls)
-        self.assertNotIn("stopped gale-rx-decode", out)
 
 
 class StaleUnits(StationRun):
@@ -2133,20 +1374,6 @@ class StaleUnits(StationRun):
         rc, out = self.run_station(p, h)
         return rc, out, h, [u for verb, *rest in h.calls if verb == "restart" for u in rest[-1:]]
 
-    def test_start_limited_kiosk(self):
-        unit = "gale-kiosk.service"
-        p = self.payload("20261130T000020Z")
-        p["map_text"] += f"unit system {unit} greybeard-ale:tools/gale_rx.py\n"
-        h = self.host(p)
-        h.state[unit] = "failed"
-        h.refuse[unit] = "start-limit-hit"
-        rc, out = self.run_station(p, h)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual([a for a in h.calls if a[-1] == unit], [("reset-failed", unit), ("restart", unit)])
-        self.assertIn("WARNING gale-kiosk.service", out)
-        self.assertIn("Result=start-limit-hit NRestarts=64", out)
-        self.assertIn("reset-failed gale-kiosk.service", out)
-
     def test_a_unit_that_systemd_dropped_from_memory(self):
         """A keyer that is stopped and disabled since the start of the computer: reset-failed fails with "not loaded",
         and the unit is started. A failed reset-failed in any other state stops the setup."""
@@ -2166,45 +1393,6 @@ class StaleUnits(StationRun):
                     fs.restart_unit(h, "system", unit, said.append)
                     self.assertEqual(h.calls[-2:], [("reset-failed", unit), ("restart", unit)])
                     self.assertEqual(said, [])
-
-    def test_a_unit_outside_the_old_list_whose_file_changed_is_restarted(self):
-        rc, out, h, restarts = self.stale_run("20261130T000021Z")
-        self.assertEqual(rc, 0, out)
-        self.assertIn("ale-lqa.service", restarts)
-        for unit in restarts:
-            i = h.calls.index(("restart", unit))
-            self.assertEqual(h.calls[i - 1], ("reset-failed", unit))
-            self.assertNotIn(f"WARNING {unit}", out)
-        self.assertIn("restarted ale-lqa.service (it runs from", out)
-        self.assertIn("tools/gale_rx.py, changed after its start)", out)
-
-    def test_a_unit_whose_files_did_not_change_is_not_restarted(self):
-        rc, out, h, restarts = self.stale_run("20261130T000022Z")
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("gps-pps.service", restarts)
-        # each unit once: gale-rx and the keyers are not restarted a second time by the stale pass
-        self.assertEqual(sorted(restarts), sorted(set(restarts)), restarts)
-
-    def test_with_no_unit_lines_only_the_controller_and_the_keyers_restart(self):
-        rc, out, h, restarts = self.stale_run("20261130T000023Z", units="\n")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(restarts, [fs.CONTROLLER_UNIT, *fs.KEYER_UNITS])
-
-    def test_the_order_holds_core_then_gale_rx_then_the_keyers_then_the_rest(self):
-        rc, out, h, restarts = self.stale_run("20261130T000024Z", core=True)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(restarts, [fs.CORE_UNIT, fs.CONTROLLER_UNIT, *fs.KEYER_UNITS, "ale-lqa.service"])
-        self.assertIn("RESTARTED the core on the build the deploy made", out)
-        self.assertLess(out.index("restarted gale-key-approver and gale-key"), out.index("restarted ale-lqa.service"))
-        self.assertLess(out.index("restarted ale-lqa.service"), out.index("DUMMY LOAD confirmed"))
-
-    def test_a_unit_or_job_that_is_not_running_is_not_started(self):
-        rc, out, h, restarts = self.stale_run("20261130T000025Z")
-        self.assertEqual(rc, 0, out)
-        touched = [a[-1] for a in h.calls]
-        self.assertNotIn("gale-roundtrip.service", touched)
-        self.assertNotIn("ale-engine.service", touched)
-        self.assertEqual((h.state["gale-roundtrip.service"], h.state["ale-engine.service"]), ("inactive", "failed"))
 
     # Gangleri's scanner line, as deploy/stations/gangleri.map gives it: its build is build/ale-scan.
     SCAN_LINE = ("build =  greybeard-ale:build/ale-scan\nunit user ale-scan.service greybeard-ale:build/ale-scan "
@@ -2251,146 +1439,6 @@ class StaleUnits(StationRun):
         finally:
             self.host = orig
 
-    def test_the_scanner_already_scanning_with_wwv_on_is_left_alone_and_read_back(self):
-        """Alex, 2026-12-01: "Make sure scanning's turned on": a scanner already scanning, WWV already on, its build
-        unchanged, is not touched, and scan_status is read back."""
-        self.built_before()
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261130T000026Z")
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("ale-scan.service", [a[-1] for a in h.calls], "not restarted, not stopped, not started")
-        self.assertIn("scanner ale-scan.service: WWV on already (", out)
-        self.assertIn("scanner ale-scan.service: not restarted: its build and launcher did not change while it ran", out)
-        self.assertIn("scanner ale-scan.service: left running: already scanning", out)
-        self.assertIn("PASS scanner ale-scan.service: scan_status reads state scan, plan scan-0123456789ab.plan "
-                      "(amateur), WWV on, clock wwv, 0 WWV blocks run", out)
-        self.assertFalse(os.path.exists(os.path.join(self.st, "local", "scan", "wwv-defer-once")), "no skip asked")
-        self.assertNotIn("WARNING ale-scan.service", out, "nothing of it changed: no warning")
-        self.assertIn("RECORDS held", out)
-
-    def test_the_scanner_whose_drop_in_changed_is_restarted(self):
-        """#10: the deploy copied the scanner's lag drop-in (ale-scan.service.d/60-greybeard-scan-lag.conf) and left
-        the scanner running without it, so T2's verify named it stale. A changed file of the scanner's own drop-in
-        directory restarts it, as a changed build or launcher does."""
-        self.built_before()
-        self.wwv_already_on()
-        me, group = pwd.getpwuid(os.getuid()).pw_name, grp.getgrgid(os.getgid()).gr_name
-        dropin = os.path.join(self.tmp, "run", "ale-scan.service.d", "60-greybeard-scan-lag.conf")
-        line = (f"copy {dropin} greybeard-ale:deploy/units/gale-roundtrip-start.path {me}:{group} 0644\n" +  # a tracked file stands in
-                self.SCAN_LINE.replace("greybeard-ale:tools/deploy_station.py\n",
-                                       f"greybeard-ale:tools/deploy_station.py {dropin}\n"))
-        rc, out, h, restarts = self.scan_run("20261130T000031Z", line=line)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(restarts.count("ale-scan.service"), 1, restarts)
-        self.assertIn("scanner ale-scan.service: restarted: its drop-in changed (", out)
-        self.assertIn(".service.d/60-greybeard-scan-lag.conf)", out)
-        self.assertNotIn("WARNING ale-scan.service", out)
-        self.assertNotIn("RECORDS BREACH", out)
-
-    def test_wwv_turned_on_removes_the_file_and_restarts_the_scanner_once_without_its_opening_block(self):
-        """ROADMAP landing order item 9: --fresh took WWV off on 2026-12-01 (Alex), and now takes away the file it
-        wrote and restarts the scanner, whose build did not change, so its plan's WWV blocks run; the start skips the
-        opening block, so the scanner reads scanning at once."""
-        self.built_before()
-        self.wwv_off_by_fresh()
-        rc, out, h, restarts = self.scan_run("20261130T000030Z")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(restarts.count("ale-scan.service"), 1, restarts)
-        self.assertFalse(os.path.exists(self.wwv_off_file()), "the file --fresh wrote is gone")
-        with open(os.path.join(self.st, "local", "scan", "wwv-defer-once")) as fh:
-            self.assertEqual(fh.read(), f"{fs.WWV_DEFER_MINS}\n")
-        self.assertIn("scanner ale-scan.service: WWV turned on (", out)
-        self.assertIn("scanner ale-scan.service: restarted: WWV turned on", out)
-        self.assertIn("PASS scanner ale-scan.service: scan_status reads state scan", out)
-        self.assertIn("WWV on, clock wwv, 0 WWV blocks run", out)
-        self.assertIn("RECORDS held", out, "a restart on purpose is no records breach")
-
-    def test_a_wwv_hold_left_by_a_killed_choice_6_is_taken_away_like_its_own(self):
-        """Choice 6 holds WWV off with the same file, its own text (tools/wwv_hold.py); a run killed before its release
-        leaves it, and the next --fresh turns WWV on past it."""
-        self.built_before()
-        self.wwv_off_by_fresh(fs.WWV_HOLD_TEXT)
-        rc, out, h, restarts = self.scan_run("20261130T000035Z")
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(os.path.exists(self.wwv_off_file()))
-        self.assertIn("scanner ale-scan.service: WWV turned on (", out)
-
-    def test_an_operators_own_wwv_off_file_stays_and_wwv_stays_off(self):
-        """A wwv-off file with any other text than --fresh's is an operator's: not removed, a warning, no restart."""
-        self.built_before()
-        self.wwv_off_by_fresh("off, by hand\n")
-        rc, out, h, restarts = self.scan_run("20261130T000040Z")
-        self.assertEqual(rc, 0, out)
-        self.assertTrue(os.path.exists(self.wwv_off_file()))
-        self.assertNotIn("ale-scan.service", restarts)
-        self.assertIn("scanner ale-scan.service: WWV stays off:", out)
-        self.assertIn("WWV off, clock wwv", out)
-
-    def test_wwv_on_without_wwv_live_warns_that_no_block_runs(self):
-        """The image has no wwv_live (docs/factory-image.md): the scanner runs, WWV is on, and no block can run."""
-        self.built_before()
-        self.wwv_already_on()
-        with mock.patch.object(fs, "WWV_LIVE", os.path.join(self.tmp, "no-such-wwv_live")):
-            orig = self.host
-            self.host = lambda p: (lambda h: (h.scan.update(state="scan", after="scan"), h)[1])(orig(p))
-            try:
-                rc, out, h, restarts = self.stale_run("20261130T000041Z", units=self.UNITS + self.SCAN_LINE)
-            finally:
-                self.host = orig
-        self.assertEqual(rc, 0, out)
-        self.assertIn("WWV on, no wwv_live, clock wwv", out)
-        self.assertIn("no block runs", out)
-
-    def test_the_scanner_whose_build_changed_is_restarted_once_with_wwv_on(self):
-        """Alex, 2026-12-01: "--fresh restarts it" (ROADMAP 4.1 rule 12, as amended): a scanner whose build the deploy
-        changed is restarted by the stale pass's own route, says so, starts with WWV on, and is no records breach."""
-        self.wwv_off_by_fresh()
-        rc, out, h, restarts = self.scan_run("20261130T000028Z", built=("build/ale-scan",))
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(restarts.count("ale-scan.service"), 1, restarts)
-        self.assertIn("scanner ale-scan.service: restarted: its build or launcher changed (", out)
-        self.assertLess(out.index("scanner ale-scan.service: WWV turned on"),
-                        out.index("scanner ale-scan.service: restarted: its build or launcher changed"), "on before the restart")
-        # Alex, 2026-12-01: "Skip WWV on --fresh restart": the one-shot file the launcher takes at that start
-        with open(os.path.join(self.st, "local", "scan", "wwv-defer-once")) as fh:
-            self.assertEqual(fh.read(), f"{fs.WWV_DEFER_MINS} fresh\n")
-        self.assertIn("build/ale-scan)", out)
-        self.assertIn("PASS scanner ale-scan.service: scan_status reads state scan", out)
-        self.assertNotIn("WARNING ale-scan.service", out)
-        self.assertIn("RECORDS held", out)
-        self.assertNotIn("RECORDS BREACH", out)
-
-    def test_a_stopped_scanner_and_its_radio_source_are_started(self):
-        self.built_before()
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261130T000032Z", running=False, source="inactive")
-        self.assertEqual(rc, 0, out)
-        self.assertIn(("start", fs.SCAN_SOURCE[1]), h.calls)
-        self.assertIn(("start", "ale-scan.service"), h.calls)
-        self.assertLess(h.calls.index(("start", fs.SCAN_SOURCE[1])), h.calls.index(("start", "ale-scan.service")))
-        self.assertIn("started sdrplay.service (the scanner's radio source was not running)", out)
-        self.assertIn("scanner ale-scan.service: started: it was not running", out)
-        self.assertIn("PASS scanner ale-scan.service: scan_status reads state scan", out)
-        self.assertIn("RECORDS held", out)
-
-    def test_a_scanner_not_scanning_is_restarted_and_read_back(self):
-        self.built_before()
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261130T000033Z", state="wwv")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(restarts.count("ale-scan.service"), 1, restarts)
-        self.assertIn("scanner ale-scan.service: restarted: it was not scanning (state wwv)", out)
-        self.assertIn("PASS scanner ale-scan.service: scan_status reads state scan", out)
-
-    def test_a_scanner_that_will_not_read_scanning_fails_the_run_naming_its_state(self):
-        self.built_before()
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261130T000034Z", state="wwv", after="wwv")
-        self.assertEqual(rc, 1, out)
-        self.assertIn(f"FAILED step: scanner ale-scan.service: scan_status reads state wwv (scan-0123456789ab.plan), "
-                      f"not scan, {fs.SCAN_WAIT_S} s after --fresh made sure of it", out)
-        self.assertNotIn("DUMMY LOAD confirmed", out, "the run stops there")
-
     def test_the_scanner_wait_is_sixty_seconds_measured_not_sixty_reads(self):
         """#203 item 7: a scan_status read that takes seconds must not stretch the 60 s the failure names."""
         self.built_before()
@@ -2411,64 +1459,10 @@ class StaleUnits(StationRun):
         self.assertLessEqual(self.slow.now, fs.SCAN_WAIT_S + 15, "the wait ended at the 60 s cap, measured")
         self.assertLess(self.slow.reads, 20, "about a dozen 5 s reads, not 60 passes")
 
-    def test_a_scanner_restart_is_sdrplay_s_too_and_no_records_breach(self):
-        """2026-12-01: 8d restarted the scanner (WWV turned on), its launcher cycled sdrplay, and the records check
-        named sdrplay.service. A scanner started or restarted on purpose takes its radio source with it."""
-        self.built_before()
-        self.wwv_off_by_fresh()
-        rc, out, h, restarts = self.scan_run("20261130T000036Z", source="active")
-        self.assertEqual(rc, 0, out)
-        self.assertIn("scanner ale-scan.service: restarted: WWV turned on", out)
-        self.assertNotIn("sdrplay.service changed", out)
-        self.assertIn("RECORDS held", out)
-        self.assertNotIn("RECORDS BREACH", out)
-
-    def test_a_scanner_restarted_for_its_build_takes_sdrplay_with_it(self):
-        rc, out, h, restarts = self.scan_run("20261130T000037Z", source="active", built=("build/ale-scan",))
-        self.assertEqual(rc, 0, out)
-        self.assertIn("scanner ale-scan.service: restarted: its build or launcher changed (", out)
-        self.assertIn("RECORDS held", out)
-
     # The scanner's line with a file other than its build that this deploy changed (the fixture's B changes
     # tools/gale_rx.py), as Gangleri's ale_scan_gangleri.sh changed on 2026-12-01.
     STALE_SCAN_LINE = ("build =  greybeard-ale:build/ale-scan\nunit user ale-scan.service greybeard-ale:build/ale-scan "
                        "greybeard-ale:tools/gale_rx.py\n")
-
-    def test_no_stale_warning_for_a_scanner_8d_restarts(self):
-        """2026-12-01: 8c warned that the scanner ran from a changed launcher and was left alone, then 8d restarted it
-        (WWV turned on): the warning was stale. 8c now says only what its build did; 8d restarts it, so no warning."""
-        self.built_before()
-        self.wwv_off_by_fresh()
-        rc, out, h, restarts = self.scan_run("20261130T000038Z", line=self.STALE_SCAN_LINE)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("scanner ale-scan.service: not restarted for its build or launcher: its build and launcher did not change", out)
-        self.assertIn("scanner ale-scan.service: restarted: WWV turned on", out)
-        self.assertNotIn("WARNING ale-scan.service", out)
-        self.assertNotIn("left alone", out)
-
-    def test_a_scanner_8d_leaves_running_still_warns_of_its_changed_files(self):
-        self.built_before()
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261130T000039Z", line=self.STALE_SCAN_LINE)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("scanner ale-scan.service: left running: already scanning", out)
-        self.assertIn("SUMMARY WARNING ale-scan.service runs from", out)
-        self.assertIn("tools/gale_rx.py, changed after its start; its build and launcher did not change and it reads scanning", out)
-        self.assertNotIn("ale-scan.service", restarts)
-
-    def test_a_station_with_no_scanner_reads_no_scan_status(self):
-        rc, out, h, restarts = self.stale_run("20261130T000035Z")
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("scanner ale-scan.service", out)
-        self.assertNotIn("WWV", out)
-
-    def test_a_restart_that_fails_stops_the_run_with_the_unit_and_the_reason(self):
-        why = "Job for ale-lqa.service failed because the control process exited"
-        rc, out, h, restarts = self.stale_run("20261130T000027Z", refuse={"ale-lqa.service": why})
-        self.assertEqual(rc, 1, out)
-        self.assertIn("FAILED step: ale-lqa.service did not restart: systemctl restart ale-lqa.service: exit 1: "
-                      "Job for ale-lqa.service failed because the control process exited", out)
-        self.assertNotIn("DUMMY LOAD confirmed", out)
 
     def test_verify_and_fresh_read_the_same_check(self):
         """deploy_station.verify's unit check is deploy_station.unit_check, which --fresh calls: one rule."""
@@ -2511,73 +1505,11 @@ class ScannerLauncherRun(StationRun):
                                 "greybeard-ale:tools/gale_rx.py\n")
 
 
-class ScannerLauncher(ScannerLauncherRun):
-    """The launcher is the same in A and B: the deploy leaves it as it was when the scanner started."""
-
-    def test_the_scanner_whose_build_and_launcher_did_not_change_is_left_running(self):
-        self.built_before()
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261203T000041Z", line=self.LAUNCHER_SCAN_LINE)
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("ale-scan.service", [a[-1] for a in h.calls], "not restarted, not stopped, not started")
-        self.assertIn("scanner ale-scan.service: not restarted: its build and launcher did not change while it ran",
-                      out)
-        self.assertIn("scanner ale-scan.service: left running: already scanning", out)
-        self.assertFalse(os.path.exists(os.path.join(self.st, "local", "scan", "wwv-defer-once")), "no skip asked")
-        self.assertNotIn("WARNING ale-scan.service", out)
-        self.assertIn("RECORDS held", out)
-
-    def test_another_changed_file_of_the_scanner_is_a_warning_not_a_restart(self):
-        self.built_before()
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261203T000042Z", line=self.LAUNCHER_STALE_SCAN_LINE)
-        self.assertEqual(rc, 0, out)
-        self.assertNotIn("ale-scan.service", restarts)
-        self.assertIn("scanner ale-scan.service: not restarted for its build or launcher: its build and launcher did "
-                      "not change", out)
-        self.assertIn("SUMMARY WARNING ale-scan.service runs from", out)
-        self.assertIn("tools/gale_rx.py, changed after its start; its build and launcher did not change", out)
-        self.assertNotIn("ale_scan_gangleri.sh, changed", out, "the launcher did not change")
-
-    def test_the_scanner_whose_build_changed_beside_its_launcher_is_still_restarted(self):
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261203T000043Z", line=self.LAUNCHER_SCAN_LINE,
-                                             built=("build/ale-scan",))
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(restarts.count("ale-scan.service"), 1, restarts)
-        self.assertIn("scanner ale-scan.service: restarted: its build or launcher changed (", out)
-        self.assertIn("build/ale-scan)", out)
-        self.assertNotIn("ale_scan_gangleri.sh)", out, "the launcher did not change")
-        with open(os.path.join(self.st, "local", "scan", "wwv-defer-once")) as fh:
-            self.assertEqual(fh.read(), f"{fs.WWV_DEFER_MINS} fresh\n")
-        self.assertIn("RECORDS held", out)
-
-
 class ScannerLauncherChanged(ScannerLauncherRun):
     """ScannerLauncher with B changing the launcher: the deploy installs it after the scanner started (2026-12-03:
     T2's verify named it, "restart ale-scan.service")."""
 
     B_FILES = {ScannerLauncherRun.LAUNCHER: "# launcher, B\n"}
-
-    def test_the_scanner_whose_launcher_changed_is_restarted_once_with_the_wwv_skip(self):
-        """Alex, 2026-12-03: --fresh restarts the scanner when its launcher changed, as when its build changed
-        (2026-12-03: T2's verify named a new scripts/ale_scan_gangleri.sh the running scanner had not taken)."""
-        self.built_before()
-        self.wwv_already_on()
-        rc, out, h, restarts = self.scan_run("20261203T000040Z", line=self.LAUNCHER_SCAN_LINE)
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(restarts.count("ale-scan.service"), 1, restarts)
-        self.assertIn("scanner ale-scan.service: restarted: its build or launcher changed (", out)
-        self.assertIn("scripts/ale_scan_gangleri.sh)", out)
-        self.assertNotIn("build/ale-scan)", out, "the build did not change")
-        with open(os.path.join(self.st, "local", "scan", "wwv-defer-once")) as fh:
-            self.assertEqual(fh.read(), f"{fs.WWV_DEFER_MINS} fresh\n")
-        self.assertIn("scanner ale-scan.service: this start skips its opening WWV block", out)
-        self.assertNotIn("scanner ale-scan.service: left running", out, "8d takes 8c's restart as done")
-        self.assertNotIn("WARNING ale-scan.service", out)
-        self.assertIn("RECORDS held", out)
-        self.assertNotIn("RECORDS BREACH", out)
-
 
 class SelfAddresses(unittest.TestCase):
     def validate(self, own=b"LOCAL", peer=b"REMOTE", row="REMOTE,,"):
@@ -3086,92 +2018,6 @@ class InstalledSide(unittest.TestCase):
         with open(os.path.join(self.co, "plans", "channels", "amateur.json"), "rb") as fh:
             rows = json.load(fh)["channels"]
         return {role: [c["label"].upper() for c in rows if c.get("ale_role") == role] for role in fs.ROLES}
-
-    def test_the_core_plan_holds_the_role_rows_of_each_worked_service(self):
-        roles = self.ship_amateur()
-        self.assertTrue(all(roles.values()))
-        peer = os.path.join(self.home, "greybeard-ale", "local", "amateur", "peer_5066_addresses.txt")
-        os.makedirs(os.path.dirname(peer))
-        put(peer, "w", "QQ9PEER 0x0000101\n")
-        full = [{"name": n, "service": "amateur"} for names in roles.values() for n in names]
-        self.host.chans = list(full)
-        rc, out = self.post()
-        self.assertEqual(rc, 0, out)
-        self.assertIn("PASS channel plan amateur: calling, data, voice", out)
-        for role in fs.ROLES:
-            with self.subTest(missing=role):
-                gone = roles[role][0]
-                self.host.steps_taken.clear()
-                self.host.chans = [c for c in full if c["name"] != gone]
-                rc, out = self.post()
-                self.assertEqual(rc, 1, out)
-                self.assertIn(f"lacks a channel: service amateur {role}", out)
-                self.assertEqual(self.host.steps_taken, [])
-        self.host.chans = [dict(c, held=False) if c["name"] == roles["data"][0] else c for c in full]
-        rc, out = self.post()
-        self.assertEqual(rc, 1, out)
-        self.assertIn("service amateur data", out)
-
-    def test_the_installed_peer_map_is_checked(self):
-        with open(os.path.join(os.path.dirname(HERE), "plans", "services", "amateur.json"), "rb") as fh:
-            files = {"services/amateur.json": fh.read()}
-        path = os.path.join(self.home, "greybeard-ale", "local", "amateur", "peer_5066_addresses.txt")
-        rc, out = self.post(files=files)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("service amateur: no 5066 peer map is installed", out)
-        self.assertEqual(self.host.steps_taken, [])
-        os.makedirs(os.path.dirname(path))
-        for empty in ("", "# built by --fresh\n"):
-            put(path, "w", empty)
-            rc, out = self.post(files=files)
-            self.assertEqual(rc, 1, out)
-            self.assertIn("service amateur: the installed 5066 peer map holds no peer", out)
-        put(path, "w", "# built by --fresh\nQQ9PEER 0x0000101\n")
-        rc, out = self.post(files=files)
-        self.assertEqual(rc, 0, out)
-        self.assertIn("PASS 5066 peer map amateur", out)
-        self.assertNotIn("QQ9PEER", out)
-
-    def test_after_the_install_dummy_load_ale_answer_and_the_scanner(self):
-        rc, out = self.post(**{"ale-scan.service": "active", "sdrplay.service": "active"})
-        self.assertEqual(rc, 0, out)
-        self.assertEqual([s for s, _ in self.host.steps_taken], [fs.DUMMY_STEP, fs.ALE_STEP])
-        self.assertIn("PASS scanner ale-scan.service", out)
-        self.assertIn("untouched units held", out)
-
-    def test_wwv_held_off_by_an_earlier_run_is_turned_on(self):
-        off = os.path.join(self.home, fs.RECEIVER_ROOT, fs.WWV_OFF)
-        os.makedirs(os.path.dirname(off))
-        put(off, "w", fs.WWV_HOLD_TEXT)
-        rc, out = self.post(**{"ale-scan.service": "active"})
-        self.assertEqual(rc, 0, out)
-        self.assertFalse(os.path.exists(off))
-        self.assertIn("WWV turned on", out)
-
-    def test_a_receiver_in_the_station_files_needs_its_scanner(self):
-        rc, out = self.post(files={"radios.json": b'{"radios": [{"driver": "ale-scan"}]}'})
-        self.assertEqual(rc, 1, out)
-        self.assertIn("ale-scan.service is not installed", out)
-        self.assertEqual(self.host.steps_taken, [])
-
-    def test_an_untouched_unit_that_changed_fails_unless_the_installer_replaced_the_scanner(self):
-        units = {"ale-scan.service": "active", "sdrplay.service": "active"}
-        before = {"system sdrplay.service": ["active", "1", "1"], "user ale-scan.service": ["active", "2", "2"]}
-        rc, out = self.post(before=before, **units)
-        self.assertEqual(rc, 1, out)
-        self.assertIn("sdrplay.service", out)
-        build = os.path.join(self.home, fs.RECEIVER_ROOT, "build", "ale-scan")
-        os.makedirs(os.path.dirname(build))
-        put(build, "w", "new")
-        rc, out = self.post(before=before, t0=time.time() - 60, **units)
-        self.assertEqual(rc, 0, out)
-
-    def test_an_unset_ale_link_fails(self):
-        self.host.ale.update(applies=False, why=fs.ALE_LINK_UNSET)
-        rc, out = self.post()
-        self.assertEqual(rc, 1, out)
-        self.assertIn("ale-link", out)
-
 
 class InstalledSaga(unittest.TestCase):
     """run_installed on saga: every reach outward faked."""

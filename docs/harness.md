@@ -54,6 +54,30 @@ including individual unit results. T0 walk summaries return to `T0/` or `T0-only
 `harness/remote/<target>/`. The worktree's `harness/remote.lock` serializes host use. The harness
 deletes the host on exit and cleans up a leftover from the same worktree on the next remote launch.
 
+## The unit group
+
+`units` names every target of kind `unit`. No other level holds them: T0, T1 and T6 do not run them.
+Run it from a clean checkout of the candidate. `unit:keying-chain` needs the web build of `t0:build`.
+
+```sh
+export MARSCOM_AGENT=agent-1
+python3 -I tools/harness.py run t0:build --no-reuse
+python3 -I tools/harness.py run units --no-reuse
+python3 -I tools/run_record.py show 1             # the run id is the name of the newest file in local/test-results/runs
+python3 -I tools/run_record.py verify RUN
+```
+
+The run makes one run record, which `verify` checks as it checks a T0 or T1 run. Read the exit code and
+the end of the output (also in `local/test-results/harness/last.txt`):
+
+- **NOT COMPLETE** lists each unit file that did not run because something is not there, and what it needs.
+  Its target ends NOT RUN and the run ends with exit 2. This is not a pass. Give what it needs, then run
+  that target again. The list of what a file needs is `file_needs` in `tools/harness_targets.json`:
+  `env:NAME` (a variable that names a file or folder), `rehearsal:VAR:PROGRAM` (a program of
+  `scripts/rehearse_sis.sh`) and `user-systemd`.
+- **skipped tests** gives the number and each reason. A skipped test does not stop a PASS. Examine the
+  reasons. `conformance/test_summary_page.py` needs `GREYBEARD_PI_CLUSTER`, a checkout of greybeard-pi-cluster.
+
 ## Appendix D receiver gate
 
 Changes anywhere under `third_party/m110-modem/src/m110d/` select
@@ -183,10 +207,10 @@ the missing tiers to check the whole bench sequence without starting it.
 | Local T1 | One compatible case. An executable core and services directory, supplied by flags or environment, or the local core ref for either missing input. Supplied modem directories must contain the programs in `t1_inputs.MODEM_PROGRAMS` at the top level or under `bin`. Whole T1, WID 0 and Appendix D channel runs also need the three m110d programs. Uncached builds need CMake, g++ and Make. Web cases need the T0 web tools, browser inputs and an existing `dist/index.html` with `--no-build`. |
 | T1 exceptions | Power and tuner need no build inputs. Appendix A and WID 0 need only modem inputs. Station tables use only core resolution. `--use-running` skips local core and modem resolution. |
 | Remote bench | The configured `core_archive` must advertise `refs/heads/feat/appliance-core`. `do-compute list` must answer and an ondemand number must be free or provably recoverable by this worktree. Unknown owners stay busy. The runner checks again under its host lock. A whole T1 also checks local station-table prerequisites. |
-| T2 | Both address variables, a matching checkout and manifest for each selected station, and one common service. The shared state checks cover kiosk, core, SIS, live110a, tables, identity, book, plan, PTT, audio and Har's park. Full T2 adds dummy, ALE, time sync, test drop, voice decoders, front end, storage, recordings and Munin decode. `--preflight-only` uses the shared checks. |
+| T2 | Both address variables, a matching checkout and manifest for each selected station, and one common service. The shared state checks cover kiosk, core, SIS, live110a, tables, identity, book, plan, PTT, audio and Har's park. Full T2 adds dummy, ALE (in EMCON since a restart it proves that no ALE answer and no standing grant is on; else it grants on the kiosk), time sync, test drop, voice decoders, front end, storage, recordings and Munin decode. `--preflight-only` uses the shared checks. |
 | T3 | The round-trip service context, both addresses, both deployments, npx and installed Playwright, a common service, shared T2 checks and both dummy confirmations before screen setup. |
 | Menu 5, 6, 9, 10, matrix and steps | A clean menu checkout current with Saga main, matching deployments, a writable station lock, no engineering takeover or active round trip, functioning core and receive units and no leftover test service. Leading repair steps can replace or clean up state. Choice 5 runs T2. Choice 10 measures idle state. Choice 9, choice 6, the matrix and ordinary steps also run the pre-key read below. |
-| Choice 6 and mode matrix | Valid selected modes, then the prerequisites of a T0 or T1 that must run unless `T6_NO_T0_T1` selects station work only. Both recheck station state under the lock before setup. |
+| Choice 6 and mode matrix | Valid selected modes, then any missing remote T0 and T1 prerequisites unless `T6_NO_T0_T1` selects station work only. Both recheck station state under the lock before setup. |
 | Named steps | Known step names. Leading `fresh-gangleri` or `fresh-har` exempts only the deployment being replaced. A leading fresh or scan cleanup skips the pre-key read of the old setup. Choice 6 and the matrix deploy later, so both deployments must match at entry. |
 | Engineering | Valid choice, station and options. e1 through e14 check the named deployment, e15 checks both. All take the station lock. e7 through e15 check for an active round trip before takeover or recovery. e16 needs the local log comparison tool and a valid optional time delta, with no station takeover. |
 
@@ -236,6 +260,7 @@ can skip for that missing program.
 | Target | Programs and lookup |
 |---|---|
 | `unit:5066` | `s5066-node` and `s5066-channel` under `S5066_BUILD` or `build/` for ARQ, plus the node and channel used by the SIS tests (`S5066_NODE`, `S5066_CHANNEL` or `build/`). Also `ale-link`, `ale-rx`, `m110_lan`, `m110a_rx` and the rehearsal pair below. The first two default to `build/`, the modem programs to `local/modem-build/bin/`. Each accepts its uppercase environment override with hyphens replaced by underscores. |
+| `unit:keying-chain` | The rehearsal pair, `ale-link`, `s5066-node` and `s5066-channel` in `build/`, `m110_lan` under `local/modem-build/bin/`, the web build in `apps/gale-web/dist/`, and the user's systemd manager. The case takes T1's ports under T1's lock. Run it before each candidate freeze, not for each small change: `python3 -I tools/harness.py run t0:build`, then `python3 -I tools/harness.py run unit:keying-chain`. It proves that no key order goes out after the station programs restart. |
 | `unit:ale` | `ALE_LINK` or `build/ale-link`, and `ale-scan` under `GALE_TEST_BUILD` or `build/`. |
 | `unit:ale-rx` | `ale-rx`, `ale_goertzel_test` and `make_ale_wav` in the test build. |
 | `unit:modem` | `appc_rx`, `appc_tx` and `appc_test` in the test build, and `m110_lan`, `m110a_rx`, `m110d_rx`, `m110d_tx` and `modem_tx_wav` under `local/modem-build/bin/`. |
@@ -300,6 +325,63 @@ with a local station-table check that takes no slot. The summary is `local/test-
 An unusable slot or queue path refuses before work. A blocked test slot, queue, station lock, port lock, build lock or results lock reports
 the resource and elapsed time at least once a minute. The remote runner reports long waits
 for the host lock, startup, setup, execution and shutdown the same way.
+
+## Run records
+
+Each run of `harness.py run` or `gate`, and each menu run of choices 6, 9 and 10, `steps`, `mode-matrix` and
+`mode-steps`, sends one small file to one git repository. All test computers send to the same place.
+
+```sh
+python3 -I tools/run_record.py show        # the newest 20 runs, and each step that did not pass
+python3 -I tools/run_record.py show --json             # the same records, for a program
+python3 -I tools/run_record.py show --open             # the runs that started and sent no result
+python3 -I tools/run_record.py verify RUN              # release, pins and evidence of a run of this checkout
+python3 -I tools/run_record.py show --suite COMMIT     # the runs of one suite commit
+python3 -I tools/run_record.py where       # the results repository that this computer uses
+python3 -I tools/run_record.py send        # send the records that wait here
+```
+
+The estate authority makes the repository one time on Saga: an empty bare repository `mARScom-results.git` with the
+branch `main`, beside the other bare repositories. The users that run tests can push to it. Until it is there, each
+record stays on its own computer.
+
+| Computer | Address |
+|---|---|
+| Saga | Found without a setting: `mARScom-results.git` in `MARSCOM_BARE_REPOS` (default `/opt/repos`) |
+| Another test computer | Set `MARSCOM_RESULTS` to the git address of that repository |
+| Several agents | Set `MARSCOM_AGENT` to a different name for each, for example `agent-2` |
+| No sending | Set `MARSCOM_RESULTS=off` |
+
+- **What a record holds:** the kind of run, the times, the exit code, the suite commit, and the id, exit code and
+  seconds of each step. The stations are `a` and `b`.
+- **What it never holds:** free text, thus no call, frequency, address or failure reason. Those stay in the log.
+- **When it is sent:** at the start, as `STARTED` (at most 3 seconds), and again after the run ended and the stations
+  are safe (at most 6 seconds). Both together take 10 seconds at most. The second send replaces the first. Only a run
+  or a gate sends, and its lines go to stderr.
+- **`STARTED` says only that a run began.** The computer can have stopped since. It does not say that a test runs now, and
+  it reserves nothing. Only the station lock decides who can use a station, and no program reads the records to decide.
+- **Which release was tested:** the record has the commits and trees of the paired release and the nine component pins,
+  from the receipt that `prepare-suite.sh` puts beside the station checkout. `tied` is true only when the checkout was
+  exactly that release at the start and at the end.
+- **The original evidence stays on the test computer,** in `local/test-results`, because a log can hold calls and
+  frequencies. `local/test-results/runs/RUN/evidence.sha256` lists each file that the run wrote in
+  `local/test-results`, `local/test-menu`, `local/fresh`, `local/prekey` and the step folders `local/*-leg`. A text
+  result (`.log`, `.txt`, `.json`, `.jsonl`, `.md`, `.out`, `.err`) is listed with its sha256. Each other file is listed
+  with its size and time of change, and is never opened, so that a recording is never hashed. The text files that a
+  later run replaces (`last.*`, `prev.*`, `preflight.*`) are copied there, and the list names the copies. The record has the sha256 of the list. All runs of a checkout add rows to
+  one table, `local/test-results/modes/rows.jsonl`. `verify` accepts rows that were added to it after the run, and says how
+  many. It fails when a row of the run itself was changed, moved or removed. When two separate runs of one
+  checkout overlap, the evidence is `null`, because it cannot be known which run wrote a file.
+- **No answer from the repository:** the record waits in `local/test-results/runs/`, and the next run sends it. A send
+  that fails prints a line. It does not change the exit code of the run.
+- **A run that died:** the next run from the same checkout sends it as `UNKNOWN`, exit 3, with the steps that it ended.
+- **A run inside a run:** its record names its `parent`. The outer run sends both.
+
+`show` gives its faults on stderr and exits 0, 2 with no repository, or 3 when a record cannot be read.
+
+The steps of a menu run are read from the last `== steps` list of its log, one row for each line. A name with the
+form of a call, a frequency or an address is shown as `withheld`, and a second equal name gets a number. A run with no such list, for example
+`mode-matrix`, shows `steps not known`. A remote host does not send. Its results come back to the run that started it.
 
 ## Last run by mode
 
@@ -466,13 +548,6 @@ full gate.
 
 For vendored trees with C++ tests or top-level CMake test registrations, every path mapped to a T1 target
 also needs a unit target. This catches changes that would otherwise run only the appliance integration cases.
-
-## Core installer
-
-`python3 -I tools/harness.py run unit:install-core` runs the four class groups from
-`tests/test_install_core.py`. Each target passes its `classes` to unittest and shares the
-declared paths of `unit:core-services` through `paths_from`. The `core-services` component
-includes all four groups. The harness tests check that each class runs exactly once.
 
 ## Vendored M110 modem
 
