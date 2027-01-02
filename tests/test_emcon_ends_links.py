@@ -39,12 +39,15 @@ class EmconEndsLinks(SNK.NoKey):
     # The controller asks every 1 s and at once at the core's revoke (the same section; ARQ_EMCON_EVERY_S). The rest
     # is the way to ale-link and back.
     ENDS_WITHIN_S = 1.0 + 2.0
-    # Nothing keys again, watched this long. It is over every time after which one of the programs acts by itself: the
+    QUIET_EMCON_S = 5  # under EMCON gale-key refuses every key: the proof is the time after the release
+    # ale-link's own end of an idle link keys a TWAS this long after its last activity (src/ale_link.h next_deadline:
+    # last_activity + twa_ms; Twa, MIL-STD-188-141B A.5.5.3.5.2).
+    TWA_S = 30
+    # Nothing keys after the release, watched this long. It is over every time after which one of the programs acts by itself: the
     # ALE wait Twa 30 s (MIL-STD-188-141B A.5.5.3.5.2, ale-link) and the TWAS wait after it, 10 s (tools/ale_ctl.py
     # TWAS_WAIT_S); the node's link time limit on the stand, 60 s (tests/rt_stand.py S5066_STAND); the wait of the
     # controller's tuner child, 40 s (tools/gale_rx.py CORE_TIMEOUT_S).
     WATCH_S = 75
-    AFTER_RELEASE_S = 45  # and again after EMCON is released
 
     @classmethod
     def setUpClass(cls):
@@ -136,15 +139,20 @@ class EmconEndsLinks(SNK.NoKey):
         self.assertEqual(keys, [], when)
         self.assertEqual((self.linked(), self.claimed(), self.made()), ([], [], []), when)
 
-    def release_and_watch(self, case, seconds):
+    def release_and_watch(self, case, t0, then=lambda: None):
+        """EMCON released by the two calls, then then(), then WATCH_S of nothing."""
         self.mark()
         SNK.Practice.release(self)
-        self.nothing_keys(case, seconds, "after EMCON is released")
+        print(f"{case}: EMCON on to its release: {time.time() - t0:.2f} s", flush=True)
+        then()
+        self.nothing_keys(case, self.WATCH_S, "after EMCON is released")
 
     # -- the cases
     def test_link_1_ale(self):
-        """"An ALE link or call this station started is released in the same way when it has no 5066 link on it."
-        and "Its TWAS is not keyed, also when EMCON is off again by then." """
+        """"An ALE link or call this station started is released in the same way when it has no 5066 link on it." """
+        # NOT proved here: "Its TWAS is not keyed, also when EMCON is off again by then". The release of the link
+        # makes ale-link key its TWAS at once (src/ale_link.h release, start_next: TxFrame{w, now}), so that order
+        # is refused while EMCON is still on, before this case can release it.
         # Control: the link stays up, and its own end (Twa) keys a TWAS.
         self.link()
         self.mark()
@@ -156,6 +164,7 @@ class EmconEndsLinks(SNK.NoKey):
         self.idle()
         # EMCON
         self.link()
+        up_at = time.time()
         time.sleep(5)
         self.assertTrue(self.linked() and self.claimed(), "no link in progress")
         self.assertEqual(self.made(), [], "a 5066 link is on it: not this case")
@@ -163,8 +172,10 @@ class EmconEndsLinks(SNK.NoKey):
         t0 = self.emcon_on()
         self.ended("link 1", t0)
         self.reason_logged("link 1", gale_rx.EMCON_LINK_WHY)
-        self.nothing_keys("link 1", self.WATCH_S, "under EMCON")
-        self.release_and_watch("link 1", self.AFTER_RELEASE_S)
+        self.nothing_keys("link 1", self.QUIET_EMCON_S, "under EMCON")
+        # The release comes before the link's own end would key a TWAS: a link that was only kept silent would key it.
+        self.assertLess(time.time() - up_at, self.TWA_S, "too late for this proof")
+        self.release_and_watch("link 1", t0)
 
     def message(self):
         return self.ok(cmd="compose_send", template="FREE_FORM", service=self.rt.SERVICE, routing=self.x, to=self.x,
@@ -207,8 +218,9 @@ class EmconEndsLinks(SNK.NoKey):
         self.assertLessEqual(off - t0, self.CUT_WITHIN_S)
         self.ended("link 2", t0)
         self.reason_logged("link 2", gale_rx.EMCON_LINK_WHY)
-        time.sleep(self.WATCH_S)
+        time.sleep(self.QUIET_EMCON_S)
         self.assertEqual(len(self.count().seen), 1, self.count().seen)  # the frame that was on the air, and no more
+        self.assertEqual((self.linked(), self.claimed(), self.made()), ([], [], []), "under EMCON")
         state = self.state_of(msg)
         row = self.ok(cmd="get", id=msg)["messages"][0]
         rejected = self.requests()[-1]
@@ -217,7 +229,7 @@ class EmconEndsLinks(SNK.NoKey):
         self.assertNotIn(state, ("sent", "delivered", "acked"))
         self.assertEqual(rejected.get("state"), "not delivered")
         self.assertIn("EMCON is on", rejected.get("why") or "")
-        self.release_and_watch("link 2", self.WATCH_S)
+        self.release_and_watch("link 2", t0)
         self.assertEqual(self.state_of(msg), state, "the message's state changed by itself")
 
     # -- the tuner
@@ -305,10 +317,13 @@ class EmconEndsLinks(SNK.NoKey):
               f"{last.get('why')!r}", flush=True)
         self.assertLessEqual(took, self.ENDS_WITHIN_S)
         self.assertEqual((last.get("result"), last.get("why")), ("failed", gale_rx.EMCON_CALL_WHY))
-        signal("SIGCONT")
-        self.nothing_keys("link 3", self.WATCH_S, "under EMCON")
+        self.nothing_keys("link 3", self.QUIET_EMCON_S, "under EMCON")
+
+        def answer():  # the tuner answers only now: a call that was held, and not ended, would go out
+            self.assertTrue(self.telling_the_tuner(), "the tuner's wait is over already: this proves less")
+            signal("SIGCONT")
+        self.release_and_watch("link 3", t0, answer)
         self.assertEqual([x for x in self.controller_log()[self.log_at:] if "ale-link-asked" in x], [])
-        self.release_and_watch("link 3", self.AFTER_RELEASE_S)
 
 
 if __name__ == "__main__":
