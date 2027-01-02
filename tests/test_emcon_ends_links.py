@@ -24,13 +24,12 @@ import ale_ctl  # noqa: E402
 import gale_rx  # noqa: E402
 import joint_web11 as JW  # noqa: E402  the operator's acts on a link: the book, ALE ANSWER, the call
 
-Chain = SNK.CutChain
-
 
 @unittest.skipUnless(os.environ.get("GALE_CHAIN_MODEM") and os.environ.get("GALE_CHAIN_WEB"),
                      "the chain of real programs needs GALE_CHAIN_MODEM (rt_stand.build_modem's bin directory), "
                      "GALE_CHAIN_WEB (the built gale-web) and appliance-core")
 class EmconEndsLinks(SNK.NoKey):
+    Chain = SNK.CutChain  # named here and not in the module: unittest would run its tests in this file too
     PROGS, LONG_TEXT, ALLOW_S, CUT_WITHIN_S = Chain.PROGS, Chain.LONG_TEXT, Chain.ALLOW_S, Chain.CUT_WITHIN_S
     (api, ok, count, mark, end, up, y, key_status, ptt_time, state_of, released_station) = (
         Chain.api, Chain.ok, Chain.count, Chain.mark, Chain.end, Chain.up, Chain.y, Chain.key_status, Chain.ptt_time,

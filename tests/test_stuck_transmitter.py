@@ -32,8 +32,6 @@ sys.path[:0] = [HERE, os.path.join(REPO, "tools"), os.path.join(REPO, "scripts")
 import test_setup_never_keys as SNK  # noqa: E402  imported as a module: its tests are not collected a second time
 import gale_key  # noqa: E402
 
-Chain = SNK.CutChain
-
 
 def installed_unit():
     """KillMode, TimeoutStopSec and RestartSec of the gale-key.service that scripts/install_gale_key.sh writes."""
@@ -61,6 +59,7 @@ class KeyUnit:
                      "the chain of real programs needs GALE_CHAIN_MODEM (rt_stand.build_modem's bin directory), "
                      "GALE_CHAIN_WEB (the built gale-web) and appliance-core")
 class StuckTransmitter(SNK.NoKey):
+    Chain = SNK.CutChain  # named here and not in the module: unittest would run its tests in this file too
     PROGS, WAIT_S, LONG_TEXT, ON_FOR_S, ALLOW_S = (Chain.PROGS, Chain.WAIT_S, Chain.LONG_TEXT, Chain.ON_FOR_S,
                                                    Chain.ALLOW_S)
     (api, ok, count, mark, end, up, y, key_status, long_send, ptt_time, state_of, released_station) = (
