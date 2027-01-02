@@ -7645,6 +7645,66 @@ for _n in [n for n in vars(Controller) if n.startswith("test_")]:
     setattr(StepsOnScreen, _n, None)  # the controller's own tests run once, in Controller
 
 
+class BurstReceiver(Controller):
+    """station#4: a received burst's row in the private burst store names the receiver that heard it
+    and carries the S-meter of the controller's own CAT poll (rx-status-every-s) taken during it, or
+    says why not. The real gale-rx and burst_meta, the fake FT-897D on its pty (E7 answers S 5), a
+    burst message on the live socket as tools/live_110a.py sends it. No read is added for it."""
+
+    def setUp(self):
+        super().setUp()
+        self.store = os.path.join(self.d, "store")
+        os.makedirs(os.path.join(self.store, "greybeard-ale", "testterm"))
+        self.env["GALE_RX_TEST_STORE_USABLE"] = "1"
+
+    def rows(self):
+        path = os.path.join(self.store, "greybeard-ale", "testterm", "burst-meta.sqlite")
+        if not os.path.exists(path):
+            return []
+        import sqlite3
+        db = sqlite3.connect(pathlib.Path(path).as_uri() + "?mode=ro", uri=True)
+        try:
+            db.row_factory = sqlite3.Row
+            return [dict(r) for r in db.execute("""SELECT bursts.utc, bursts.snr_db, bursts.reasons, heard.receiver,
+                                                          heard.smeter, heard.reasons AS heard_reasons
+                                                   FROM bursts LEFT JOIN heard USING(id)
+                                                   WHERE direction='rx' ORDER BY utc""")]
+        finally:
+            db.close()
+
+    def test_received_rows_name_the_receiver_and_carry_the_s_meter_read_during_the_burst(self):
+        live = os.path.join(self.d, "live.sock")
+        self.start(until=lambda: self.radio.freq == NET_HZ, **{"live-socket": live, "rx-status-every-s": "1"})
+        polls = lambda: self.radio.ops().count(0xE7)  # noqa: E731
+        first = polls()
+        self.wait(lambda: polls() >= first + 3, "three S-meter polls")
+        now = time.time()
+        burst = {"metadata_only": True, "decoded": True, "waveform": "110A", "mode": "600S", "snr_db": 12.0}
+        sends = [dict(burst, radio="ft897d", carrier_sample_utc=now - 2.5, no_carrier_sample_utc=now),
+                 dict(burst, radio="rsp2", carrier_sample_utc=now - 2.4, no_carrier_sample_utc=now),
+                 dict(burst, radio="ft897d", carrier_sample_utc=now - 3600.5, no_carrier_sample_utc=now - 3600)]
+        for m in sends:
+            self.assertEqual(self.live(live, m), {"ok": True, "why": None})
+        self.wait(lambda: len(self.rows()) == 3, "three received rows in the burst store", timeout=60)
+        self.stop()
+        old, cat, sdr = self.rows()
+        self.assertEqual((cat["receiver"], cat["smeter"], json.loads(cat["heard_reasons"])), ("ft897d", 5.0, {}))
+        self.assertEqual((sdr["receiver"], sdr["smeter"], json.loads(sdr["heard_reasons"])),
+                         ("rsp2", None, {"smeter": "this receiver has no CAT S-meter"}))
+        self.assertEqual((old["receiver"], old["smeter"], json.loads(old["heard_reasons"])),
+                         ("ft897d", None, {"smeter": "no S-meter read during the burst"}))
+        for row in (old, cat, sdr):  # the bursts row itself is as before: SNR kept, no 0 for a missing reading
+            self.assertEqual(row["snr_db"], 12.0)
+            reasons = json.loads(row["reasons"])
+            self.assertEqual(reasons["sinad_db"], "unavailable")
+            self.assertFalse({"receiver", "smeter"} & set(reasons))
+        self.assertNotIn(0x08, self.radio.ops(), "no PTT frame")
+
+
+for _n in [n for n in vars(Controller) if n.startswith("test_")]:
+    setattr(BurstReceiver, _n, None)  # the controller's own tests run once, in Controller
+
+
 class TxState(unittest.TestCase):
     """cpu_activity's tx block (the screen's TX indicator), on a runner with only what it reads."""
 

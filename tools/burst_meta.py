@@ -20,6 +20,10 @@ import wave
 TX = ("alc", "po", "swr", "drive_dbfs", "keyed_s")
 RX = ("level_dbfs", "floor_dbfs", "snr_db", "sinad_db", "decoded")
 FIELDS = ("id", "utc", "source", "direction", "mode", "service", "recording", *TX, *RX, "reasons", "channel", "dial_hz")
+# The receiver that heard a burst and the S-meter (bars, 0-15) of the controller's own CAT poll taken during
+# it: a table of their own beside bursts, one row per received burst, so the bursts row and schema v2 stay.
+HEARD = ("receiver", "smeter")
+SMETER_KEEP = 256  # S-meter reads kept for the bursts still to be built (one a minute by default)
 LQA_FIELDS = ("id", "utc", "service", "peer", "channel", "dial_hz", "kind",
               "rx_ber", "rx_sinad", "tx_ber", "tx_sinad")
 SCHEMA = """
@@ -42,6 +46,15 @@ CREATE TRIGGER IF NOT EXISTS guarded_delete BEFORE DELETE ON bursts
  BEGIN SELECT RAISE(ABORT,'append only'); END;
 CREATE TRIGGER IF NOT EXISTS immutable_replace BEFORE INSERT ON bursts
  WHEN EXISTS(SELECT 1 FROM bursts WHERE id=NEW.id)
+ BEGIN SELECT RAISE(IGNORE); END;
+CREATE TABLE IF NOT EXISTS heard(
+ id TEXT PRIMARY KEY NOT NULL, receiver TEXT, smeter REAL, reasons TEXT NOT NULL) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS heard_update BEFORE UPDATE ON heard
+ BEGIN SELECT RAISE(ABORT,'append only'); END;
+CREATE TRIGGER IF NOT EXISTS heard_delete BEFORE DELETE ON heard WHEN NOT pruning(OLD.id)
+ BEGIN SELECT RAISE(ABORT,'append only'); END;
+CREATE TRIGGER IF NOT EXISTS heard_replace BEFORE INSERT ON heard
+ WHEN EXISTS(SELECT 1 FROM heard WHERE id=NEW.id)
  BEGIN SELECT RAISE(IGNORE); END;
 CREATE TABLE IF NOT EXISTS lqa(
  id TEXT PRIMARY KEY NOT NULL, utc TEXT NOT NULL, service TEXT NOT NULL, peer TEXT NOT NULL,
@@ -200,6 +213,8 @@ def _prune(db):
             db._prune_id = row[0]
             try:
                 db.execute(f"DELETE FROM {row[2]} WHERE id=?", (row[0],))
+                if row[2] == "bursts":
+                    db.execute("DELETE FROM heard WHERE id=?", (row[0],))
             finally:
                 db._prune_id = None
             if not removed:
@@ -222,6 +237,11 @@ def append(db, row):
     with db:
         result = db.execute(f"INSERT INTO {table} ({','.join(fields)}) VALUES ({','.join('?' for _ in fields)})",
                             [json.dumps(row[k], sort_keys=True) if k == "reasons" else row[k] for k in fields])
+        heard = row.get("heard") if table == "bursts" else None
+        if isinstance(heard, dict):  # a live received burst's receiver and S-meter: their own table
+            db.execute("INSERT INTO heard (id,receiver,smeter,reasons) VALUES (?,?,?,?)",
+                       (row["id"], heard.get("receiver"), heard.get("smeter"),
+                        json.dumps(heard.get("reasons", {}), sort_keys=True)))
     _prune(db)
     return result.rowcount
 
@@ -230,11 +250,16 @@ def export(db, start, end, dest):
     lo, hi = stamp(start), stamp(end)
     if lo is None or hi is None or lo >= hi:
         raise ValueError("expected an increasing UTC interval")
-    rows = db.execute("SELECT * FROM bursts WHERE utc>=? AND utc<? ORDER BY utc,id", (utc(lo), utc(hi)))
+    heard = db.execute("SELECT 1 FROM sqlite_master WHERE name='heard'").fetchone() is not None
+    rows = db.execute(("SELECT bursts.*, heard.receiver, heard.smeter, heard.reasons FROM bursts "
+                       "LEFT JOIN heard USING(id)" if heard else "SELECT * FROM bursts")
+                      + " WHERE utc>=? AND utc<? ORDER BY utc,id", (utc(lo), utc(hi)))
     with os.fdopen(os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
         for values in rows:
             row = dict(zip(FIELDS, values))
             row["reasons"] = json.loads(row["reasons"])
+            if heard and values[len(FIELDS) + 2] is not None:
+                row.update(zip(HEARD, values[len(FIELDS):]), heard_reasons=json.loads(values[len(FIELDS) + 2]))
             print(json.dumps(row, allow_nan=False), file=f)
 
 
@@ -255,6 +280,14 @@ def record(t, direction, mode, service, recording, values, source="live", reason
         row["id"] = uuid.uuid5(uuid.NAMESPACE_URL, f"{recording}/{row['utc']}/{mode}").hex
     row["reasons"] = missing
     return row
+
+
+def heard_fields(heard):
+    """The heard table's fields of one live received burst: heard is ({receiver, smeter}, {field: why
+    missing}) from Collector.heard_radio. A missing value is null with its reason, never 0."""
+    values, why = heard
+    return dict(**{k: values.get(k) for k in HEARD},
+                reasons={k: why.get(k, "unavailable") for k in HEARD if values.get(k) is None})
 
 
 def dbfs(power):
@@ -312,6 +345,7 @@ class Collector:
         self.active = {}
         self.jobs = queue.SimpleQueue()
         self.meters = queue.SimpleQueue()
+        self.smeters = deque(maxlen=SMETER_KEEP)
         threading.Thread(target=self.observe, daemon=True).start()
         self.pending = Path(runner.pdir) / "burst-pending"
         self.wake = threading.Event()
@@ -414,11 +448,33 @@ class Collector:
                 job["file"] = self.capture(start)
             self.jobs.put(("tx", (job, rep, times or {})))
 
-    def heard(self, m, decoded, service, channel=None, dial_hz=None):
+    def smeter(self, radio, bars, t=None):
+        """One S-meter read that the controller's own poll (rx-status-every-s) has already made: kept so a
+        burst heard while it was taken carries it. This makes no CAT read and changes no poll."""
+        self.smeters.append((time.time() if t is None else t, radio, bars))
+
+    def heard_radio(self, receiver, t, end):
+        """The receiver and the S-meter read during [t, end] (the median of the reads then), and the reason
+        for each one that is missing."""
+        if not isinstance(receiver, str) or not receiver:
+            return dict.fromkeys(HEARD), {"receiver": "the receiving program did not name its receiver",
+                                          "smeter": "the receiver is not named"}
+        cat = getattr(self.r, "cat_radio", lambda: None)()
+        if receiver != cat:
+            return dict(receiver=receiver, smeter=None), {"smeter": "this receiver has no CAT S-meter"}
+        if not getattr(self.r.cat, "offers_rx_status", False):
+            return dict(receiver=receiver, smeter=None), {"smeter": "the radio gives no S-meter by CAT"}
+        reads = [bars for at, radio, bars in self.smeters if radio == receiver and t <= at <= end]
+        if not reads:
+            return dict(receiver=receiver, smeter=None), {"smeter": "no S-meter read during the burst"}
+        return dict(receiver=receiver, smeter=float(statistics.median(reads))), {}
+
+    def heard(self, m, decoded, service, channel=None, dial_hz=None, receiver=None):
         end = stamp(m.get("no_carrier_sample_utc")) or time.time()
         t = stamp(m.get("carrier_sample_utc")) or end - 1
         if not 0 < t <= end < 253402300799:
             t, end = time.time() - 1, time.time()
+        radio = self.heard_radio(receiver, t, end)
         blocks = [(at, data) for at, data, _ in self.audio if t - 2 <= at <= end]
         # Do not retain the payload or pass it to the writer.
         fields = ("mode", "waveform", "input_level_dbfs", "floor_dbfs", "snr_db", "sinad_db", "block_snr_db")
@@ -426,7 +482,7 @@ class Collector:
         tuning = self.channel_fields(service, channel)
         if dial_hz is not None:
             tuning["dial_hz"] = dial_hz
-        self.jobs.put(("rx", (t, measures, decoded, service, self.capture(t), blocks, tuning)))
+        self.jobs.put(("rx", (t, measures, decoded, service, self.capture(t), blocks, tuning, radio)))
 
     def build(self, kind, args):
         if kind == "tx":
@@ -438,7 +494,7 @@ class Collector:
             t, mode, service, file = start or job["t"], job["mode"], job["service"], job["file"]
             reason, tuning = job["reason"], job["tuning"]
         else:
-            t, m, decoded, service, file, blocks, tuning = args
+            t, m, decoded, service, file, blocks, tuning, _ = args
             mode, reason = m.get("mode") or m.get("waveform"), None
             signal, quiet = [], []
             for at, data in blocks:
@@ -471,7 +527,9 @@ class Collector:
                     continue
                 row = args if kind == "lqa" else self.build(kind, args)
                 self.pending.mkdir(mode=0o700, exist_ok=True)
-                self.rx.write_json(str(self.pending / (row["id"] + ".json")), row)
+                # The bursts row is build()'s; the receiver and S-meter ride in the same private file.
+                queued = dict(row, heard=heard_fields(args[7])) if kind == "rx" else row
+                self.rx.write_json(str(self.pending / (row["id"] + ".json")), queued)
                 self.rx.fsync_dir(self.pending)
                 self.wake.set()
                 # Mirror just the receive measurements into the leg's existing
