@@ -13,26 +13,39 @@ everything the run makes (overlay, share, console log, results). DIR must not ex
 
 Green (the default) installs this checkout's tools/gale_key.py (git HEAD); --red installs REF's
 tools/gale_key.py instead (default d90913f^, the file before the repair of #148), and nothing else differs.
+That red file also lacks 9dbe3ec, a553bc0 and 093f115, which are off this path (the order of a late controller).
 The green run passes (exit 0); the red run fails at "controller started: its next order is accepted"
-(exit 1). Exit 3: it could not run (a condition not met, the route missing, no shell): never a pass.
+(exit 1) and prints the named result line "RED: controller started, order still refused" when gale-key's
+journal shows the refusal of that order. Exit 3: it could not run (a condition not met, the route missing,
+no shell, a named host given as anything but NAME=ADDRESS): never a pass.
 
 Steps, all on this host and on DIR only:
   1. FIXTURE, on the throwaway overlay only, never on IMAGE and never a change to a station: the overlay
      is attached read-write with qemu-nbd on one fixed, free /dev/nbdN (default /dev/nbd7), its root file
      system mounted under DIR, and one sudoers drop-in written, /etc/sudoers.d/90-lateproof-fixture,
      "USER ALL=(ALL) NOPASSWD: ALL" for the station user (checked with visudo), so the guest's
-     sudo -n works with no password. Then unmounted and disconnected. This host needs sudo -n.
-  2. The VM: qemu with -nodefaults, no sound device, no USB, one NIC on QEMU user-mode networking with
-     restrict=on and no hostfwd (nothing leaves QEMU), the serial console on DIR/serial.sock, and a 9p share
-     DIR/share. The command line is checked for all of that before it starts.
+     sudo -n works with no password. The drop-in is written by a helper that walks the mounted tree one
+     component at a time with O_NOFOLLOW from the mountpoint, so it cannot leave the mounted image, and
+     USER is only text inside that file: no account of this host is granted anything, whatever the image's
+     user is called. Then unmounted and disconnected; the device is checked free again (no pid, size 0)
+     or the run is CANNOT RUN before the boot. This host needs sudo -n.
+  2. The VM: qemu with -nodefaults and NO network device at all (-nic none), no sound device, no USB, no
+     hostfwd or guestfwd, the serial console on DIR/serial.sock, and a 9p share DIR/share. The command line
+     is checked against an allow list of options before it starts; anything else refuses the run.
   3. On the console: tools/, plans/ and scripts/ of git HEAD, the guest half
      (gale_key_late_controller_guest.py, beside this file) and, with --red, the old gale_key.py go in the
-     share; the guest half runs and gives every check (its docstring lists them). The station hosts named
-     in MARSCOM_UNREACHABLE_HOSTS (default "har gangleri"; an entry may be NAME=ADDRESS, from the test
-     environment) are resolved here by unicast DNS or /etc/hosts (a .local name is refused: over mDNS the
-     host itself answers) and handed to the guest, which must fail to reach each; no address is written to
-     the repo or to the output.
+     share; the guest half runs and gives every check (its docstring lists them). The station hosts are
+     named in MARSCOM_UNREACHABLE_HOSTS, from the test environment only, as space-separated NAME=ADDRESS
+     with a literal IPv4 address, and must include har and gangleri. A bare name or a .local name is refused
+     (exit 3): no name is ever resolved here, by any resolver (DNS, LLMNR, mDNS, /etc/hosts), so the test
+     never asks anything about those hosts. The addresses go to the guest in DIR/share/hosts.addr only, which
+     the guest deletes after reading and this half deletes again at the end; run.json, the result lines and
+     all output carry the names only.
   4. The VM is powered off, and the overlay removed (unless --keep-overlay). The share keeps the records.
+
+The image's identity goes in run.json: "qemu-img info --backing-chain" of IMAGE and of the overlay, and
+the sha256 of IMAGE. The sha256 reads all of IMAGE (tens of GB at station size: minutes, at disk speed;
+run under nice); the size is printed before it starts.
 
 The radio end is absent, not simulated: no radio, no sound device, gale-key holds no PTT port, and the
 only order is the prepare of the PTT line's clear step, which keys nothing (the guest half says why that
@@ -40,11 +53,13 @@ is enough). Prints one line per check, then "test_gale_key_late_controller_qemu:
 """
 import argparse
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -53,7 +68,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 GUEST = os.path.join(HERE, "gale_key_late_controller_guest.py")
 RED_REF = "d90913f^"  # the parent of "gale-key: find a station controller that starts after it (#148)"
-DEFAULT_HOSTS = "har gangleri"
+REQUIRED_HOSTS = ("har", "gangleri")
+HOSTS_FILE = "hosts.addr"  # the addresses, in the share, for the guest only; deleted after reading and again at the end
 DROP_IN = "etc/sudoers.d/90-lateproof-fixture"
 ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07|\x1b[=>()][0-9A-Za-z]?|\r")
 TAG = "LP148"
@@ -82,26 +98,114 @@ def git(*args):
 
 # ---- 1. the fixture on the overlay ----------------------------------------------------------------
 
-def nbd_free(dev):
+def nbd_name(dev):
     name = os.path.basename(dev)
-    if not re.fullmatch(r"nbd\d+", name):
+    if not re.fullmatch(r"nbd\d+", name) or dev != f"/dev/{name}":
         raise CannotRun(f"--nbd {dev} is not /dev/nbdN")
+    return name
+
+
+def nbd_is_free(name):
+    try:
+        size = open(f"/sys/block/{name}/size").read().strip()
+    except OSError:
+        return False
+    return not os.path.exists(f"/sys/block/{name}/pid") and size == "0"
+
+
+def nbd_free(dev):
+    name = nbd_name(dev)
     if not os.path.exists(f"/sys/block/{name}"):
         sh(["sudo", "-n", "modprobe", "nbd", "max_part=16"])
-    size = open(f"/sys/block/{name}/size").read().strip()
-    if os.path.exists(f"/sys/block/{name}/pid") or size != "0":
+    if not nbd_is_free(name):
         raise CannotRun(f"{dev} is in use: give another --nbd")
+
+
+def nbd_is_ours(dev, overlay):
+    """After connect: the device's server is a qemu-nbd whose command line names this device and this overlay."""
+    name = nbd_name(dev)
+    t = time.monotonic()
+    while time.monotonic() - t < 15:
+        try:
+            pid = int(open(f"/sys/block/{name}/pid").read())
+            argv = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            size = open(f"/sys/block/{name}/size").read().strip()
+        except (OSError, ValueError):
+            time.sleep(0.5)
+            continue
+        args = [a.decode(errors="replace") for a in argv]
+        if (args and os.path.basename(args[0]) == "qemu-nbd" and f"--connect={dev}" in args
+                and os.path.realpath(overlay) in [os.path.realpath(a) for a in args[1:] if a and not a.startswith("-")]
+                and size != "0"):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def nbd_release(dev):
+    """Disconnect and prove the device is free again: no pid, size 0. Otherwise CANNOT RUN, before any boot."""
+    name = nbd_name(dev)
+    sh(["sudo", "-n", "qemu-nbd", "--disconnect", dev], check=False)
+    t = time.monotonic()
+    while time.monotonic() - t < 15 and not nbd_is_free(name):
+        time.sleep(0.5)
+    if not nbd_is_free(name):
+        raise CannotRun(f"{dev} is not free after qemu-nbd --disconnect (pid file or size left): the overlay may still "
+                        "be attached; not booting")
 
 
 def station_user(root):
     users = []
-    for ln in open(os.path.join(root, "etc", "passwd"), encoding="utf-8", errors="replace"):
+    for ln in open(inside(root, "etc", "passwd"), encoding="utf-8", errors="replace"):
         f = ln.rstrip("\n").split(":")
         if len(f) >= 7 and f[2].isdigit() and 1000 <= int(f[2]) < 60000 and f[5].startswith("/home/"):
             users.append((int(f[2]), f[0]))
     if not users:
         raise CannotRun("the image has no station user (uid 1000 and up, home under /home)")
-    return sorted(users)[0][1]
+    name = sorted(users)[0][1]
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", name):
+        raise CannotRun("the image's station user has a name that is not a plain account name")
+    return name
+
+
+def inside(mnt, *parts):
+    """The path mnt/parts, refused unless no component of it below the mountpoint is a symlink and its real path
+    is under the mountpoint: the mounted image is not trusted, and an absolute link in it means this host's files."""
+    top = os.path.realpath(mnt)
+    path = mnt
+    for part in parts:
+        for piece in part.split("/"):
+            path = os.path.join(path, piece)
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                continue  # a component that is not there yet is no link
+            if stat.S_ISLNK(st.st_mode):
+                raise CannotRun(f"{path[len(mnt):]} in the mounted image is a symlink: not followed")
+    real = os.path.realpath(path)
+    if real != top and not real.startswith(top + os.sep):
+        raise CannotRun(f"{path[len(mnt):]} in the mounted image leaves the mountpoint: refused")
+    return path
+
+
+# The one write into the image: run as root on a path below the mountpoint, each component opened with
+# O_NOFOLLOW relative to the directory before it (a link anywhere fails the open, never followed), the file
+# created with O_EXCL (nothing is overwritten) and O_NOFOLLOW. argv: mountpoint, relative path, text.
+WRITE_HELPER = (
+    "import os,sys\n"
+    "mnt,rel,text=sys.argv[1:4]\n"
+    "parts=rel.split('/')\n"
+    "fd=os.open(mnt,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)\n"
+    "for p in parts[:-1]:\n"
+    "    nfd=os.open(p,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)\n"
+    "    os.close(fd)\n"
+    "    fd=nfd\n"
+    "f=os.open(parts[-1],os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o440,dir_fd=fd)\n"
+    "os.write(f,text.encode('ascii'))\n"
+    "os.fchown(f,0,0)\n"
+    "os.fchmod(f,0o440)\n"
+    "os.fsync(f)\n"
+    "os.close(f)\n")
 
 
 def fixture(overlay, dev, work):
@@ -112,6 +216,9 @@ def fixture(overlay, dev, work):
     connected = mounted = False
     try:
         sh(["sudo", "-n", "qemu-nbd", f"--connect={dev}", "--format=qcow2", overlay])
+        if not nbd_is_ours(dev, overlay):
+            # Not ours (or never came up): never disconnect it, it may be another job's.
+            raise CannotRun(f"{dev} is not served by our qemu-nbd on {overlay} after connect (another job took it?)")
         connected = True
         t = time.monotonic()
         while time.monotonic() - t < 15 and not [p for p in os.listdir("/dev") if p.startswith(os.path.basename(dev) + "p")]:
@@ -123,9 +230,18 @@ def fixture(overlay, dev, work):
                 continue
             sh(["sudo", "-n", "mount", part, mnt])
             mounted = True
-            for root in (mnt, os.path.join(mnt, "@")):
-                if os.path.isdir(os.path.join(root, "etc", "sudoers.d")) and os.path.isfile(os.path.join(root, "etc", "passwd")):
+            if sh(["findmnt", "-n", "-o", "SOURCE", "--mountpoint", mnt], check=False).stdout.decode().split("[")[0].strip() != part:
+                raise CannotRun(f"{mnt} is not a mount of {part}")
+            for sub in ("", "@"):
+                root = os.path.join(mnt, sub) if sub else mnt
+                if os.path.isdir(root) and not os.path.islink(root) and os.path.isdir(os.path.join(root, "etc", "sudoers.d")) \
+                        and os.path.isfile(os.path.join(root, "etc", "passwd")):
+                    drop = "/".join(x for x in (sub, DROP_IN) if x)
+                    inside(mnt, *([sub] if sub else []), "etc", "sudoers.d")
                     user = station_user(root)
+                    # USER is text in a file inside the image. Nothing here looks the name up on this host or
+                    # touches this host's accounts, so an image user that is also called something on this host
+                    # grants that host account nothing: the file exists only on the overlay.
                     text = (f"# The late-controller test's fixture (integration/scripts/test_gale_key_late_controller_qemu.py),\n"
                             f"# written into a throwaway overlay before its one boot: not a change to a station.\n"
                             f"{user} ALL=(ALL) NOPASSWD: ALL\n")
@@ -133,8 +249,10 @@ def fixture(overlay, dev, work):
                     with open(tmp, "w", encoding="ascii") as f:
                         f.write(text)
                     sh(["visudo", "-c", "-q", "-f", tmp])
-                    sh(["sudo", "-n", "install", "-m", "0440", "-o", "root", "-g", "root", tmp,
-                        os.path.join(root, DROP_IN)])
+                    target = inside(mnt, drop)  # refuses a link at any component of the target, and a way out
+                    if os.path.lexists(target):
+                        raise CannotRun(f"{drop} is in the image already: not a fresh station image")
+                    sh(["sudo", "-n", "python3", "-I", "-c", WRITE_HELPER, mnt, drop, text])
                     return user, os.path.basename(part)
             sh(["sudo", "-n", "umount", mnt])
             mounted = False
@@ -143,10 +261,7 @@ def fixture(overlay, dev, work):
         if mounted:
             sh(["sudo", "-n", "umount", mnt], check=False)
         if connected:
-            sh(["sudo", "-n", "qemu-nbd", "--disconnect", dev], check=False)
-            t = time.monotonic()
-            while time.monotonic() - t < 15 and os.path.exists(f"/sys/block/{os.path.basename(dev)}/pid"):
-                time.sleep(0.5)
+            nbd_release(dev)
 
 
 # ---- 2. the VM ---------------------------------------------------------------------------------------
@@ -156,26 +271,51 @@ def qemu_cmd(o, overlay, share, work):
             "-smp", str(o.smp), "-m", str(o.mem), "-display", "none", "-vga", "std",
             "-drive", f"file={overlay},if=virtio,format=qcow2",
             "-virtfs", f"local,path={share},mount_tag=hostshare,security_model=none",
-            "-netdev", "user,id=n0,ipv6=off,restrict=on", "-device", "virtio-net-pci,netdev=n0",
+            "-nic", "none",
             "-serial", f"unix:{work}/serial.sock,server=on,wait=off",
             "-monitor", f"unix:{work}/mon.sock,server=on,wait=off",
             "-pidfile", f"{work}/qemu.pid", "-daemonize"]
 
 
-def check_cmd(cmd, overlay, base):
-    """The VM is closed: checked on the very command line that starts it."""
-    text = " ".join(cmd)
-    netdevs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-netdev"]
-    drives = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-drive"]
+def check_cmd(cmd, overlay, base, share, work):
+    """The VM is closed: checked on the very command line that starts it, against an allow list. The test
+    creates no -chardev and no -device; the one -serial is the console socket in DIR; the only -nic is none."""
+    expect = {"-machine": "q35,accel=kvm", "-cpu": "host", "-display": "none", "-vga": "std",
+              "-drive": f"file={overlay},if=virtio,format=qcow2",
+              "-virtfs": f"local,path={share},mount_tag=hostshare,security_model=none",
+              "-nic": "none",
+              "-serial": f"unix:{work}/serial.sock,server=on,wait=off",
+              "-monitor": f"unix:{work}/mon.sock,server=on,wait=off",
+              "-pidfile": f"{work}/qemu.pid"}
     bad = []
-    if "-nodefaults" not in cmd:
-        bad.append("no -nodefaults")
-    if not netdevs or any("restrict=on" not in n or "hostfwd" in n or not n.startswith("user,") for n in netdevs):
-        bad.append("a NIC that is not user-mode with restrict=on and no hostfwd")
-    if re.search(r"audiodev|sound|hda|ac97|sb16|usb|-soundhw", text, re.I):
-        bad.append("a sound or USB device")
-    if drives != [f"file={overlay},if=virtio,format=qcow2"] or os.path.realpath(overlay) == os.path.realpath(base):
-        bad.append("a disk that is not the overlay alone")
+    if cmd[:1] != ["qemu-system-x86_64"]:
+        bad.append("not qemu-system-x86_64")
+    seen, i = {}, 1
+    while i < len(cmd):
+        a = cmd[i]
+        if a in ("-nodefaults", "-daemonize"):
+            seen[a] = seen.get(a, 0) + 1
+            i += 1
+            continue
+        if a in ("-smp", "-m"):
+            ok = i + 1 < len(cmd) and cmd[i + 1].isdigit()
+        elif a in expect:
+            ok = i + 1 < len(cmd) and cmd[i + 1] == expect[a]
+        else:
+            bad.append(f"option {a} is not one the test uses")  # -net, -netdev, -device, -chardev, -usb*, -audio*, -soundhw ...
+            i += 1
+            continue
+        if not ok:
+            bad.append(f"{a} has a value the test does not use")
+        seen[a] = seen.get(a, 0) + 1
+        i += 2
+    for a in list(expect) + ["-nodefaults", "-smp", "-m", "-daemonize"]:
+        if seen.get(a, 0) != 1:
+            bad.append(f"{a} appears {seen.get(a, 0)} times, not once")
+    if re.search(r"guestfwd|hostfwd|netdev|audiodev|sound|usb|hda|ac97|sb16|virtio-net", " ".join(cmd), re.I):
+        bad.append("a forward, network, sound or USB word on the command line")
+    if os.path.realpath(overlay) == os.path.realpath(base):
+        bad.append("a disk that is the base image")
     if bad:
         raise CannotRun("the VM would not be closed: " + "; ".join(bad))
 
@@ -267,6 +407,45 @@ def power_off(con, work):
 
 # ---- the run ------------------------------------------------------------------------------------------
 
+def parse_hosts(env):
+    """MARSCOM_UNREACHABLE_HOSTS: space-separated NAME=ADDRESS, ADDRESS a literal IPv4 address. Nothing is resolved
+    here, by any resolver. A bare name, a .local name, or an address that is not a routable-looking IPv4
+    (loopback, unspecified, multicast) is refused. Only the names are ever printed: never the address."""
+    if not env or not env.split():
+        raise CannotRun("MARSCOM_UNREACHABLE_HOSTS is not set: give NAME=ADDRESS for " + " and ".join(REQUIRED_HOSTS)
+                        + " in the test environment (no name is resolved by this test)")
+    hosts = []
+    for item in env.split():
+        name, eq, addr = item.partition("=")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", name) or not eq:
+            raise CannotRun("an entry of MARSCOM_UNREACHABLE_HOSTS is not NAME=ADDRESS (a bare name or a .local name is "
+                            "refused: this test never resolves a station name)")
+        try:
+            ip = ipaddress.IPv4Address(addr)
+        except ValueError:
+            raise CannotRun(f"station host {name}: the address is not a literal IPv4 address (NAME=ADDRESS)") from None
+        if ip.is_loopback or ip.is_unspecified or ip.is_multicast:
+            raise CannotRun(f"station host {name}: the address is loopback, unspecified or multicast")
+        hosts.append({"name": name.lower(), "addr": str(ip)})
+    names = [h["name"] for h in hosts]
+    if len(set(names)) != len(names) or any(r not in names for r in REQUIRED_HOSTS):
+        raise CannotRun("MARSCOM_UNREACHABLE_HOSTS must name " + " and ".join(REQUIRED_HOSTS) + ", each once")
+    return hosts
+
+
+def file_sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_conf(share, conf):
+    with open(os.path.join(share, "run.json"), "w", encoding="utf-8") as f:
+        json.dump(conf, f, indent=1)
+
+
 def prepare(o, work, share):
     for exe in ("qemu-system-x86_64", "qemu-img", "qemu-nbd", "visudo", "git"):
         if shutil.which(exe) is None:
@@ -277,23 +456,11 @@ def prepare(o, work, share):
         raise CannotRun("sudo -n does not work on this host (the fixture step needs it)")
     if not os.path.isfile(o.base):
         raise CannotRun(f"--base {o.base} is not a file")
-    hosts = []
-    for item in (os.environ.get("MARSCOM_UNREACHABLE_HOSTS") or DEFAULT_HOSTS).split():
-        name, _, addr = item.partition("=")
-        if name.lower().endswith(".local"):  # multicast DNS: the station host itself would answer the question
-            raise CannotRun(f"station host {name}: a .local name is answered by that host over mDNS; give NAME=ADDRESS "
-                            "in MARSCOM_UNREACHABLE_HOSTS, or a name that unicast DNS or /etc/hosts gives")
-        if not addr:
-            try:
-                addr = socket.getaddrinfo(name, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
-            except (OSError, IndexError):
-                raise CannotRun(f"station host {name} does not resolve here: give NAME=ADDRESS in "
-                                "MARSCOM_UNREACHABLE_HOSTS") from None
-        try:
-            socket.inet_pton(socket.AF_INET, addr)
-        except OSError:
-            raise CannotRun(f"station host {name}: {item!r} does not give an IPv4 address") from None
-        hosts.append({"name": name, "addr": addr})
+    hosts = parse_hosts(os.environ.get("MARSCOM_UNREACHABLE_HOSTS"))
+    size = os.path.getsize(o.base)
+    say(f"the image's sha256 reads {size / 1e9:.1f} GB: it takes time")
+    info_base = sh(["qemu-img", "info", "-U", "--backing-chain", o.base]).stdout.decode(errors="replace")
+    base_sha = file_sha256(o.base)
     commit = git("rev-parse", "HEAD").decode().strip()
     with open(os.path.join(share, "tree.tar"), "wb") as f:
         f.write(git("archive", "--format=tar", "HEAD", "tools", "plans", "scripts"))
@@ -309,18 +476,37 @@ def prepare(o, work, share):
     dirty = git("status", "--porcelain", "--", "tools", "plans", "scripts").decode().split("\n")
     shutil.copyfile(GUEST, os.path.join(share, os.path.basename(GUEST)))
     conf = {"mode": "red" if o.red else "green", "commit": commit, "red_ref": o.red_ref if o.red else None,
-            "gale_key_sha256": hashlib.sha256(key).hexdigest(), "controller": o.controller, "hosts": hosts}
-    with open(os.path.join(share, "run.json"), "w", encoding="utf-8") as f:
-        json.dump(conf, f)
+            "gale_key_sha256": hashlib.sha256(key).hexdigest(), "controller": o.controller,
+            "hosts": [h["name"] for h in hosts],  # names only: the addresses are in HOSTS_FILE, for the guest
+            "base_image": {"size_bytes": size, "sha256": base_sha, "qemu_img_info_backing_chain": info_base}}
+    with open(os.path.join(share, HOSTS_FILE), "w", encoding="ascii") as f:
+        json.dump({h["name"]: h["addr"] for h in hosts}, f)
+    os.chmod(os.path.join(share, HOSTS_FILE), 0o644)
+    write_conf(share, conf)
     os.chmod(share, 0o777)
+    say(f"base image sha256 {base_sha}")
     say(f"mode {conf['mode']}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']}, controller {o.controller}"
         + (f", uncommitted changes under tools, plans or scripts not shipped: {len([d for d in dirty if d])}"
            if any(dirty) else ""))
+    return conf
+
+
+# The checks a PASS needs to have seen, by name: a guest that stopped early with exit 0 is never a pass.
+REQUIRED_CHECKS = ("no network device: the guest's links are lo only",
+                   "controller stopped: an order is refused with the status's reason",
+                   "controller stopped: an order from a user unit named gale-rx.service is refused, gale-key stays unresolved",
+                   "controller started: its next order is accepted",
+                   "gale-key was not restarted (MainPID, InvocationID, NRestarts)",
+                   "an order from a plain process is refused",
+                   "nothing keyed")
+RED_LINE = "RED: controller started, order still refused"
 
 
 def report(share):
     checks = failed = 0
     cannot = None
+    red = False
+    names = set()
     path = os.path.join(share, "result.jsonl")
     for ln in open(path, encoding="utf-8") if os.path.exists(path) else []:
         try:
@@ -330,10 +516,14 @@ def report(share):
         if "check" in r:
             checks += 1
             failed += not r["pass"]
+            names.add(r["check"])
             say(f"{'PASS' if r['pass'] else 'FAIL'} {r['check']}")
+        elif r.get("result") == RED_LINE:
+            red = True
+            say(RED_LINE)
         elif r.get("note") == "cannot run":
-            cannot = r.get("reason")
-    return checks, failed, cannot
+            cannot = cannot or r.get("reason")
+    return checks, failed, cannot, red, [n for n in REQUIRED_CHECKS if n not in names]
 
 
 def main(argv=None):
@@ -362,12 +552,14 @@ def main(argv=None):
     os.makedirs(share)
     con, code, t0 = None, EXIT_CANNOT, time.monotonic()
     try:
-        prepare(o, work, share)
+        conf = prepare(o, work, share)
         sh(["qemu-img", "create", "-q", "-f", "qcow2", "-b", o.base, "-F", "qcow2", overlay])
+        conf["overlay_qemu_img_info"] = sh(["qemu-img", "info", "-U", "--backing-chain", overlay]).stdout.decode(errors="replace")
+        write_conf(share, conf)
         user, part = fixture(overlay, o.nbd, work)
         say(f"fixture: sudoers drop-in for {user} on the overlay's {part} (throwaway overlay only)")
         cmd = qemu_cmd(o, overlay, share, work)
-        check_cmd(cmd, overlay, o.base)
+        check_cmd(cmd, overlay, o.base, share, work)
         sh(cmd)
         say(f"VM started ({o.mem} MB, {o.smp} CPUs); waiting for the console shell")
         con = Console(work)
@@ -384,16 +576,25 @@ def main(argv=None):
         say(f"CANNOT RUN: {e}")
         code = EXIT_CANNOT
     finally:
+        try:
+            os.remove(os.path.join(share, HOSTS_FILE))  # the guest deleted it after reading; never left behind
+        except OSError:
+            pass
         state = power_off(con, work)
         say(f"VM {state}")
         if state == "still running":
             code = EXIT_CANNOT
         if os.path.exists(overlay) and not o.keep_overlay and state != "still running":
             os.remove(overlay)
-    checks, failed, cannot = report(share)
+    checks, failed, cannot, red, missing = report(share)
     if cannot:
         say(f"CANNOT RUN: {cannot}")
         code = EXIT_CANNOT
+    if code == EXIT_PASS and missing:
+        say("CANNOT RUN: the guest's record lacks required checks: " + "; ".join(missing))
+        code = EXIT_CANNOT
+    if o.red and red and code == EXIT_FAIL:
+        say("red run: gale-key's journal shows the refusal of the controller's order; the exit is 1 at the accept check")
     if code == EXIT_PASS and (failed or not checks):
         code = EXIT_FAIL if failed else EXIT_CANNOT
     if code == EXIT_FAIL and not failed:
