@@ -99,8 +99,18 @@ Three senders, chosen with --sender:
      written, and after systemctl restart gale-key.service the same order is accepted. Anything else is CANNOT RUN.
      THE ORDER (auditor, fifth answer): the core's step_prepare of dummy_load_clear (the image's core is older than this
      tree's gale-rx and has no ptt_line_clear step). Green passes only when the order is TAKEN: ok, a prepare id or
-     token, and the confirm shape of dummy_load_clear. Any other refusal in green is the named result
-     "refused for: <exact words>" and the run ends CANNOT RUN, never PASS. Red counts only gale-key's refusal with the
+     token, and the confirm shape of dummy_load_clear, OR (the auditor's verdict, sixth answer, item 1) when the reply
+     is exactly "the dummy load is not confirmed: there is nothing to clear" (gale-key's NOTHING_TO_CLEAR,
+     tools/gale_key.py:257), gale-key's status was resolved just before the order, and gale-key's journal shows no
+     ORDER-REFUSED for it (SIMRADIO_TAKEN). The sentence ALSO exists in tools/gale_rx.py:2031; the red run shows the
+     reply came from gale-key, because there the same order reached gale-key's journal. A valid red: the first order is
+     refused with the old controller sentence, and after systemctl restart gale-key.service the reply is that same
+     nothing-to-clear sentence (SIMRADIO_RED_RESTART_TAKEN) or an accept. Any other refusal in green is the named result
+     "refused for: <exact words>" and the run ends CANNOT RUN, never PASS.
+     CLOSING LIMITS (also the log header, SIMRADIO_CLOSING): the core is the image's: real, but older than the set's
+     (sha256 4cac5cef..., no commit known); the radio is simulated and nothing was keyed; the order is a step that keys
+     nothing, and a transmitting order meets the same controller check first (read in code,
+     tools/gale_key.py:3438-3445, not run); no late start on a real station was run. Red counts only gale-key's refusal with the
      old file's exact sentence. gale-key's whole answer, as the core relays it, and its journal lines from the order
      on are logged in both; the dummy-load marker (gale-key's steps and status) is logged before the first order and at
      the end, and a required check says it is unchanged: the order is never confirmed. The results open with the
@@ -633,6 +643,7 @@ def prepare(o, work, share):
         conf["wider_fixture"] = wider_sha256()
         conf["wider_fixture_text"] = WIDER_FIXTURE
         conf["wider_conf_lines_added"] = list(WIDER_CONF_LINES)
+        conf["closing_limits"] = SIMRADIO_CLOSING
     write_conf(share, conf)
     say(f"base image sha256 {base_sha}")
     say(f"mode {conf['mode']}{', sender ' + o.sender if o.sender != SENDER_CORE else ''}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']} (commit {conf['gale_key_commit']}), controller {o.controller}"
@@ -640,6 +651,7 @@ def prepare(o, work, share):
            if any(dirty) else ""))
     if o.sender == SENDER_SIMRADIO:
         say(f"core-route-simradio: limits: {SIMRADIO_LIMITS}")
+        say(f"core-route-simradio: closing limits (auditor, sixth answer): {SIMRADIO_CLOSING}")
         say(f"core-route-simradio: gale-rx's one drop-in: {SIMRADIO_DROP_IN}; the simulated radio "
             f"{SIMRADIO} sha256 {conf['simradio_sha256']}; gale-key gets no --test-fakes and no GALE_KEY_* name")
         say(f"core-route-simradio: {WIDER_FIXTURE}")
@@ -743,6 +755,22 @@ SIMRADIO_ACCEPT = _S + ("controller started: the core's order is accepted (a pre
 SIMRADIO_RED_RESTART = _S + ("red: after systemctl restart gale-key.service, the same order from the core is accepted "
                              "(a prepare id and gale-key's confirm phrase)")
 PEER_WORDS = "the peer does not run in gale-rx.service"
+# The auditor's verdict (sixth answer), item 1: the expected result of the core's dummy_load_clear on this image. The
+# sentence is gale-key's NOTHING_TO_CLEAR (tools/gale_key.py:257) and ALSO tools/gale_rx.py:2031; the red run shows the
+# reply came from gale-key, because there the same order reached gale-key's journal.
+NOTHING_TO_CLEAR = "the dummy load is not confirmed: there is nothing to clear"
+SIMRADIO_TAKEN = _S + ("controller started: gale-key takes the core's order: the reply is exactly '" + NOTHING_TO_CLEAR
+                       + "', gale-key's status resolved just before the order, no ORDER-REFUSED for it in gale-key's "
+                       "journal")
+SIMRADIO_RED_RESTART_TAKEN = _S + ("red: after systemctl restart gale-key.service, gale-key takes the same order from the "
+                                   "core: the reply is exactly '" + NOTHING_TO_CLEAR + "', gale-key's status resolved just "
+                                   "before the order, no ORDER-REFUSED for it in gale-key's journal")
+SIMRADIO_CLOSING = ("the core is the image's: real, but older than the set's (sha256 4cac5cef..., no commit known); the "
+                    "radio is simulated and nothing was keyed; the order is a step that keys nothing, and a transmitting "
+                    "order meets the same controller check first (read in code, tools/gale_key.py:3438-3445, not run); no "
+                    "late start on a real station was run; the reply sentence '" + NOTHING_TO_CLEAR + "' also exists in "
+                    "tools/gale_rx.py:2031, and the red run shows the reply came from gale-key, because there the same "
+                    "order reached gale-key's journal")
 REQUIRED_CHECKS_SIMRADIO = tuple([_S + n for n in (
     "no network device: the guest's links are lo only",                                      # safety
     "the installed gale_key.py is the one this mode ships",                                  # C1, L4 (sha256)
@@ -770,19 +798,37 @@ REQUIRED_CHECKS_SIMRADIO = tuple([_S + n for n in (
     "the wider fixture: gale-rx's services-dir and radio-table are unchanged copies of the shipped "
     "tests/fixtures/test-services and of the radio table tests/rt_stand.py uses (every sha256 as run.json lists "
     "it), and its fixture conf carries exactly those two added lines",                       # fourth answer, 1-4
-    SIMRADIO_MARKER_CHECK)]                                                                  # fifth answer, 2
-    + [SIMRADIO_ACCEPT, SIMRADIO_RED_RESTART])                                               # C5; C4 (red)
+    SIMRADIO_MARKER_CHECK)])                                                                 # fifth answer, 2
+# One name of each pair must be there (the sixth answer's expected result, or the accept as before); the second pair is
+# a red run's only. C5; C4 (red).
+ANY_OF = {SENDER_SIMRADIO: (((SIMRADIO_ACCEPT, SIMRADIO_TAKEN), False),
+                            ((SIMRADIO_RED_RESTART, SIMRADIO_RED_RESTART_TAKEN), True))}
+
 GREEN_ONLY_SIMRADIO = (_S + "5 s after gale-rx started, with no order sent: gale-key's status shows its control group "
                        "resolved, and why_not carries no reason about the controller",
                        _S + "gale-key logged controller-found after gale-rx started, before any order")
 RED_ONLY_SIMRADIO = (_S + "red: 5 s after gale-rx started, with no order sent: gale-key's status still shows its control "
-                     "group unresolved, why_not still gives the old reason", SIMRADIO_RED_RESTART)
+                     "group unresolved, why_not still gives the old reason",)
 SIMRADIO_RED_LINE = ("RED (core-route-simradio mode): gale-rx.service started, gale-key's status stays unresolved and "
                      "the core's order is refused with the old words")
 MODES = {SENDER_CORE: (REQUIRED_CHECKS, GREEN_ONLY, RED_LINE),
          SENDER_CGROUP: (REQUIRED_CHECKS_CGROUP, GREEN_ONLY_CGROUP, CGROUP_RED_LINE),
          SENDER_SIMRADIO: (REQUIRED_CHECKS_SIMRADIO, GREEN_ONLY_SIMRADIO, SIMRADIO_RED_LINE)}
 RED_ONLY = {SENDER_SIMRADIO: RED_ONLY_SIMRADIO}  # checks only a red run records: not required in green
+
+
+def names_seen(share):
+    """The check names the guest recorded as passed."""
+    out = set()
+    path = os.path.join(share, "result.jsonl")
+    for ln in open(path, encoding="utf-8") if os.path.exists(path) else []:
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if "check" in r and r.get("pass"):
+            out.add(r["check"])
+    return out
 
 
 def doc_states_cgroup_scope():
@@ -837,6 +883,7 @@ def identities(share):
 def report(share, red_mode=False, sender=SENDER_CORE):
     required, green_only, red_line = MODES[sender]
     red_only = RED_ONLY.get(sender, ())
+    expect_green = not red_mode
     checks = failed = 0
     cannot = None
     red = False
@@ -865,8 +912,11 @@ def report(share, red_mode=False, sender=SENDER_CORE):
             say(f"result: {r['result']}")
         elif r.get("note") == "cannot run":
             cannot = cannot or r.get("reason")
-    missing = [n for n in required if n not in names and not (red_mode and n in green_only)
-               and not (not red_mode and n in red_only)]
+    missing = [n for n in required if n not in names and not (not expect_green and n in green_only)
+               and not (expect_green and n in red_only)]
+    for group, red_only_group in ANY_OF.get(sender, ()):
+        if (not red_only_group or not expect_green) and not any(n in names for n in group):
+            missing.append(" or ".join(group))
     return checks, failed, cannot, red, missing, failed_names, passed_other
 
 
@@ -975,7 +1025,9 @@ def main(argv=None):
         # anything else failed, the red could come from something else in the setup: never a valid red.
         if red and not missing and failed_names == {SIMRADIO_ACCEPT}:
             say("red run: gale-key's status stayed unresolved and the core's order was refused with the old words; after "
-                "systemctl restart gale-key.service the same order was accepted; the exit is 1 at the accept check")
+                "systemctl restart gale-key.service gale-key took the same order"
+                + (" (the reply exactly '" + NOTHING_TO_CLEAR + "')" if SIMRADIO_RED_RESTART_TAKEN in names_seen(share)
+                   else " (accepted)") + "; the exit is 1 at the accept check")
         else:
             say("CANNOT RUN: not a valid red: " + ("no RED line; " if not red else "")
                 + (f"missing: {'; '.join(missing)}; " if missing else "")
