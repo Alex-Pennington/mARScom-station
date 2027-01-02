@@ -7893,6 +7893,62 @@ def fail_on_thread_errors(case):
     case.addCleanup(check)
 
 
+class EmconCore:
+    """The real message core on loopback, for a runner that asks it about EMCON. Nothing here answers in its place:
+    it starts in EMCON, as on a station, and its own commands release it. GALE_REHEARSE_CORE names the program."""
+
+    def __init__(self, case):
+        import emcon_start
+        core = os.environ.get("GALE_REHEARSE_CORE") or ""
+        if not os.access(core, os.X_OK):
+            raise AssertionError(f"no message core at {core!r}: set GALE_REHEARSE_CORE to a built appliance-core")
+        d = tempfile.mkdtemp(prefix="gale-rx-core-", dir=os.environ.get("TMPDIR"))
+        case.addClassCleanup(shutil.rmtree, d, True)
+        services = os.path.join(d, "services")
+        shutil.copytree(os.path.join(HERE, "fixtures", "services"), services)
+        os.chmod(services, 0o755)
+        for name in os.listdir(services):
+            os.chmod(os.path.join(services, name), 0o644)
+        os.mkdir(os.path.join(d, "db"))
+        ports = []
+        for _ in range(2):
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                ports.append(s.getsockname()[1])
+        self.port = ports[0]
+        self.proc = subprocess.Popen([os.path.abspath(core), "--db-dir", os.path.join(d, "db"), "--station", "A",
+                                      "--api-port", str(self.port), "--link", "appa", "--appa-port", str(ports[1]),
+                                      "--gale-dir", d, "--services-dir", services, "--services-unlocked",
+                                      "--controller-socket", "none"],
+                                     cwd=d, env=dict(os.environ, HOME=d), stdout=subprocess.DEVNULL)
+        case.addClassCleanup(self.stop)
+        end = time.monotonic() + 20
+        while True:
+            if self.proc.poll() is not None or time.monotonic() > end:
+                raise AssertionError("the message core did not start")
+            try:
+                if self.ask({"cmd": "status"})["emcon"] is not True:
+                    raise AssertionError("the message core did not start in EMCON")
+                break
+            except OSError:
+                time.sleep(0.05)
+        emcon_start.release(self.ask, lambda *a: None, "the test core")
+
+    def ask(self, req):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as c:
+            c.sendall(json.dumps(req).encode() + b"\n")
+            with c.makefile("rb") as f:
+                return json.loads(f.readline())
+
+    def stop(self):
+        self.proc.terminate()
+        try:
+            self.proc.wait(5)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait()
+
+
 class UnitAleGrant(unittest.TestCase):
     """A radio head's grant of ale (Alex, 2026-12-01): the controller makes ALE ANSWER and holds the grant,
     gated by the operator's DUMMY LOAD attestation read back from the Pi, the held-open ssh connection, the
@@ -7906,11 +7962,16 @@ class UnitAleGrant(unittest.TestCase):
     INVALID_TARGETS = ("TEST?", "test1", "A" * 16, "@@@", "?@?", "@A?", "TEST1,@A@", "@@A,@B@",
                        "@?@,@A@", "@@?,@AB")
 
+    @classmethod
+    def setUpClass(cls):
+        cls.core = EmconCore(cls)
+
     def setUp(self):
         fail_on_thread_errors(self)
         self.d = tempfile.mkdtemp(prefix="gale-rx-ale-unit-", dir=os.environ.get("TMPDIR"))
         self.addCleanup(shutil.rmtree, self.d, True)
         r = StepsOnARadioHead.runner(self, "radios-har.json")
+        r.host = {"core-api": f"127.0.0.1:{self.core.port}"}  # EMCON is asked of the real core
         r.pdir = os.path.join(self.d, "private")
         os.makedirs(r.pdir, mode=0o700)
         r.lock = threading.Lock()
@@ -7950,6 +8011,13 @@ class UnitAleGrant(unittest.TestCase):
         self.assertIn("draws-ssh-hold", self.call("unit_ale_gate", SVC_A))
 
     # ---- each gate ----
+    def test_emcon_in_the_core_refuses_the_grant(self):
+        import emcon_start
+        self.assertIsNone(self.call("unit_ale_gate", SVC_A))
+        self.addCleanup(emcon_start.release, self.core.ask, lambda *a: None, "the test core")
+        self.assertIs(self.core.ask({"cmd": "emcon", "on": "Y"}).get("emcon"), True)
+        self.assertEqual(self.call("unit_ale_gate", SVC_A), gale_rx.EMCON_ON_WHY)
+
     def test_long_frame_passes_unit_gate(self):
         # no quota counts frames together (greybeard-ale#254); only the Pi's fixed limit on one frame refuses
         for seconds in (9.0, 119.0, 119.0, 119.0, 119.0, 119.0):
