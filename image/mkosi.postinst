@@ -1,0 +1,47 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Runs after the packages and the extra trees are in the image (mkosi
+# PostInstallationScripts). The root is read-only on the unit, so every account
+# and every enable or mask is made here, never at boot.
+set -euo pipefail
+
+# The unprivileged user the terminal and the chain run as. Fixed ids, so a data
+# partition keeps its owners across images.
+mkosi-chroot groupadd --gid 1000 gale
+mkosi-chroot useradd --uid 1000 --gid gale --groups audio,dialout,plugdev,video \
+  --home-dir /var/lib/gale --no-create-home --shell /usr/sbin/nologin gale
+
+# No getty and no login prompt on any console (docs/terminal-plan.md section 2).
+# Masking the templates masks every instance, including the serial one systemd's
+# getty generator would start for console=ttyS0.
+mkosi-chroot systemctl mask getty@.service serial-getty@.service autovt@.service \
+  console-getty.service container-getty@.service
+# No first-boot questions on the console, and nothing waits for the network.
+mkosi-chroot systemctl mask systemd-firstboot.service systemd-networkd-wait-online.service
+# apt's timers have nothing to do on a read-only root.
+for t in apt-daily.timer apt-daily-upgrade.timer; do
+  mkosi-chroot systemctl mask "$t"
+done
+
+mkosi-chroot systemctl enable systemd-networkd.service
+mkosi-chroot systemctl enable gale-repair-captures.service ale-engine.service ale-scan.service \
+  ale-lqa.service gale-term.service gale-selfcheck.service appliance-core.service
+# Updates (docs/factory-image.md, Updates): the boot assessment's check, and sshd started at
+# boot rather than on the first connection, with its host key from the data partition.
+# ssh.service is skipped in an image built without an authorized key.
+# Disabled, not masked: noble's ssh.socket installs itself as RequiredBy=ssh.service, so a
+# masked socket fails every start job of ssh.service. Measured: with it masked, sshd never
+# ran, and /etc/systemd/system/ssh.service.requires/ was in the image.
+mkosi-chroot systemctl disable ssh.socket
+mkosi-chroot systemctl enable gale-boot-check.service ssh.service
+# The console mouse on tty1 (gpm, /etc/gpm.conf from the extra tree): gale-term reads it
+# through curses, which loads libgpm on TERM=linux.
+mkosi-chroot systemctl enable gpm.service
+mkosi-chroot systemctl set-default multi-user.target
+
+# A private image (scripts/build_image.sh --sdrplay) has SDRplay's library in
+# /usr/local/lib, where the installer puts it. The loader finds it there only through
+# ld.so.cache, which the read-only root cannot update at boot: rebuild it here.
+if [ -e "$BUILDROOT/usr/local/lib/libsdrplay_api.so.3" ]; then
+  mkosi-chroot ldconfig
+fi

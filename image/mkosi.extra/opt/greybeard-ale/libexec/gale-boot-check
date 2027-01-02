@@ -1,0 +1,62 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The boot assessment's health check (gale-boot-check.service, as root, before
+# boot-complete.target). Healthy: gale-term.service running, its main process
+# gale_term.py, the same process for STABLE seconds with no restart, and neither
+# emergency.target nor rescue.target active. It does not ask for the data partition:
+# without it gale-term runs its full-screen error, and a box with a missing or broken
+# data partition is a box to repair, not a root to roll back (the units that need the
+# partition are not started then, docs/factory-image.md, The data partition).
+# Healthy: exit 0, boot-complete.target is reached and systemd-bless-boot marks the
+# entry good. Not healthy within WAIT seconds: exit 1. When this boot is a counted try
+# (systemd-bless-boot status: indeterminate), it then reboots, so the next try, or with
+# none left the other slot, boots by itself. On any other boot it only reports.
+# Prints "GALE-BOOT-CHECK ..." lines to the console (the serial port) and the journal.
+set -u
+WAIT=${GALE_BOOT_CHECK_WAIT:-90}
+STABLE=${GALE_BOOT_CHECK_STABLE:-10}
+
+entry() {  # the boot entry systemd-boot started (EFI variable LoaderEntrySelected)
+  python3 -I -c '
+try:
+    d = open("/sys/firmware/efi/efivars/LoaderEntrySelected-4a67b082-0a4c-41cf-b6c7-440b29bb8c4f", "rb").read()[4:]
+    print(d.decode("utf-16-le").rstrip("\0"))
+except OSError:
+    print("unknown")'
+}
+ASSESS=$(/usr/lib/systemd/systemd-bless-boot status 2>/dev/null || echo unknown)
+ENTRY=$(entry)
+echo "GALE-BOOT-CHECK BEGIN entry=$ENTRY assessment=$ASSESS wait=${WAIT}s stable=${STABLE}s"
+
+t0=$(date +%s) seen= since=0 why="not checked"
+while :; do
+  now=$(date +%s)
+  state=$(systemctl show -P ActiveState gale-term.service)/$(systemctl show -P SubState gale-term.service)
+  pid=$(systemctl show -P MainPID gale-term.service)
+  nr=$(systemctl show -P NRestarts gale-term.service)
+  args=
+  [ "${pid:-0}" != 0 ] && args=$(ps -o args= -p "$pid" 2>/dev/null)
+  if [ "$(systemctl is-active emergency.target rescue.target | sort -u | xargs)" != inactive ]; then
+    why="emergency or rescue target active"; seen=
+  elif [ "$state" != active/running ]; then
+    why="gale-term $state, restarts=$nr"; seen=
+  elif [[ $args != *gale_term.py* ]]; then
+    why="gale-term's main process is not gale_term.py ($args)"; seen=
+  elif [ "$seen" != "$pid/$nr" ]; then
+    seen=$pid/$nr since=$now why="gale-term up for under ${STABLE}s"
+  elif [ $((now - since)) -ge "$STABLE" ]; then
+    echo "GALE-BOOT-CHECK OK gale-term running ${STABLE}s as pid $pid, restarts=$nr, after $((now - t0))s; entry=$ENTRY"
+    exit 0
+  fi
+  if [ $((now - t0)) -ge "$WAIT" ]; then
+    echo "GALE-BOOT-CHECK FAIL after ${WAIT}s: $why; entry=$ENTRY assessment=$ASSESS"
+    if [ "$ASSESS" = indeterminate ]; then
+      echo "GALE-BOOT-CHECK REBOOT: this entry is a counted try and is not marked good"
+      sleep 2
+      systemctl --no-block reboot
+    fi
+    exit 1
+  fi
+  sleep 1
+done

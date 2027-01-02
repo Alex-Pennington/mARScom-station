@@ -1,0 +1,23 @@
+# Boot assessment (systemd's Automatic Boot Assessment): the terminal is up on tty1.
+# boot-complete.target needs this unit, and systemd-bless-boot.service waits for that
+# target before it marks a counted boot entry good. So an updated root that never brings
+# gale-term up is never marked good, and libexec/gale-boot-check reboots it to its next
+# try; with no tries left, systemd-boot boots the other slot (docs/factory-image.md,
+# Updates).
+# Only a counted entry's boot pulls boot-complete.target in (systemd-bless-boot-generator),
+# so on a factory or already-good entry this unit does not run.
+[Unit]
+Description=greybeard-ale boot assessment: gale-term up on tty1
+After=gale-term.service
+Before=boot-complete.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/greybeard-ale/libexec/gale-boot-check
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=300
+
+[Install]
+RequiredBy=boot-complete.target
