@@ -1152,7 +1152,7 @@ recording, never wait on it.
 These are not offered to the networking controller.
 
 - `{"cmd":"tune","claim":"C-1a2b","service":"S","channel":"<LABEL>"}` moves the radio under a
-  claim, for station tools and bench steps (gale-term, the installer's bench check). It is
+  claim, for station tools and bench steps (the installer's bench check). It is
   Data link (channel selection), set in Physical: frequency, then mode DIG, then frequency
   again, and both read back (`tools/gale_rx.py`, `Runner.tune`). The controller then tells the
   tuner daemon the channel. Refusals: "tune needs a claim", "claim C is a T claim, not S",
@@ -1316,7 +1316,7 @@ is.
   the controller makes the step and holds the grant ("The called station's answer on a radio head"). `--fresh` walks it after DUMMY LOAD on the station
   where it applies, T2 reads the row, and the test menu turns `ale` off (`standing_off`) when its run
   ends, pass or fail. The core takes it as its sixth step.
-- **No other caller.** gale-term, the installers and station tools have no step request of their
+- **No other caller.** The installers and station tools have no step request of their
   own. No program asks for a step on a schedule, for an automatic mode or under a standing grant.
 
 ## ALE link control (Data link: the ALE sublayer)
@@ -2657,9 +2657,8 @@ names every running file that differs from that record or from the checkout
 - **The WWV clock block.** While the scanner is in its WWV block (25 min every 240 min in the amateur plans)
   it hears no ALE outside the WWV window, so a call then is not cued.
 
-- gale-term's `k` keys through gale-key directly, so it stops working at stage 1, item 4. This
-  is accepted, because gale-term is not installed on Gangleri. Stage 4 removes `k` or puts it
-  through the controller.
+- gale-term's `k` keyed through gale-key directly. gale-term is removed, so no `k` is left for
+  stage 4 to remove or to put through the controller.
 - This document supersedes the gale-key interface in `docs/gale-tx.md`. That section is
   rewritten at stage 1, item 4.
 - The installer ships `tools/services.py`, the service tables and the radio table beside
@@ -2671,8 +2670,7 @@ names every running file that differs from that record or from the checkout
   no `--tx-cmd` and no gale-key socket (stage 1, item 7). The core's unit is the system unit
   `appliance-core.service`, and the core runs in that unit's own control group. A
   `gale-key-socket` or `controller-socket` line in the core's `appliance.conf` stops the install
-  and the launcher. `scripts/install_gale_term.sh --core` takes the same route from the same
-  function, so the two installers cannot disagree.
+  and the launcher.
 - **`core-unit`.** When the controller's `gale-rx.conf` names no `core-unit`, the core's
   installer adds `core-unit = appliance-core.service`. It adds the line only once the new core
   is active, and a switch that rolls back takes the line out again. `--remove`, which takes the

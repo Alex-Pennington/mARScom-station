@@ -1609,7 +1609,7 @@ class StartOrder(InProcess):
 
 
 class StatusInterlock(InProcess):
-    """gale-key's status shows the three interlocks without a prepare (asked by gale-term), from the
+    """gale-key's status shows the three interlocks without a prepare, from the
     same checks plan() makes: {"ok", "why"} each, why "" when ok."""
 
     def il(self):
@@ -2451,7 +2451,7 @@ class EngKeys(InProcess):
         self.assertIsNone(gale_key.first_fact(self.log_path))
 
 class Interfaces(unittest.TestCase):
-    """What other tools import from gale_key (gale-term's 6a lines; ldg_tuner's process names)."""
+    """Names other tools import from gale_key (ldg_tuner's process names among them), kept unchanged."""
 
     def test_names_kept(self):
         for n in ("INTERLOCK_NAME", "interlock_state", "host_allowed", "sig_name", "Failed", "HostConf", "HOST_CONF",
