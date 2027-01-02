@@ -1985,10 +1985,10 @@ class Practice(NoKey):
 # ---- (g) a restart: the real core, station controller and gale-key together ----------------------------------------
 
 def ws_open(port, target):
-    """A WebSocket to the core's web port, as gale-web opens it (loopback, no Origin header)."""
+    """A WebSocket to the core's web port, as gale-web opens it: loopback, with the screen's own Origin."""
     s = socket.create_connection(("127.0.0.1", port), timeout=30)
     key = base64.b64encode(os.urandom(16)).decode()
-    s.sendall(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    s.sendall(f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode())
     head = b""
     while not head.endswith(b"\r\n\r\n"):
@@ -2251,9 +2251,12 @@ class RestartChain(NoKey):
 
     ON_FOR_S = 2.0  # PTT has been on this long when the order comes: in the middle of the frame
     ALLOW_S = 0.5  # the test computer (a run at nice 19): the start of systemctl, the scheduling of two processes
-    # The program's own rule is gale_key.py RECHECK_S, 1.0 s (EMCON read again while keyed, docs/gale-tx.md), plus
-    # CORE_TIMEOUT_S, 0.5 s (no answer: EMCON cannot be checked, the key is cut). ALLOW_S above is the only addition.
-    CUT_WITHIN_S = gale_key.RECHECK_S + gale_key.CORE_TIMEOUT_S + ALLOW_S
+    # The rule, written here as numbers so that a later change of the program does not move the limit with it: EMCON is
+    # read again every 1 s while keyed (docs/gale-tx.md "Rechecked while keyed"; tools/gale_key.py RECHECK_S), and a
+    # core that does not answer within 0.5 s cuts the key (gale_key.py CORE_TIMEOUT_S). ALLOW_S above is the only
+    # addition. cut() asserts that the program still has these two values.
+    RULE_RECHECK_S, RULE_ANSWER_S = 1.0, 0.5
+    CUT_WITHIN_S = RULE_RECHECK_S + RULE_ANSWER_S + ALLOW_S
     LONG_TEXT = " ".join(["TEST"] * 60)  # 299 characters; at 75 bit/s one frame of most of a minute
     # gale-key's reasons for a cut (tools/gale_key.py: recheck)
     EMCON_ON = "EMCON is on"
@@ -2328,10 +2331,12 @@ class RestartChain(NoKey):
         self.a.wait(lambda: self.state_of(msg) == "failed", "the message shown as failed", timeout=60)
         self.assertEqual(len(self.count().seen), 1, self.count().seen)
 
-    def cut(self, case, what, order, undo, before=lambda: None, emcon=False):
-        """PTT is on; order() is given; PTT goes off in time, nothing keys again and the message is not sent.
+    def cut(self, case, what, order, undo, before=lambda: None, emcon=False, release_live=False):
+        """PTT is on; order() is given; PTT goes off in time, nothing keys again and the message is failed.
         undo() brings the core back; emcon: the core itself then reports EMCON on. Then the same send keys after the
-        release: the counter-proof. Returns the reason that gale-key gave for the cut, without "cut: "."""
+        release: the counter-proof. release_live: first EMCON is released with the programs still running, and the
+        message that was cut stays silent. Returns the reason that gale-key gave for the cut, without "cut: "."""
+        self.assertEqual((gale_key.RECHECK_S, gale_key.CORE_TIMEOUT_S), (self.RULE_RECHECK_S, self.RULE_ANSWER_S))
         self.released_station()
         before()
         msg, on = self.long_send()
@@ -2356,57 +2361,58 @@ class RestartChain(NoKey):
             self.assertIs(self.ok(cmd="status")["emcon"], True)
         state = self.state_of(msg)
         print(f"{case}: the message after it: {state}", flush=True)
-        self.assertNotEqual(state, "sent")
+        self.assertEqual(state, "failed")
         self.assertEqual(len(self.count().seen), 1, self.count().seen)
+        if release_live:
+            Practice.release(self)
+            time.sleep(self.WAIT_S)
+            self.assertEqual(len(self.count().seen), 1, self.count().seen)
+            self.assertEqual(self.state_of(msg), "failed")
         self.released_station()
         self.sends_again(case)
         return reason
 
-    emcon_proved = False  # True after a cut of case i or j whose reason was EMCON
-
-    def emcon_cut(self, case, order, undo, before=lambda: None):
-        """cut() by EMCON. gale-key says "EMCON is on", or, when the core did not answer its question in time (a slow
-        disk, mARScom-network#34), that the core does not answer: the key is cut either way, and that cut proves
-        nothing about EMCON."""
-        reason = self.cut(case, "emcon", order, undo, before, emcon=True)
-        self.assertIn(reason, (self.EMCON_ON, self.NO_ANSWER))
-        if reason == self.EMCON_ON:
-            type(self).emcon_proved = True
-        else:
-            print(f"{case}: EMCON not proved in this case", flush=True)
+    def emcon_cut(self, case, order, undo, before=lambda: None, release_live=False):
+        """cut() by EMCON, and gale-key's reason must be EMCON. When the core did not answer its question in time (a
+        slow disk, mARScom-network#34) the key is cut too, which proves nothing about EMCON: that attempt must pass all
+        of cut(), and the case gets one second attempt."""
+        for attempt in (case, case + ", second attempt"):
+            reason = self.cut(attempt, "emcon", order, undo, before, emcon=True, release_live=release_live)
+            if reason == self.EMCON_ON:
+                return
+            self.assertEqual(reason, self.NO_ANSWER)
+            print(f"{attempt}: EMCON not proved by this cut", flush=True)
+        self.fail("cut in time, but EMCON not proved: the core did not answer in time")
 
     def test_cut_1_control(self):
         self.released_station()
         self.sends_whole("h")
 
     def test_cut_2_f11(self):
-        """EMCON on as the page's F11 sends it (apps/gale-web src/screens/settings/acts.ts askEmcon: api.emcon(true),
-        on its own WebSocket, src/core/client.ts URGENT_QUERY)."""
-        page, replies = [], []
+        """EMCON on as the page's F11 sends it (mARScom-web src/screens/settings/acts.ts askEmcon: api.emcon(true);
+        src/core/client.ts emconOn: on the normal socket, and at once also on /ws?emcon; expect_store by stamped())."""
+        page = []
+        request = {"cmd": "emcon", "on": "Y", "expect_store": "real"}
 
         def order():
-            page[-1].sendall(ws_text({"cmd": "emcon", "on": "Y", "expect_store": "real", "rid": 1}))
+            for rid, sock in enumerate(page[-2:], 1):
+                sock.sendall(ws_text(dict(request, rid=rid)))
 
         def undo():
-            replies.append(ws_reply(page[-1], 1))
-            page[-1].close()
-            self.assertIs(replies[-1].get("emcon"), True, replies[-1])
+            for rid, sock in enumerate(page[-2:], 1):
+                reply = ws_reply(sock, rid)
+                sock.close()
+                self.assertIs(reply.get("emcon"), True, reply)
 
         def before():
-            page.append(ws_open(self.a.s["web"], "/ws?emcon"))
-            self.addCleanup(page[-1].close)
+            for target in ("/ws", "/ws?emcon"):
+                page.append(ws_open(self.a.s["web"], target))
+                self.addCleanup(page[-1].close)
         self.emcon_cut("i (F11)", order, undo, before)
 
     def test_cut_3_line_api(self):
-        """At least one of cases i and j must be cut for EMCON. If neither was, this one is done once more; run
-        alone, it must prove EMCON by itself."""
-        def run():
-            self.emcon_cut("j (line API)", lambda: self.ok(cmd="emcon", on="Y"), lambda: None)
-        run()
-        if not self.emcon_proved:
-            run()
-        self.assertTrue(self.emcon_proved,
-                        "cut in time, but EMCON not proved: the core did not answer in time in any case")
+        """Also: EMCON released with the programs still running keys nothing of the message that was cut."""
+        self.emcon_cut("j (line API)", lambda: self.ok(cmd="emcon", on="Y"), lambda: None, release_live=True)
 
     def core_signal(self, name):
         subprocess.run(["systemctl", "--user", "kill", f"--signal={name}", self.a.units.name(self.a.kind("core"))],
