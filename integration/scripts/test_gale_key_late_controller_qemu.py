@@ -4,7 +4,8 @@
 (gale-rx) that started after it, with no restart of gale-key.
 
   python3 -I integration/scripts/test_gale_key_late_controller_qemu.py --base IMAGE.qcow2 --work DIR [--red]
-        [--red-ref REF] [--controller branch|installed] [--sender core-route|controller-cgroup] [--nbd /dev/nbdN]
+        [--red-ref REF] [--controller branch|installed] [--sender core-route|controller-cgroup|core-route-simradio]
+        [--nbd /dev/nbdN]
         [--mem MB] [--smp N] [--keep-overlay]
 
 IMAGE is a station as scripts/install.sh --guided leaves it (gale-rx.service, the user unit
@@ -48,11 +49,11 @@ The image's identity goes in run.json: "qemu-img info --backing-chain" of IMAGE 
 the sha256 of IMAGE. The sha256 reads all of IMAGE (tens of GB at station size: minutes, at disk speed;
 run under nice); the size is printed before it starts.
 
-The radio end is absent, not simulated: no radio, no sound device, gale-key holds no PTT port, and the
+In the core-route and controller-cgroup modes the radio end is absent, not simulated: no radio, no sound device, gale-key holds no PTT port, and the
 only order is the prepare of the PTT line's clear step, which keys nothing (the guest half says why that
 is enough). Prints one line per check, then "test_gale_key_late_controller_qemu: PASS|FAIL|CANNOT RUN".
 
-Two senders, chosen with --sender:
+Three senders, chosen with --sender:
   core-route (the default): the order after the controller starts goes the core -> gale-rx -> gale-key, as above. On
      an image whose gale-rx runs with radio = none, gale-rx refuses every step from the core (step_peer_refusal,
      tools/gale_rx.py:5599-5603), so this mode ends CANNOT RUN there; it is kept as it is.
@@ -70,6 +71,30 @@ Two senders, chosen with --sender:
      gale-rx.service's control group), nor the core -> gale-rx -> gale-key route, which needs a radio this VM
      cannot have without gale-rx's --test-fakes.
   The same two sentences go in run.json ("proves", "does_not_prove").
+  core-route-simradio: the core -> gale-rx -> gale-key route, with the real installed gale-rx.service, the real core,
+     the real gale-key and the real systemd, and ONE systemd drop-in for gale-rx, in the T1 stand's pattern
+     (tests/rt_stand.py:704-705, :663-689, :692-694), which is how the accepted chain tests and the two-station stand
+     get their simulated radio. The drop-in, /etc/systemd/system/gale-rx.service.d/90-lateproof-simradio.conf in the
+     VM, resets ExecStart to the installed gale_rx.py with --test-fakes and --private FIXTURE before "run" (no
+     rx_guard.py), and adds the stand's gale-rx env (GALE_RX_ASOUND, GALE_RX_AMIXER, FAKE_AMIXER_STATE, GALE_RX_ARECORD,
+     GALE_RX_WORK, FAKE_ARECORD_STATE, FAKE_ARECORD_LOG). Nothing else in the unit changes. FIXTURE's gale-rx.conf is the
+     installed one with its "radio = none" line left out (gale-rx reads radio from that file only), and the stand's
+     keys cat-port (the simulator's pty), cat-baud, scu17-serial, audio-card, decode, decode-unit, mover-unit,
+     schedule-host, schedule-path, store, terminal, min-free-gb, core-unit and core-port in place of any installed line
+     of the same key. The installed file is not changed. The sockets stay the installed ones. The simulated radio is
+     the stand's FT-897D simulator (tests/test_gale_rx.py FakeFT897, started as tests/rt_stand.py:637 does), as its own
+     process in the VM (gale_key_late_controller_simradio.py, beside this file). It is the far side only, writes no
+     result and decides no check. gale-key gets no --test-fakes and no GALE_KEY_* name; its cmdline and environ names
+     are checked. Red and green differ only in tools/gale_key.py. Every check name starts "core-route-simradio mode: ",
+     and REQUIRED_CHECKS_SIMRADIO lists them (GREEN_ONLY_SIMRADIO and RED_ONLY_SIMRADIO are one mode's only). Green
+     passes (exit 0). Red fails at the accept check (exit 1) only when it is a valid red: gale-key's status stays
+     unresolved 5 s after the late start, the core's order is refused with the old words and SIMRADIO_RED_LINE is
+     written, and after systemctl restart gale-key.service the same order is accepted. Anything else is CANNOT RUN.
+     An order refused for any reason but the controller's control group (no PTT port, no SIS, the fixture ...) is
+     CANNOT RUN, with the exact words recorded. The guest half's docstring gives the sequence. Its limits: a VM, a
+     simulated radio, gale-rx's identity checks partly off under --test-fakes (tools/gale_rx.py:11117), no reboot of
+     the whole machine. Nothing transmits: no network device, no sound device and no USB in the VM, gale-key's PTT on
+     a made-up serial, and the order never confirmed.
 """
 import argparse
 import hashlib
@@ -550,7 +575,8 @@ def prepare(o, work, share):
     base_sha = file_sha256(o.base)
     commit = git("rev-parse", "HEAD").decode().strip()
     with open(os.path.join(share, "tree.tar"), "wb") as f:
-        f.write(git("archive", "--format=tar", "HEAD", "tools", "plans", "scripts"))
+        f.write(git("archive", "--format=tar", "HEAD", "tools", "plans", "scripts",
+                    *(SIMRADIO_TESTS if o.sender == SENDER_SIMRADIO else ())))
     if o.red:
         old = sh(["git", "-C", REPO, "show", f"{o.red_ref}:tools/gale_key.py"], check=False)
         if old.returncode != 0:
@@ -562,6 +588,8 @@ def prepare(o, work, share):
         key = git("show", "HEAD:tools/gale_key.py")
     dirty = git("status", "--porcelain", "--", "tools", "plans", "scripts").decode().split("\n")
     shutil.copyfile(GUEST, os.path.join(share, os.path.basename(GUEST)))
+    if o.sender == SENDER_SIMRADIO:
+        shutil.copyfile(os.path.join(HERE, SIMRADIO), os.path.join(share, SIMRADIO))
     conf = {"mode": "red" if o.red else "green", "commit": commit, "red_ref": o.red_ref if o.red else None,
             "gale_key_sha256": hashlib.sha256(key).hexdigest(), "controller": o.controller, "sender": o.sender,
             "hosts": [h["name"] for h in hosts],  # names only: the addresses are in HOSTS_FILE, for the guest
@@ -569,11 +597,19 @@ def prepare(o, work, share):
     if o.sender == SENDER_CGROUP:
         conf["proves"] = CGROUP_PROVES
         conf["does_not_prove"] = CGROUP_NOT_PROVEN
+    if o.sender == SENDER_SIMRADIO:
+        conf["limits"] = SIMRADIO_LIMITS
+        conf["drop_in"] = SIMRADIO_DROP_IN
+        conf["simradio_sha256"] = file_sha256(os.path.join(HERE, SIMRADIO))
     write_conf(share, conf)
     say(f"base image sha256 {base_sha}")
     say(f"mode {conf['mode']}{', sender ' + o.sender if o.sender != SENDER_CORE else ''}, commit {commit}, gale_key.py sha256 {conf['gale_key_sha256']}, controller {o.controller}"
         + (f", uncommitted changes under tools, plans or scripts not shipped: {len([d for d in dirty if d])}"
            if any(dirty) else ""))
+    if o.sender == SENDER_SIMRADIO:
+        say(f"core-route-simradio: limits: {SIMRADIO_LIMITS}")
+        say(f"core-route-simradio: gale-rx's one drop-in: {SIMRADIO_DROP_IN}; the simulated radio "
+            f"{SIMRADIO} sha256 {conf['simradio_sha256']}; gale-key gets no --test-fakes and no GALE_KEY_* name")
     return conf, hosts
 
 
@@ -633,8 +669,60 @@ GREEN_ONLY_CGROUP = (CGROUP_PREFIX + "gale-key logged controller-found after gal
 # ^ as GREEN_ONLY: the red file (d90913f^) has no controller-found event
 CGROUP_RED_LINE = ("RED (controller-cgroup mode): gale-rx.service started, the order from a process in its control group "
                    "still refused")
+# ---- the core-route-simradio mode (--sender core-route-simradio) ----
+# Each check name is the guest half's, with SIMRADIO_PREFIX; the auditor's condition each one serves is in the comment
+# (C1-C6: the first answer; L1-L4: the limits of the second answer).
+SENDER_SIMRADIO = "core-route-simradio"
+SIMRADIO_PREFIX = "core-route-simradio mode: "
+SIMRADIO = "gale_key_late_controller_simradio.py"  # the simulated radio's runner, beside this file (the far side only)
+SIMRADIO_TESTS = ("tests/test_gale_rx.py", "tests/ft897_fake.py", "tests/rt_stand.py")  # read by their syntax tree only
+SIMRADIO_LIMITS = ("a VM; a simulated radio (the far side of gale-rx only); gale-rx's identity checks partly off under "
+                   "--test-fakes (tools/gale_rx.py:11117); no reboot of the whole machine")
+SIMRADIO_DROP_IN = ("/etc/systemd/system/gale-rx.service.d/90-lateproof-simradio.conf: ExecStart reset to the installed "
+                    "gale_rx.py with --test-fakes --private <fixture> before run, and the T1 stand's gale-rx env "
+                    "(tests/rt_stand.py:692-694); nothing else in the unit")
+_S = SIMRADIO_PREFIX
+SIMRADIO_ACCEPT = _S + ("controller started: the core's order is accepted (a prepare id and gale-key's confirm phrase), "
+                        "gale-key refused none")
+SIMRADIO_RED_RESTART = _S + ("red: after systemctl restart gale-key.service, the same order from the core is accepted "
+                             "(a prepare id and gale-key's confirm phrase)")
+PEER_WORDS = "the peer does not run in gale-rx.service"
+REQUIRED_CHECKS_SIMRADIO = tuple([_S + n for n in (
+    "no network device: the guest's links are lo only",                                      # safety
+    "the installed gale_key.py is the one this mode ships",                                  # C1, L4 (sha256)
+    "gale-rx.service with the one drop-in: the installed gale_rx.py runs directly with --test-fakes and --private "
+    "<fixture> before run, no guard; the unit file, User and every other unit setting unchanged, the environment only "
+    "added to",                                                                              # C2, L1, L2
+    "controller stopped: an order is refused with the status's reason",                     # kept (before the start)
+    "controller stopped: an order from a user unit named gale-rx.service is refused, gale-key stays unresolved",  # kept
+    "gale-key runs the installed gale_key.py without --test-fakes and without GALE_KEY_TEST_CONTROLLER_CGROUP "
+    "(/proc/<MainPID>/cmdline and environ names)",                                          # C1
+    "no name of gale-rx's fake environment reaches gale-key (no GALE_KEY_*, GALE_RX_* or FAKE_* name in its environ)",  # L3
+    "gale-rx.service started with systemctl: active, with a control group, its MainPID in it",  # C2
+    "5 s after gale-rx started, with no order sent: gale-key's status shows its control group resolved, and why_not "
+    "carries no reason about the controller",                                                # C3 (green)
+    "gale-key logged controller-found after gale-rx started, before any order",              # C3 (green)
+    "red: 5 s after gale-rx started, with no order sent: gale-key's status still shows its control group unresolved, "
+    "why_not still gives the old reason",                                                    # C4 (red)
+    "gale-key was not restarted before the core's order (MainPID, InvocationID, NRestarts)",  # C3, C4
+    "after gale-key found the controller: an order from a plain process is refused, '" + PEER_WORDS + "'",  # C6
+    "after gale-key found the controller: an order from a transient system unit is refused, '" + PEER_WORDS + "'",  # C6
+    "after gale-key found the controller: an order from a transient user unit named gale-rx.service is refused, '"
+    + PEER_WORDS + "'",                                                                      # C6
+    "nothing keyed",                                                                         # C5
+    "gale-key's journal has no key, held port, grant, step or marker event")]                # C5
+    + [SIMRADIO_ACCEPT, SIMRADIO_RED_RESTART])                                               # C5; C4 (red)
+GREEN_ONLY_SIMRADIO = (_S + "5 s after gale-rx started, with no order sent: gale-key's status shows its control group "
+                       "resolved, and why_not carries no reason about the controller",
+                       _S + "gale-key logged controller-found after gale-rx started, before any order")
+RED_ONLY_SIMRADIO = (_S + "red: 5 s after gale-rx started, with no order sent: gale-key's status still shows its control "
+                     "group unresolved, why_not still gives the old reason", SIMRADIO_RED_RESTART)
+SIMRADIO_RED_LINE = ("RED (core-route-simradio mode): gale-rx.service started, gale-key's status stays unresolved and "
+                     "the core's order is refused with the old words")
 MODES = {SENDER_CORE: (REQUIRED_CHECKS, GREEN_ONLY, RED_LINE),
-         SENDER_CGROUP: (REQUIRED_CHECKS_CGROUP, GREEN_ONLY_CGROUP, CGROUP_RED_LINE)}
+         SENDER_CGROUP: (REQUIRED_CHECKS_CGROUP, GREEN_ONLY_CGROUP, CGROUP_RED_LINE),
+         SENDER_SIMRADIO: (REQUIRED_CHECKS_SIMRADIO, GREEN_ONLY_SIMRADIO, SIMRADIO_RED_LINE)}
+RED_ONLY = {SENDER_SIMRADIO: RED_ONLY_SIMRADIO}  # checks only a red run records: not required in green
 
 
 def doc_states_cgroup_scope():
@@ -645,10 +733,12 @@ def doc_states_cgroup_scope():
 
 def report(share, red_mode=False, sender=SENDER_CORE):
     required, green_only, red_line = MODES[sender]
+    red_only = RED_ONLY.get(sender, ())
     checks = failed = 0
     cannot = None
     red = False
     names = set()
+    failed_names = set()
     path = os.path.join(share, "result.jsonl")
     for ln in open(path, encoding="utf-8") if os.path.exists(path) else []:
         try:
@@ -659,13 +749,17 @@ def report(share, red_mode=False, sender=SENDER_CORE):
             checks += 1
             failed += not r["pass"]
             names.add(r["check"])
+            if not r["pass"]:
+                failed_names.add(r["check"])
             say(f"{'PASS' if r['pass'] else 'FAIL'} {r['check']}")
         elif r.get("result") == red_line:
             red = True
             say(red_line)
         elif r.get("note") == "cannot run":
             cannot = cannot or r.get("reason")
-    return checks, failed, cannot, red, [n for n in required if n not in names and not (red_mode and n in green_only)]
+    missing = [n for n in required if n not in names and not (red_mode and n in green_only)
+               and not (not red_mode and n in red_only)]
+    return checks, failed, cannot, red, missing, failed_names
 
 
 def main(argv=None):
@@ -676,9 +770,11 @@ def main(argv=None):
     ap.add_argument("--red-ref", default=RED_REF)
     ap.add_argument("--controller", choices=("branch", "installed"), default="branch",
                     help="branch: this checkout's controller files, placed as scripts/install.sh does (default)")
-    ap.add_argument("--sender", choices=(SENDER_CORE, SENDER_CGROUP), default=SENDER_CORE,
+    ap.add_argument("--sender", choices=(SENDER_CORE, SENDER_CGROUP, SENDER_SIMRADIO), default=SENDER_CORE,
                     help="core-route: the core -> gale-rx -> gale-key route (default); controller-cgroup: a process the "
-                         "test moves into the running gale-rx.service's control group sends the order (see above)")
+                         "test moves into the running gale-rx.service's control group sends the order; "
+                         "core-route-simradio: the core -> gale-rx -> gale-key route with gale-rx's one drop-in "
+                         "(--test-fakes, a fixture conf, the T1 stand's simulated radio; see above)")
     ap.add_argument("--nbd", default="/dev/nbd7", help="the fixed nbd device of the fixture step; must be free")
     ap.add_argument("--mem", type=int, default=4096)
     ap.add_argument("--smp", type=int, default=2)
@@ -745,14 +841,14 @@ def main(argv=None):
             code = EXIT_CANNOT
         if os.path.exists(overlay) and not o.keep_overlay and state != "still running":
             os.remove(overlay)
-    checks, failed, cannot, red, missing = report(share, o.red, o.sender)
+    checks, failed, cannot, red, missing, failed_names = report(share, o.red, o.sender)
     if cannot:
         say(f"CANNOT RUN: {cannot}")
         code = EXIT_CANNOT
     if code == EXIT_PASS and missing:
         say("CANNOT RUN: the guest's record lacks required checks: " + "; ".join(missing))
         code = EXIT_CANNOT
-    if o.red and red and code == EXIT_FAIL:
+    if o.red and red and code == EXIT_FAIL and o.sender != SENDER_SIMRADIO:
         say("red run: gale-key's journal shows the refusal of the controller's order; the exit is 1 at the accept check"
             if o.sender == SENDER_CORE else
             "red run: gale-key's journal shows the refusal of the order from gale-rx.service's control group; the exit is 1 "
@@ -761,6 +857,18 @@ def main(argv=None):
         code = EXIT_FAIL if failed else EXIT_CANNOT
     if code == EXIT_FAIL and not failed:
         code = EXIT_CANNOT
+    if o.sender == SENDER_SIMRADIO and o.red and code == EXIT_FAIL:
+        # A valid red (auditor condition 4): the RED line, every required check of a red run present, and the one failed
+        # check the green accept check. If the accept after the restart of the old gale-key failed or is missing, or
+        # anything else failed, the red could come from something else in the setup: never a valid red.
+        if red and not missing and failed_names == {SIMRADIO_ACCEPT}:
+            say("red run: gale-key's status stayed unresolved and the core's order was refused with the old words; after "
+                "systemctl restart gale-key.service the same order was accepted; the exit is 1 at the accept check")
+        else:
+            say("CANNOT RUN: not a valid red: " + ("no RED line; " if not red else "")
+                + (f"missing: {'; '.join(missing)}; " if missing else "")
+                + f"failed: {'; '.join(sorted(failed_names)) or 'none'}")
+            code = EXIT_CANNOT
     word = {EXIT_PASS: "PASS", EXIT_FAIL: "FAIL", EXIT_CANNOT: "CANNOT RUN"}[code]
     say(f"{word} ({checks} checks, {failed} failed, {time.monotonic() - t0:.0f} s; records in {share})")
     return code

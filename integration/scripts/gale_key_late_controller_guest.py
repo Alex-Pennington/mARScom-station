@@ -52,6 +52,38 @@ of step 5 are then still refused. In red, the order from the process in gale-rx.
 the result line is CGROUP_RED_LINE. The sender is the test, not gale-rx's code. So this mode does not prove that
 gale-rx's own code sends the order, nor the core -> gale-rx route (that needs a radio, or gale-rx's --test-fakes,
 which is not used).
+
+The core-route-simradio mode (run.json "sender": "core-route-simradio", the host half's --sender core-route-simradio)
+runs the core -> gale-rx -> gale-key route with the real installed gale-rx.service, the real core, the real gale-key
+and the real systemd. It is the T1 stand's pattern (tests/rt_stand.py: gale-rx with --test-fakes and a --private
+directory of its own, :704-705; its gale-rx.conf keys, :663-689; its gale-rx env, :692-694), applied to the installed
+unit with ONE drop-in, DROP_IN_FILE in /etc/systemd/system/gale-rx.service.d/:
+  [Service]
+  ExecStart=
+  ExecStart=/usr/bin/python3 -I <installed tree>/tools/gale_rx.py --test-fakes --private FIXTURE run
+  Environment=GALE_RX_ASOUND=... GALE_RX_AMIXER, FAKE_AMIXER_STATE, GALE_RX_ARECORD, GALE_RX_WORK,
+              FAKE_ARECORD_STATE, FAKE_ARECORD_LOG (FIXTURE_ENV, each under FIXTURE)
+ExecStart is reset because --test-fakes is an option before the subcommand (tools/gale_rx.py:11271-11273). The
+installed gale_rx.py runs directly, with no rx_guard.py. User, Group and every other unit setting stay, and the check
+of the drop-in compares them. FIXTURE's gale-rx.conf is the installed one (~/.local/share/greybeard-ale/private/
+rx-sched/gale-rx.conf, scripts/install.sh:86-87) with its "radio = none" line left out (gale-rx reads radio from that
+file only, not from the unit's environment: tools/gale_rx.py:375-381, :828-835; with radio = none it refuses every
+step, :4403, and opens no SIS, :6791-6792), and any installed line of a FIXTURE_KEYS key replaced by the stand's value.
+The installed file is not changed. The sockets stay the installed ones: no gale-key-socket and no control-socket from
+the stand. The simulated radio is the stand's FT-897D simulator (tests/test_gale_rx.py FakeFT897, started as
+tests/rt_stand.py:637 does), as its own process (gale_key_late_controller_simradio.py). It is the far side only, writes
+no result and decides no check. gale-key gets nothing of this: no --test-fakes, no GALE_KEY_* name, and its
+/proc cmdline and environ names are logged and checked. Red and green use the same drop-in, fixture and simulator:
+only gale_key.py differs (its sha256 is in both records).
+Its sequence, after steps 1 to 3: gale-key's identity; gale-rx.service started late (systemctl cat and its ControlGroup
+logged before and after); 5 s with no order, then gale-key's status must show the controller found by itself (red: still
+unresolved, with the old reason); then the core's step_prepare of ptt_line_clear must be accepted with a prepare id and
+gale-key's confirm phrase. Refused for any other reason, the exact words are recorded and the run is CANNOT RUN. In red
+the order is refused with the old words (d90913f^:tools/gale_key.py:2264-2265, OLD_WORDS), the result SIMRADIO_RED_LINE
+is written, gale-key.service is restarted, and the same order must then be accepted. Then the other senders, with gale-key
+having found the controller, are refused with "the peer does not run in gale-rx.service", and nothing is keyed. The order
+is never confirmed. Its limits: a VM, a simulated radio, gale-rx's identity checks partly off under --test-fakes
+(tools/gale_rx.py:11117), no reboot of the whole machine.
 """
 import errno
 import hashlib
@@ -83,6 +115,23 @@ CGROUP_PREFIX = "controller-cgroup mode: "
 CGROUP_RED_LINE = ("RED (controller-cgroup mode): gale-rx.service started, the order from a process in its control group "
                    "still refused")
 CGROUP_FS = "/sys/fs/cgroup"
+# The third mode (run.json "sender": "core-route-simradio"): the core -> gale-rx -> gale-key route, with the one
+# gale-rx drop-in of the T1 stand's pattern (see the docstring). Its checks all carry SIMRADIO_PREFIX.
+SENDER_SIMRADIO = "core-route-simradio"
+SIMRADIO_PREFIX = "core-route-simradio mode: "
+SIMRADIO_RED_LINE = ("RED (core-route-simradio mode): gale-rx.service started, gale-key's status stays unresolved and "
+                     "the core's order is refused with the old words")
+DROP_IN_DIR = "/etc/systemd/system/gale-rx.service.d"
+DROP_IN_FILE = DROP_IN_DIR + "/90-lateproof-simradio.conf"
+RX_CONF_INSTALLED = os.path.expanduser("~/.local/share/greybeard-ale/private/rx-sched/gale-rx.conf")  # install.sh:86-87
+FIXTURE = os.path.expanduser("~/lateproof-148-rxfix")  # gale-rx's --private in this mode (rt_stand's p("priv"))
+SIM = "gale_key_late_controller_simradio.py"
+LATE_STATUS_WAIT_S = 5.0  # auditor condition 3: after the late start, this long, then the status with no order
+# The old file's refusal (d90913f^:tools/gale_key.py:2264-2265, no_cgroup_why): both pieces must be in the reason.
+OLD_WORDS = ("when gale-key started", "then restart gale-key")
+PEER_WORDS = "the peer does not run in " + "gale-rx.service"  # tools/gale_key.py:3442 (auditor condition 6)
+# Names that are gale-rx's fake environment, or gale-key's own fake hooks: none may be in gale-key's environ.
+FAKE_ENV_PREFIXES = ("GALE_KEY_", "GALE_RX_", "FAKE_")
 INSTALLED_KEY = "/usr/local/lib/greybeard-ale/gale_key.py"
 INSTALL_BASE = os.path.expanduser("~/.local/share/marscom-install")     # scripts/install.sh BASE
 INSTALL_RECORD = os.path.expanduser("~/.local/state/marscom-install/installed.record")
@@ -468,6 +517,11 @@ def body(c, share, conf):
     if unit_show(GALE_KEY_UNIT, "ActiveState").get("ActiveState") == "active":
         raise CannotRun(f"{GALE_KEY_UNIT} runs already: the image is not the fresh one this test needs")
     install(c, share, conf)
+    simradio = None
+    if conf.get("sender", SENDER_CORE) == SENDER_SIMRADIO:
+        # Before gale-key starts: the simulated radio, the fixture and gale-rx's one drop-in (gale-rx stays stopped
+        # from step 3 until its late start). The simulator ends with this process in any case (its stdin closes).
+        simradio = simradio_setup(c, share)
 
     # -- 3. the controller stopped, then gale-key started --
     sudo("systemctl", "stop", CONTROLLER_UNIT)
@@ -518,6 +572,12 @@ def body(c, share, conf):
 
     if conf.get("sender", SENDER_CORE) == SENDER_CGROUP:
         return controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad)
+    if simradio is not None:
+        try:
+            return simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, simradio)
+        finally:
+            simradio.close()
+            c.note("the simulated radio ended", pid_gone=not os.path.exists(f"/proc/{simradio.pid}"))
 
     # -- 4. the controller started with systemctl: its next order is accepted, gale-key not restarted --
     events0 = len(gale_key_events())  # every event before this line was logged before gale-rx started
@@ -858,6 +918,414 @@ def controller_cgroup_route(c, conf, unit, why, ident, last_key_ns, user_bad):
     return still_refused(c, unit, why, last_key_ns, user_bad)
 
 
+# ---- the core-route-simradio mode (run.json "sender": "core-route-simradio") ---------------------------------
+# The docstring says what it is. Everything gale-rx gets here is the T1 stand's (tests/rt_stand.py), cited key by key:
+# the keys of its gale-rx.conf that this route needs (FIXTURE_KEYS), the fake environment of its gale-rx
+# (FIXTURE_ENV), its fake sound cards, amixer, arecord and schedule files (simradio_fixture), and its simulated radio
+# (gale_key_late_controller_simradio.py). The sockets stay the installed ones (auditor, second answer, limit 1).
+
+TREE_EXTRACT = os.path.expanduser("~/lateproof-148-tree")  # install()'s extract of the shipped tree
+
+# (key, value or None for the simulator's pty, where the T1 stand sets it). Installed lines with these keys, and the
+# radio line, are left out of the fixture conf; every other installed line is kept as it is.
+FIXTURE_KEYS = (
+    ("cat-port", None, "tests/rt_stand.py:673 (cat-port: the simulated radio's pty)"),
+    ("cat-baud", "4800", "tests/rt_stand.py:673"),
+    ("scu17-serial", "TEST0000", "tests/rt_stand.py:686"),
+    ("audio-card", "CODEC", "tests/rt_stand.py:686"),
+    ("decode", "no", "tests/rt_stand.py:687"),
+    ("decode-unit", "none", "tests/rt_stand.py:687"),
+    ("mover-unit", "no", "tests/rt_stand.py:687"),
+    ("schedule-host", "local", "tests/rt_stand.py:687"),
+    ("schedule-path", os.path.join(FIXTURE, "sched"), "tests/rt_stand.py:687"),
+    ("store", os.path.join(FIXTURE, "store"), "tests/rt_stand.py:688"),
+    ("terminal", "rt-lp148", "tests/rt_stand.py:688 (rt-<tag>; an invented tag)"),
+    ("min-free-gb", "0", "tests/rt_stand.py:688"),
+    # The stand names its own core's unit and API port (tests/rt_stand.py:689); here the installed core's: its user
+    # unit (scripts/station_radio.py:48, set as scripts/station_radio.py:593 sets it) and its line API port (CORE_API).
+    ("core-unit", CORE_UNIT, "tests/rt_stand.py:689; value scripts/station_radio.py:48"),
+    ("core-port", str(CORE_API[1]), "tests/rt_stand.py:689; value tools/fresh_station.py INSTALLED_API_PORT"),
+)
+# Not taken from the stand, on purpose: gale-key-socket and control-socket (auditor limit 1: the installed
+# /run/gale-key/key.sock and the unit's GALE_RX_CONTROL_SOCKET stay), live-socket, scanner-socket, services-dir,
+# radio-table, channels-dir, host-conf (the installed tables and gale-key.conf stay), claim-max-s, ale-*, s5066-*.
+
+# gale-rx's fake environment, tests/rt_stand.py:692-694 (the gale-rx names only; the stand's GALE_KEY_*, RT_*, aplay,
+# tx-file, PATH, TMPDIR and table names are not taken: they are not gale-rx's, or the installed ones stay).
+FIXTURE_ENV = (
+    ("GALE_RX_ASOUND", os.path.join(FIXTURE, "asound")),
+    ("GALE_RX_AMIXER", os.path.join(FIXTURE, "bin", "amixer")),
+    ("FAKE_AMIXER_STATE", os.path.join(FIXTURE, "amixer.json")),
+    ("GALE_RX_ARECORD", os.path.join(FIXTURE, "bin", "arecord")),
+    ("GALE_RX_WORK", os.path.join(FIXTURE, "work")),
+    ("FAKE_ARECORD_STATE", os.path.join(FIXTURE, "arecord.state")),
+    ("FAKE_ARECORD_LOG", os.path.join(FIXTURE, "arecord.jsonl")),
+)
+# The unit's properties that the drop-in must not change (it changes ExecStart and adds Environment only).
+RX_UNIT_KEPT = ("User", "Group", "SupplementaryGroups", "Slice", "RuntimeDirectory", "RuntimeDirectoryMode",
+                "Restart", "RestartUSec", "RestartPreventExitStatus", "TimeoutStopUSec", "NoNewPrivileges",
+                "WorkingDirectory", "FragmentPath", "StartLimitIntervalUSec", "StartLimitBurst", "Type")
+
+
+def repo_literal(path, name):
+    """The value of the top-level string assignment `name` in the shipped file at path, by its syntax tree."""
+    import ast
+    tree = ast.parse(open(path, encoding="utf-8").read())
+    for n in tree.body:
+        if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in n.targets):
+            return ast.literal_eval(n.value)
+    raise CannotRun(f"{name} is not a top-level literal of {path}")
+
+
+class SimRadio:
+    """The simulated radio, its own process (gale_key_late_controller_simradio.py), started by the test as the station
+    user. It reports its pid and its pty; it ends when its stdin gets a line or closes."""
+
+    def __init__(self, share):
+        import select
+        self.err = open(os.path.join(share, "simradio.stderr"), "ab")
+        self.p = subprocess.Popen([sys.executable, "-I", os.path.join(share, SIM), "--tests",
+                                   os.path.join(TREE_EXTRACT, "tests"), "--tools", os.path.join(TREE_EXTRACT, "tools")],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err)
+        fd, buf, end = self.p.stdout.fileno(), b"", time.monotonic() + 30
+        while b"\n" not in buf:
+            left = end - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                raise CannotRun("the simulated radio gave no line within 30 s (see simradio.stderr in the share)")
+            d = os.read(fd, 4096)
+            if not d:
+                raise CannotRun(f"the simulated radio ended (exit {self.p.poll()}; see simradio.stderr in the share)")
+            buf += d
+        try:
+            first = json.loads(buf.split(b"\n", 1)[0])
+        except ValueError:
+            raise CannotRun("the simulated radio's first line is not JSON") from None
+        self.pid, self.pty = first.get("sim_pid"), first.get("pty")
+        if self.pid != self.p.pid or not (isinstance(self.pty, str) and re.fullmatch(r"/dev/pts/[0-9]+", self.pty)):
+            raise CannotRun(f"the simulated radio did not report its own pid and a pty ({first!r})")
+
+    def close(self):
+        try:
+            self.p.stdin.write(b"quit\n")
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+            self.p.wait(10)
+        self.err.close()
+
+
+def fixture_conf(installed, pty):
+    """(text, left_out): the installed gale-rx.conf with its radio line and the lines of FIXTURE_KEYS left out, then
+    FIXTURE_KEYS. left_out lists the installed lines the fixture does not carry (key = value, as installed)."""
+    own = {k for k, _v, _w in FIXTURE_KEYS}
+    kept, left_out = [], []
+    for ln in installed.splitlines():
+        key = ln.split("=", 1)[0].strip().lower() if "=" in ln and not ln.lstrip().startswith("#") else None
+        if key == "radio" or key in own:
+            left_out.append(ln.strip())
+        else:
+            kept.append(ln)
+    head = ["# The late-controller test's gale-rx fixture (core-route-simradio mode), the T1 stand's pattern",
+            "# (tests/rt_stand.py): the installed gale-rx.conf without its radio line, then the stand's keys."]
+    tail = [f"{k} = {pty if v is None else v}" for k, v, _w in FIXTURE_KEYS]
+    return "\n".join(head + kept + tail) + "\n", left_out
+
+
+def simradio_fixture(pty):
+    """gale-rx's --private fixture directory: its gale-rx.conf (fixture_conf), and the T1 stand's fake cards, amixer,
+    arecord and schedule files. Returns (conf text, installed lines left out)."""
+    if os.path.lexists(FIXTURE):
+        raise CannotRun(f"{FIXTURE} is there already: this is not a fresh overlay")
+    try:
+        installed = open(RX_CONF_INSTALLED, encoding="utf-8").read()
+    except OSError as e:
+        raise CannotRun(f"the installed gale-rx.conf ({RX_CONF_INSTALLED}) cannot be read: {type(e).__name__}") from None
+    if not re.search(r"(?m)^\s*radio\s*=\s*none\s*$", installed):
+        raise CannotRun("the installed gale-rx.conf does not say radio = none: not the fresh station image this mode is for")
+    os.makedirs(FIXTURE, mode=0o700)
+    os.chmod(FIXTURE, 0o700)
+    for d in ("bin", "work", "store", "sched/net_plans"):
+        os.makedirs(os.path.join(FIXTURE, d), exist_ok=True)
+
+    def put(rel, text, mode):
+        path = os.path.join(FIXTURE, rel)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(path, mode)
+    # The cards as the stand writes them (tests/rt_stand.py:614-623): CODEC, a USB card with capture and playback,
+    # and FAKECARD with no PCM; each id a link to its cardN directory.
+    for n, (card, streams, usb) in enumerate((("CODEC", ("pcm0c", "pcm0p"), True), ("FAKECARD", (), False))):
+        os.makedirs(os.path.join(FIXTURE, "asound", f"card{n}"), exist_ok=True)
+        put(f"asound/card{n}/id", card + "\n", 0o644)
+        for stream in streams:
+            os.makedirs(os.path.join(FIXTURE, "asound", f"card{n}", stream), exist_ok=True)
+        if usb:
+            put(f"asound/card{n}/usbid", "0d8c:0014\n", 0o644)
+        os.symlink(f"card{n}", os.path.join(FIXTURE, "asound", card))
+    tests = os.path.join(TREE_EXTRACT, "tests")
+    put("bin/amixer", repo_literal(os.path.join(tests, "rt_stand.py"), "FAKE_AMIXER"), 0o755)         # rt_stand.py:625
+    put("bin/arecord", repo_literal(os.path.join(tests, "test_gale_rx.py"), "FAKE_ARECORD"), 0o755)  # rt_stand.py:626
+    put("sched/net_schedule.txt", "# DAY HHMM(Zulu) PLAN MODE -- T1 stand\nMON 0001 local/net_plans/scan.plan scan\n",
+        0o644)                                                                                       # rt_stand.py:630
+    put("sched/net_plans/scan.plan", "# scan plan\nrate 8000000\nbw_khz 7000\ndwell 30\nwindow 7000000 7100000\n",
+        0o644)                                                                                       # rt_stand.py:631
+    text, left_out = fixture_conf(installed, pty)
+    put("gale-rx.conf", text, 0o600)
+    return text, left_out
+
+
+def unit_argv(unit):
+    """The argv of a unit's one ExecStart, from systemctl show."""
+    ex = unit_show(unit, "ExecStart").get("ExecStart", "")
+    if ex.count("argv[]=") != 1:
+        raise CannotRun(f"{unit} has not exactly one ExecStart: {ex[:300]}")
+    return ex.split("argv[]=", 1)[1].split(" ;", 1)[0].split(), ex
+
+
+def rx_unit_log(c, when):
+    """Auditor condition 2 and limit 2: systemctl cat gale-rx.service (with the drop-in) and
+    systemctl show -p ControlGroup -p User -p ExecStart gale-rx.service, recorded whole."""
+    cat = run(["systemctl", "cat", CONTROLLER_UNIT], check=False)
+    show = run(["systemctl", "show", "-p", "ControlGroup", "-p", "User", "-p", "ExecStart", CONTROLLER_UNIT], check=False)
+    cg = run(["systemctl", "show", "-p", "ControlGroup", "--value", CONTROLLER_UNIT], check=False)
+    c.note(f"gale-rx.service {when}", systemctl_cat=cat.stdout, systemctl_show=show.stdout,
+           control_group=cg.stdout.strip())
+    return cat.stdout, cg.stdout.strip()
+
+
+def simradio_setup(c, share):
+    """The simulated radio started, gale-rx's fixture written, and gale-rx's one drop-in installed, with
+    daemon-reload. Nothing of it touches gale-key's unit. Returns the running SimRadio."""
+    argv, ex = unit_argv(CONTROLLER_UNIT)
+    rx = os.path.join(TREE, "tools", "gale_rx.py")
+    if argv != ["/usr/bin/python3", "-I", rx, "run"]:
+        raise CannotRun(f"{CONTROLLER_UNIT}'s ExecStart is not scripts/install.sh's (install.sh:1386): {ex[:300]}")
+    if os.path.lexists(DROP_IN_DIR):
+        raise CannotRun(f"{DROP_IN_DIR} is there already: this is not a fresh station image")
+    kept0 = unit_show(CONTROLLER_UNIT, *RX_UNIT_KEPT)
+    env0 = unit_show(CONTROLLER_UNIT, "Environment").get("Environment", "").split()
+    unit_text = open(f"/etc/systemd/system/{CONTROLLER_UNIT}", encoding="utf-8").read()
+    sim = SimRadio(share)
+    c.note("the simulated radio started (the far side only: tests/test_gale_rx.py FakeFT897, as tests/rt_stand.py:637 "
+           "starts it)", pid=sim.pid, pty=sim.pty, runner_sha256=sha256(os.path.join(share, SIM)))
+    conf_text, left_out = simradio_fixture(sim.pty)
+    exec_start = " ".join(argv[:3] + ["--test-fakes", "--private", FIXTURE, "run"])
+    drop_in = ("# The late-controller test's one drop-in (core-route-simradio mode), the T1 stand's pattern\n"
+               "# (tests/rt_stand.py:704-705: gale-rx with --test-fakes and --private; its env :692-694). The installed\n"
+               "# gale_rx.py runs directly. Only ExecStart (reset, with --test-fakes before run) and Environment change.\n"
+               "[Service]\nExecStart=\nExecStart=" + exec_start + "\n"
+               + "".join(f"Environment={k}={v}\n" for k, v in FIXTURE_ENV))
+    tmp = os.path.join(FIXTURE, "dropin.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(drop_in)
+    sudo("install", "-d", "-m", "755", DROP_IN_DIR)
+    sudo("install", "-m", "644", tmp, DROP_IN_FILE)
+    os.remove(tmp)
+    sudo("systemctl", "daemon-reload")
+    c.note("run header: the simulated-radio fixture (core-route-simradio mode)",
+           limits="a VM; a simulated radio (the far side of gale-rx only); gale-rx's identity checks partly off under "
+                  "--test-fakes (tools/gale_rx.py:11117: a port refusal that starts with --test-fakes passes); no reboot "
+                  "of the whole machine",
+           drop_in_path=DROP_IN_FILE, drop_in=drop_in, fixture_dir=FIXTURE, fixture_conf=conf_text,
+           installed_conf=RX_CONF_INSTALLED, installed_lines_left_out=left_out,
+           fixture_keys={k: w for k, _v, w in FIXTURE_KEYS}, env_names=[k for k, _v in FIXTURE_ENV])
+    cat, _cg = rx_unit_log(c, "with the drop-in, before the late start")
+    argv1, _ex1 = unit_argv(CONTROLLER_UNIT)
+    kept1 = unit_show(CONTROLLER_UNIT, *RX_UNIT_KEPT)
+    env1 = unit_show(CONTROLLER_UNIT, "Environment").get("Environment", "").split()
+    added = [f"{k}={v}" for k, v in FIXTURE_ENV]
+    c.check("gale-rx.service with the one drop-in: the installed gale_rx.py runs directly with --test-fakes and "
+            "--private <fixture> before run, no guard; the unit file, User and every other unit setting unchanged, the "
+            "environment only added to",
+            argv1 == argv[:3] + ["--test-fakes", "--private", FIXTURE, "run"] and kept1 == kept0
+            and sorted(env1) == sorted(env0 + added) and unit_text in cat and drop_in in cat
+            and "rx_guard" not in cat,
+            exec_before=argv, exec_after=argv1, kept_before=kept0, kept_after=kept1,
+            env_names_before=[e.split("=", 1)[0] for e in env0], env_names_after=[e.split("=", 1)[0] for e in env1])
+    return sim
+
+
+def gale_key_identity(c):
+    """Auditor condition 1 and limit 3: gale-key's /proc/<MainPID>/cmdline, the NAMES of its environ (never a value),
+    and the sha256 of the installed gale_key.py."""
+    pid = unit_show(GALE_KEY_UNIT, "MainPID").get("MainPID", "0")
+    if not pid.isdigit() or pid == "0":
+        raise CannotRun(f"{GALE_KEY_UNIT} has no MainPID")
+    cmd = sudo("cat", f"/proc/{pid}/cmdline", check=False)
+    env = sudo("cat", f"/proc/{pid}/environ", check=False)
+    if cmd.returncode != 0 or env.returncode != 0:
+        raise CannotRun(f"/proc/{pid}/cmdline or environ of gale-key cannot be read")
+    argv = [a for a in cmd.stdout.split("\0") if a]
+    names = sorted({e.split("=", 1)[0] for e in env.stdout.split("\0") if e})  # names only: values are dropped here
+    key_sha = sha256(INSTALLED_KEY)
+    c.note("gale-key's process", main_pid=pid, cmdline=argv, environ_names=names, installed_gale_key=INSTALLED_KEY,
+           installed_gale_key_sha256=key_sha)
+    c.check("gale-key runs the installed gale_key.py without --test-fakes and without GALE_KEY_TEST_CONTROLLER_CGROUP "
+            "(/proc/<MainPID>/cmdline and environ names)",
+            INSTALLED_KEY in argv and "--test-fakes" not in argv and "GALE_KEY_TEST_CONTROLLER_CGROUP" not in names,
+            cmdline=argv, environ_names=names, installed_gale_key_sha256=key_sha)
+    c.check("no name of gale-rx's fake environment reaches gale-key (no GALE_KEY_*, GALE_RX_* or FAKE_* name in its "
+            "environ)", not [n for n in names if n.startswith(FAKE_ENV_PREFIXES)], environ_names=names)
+
+
+def core_order():
+    """The core's step_prepare of ptt_line_clear: (reply or None, error name or None, accepted)."""
+    rep, err = None, None
+    try:
+        rep = ask_core({"cmd": "step_prepare", "step": STEP})
+    except (OSError, ValueError) as e:
+        err = type(e).__name__
+    accepted = (isinstance(rep, dict) and rep.get("ok") is True and bool(rep.get("prepare_id"))
+                and bool((rep.get("confirm") or {}).get("phrase")))
+    return rep, err, accepted
+
+
+def shown_core(rep):
+    return {k: (rep or {}).get(k) for k in ("ok", "reason", "error", "step", "prepare_id", "confirm", "exit")}
+
+
+def simradio_route(c, conf, unit, why, ident, last_key_ns, user_bad, sim):
+    red = conf["mode"] == "red"
+    gale_key_identity(c)
+
+    # -- 4. gale-rx.service started late, with its drop-in --
+    rx_unit_log(c, "before the late start")
+    events0 = len(gale_key_events())  # every event before this line was logged before gale-rx started
+    n_before = len(refusals())
+    sudo("systemctl", "start", CONTROLLER_UNIT)
+
+    def rx_up():
+        s = unit_show(CONTROLLER_UNIT, "ActiveState", "ControlGroup", "MainPID")
+        return s.get("ActiveState") == "active" and bool(s.get("ControlGroup")) and s.get("MainPID") not in (None, "", "0")
+    try:
+        wait(f"{CONTROLLER_UNIT} active with a ControlGroup", rx_up, CONTROLLER_UP_S)
+    except CannotRun:
+        rx_unit_log(c, "did not come up")
+        j = sudo("journalctl", "-u", CONTROLLER_UNIT, "-b", "-o", "cat", "--no-pager", "-n", "40", check=False)
+        c.note("gale-rx.service's journal (it did not come up: a setup fault, never red or green)", tail=j.stdout[-3000:])
+        raise
+    rx0 = unit_show(CONTROLLER_UNIT, "ActiveState", "ControlGroup", "MainPID", "InvocationID", "NRestarts")
+    main_cg = proc_cgroup(rx0.get("MainPID"))
+    _cat, cg_after = rx_unit_log(c, "after the late start")
+    c.check("gale-rx.service started with systemctl: active, with a control group, its MainPID in it",
+            rx0.get("ActiveState") == "active" and bool(cg_after) and main_cg == cg_after,
+            control_group=cg_after, main_pid_cgroup=main_cg)
+
+    # -- auditor condition 3: wait, then gale-key's status with NO order sent --
+    time.sleep(LATE_STATUS_WAIT_S)
+    st = ask_unix(KEY_SOCK, {"cmd": "status"})
+    ctl_why = [w for w in (st.get("why_not") or []) if isinstance(w, str) and unit and unit in w]
+    sent_none = len(refusals()) == n_before  # no order reached gale-key meanwhile
+    ev = gale_key_events()[events0:]
+    if not red:
+        c.check(f"{LATE_STATUS_WAIT_S:g} s after gale-rx started, with no order sent: gale-key's status shows its control "
+                "group resolved, and why_not carries no reason about the controller",
+                st.get("controller_cgroup") == "resolved" and not ctl_why and sent_none,
+                controller_cgroup=st.get("controller_cgroup"), why_not=st.get("why_not"), orders_refused_meanwhile=not sent_none)
+        c.check("gale-key logged controller-found after gale-rx started, before any order",
+                [e for e, _f in ev].count("controller-found") == 1 and "order-refused" not in [e for e, _f in ev],
+                events_since_start=[e for e, _f in ev])
+    else:
+        c.check(f"red: {LATE_STATUS_WAIT_S:g} s after gale-rx started, with no order sent: gale-key's status still shows "
+                "its control group unresolved, why_not still gives the old reason",
+                st.get("controller_cgroup") == "unresolved" and bool(ctl_why) and all(w in ctl_why[0] for w in OLD_WORDS),
+                controller_cgroup=st.get("controller_cgroup"), why_not=st.get("why_not"))
+
+    # -- the controller ready for the core: SIS open, the core's control group known --
+    def controller_ready():
+        s = ask_unix(RX_SOCK, {"cmd": "status"})
+        sis_ = s.get("sis") or {}
+        return s.get("ok") is True and sis_.get("why") == "" and bool(sis_.get("sockets"))
+    try:
+        wait("the controller up, with the core's control group known (status.sis)", controller_ready, CONTROLLER_UP_S)
+    except CannotRun:
+        try:
+            s = ask_unix(RX_SOCK, {"cmd": "status"})
+            c.note("the controller's status (not ready for the core: a setup fault, never red or green)",
+                   ok=s.get("ok"), sis=s.get("sis"), no_radio=s.get("no_radio"), why_not=s.get("why_not"))
+        except (OSError, ValueError) as e:
+            c.note("the controller's status", error=type(e).__name__)
+        raise
+
+    # -- auditor condition 5: the core's order; accepted means a prepare id and gale-key's confirm phrase --
+    n2 = len(refusals())
+    rep, core_err, accepted = core_order()
+    gk_refused = [] if accepted else new_refusals(n2, 10, contains="orders come from the station controller only")
+    if red and not accepted:
+        gk_refused = [x for x in gk_refused if all(w in str(x.get("reason")) for w in OLD_WORDS)]
+    if not accepted and not gk_refused:
+        # Refused for another reason (no PTT port, no SIS, the fixture ...), or not by gale-key for the controller: the
+        # exact words are recorded and the run stops. It is never counted, in green or red.
+        c.note("the core's step_prepare reply (refused, not for the controller's control group)", reply=shown_core(rep),
+               error=core_err, gale_key_refusals=[x.get("reason") for x in refusals()[n2:]])
+        raise CannotRun("the core's order was not accepted and gale-key did not refuse it for the controller"
+                        + (" with the old words" if red else "") + f": {json.dumps(shown_core(rep), default=str)}"
+                        + (f" ({core_err})" if core_err else ""))
+    c.check("controller started: the core's order is accepted (a prepare id and gale-key's confirm phrase), gale-key "
+            "refused none", accepted and not new_refusals(n2, 0),
+            reply=shown_core(rep), core_error=core_err, gale_key_refused=[x.get("reason") for x in gk_refused])
+    if red and gk_refused:
+        c.result(SIMRADIO_RED_LINE, reasons=[x.get("reason") for x in gk_refused], core_reply=shown_core(rep))
+    now = unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts")
+    c.check("gale-key was not restarted before the core's order (MainPID, InvocationID, NRestarts)", now == ident,
+            before=ident, after=now)
+
+    if red:
+        # -- auditor condition 4: restart the OLD gale-key; the same order must now be accepted --
+        sudo("systemctl", "restart", GALE_KEY_UNIT)
+        wait("gale-key answers status after its restart", lambda: ask_unix(KEY_SOCK, {"cmd": "status"}).get("ok") is True, 60)
+        c.note("red: gale-key.service restarted", **unit_show(GALE_KEY_UNIT, "MainPID", "InvocationID", "NRestarts"))
+        gale_key_identity(c)
+        n3 = len(refusals())
+        rep2, err2, ok2 = core_order()
+        c.check("red: after systemctl restart gale-key.service, the same order from the core is accepted (a prepare id "
+                "and gale-key's confirm phrase)", ok2 and not new_refusals(n3, 0),
+                reply=shown_core(rep2), core_error=err2, gale_key_refused=[x.get("reason") for x in refusals()[n3:]])
+
+    # -- auditor condition 6: the other senders, AFTER gale-key found the controller --
+    st = ask_unix(KEY_SOCK, {"cmd": "status"})
+    if st.get("controller_cgroup") != "resolved":
+        raise CannotRun("gale-key has not found the controller: the other senders' refusals would prove nothing")
+    user = user_name()
+    senders = {
+        "a plain process": ([sys.executable, "-I", "-c", order_code()], None),
+        "a transient system unit": (["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
+                                     "-p", f"User={user}", "--unit=lateproof-not-controller",
+                                     sys.executable, "-I", "-c", order_code()], None),
+        "a transient user unit named gale-rx.service": (user_unit_cmd(), user_env()),
+    }
+    for who, (cmd, env) in senders.items():
+        name = f"after gale-key found the controller: an order from {who} is refused, '{PEER_WORDS}'"
+        if env is not None and user_bad:
+            c.cannot(f"{name}: {user_bad}")
+            continue
+        n4 = len(refusals())
+        rep3, cg, r = send_order(cmd, env=env)
+        if env is not None and (rep3 is None or not looks_like_user_unit(cg)):
+            c.cannot(f"{name}: the transient user unit did not run the order (sender cgroup {cg!r}): {r.stdout[-300:]}")
+            continue
+        logged = new_refusals(n4, 10, reason=reply_reason(rep3))
+        c.check(name, refused(rep3) and PEER_WORDS in str(rep3.get("reason")) and len(logged) == 1,
+                reply=rep3, exit=r.returncode, sender_cgroup=cg, journal_reasons=[x.get("reason") for x in logged],
+                out=None if rep3 is not None else r.stdout[-400:])
+
+    # -- nothing keyed; the order is never confirmed (its act, the typed CLEAR, is never sent) --
+    st = ask_unix(KEY_SOCK, {"cmd": "status"})
+    c.check("nothing keyed", st.get("keyed") is False and st.get("last_key_ns") == last_key_ns
+            and st.get("ptt_port") == "not held", keyed=st.get("keyed"), last_key_ns=st.get("last_key_ns"),
+            ptt_port=st.get("ptt_port"))
+    events = sorted({e for e, _f in gale_key_events()})
+    c.check("gale-key's journal has no key, held port, grant, step or marker event",
+            not [e for e in events if e in KEY_EVENTS], events=events)
+    if c.cannots:
+        return EXIT_CANNOT
+    return EXIT_FAIL if c.failed else EXIT_PASS
+
+
 def cgroup_v2_path_of(text):
     """The path of the one "0::" line of a /proc/<pid>/cgroup text, or None (as gale-key's cgroup_v2_path)."""
     got = [ln[3:] for ln in (text or "").split("\n") if ln.startswith("0::")]
@@ -870,10 +1338,12 @@ def main():
     try:
         conf = json.load(open(os.path.join(share, "run.json"), encoding="utf-8"))
         sender = conf.get("sender", SENDER_CORE)
-        if sender not in (SENDER_CORE, SENDER_CGROUP):
+        if sender not in (SENDER_CORE, SENDER_CGROUP, SENDER_SIMRADIO):
             raise CannotRun(f"run.json names an unknown sender {sender!r}")
         if sender == SENDER_CGROUP:
             c.prefix = CGROUP_PREFIX
+        if sender == SENDER_SIMRADIO:
+            c.prefix = SIMRADIO_PREFIX
         c.hosts = read_hosts(share, conf["hosts"])
         c.secrets = [h["addr"] for h in c.hosts]
         return body(c, share, conf)
