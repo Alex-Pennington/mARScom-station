@@ -30,15 +30,17 @@ sys.path.insert(0, os.path.join(REPO, "tools"))
 sys.path.insert(0, HERE)
 
 import gale_rx  # noqa: E402
-import radio_head  # noqa: E402
 
 PI_PROGRAMS = ("draws-send", "draws-txwav", "draws-ptt")
-# The limits that the program itself names. EMCON is asked each UNIT_CUT_EVERY_S while a frame is out, and a core that
-# gives no answer in CORE_STATUS_TIMEOUT_S counts as EMCON. Then one order goes to the Pi, whose first act is PTT off;
-# an order with no answer in CUT_HEDGE_S gets a second one beside it.
+# The limit from the act to PTT off: 1.0 + 0.5 + 1.0 s, by the program's own rule at the time of this test.
+# - 1.0 s: EMCON is asked this often while a frame is out (tools/gale_rx.py UNIT_CUT_EVERY_S).
+# - 0.5 s: a core that gives no answer in this time counts as EMCON (tools/gale_rx.py CORE_STATUS_TIMEOUT_S).
+# - 1.0 s: the allowance for the one order to the Pi, whose first act is PTT off. An order with no answer in this time
+#   gets a second one beside it (tools/radio_head.py CUT_HEDGE_S).
+# A plain number on purpose: a constant of the program that is made longer must not make this test softer.
 # F11 has the same limit: a core that is busy with F11 itself can give no answer in that time, and the controller's
 # question (emcon_refusal) then cuts with that cause. So F11 may name either cause; a core that is away only the one.
-CUT_LIMIT_S = gale_rx.UNIT_CUT_EVERY_S + gale_rx.CORE_STATUS_TIMEOUT_S + radio_head.CUT_HEDGE_S
+CUT_LIMIT_S = 2.5
 F11_CAUSES = (gale_rx.UNIT_CUT_ON, gale_rx.UNIT_CUT_UNKNOWN)
 AWAY_CAUSES = (gale_rx.UNIT_CUT_UNKNOWN,)
 QUIET_S = 12  # nothing may key for this long after a cut
