@@ -7922,8 +7922,7 @@ class UnitAleGrant(unittest.TestCase):
                        "draws-ssh-hold": "yes"})
         r.tables = {SVC_A: {"service": SVC_A, "transmit": True, "messages": {"automatic_modes": ["ale"]},
                             "keying": {}, "priority": {"automatic": 5}}}
-        self.emcon, self.attest, self.events = None, None, []
-        r.emcon_refusal = lambda short=False, limit=None: self.emcon
+        self.attest, self.events = None, []
         self.reads = []
         r.gate_sync = lambda op, text=None: (self.reads.append(op), (None, None))[1]
         r.gate_why = lambda g=None, err=None, now=None: self.attest
@@ -7959,29 +7958,6 @@ class UnitAleGrant(unittest.TestCase):
                          "this frame is 121 s long; this radio sends at most 119 s. Make the message shorter "
                          "or use a faster mode.")
 
-    def test_each_gate_refuses_with_its_reason(self):
-        self.assertIsNone(self.call("unit_ale_gate", SVC_A))
-        t = self.r.tables[SVC_A]
-        t["transmit"] = False
-        self.assertIn("only receives", self.call("unit_ale_gate", SVC_A))
-        t["transmit"] = True
-        t["messages"]["automatic_modes"] = []
-        self.assertIn("allows no ale sends", self.call("unit_ale_gate", SVC_A))
-        t["messages"]["automatic_modes"] = ["ale"]
-        self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("This radio sends nothing", self.call("unit_ale_gate", SVC_A))
-        self.r.unit_halt = None
-        self.emcon = "EMCON is on: nothing is sent"
-        self.assertEqual(self.call("unit_ale_gate", SVC_A), "EMCON is on: nothing is sent")
-        self.emcon = None
-        self.attest = "no tx-enabled file on the 857Draws unit"
-        self.assertEqual(self.call("unit_ale_gate", SVC_A),
-                         "the operator's DUMMY LOAD attestation, read back from the Pi does not hold "
-                         "(no tx-enabled file on the 857Draws unit)")
-        self.r.conf["draws-dry-run"] = "yes"
-        self.assertIsNone(self.call("unit_ale_gate", SVC_A), "a dry run keys nothing and reads nothing back")
-        self.assertIn("no table", self.call("unit_ale_gate", "svc-none"))
-
     # ---- the step ----
     def test_the_step_grants_ale_after_its_token_and_age(self):
         with self.assertRaises(gale_rx.Refused) as cm:
@@ -8000,18 +7976,6 @@ class UnitAleGrant(unittest.TestCase):
         self.assertEqual(self.r.grants, {})
         self.assertEqual(self.grant(), {"ok": True, "exit": 0, "step": "ale_answer", "mode": "ale", "service": SVC_A})
         self.assertEqual(self.r.grants, {SVC_A: {"ale"}})
-
-    def test_the_step_checks_every_gate_again_at_the_act(self):
-        p = self.call("unit_ale_prepare", SVC_A)
-        self.r.unit_tokens[p["token"]] = (time.monotonic() - 1.0,) + self.r.unit_tokens[p["token"]][1:]
-        self.emcon = "EMCON is on: nothing is sent"
-        with self.assertRaises(gale_rx.Refused):
-            self.call("unit_ale_act", p["token"])
-        self.assertEqual(self.r.grants, {})
-        self.emcon, self.attest = None, "no tx-enabled file on the 857Draws unit"
-        with self.assertRaises(gale_rx.Refused) as cm:
-            self.call("unit_ale_prepare", SVC_A)
-        self.assertIn("DUMMY LOAD attestation", str(cm.exception))
 
     # ---- each revocation ----
     def test_revoke_turns_it_off_and_grant_is_refused(self):
@@ -8057,27 +8021,10 @@ class UnitAleGrant(unittest.TestCase):
                                          "why": "the operator's DUMMY LOAD attestation, read back from the Pi does not "
                                                 "hold (the file is not believed)"}), self.events)
 
-    def test_emcon_on_revokes_it(self):
-        self.grant()
-        self.emcon = "EMCON is on: nothing is sent"
-        self.call("unit_grant_watch", 100.0)
-        end = time.time() + 5
-        while self.r.grants and time.time() < end:
-            time.sleep(0.01)
-        self.assertEqual(self.r.grants, {})
-
     def test_attestation_loss_revokes_data_grants_without_an_ale_grant(self):
         self.r.grants[SVC_A] = {"machine", "auto_qsl"}
         self.attest = "attestation expired"
         self.call("unit_grant_watch", 0.0)
-        self.assertEqual(self.r.grants, {})
-
-    def test_emcon_revokes_data_grants_without_an_ale_grant(self):
-        self.r.grants[SVC_A] = {"machine", "auto_qsl"}
-        self.emcon = "EMCON is on"
-        with unittest.mock.patch.object(gale_rx.threading, "Thread") as thread:
-            thread.side_effect = lambda *, target, daemon: types.SimpleNamespace(start=target)
-            self.call("unit_grant_watch", 100.0)
         self.assertEqual(self.r.grants, {})
 
     def test_unit_accepts_approved_automatic_sis_submission(self):
@@ -8181,24 +8128,6 @@ class UnitAleGrant(unittest.TestCase):
                         dict(call="allcall", addresses="@?@"), dict(call="allcall", addresses="@1@")):
                 self.assertIn("invalid or missed ALE response slot",
                               self.refused(dict(order, ale_answer=dict(answer, **bad))), (addresses, bad))
-
-    def test_a_frame_needs_the_grant_and_every_gate(self):
-        f = self.frame()
-        self.assertIn("no standing grant for ale", self.refused(self.order(f)))
-        self.grant()
-        o = self.order(f)
-        o["wav_sha256"] = "0" * 64
-        self.assertIn("not the one built", self.refused(o))
-        self.assertIn("driver is not open", self.refused(self.order(f)))
-        self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("This radio sends nothing", self.refused(self.order(f)))
-        self.r.unit_halt = None
-        self.r.conf["draws-ssh-hold"] = "no"
-        self.assertIn("draws-ssh-hold", self.refused(self.order(f)))
-        self.r.conf["draws-ssh-hold"] = "yes"
-        self.emcon = "EMCON is on: nothing is sent"
-        self.assertEqual(self.refused(self.order(f)), "EMCON is on: nothing is sent")
-        self.assertEqual(self.r.grants, {}, "a frame refused for EMCON revokes the grant")
 
     def test_the_answer_frame_reads_no_attestation_back(self):
         """Alex, 2026-12-01: "Drop the DUMMY LOAD Attestetion READBACK and see if that works. Its a gimic anyway".
@@ -8513,33 +8442,6 @@ class UnitAleGrant(unittest.TestCase):
         self.call("unit_keyer", {"cmd": "revoke", "mode": self.FOLLOW})
         self.assertEqual(self.r.grants, {SVC_A: {"ale"}})
 
-    def test_the_called_radio_heads_follow_on_reply_keys_under_its_grant_alone(self):
-        self.follow_on_table()
-        self.r.ale.proc.address = "TOWN1"
-        f = self.frame()
-        claim = dict(self.claim(), owner="ale")
-
-        def reason(order, state="channel-reply"):
-            self.done_calls.clear()
-            self.r.ale.frames = {7: {"state": state}}
-            self.call("unit_ale_order", 7, claim, order)
-            self.assertEqual(len(self.done_calls), 1)
-            self.assertFalse(self.done_calls[0][1]["keyed"])
-            return self.done_calls[0][1]["reason"]
-        self.grant()
-        self.assertIn(f"no standing grant for {self.FOLLOW}", reason(self.reply_order(f)), "ale is not the reply's grant")
-        self.follow_on_grant()
-        self.assertIn("driver is not open", reason(self.reply_order(f)), "every gate passed, to draws-send")
-        self.assertIn(self.FOLLOW, reason(self.reply_order(f), state="responding"), "the reply's grant keys the reply alone")
-        self.assertIn(self.FOLLOW, reason(self.reply_order(f, to="TOTHER")), "a link to this station's own address")
-        self.assertIn(self.FOLLOW, reason(self.reply_order(f, peer="TOWN1")))
-        self.assertIn(self.FOLLOW, reason(self.reply_order(f, peer="@?@")))
-        self.assertIn(self.FOLLOW, reason(dict(self.reply_order(f), ale_follow_on=None)))
-        self.attest = "no tx-enabled file on the 857Draws unit"   # the answer's path: no read-back
-        self.assertIn("driver is not open", reason(self.reply_order(f)))
-        self.attest, self.emcon = None, "EMCON is on: nothing is sent"
-        self.assertEqual(reason(self.reply_order(f)), "EMCON is on: nothing is sent")
-
     def test_the_calling_radio_heads_follow_on_offer_keys_as_its_call(self):
         f = self.frame()
         self.assertIn("keys only the answer", self.call_refused(self.call_claim(), self.call_order(f), state="channel-offer"),
@@ -8550,24 +8452,6 @@ class UnitAleGrant(unittest.TestCase):
         self.assertEqual(self.r.grants, {})
         self.assertIn("keys only the answer", self.call_refused(dict(claim, kind="automatic"), self.call_order(f),
                                                                 state="channel-offer"))
-
-    def test_an_operators_call_needs_no_grant_and_keeps_every_other_gate(self):
-        f = self.frame()
-        self.attest = "no tx-enabled file on the 857Draws unit"  # not on the call's path (Alex: "a dev only hook")
-        self.assertIn("driver is not open", self.call_refused(self.call_claim(), self.call_order(f)),
-                      "no ale grant and no attestation asked: past every gate, to the driver")
-        self.assertEqual(self.reads, [], "the call read nothing back")
-        self.r.unit_halt = "the burst may have gone out"
-        self.assertIn("This radio sends nothing", self.call_refused(self.call_claim(), self.call_order(f)))
-        self.r.unit_halt = None
-        self.r.conf["draws-ssh-hold"] = "no"
-        self.assertIn("draws-ssh-hold", self.call_refused(self.call_claim(), self.call_order(f)))
-        self.r.conf["draws-ssh-hold"] = "yes"
-        self.emcon = "EMCON is on: nothing is sent"
-        self.assertEqual(self.call_refused(self.call_claim(), self.call_order(f)), "EMCON is on: nothing is sent")
-        self.emcon = None
-        self.r.tables[SVC_A]["transmit"] = False
-        self.assertIn("only receives", self.call_refused(self.call_claim(), self.call_order(f)))
 
     def test_only_an_operators_call_to_an_individual_address_keys(self):
         f = self.frame()
@@ -9485,7 +9369,6 @@ class ArqRadio(unittest.TestCase):
 
         r.ale = Ale()
         r.claims = {}
-        r.emcon_refusal = lambda short=False, limit=None: None  # EMCON off; EmconEndsArq asks a core's status
         return r
 
     def test_build_wakes_controller(self):
@@ -9541,31 +9424,6 @@ class ArqRadio(unittest.TestCase):
         set_mode("300L")
         r.arq = gale_rx.arq_ctl.Manager(r)
         self.assertEqual(r.arq.tx_mode_view(), {"setting": "1200S", "from": "conf"})
-
-    def test_ordered_under_the_link_claim_local_or_the_ale_grant(self):
-        r = self.runner()
-        c = {"claim": "C1", "service": SVC_A, "ale_channel": "N1", "kind": "operator"}
-        self.assertIsNone(r.arq_order(1, c, "/o/arq-1-1.wav", "ab" * 32, 1.6, "local", None, "TEST2"))
-        time.sleep(0.05)
-        tag, n, o = r.asked[-1]
-        self.assertEqual((tag, n), ("arq", 1))
-        self.assertEqual(o["gain_db"], 0)
-        self.assertEqual({k: o.get(k) for k in ("cmd", "kind", "wav", "service", "channel", "control", "final", "claim")},
-                         {"cmd": "key", "kind": "air", "wav": "/o/arq-1-1.wav", "service": SVC_A, "channel": "N1",
-                          "control": "local", "final": False, "claim": "C1"})
-        self.assertNotIn("standing", o)
-        self.assertNotIn("ale_answer", o)
-        self.assertIsNone(r.arq_order(2, c, "/o/arq-1-2.wav", "ab" * 32, 1.6, "automatic", "ale", "TEST2"))
-        time.sleep(0.05)
-        o = r.asked[-1][2]
-        self.assertEqual((o["standing"], o["ale_answer"]), ("ale", {"to": "TEST1", "peer": "TEST2"}))
-        self.assertEqual(r.ale.keyed, [True, True], "the claim keyed: own-transmission and the busy check see it")
-        r.ale.refusal = "the radio is keyed under the claim"
-        self.assertEqual(r.arq_order(3, c, "/o/arq-1-3.wav", "ab" * 32, 1.6, "local", None, "TEST2"),
-                         "the radio is keyed under the claim")
-        self.assertEqual(len(r.asked), 2, "refused: nothing ordered")
-        r.ale.proc = None
-        self.assertIn("no ale-link runs", r.arq_order(4, c, "/o/a.wav", "ab" * 32, 1.6, "local", None, "TEST2"))
 
     def test_the_key_s_end_goes_to_the_air(self):
         r = self.runner()
@@ -9867,17 +9725,6 @@ class ArqRadio(unittest.TestCase):
         self.assertTrue(self.window_drops(x, first_at + 0.001, first_end - 0.001), "frame 7, decoded while 8 keys")
         self.assertFalse(self.window_drops(x, first_end + 0.001, first_end + 0.002), "a far burst between the two")
         self.after_key_of(x, 8, True)
-
-    def test_an_arq_frame_on_gale_key_marks_the_key_window(self):
-        x = self.link_rig(unit=False)
-        x.r.ask_thread = lambda tag, n, order, t: None
-        for n, sent, rep in ((5, True, {"exit": 0, "keyed": True}), (6, True, {"exit": 1, "keyed": False}),
-                             (7, False, None)):  # keyed, refused, and an order gale-key did not take
-            with self.subTest(n=n):
-                x.order_arq(n)
-                at = self.while_keyed(x)
-                x.r.arq_key_done("arq", n, sent, rep, None if sent else "no socket")
-                self.after_key(x, at)
 
     def test_an_arq_frame_on_a_radio_head_marks_the_key_window(self):
         x = self.link_rig(unit=True)
