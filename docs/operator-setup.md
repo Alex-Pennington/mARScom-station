@@ -161,7 +161,7 @@ is installed on this computer. Select the card, type Y, then finish and install.
 Do not transmit on the air before all these steps are done, in this order:
 
 1. Connect the radio to a dummy load. Restart the computer.
-2. Set the receive level and the transmit level on the **RADIO** screen.
+2. Set the receive level and the transmit drive on the **RADIO** screen.
 3. On the **STEPS** screen confirm **DUMMY LOAD** again.
 4. Select **Test the transmitter into the dummy load**. It must pass.
 

@@ -21,7 +21,7 @@ CALL_CONFLICT = "The station has a different call. Reopen setup and keep the act
 # What the person must do after another sound card: its levels are not those of the earlier card.
 CARD_STEPS = ("DO NOT TRANSMIT ON THE AIR before these steps are done, in this order:",
               "  1. Connect the radio to a dummy load. Restart the computer.",
-              "  2. Set the receive level and the transmit level on the RADIO screen.",
+              "  2. Set the receive level and the transmit drive on the RADIO screen.",
               "  3. On the STEPS screen, confirm DUMMY LOAD again.",
               '  4. In Station Setup, select "Test the transmitter into the dummy load". It must pass.')
 
@@ -350,8 +350,8 @@ class Review:
             if change:
                 self.card = self.snapshot["card"] = change
                 if change[1] not in system().audio_cards():
-                    self.conflicts.append(f"The sound card {change[1]} is not connected, or it cannot record and play. "
-                                          "Connect it, then apply again.")
+                    self.conflicts.append(f"The sound card {change[1]} is not connected, or it is not a USB card "
+                                          "with an input and an output. Connect it, then apply again.")
                 else:
                     try:
                         set_card(os.path.dirname(self.state.path), change[1], write=False)

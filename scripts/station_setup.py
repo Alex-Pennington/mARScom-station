@@ -387,7 +387,8 @@ class Editor(gs.Setup):
                 return
             n = s.choose(f"SOUND CARD OF THE RADIO\nNow: {now or '(empty)'}\nSelect the card of the radio.",
                          found, keep="no change",
-                         lines=[f"  {i}  {c}" + ("" if c in usable else "  (cannot record and play)")
+                         lines=[f"  {i}  {c}" + ("" if c in usable else
+                                                  "  (not a USB card with an input and an output)")
                                 for i, c in enumerate(found, 1)])
             if n is None or found[n] == now:
                 s.say("The sound card is not changed.")
@@ -395,7 +396,7 @@ class Editor(gs.Setup):
             new = found[n]
             if new in usable:
                 break
-            s.refused(f"the card {new} cannot record and play.", remedy)
+            s.refused(f"the card {new} is not a USB card with an input and an output.", remedy)
         s.say("", f"Sound card: {now or '(empty)'} -> {new}")
         if not s.confirm("Save this change?"):
             s.say("Nothing was changed.")
@@ -638,7 +639,7 @@ class Editor(gs.Setup):
             if sv.open_card_change(self.state) is not None:
                 self.screen.say("", *sv.CARD_OPEN)
             elif before and (stopped or after != before):
-                self.screen.say("", f"The radio now uses the sound card {after}.", *review.CARD_STEPS)
+                self.screen.say("", f"The sound card of the radio is now set to {after}.", *review.CARD_STEPS)
 
 
 def operate(args, screen):
