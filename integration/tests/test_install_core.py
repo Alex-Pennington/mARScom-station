@@ -2385,7 +2385,7 @@ class Migration(Base):
         self.assertEqual(self.snapshot(self.data("core")), self.old_data)
         self.assertNotIn("RequiresMountsFor", self.read(self.f.p(UNIT)))
 
-    def test_fixture_is_gangleris_layout(self):
+    def test_fixture_is_the_old_layout(self):
         """The fixture itself: a system unit with User=, enabled; a launcher with L= and no DB=;
         the core exec'd as MainPID with --db-dir L/core."""
         unit = self.read(self.f.p(UNIT))
@@ -2580,7 +2580,7 @@ class Migration(Base):
 
     def test_late_failure_rolls_back(self):
         """A failure at the last step (the DEPLOYED record cannot be written) rolls back too."""
-        if os.path.exists(self.lib("appliance-core.DEPLOYED")):  # Gangleri's installer writes none
+        if os.path.exists(self.lib("appliance-core.DEPLOYED")):
             os.remove(self.lib("appliance-core.DEPLOYED"))
         os.makedirs(self.lib("appliance-core.DEPLOYED"))
         r = self.refused(self.run_core(systemctl=True), "cannot write")
@@ -2689,7 +2689,7 @@ class Migration(Base):
         self.assertEqual(self.opt(self.running_args(), "--db-dir"), self.store("core"))
 
     def test_rollback_step_that_fails_is_mixed_state(self):
-        if os.path.exists(self.lib("appliance-core.DEPLOYED")):  # Gangleri's installer writes none
+        if os.path.exists(self.lib("appliance-core.DEPLOYED")):
             os.remove(self.lib("appliance-core.DEPLOYED"))
         os.makedirs(self.lib("appliance-core.DEPLOYED"))
         r = self.run_core(systemctl=True, extra_path=(self.badcp,))
