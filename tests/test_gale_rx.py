@@ -7646,10 +7646,11 @@ for _n in [n for n in vars(Controller) if n.startswith("test_")]:
 
 
 class BurstReceiver(Controller):
-    """station#4: a received burst's row in the private burst store names the receiver that heard it
-    and carries the S-meter of the controller's own CAT poll (rx-status-every-s) taken during it, or
-    says why not. The real gale-rx and burst_meta, the fake FT-897D on its pty (E7 answers S 5), a
-    burst message on the live socket as tools/live_110a.py sends it. No read is added for it."""
+    """station#4: a received burst's row in the private burst store names the receiver that heard it. It
+    carries the S-meter when a poll of the controller's own (rx-status-every-s, 60 s by default) fell inside
+    the burst; otherwise it gives the reason. The real gale-rx process and burst_meta; the radio is simulated
+    (the fake FT-897D on its pty, E7 answers S 5) and the poll runs each second here; the burst message goes
+    in on the live socket as tools/live_110a.py sends it. No CAT read is added for it."""
 
     def setUp(self):
         super().setUp()
