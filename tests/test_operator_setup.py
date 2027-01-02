@@ -931,6 +931,32 @@ class PttLine(Station):
             self.assertIn("They are saved, and not installed yet.", self.finish()[1])
 
 
+FAKE_SUDO = """#!/bin/bash
+# Runs the command as this user. It stops the change at command STOP_AT: "fail" ends it with an error before it runs,
+# "late" after it ran, "int" sends Ctrl+C to the program that called sudo. NO_PASSWORD: the person gives none.
+here=$(dirname "$0")
+if [[ $1 == -v || $* == "-n true" ]]; then
+    [[ $1 != -v ]] || echo asked >>"$here/asked"
+    [[ ! -e $here/NO_PASSWORD ]]; exit
+fi
+[[ $1 != -n ]] || shift
+echo "$*" >>"$here/commands"
+n=$(wc -l <"$here/commands")
+read -r how at 2>/dev/null <"$here/STOP_AT"
+[[ $how != fail || $n != "$at" ]] || exit 1
+[[ $1 == systemctl ]] || "$@" || exit
+[[ $how != late || $n != "$at" ]] || exit 1
+[[ $how != int || $n != "$at" ]] || { kill -INT "$PPID"; sleep 0.1; }
+"""
+
+
+class SudoRoot(str):
+    """A test folder that the program takes for the real root: it then uses sudo, as on a station."""
+
+    def __bool__(self):
+        return False
+
+
 class SoundCard(Station):
     """Station Setup changes only the sound card of an installed radio (Alex-Pennington/mARScom-station#17). The
     installed files are those that tools/radio_install.py writes, under a test root."""
@@ -1006,10 +1032,214 @@ class SoundCard(Station):
     def number(self, name):
         return str(1 + ["CODEC", "Device", "Mic"].index(name))
 
+    def sudo(self):
+        """The program changes the files with sudo, a stand-in in a folder of its own."""
+        folder = self.home / "sudo"
+        folder.mkdir()
+        self.put(folder / "sudo", FAKE_SUDO)
+        (folder / "sudo").chmod(0o755)
+        for edit in (patch.dict(os.environ, PATH=f"{folder}:{os.environ['PATH']}"),
+                     patch.object(review, "radio_host", lambda state: station_radio.Host(
+                         state, sv.REPO, root=SudoRoot(self.root), home="/home/member", user="member"))):
+            edit.start()
+            self.addCleanup(edit.stop)
+        return folder
+
+    def cards(self):
+        """The card that each of the three installed files names."""
+        table, key, unit = self.installed()
+        return [json.loads(table)["patchConnectionsTable"][0]["patchPortB"].split(":")[1],
+                sv.key_values(key, "gale-key.conf")["audio-card"],
+                *{ln.split("=")[-1] for ln in unit.split("\n") if "GALE_RX_AUDIO_CARD=" in ln}]
+
+    def verify_finds_it(self):
+        """install.sh --verify: its own check of what is not in use, or a record that differs from the unit."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            return sv.main(["not-in-use", self.state]) == 1 or not self.recorded()
+
+    def recorded(self):
+        return sv.hashlib.sha256(self.installed()[2].encode()).hexdigest() in Path(self.record).read_text()
+
+    def stop_and_repair(self, how):
+        """Stop the change at each command, then install again: the first run never says that all is well while the
+        files disagree, and the second brings each of them to the new card."""
+        folder = self.sudo()
+        before, commands = self.installed(), folder / "commands"
+        self.put(self.record, Path(self.record).read_text().replace(
+            "0" * 64, sv.hashlib.sha256(before[2].encode()).hexdigest()))
+        record = Path(self.record).read_text()
+        self.choose_card(self.number("Device"), "Y")
+        code, out = self.review("Y")
+        self.assertEqual((code, self.cards()), (0, ["Device"] * 3), out)
+        steps = commands.read_text().splitlines()
+        self.assertIn("systemctl daemon-reload", steps)
+        for at in range(1, len(steps) + 1):
+            with self.subTest(how=how, step=steps[at - 1]):
+                for path, text in zip((self.etc + "/radios.json", self.etc + "/gale-key.conf", self.unit_file), before):
+                    self.put(path, text)
+                self.put(self.record, record)
+                self.put(commands, "")
+                self.put(folder / "STOP_AT", f"{how} {at}\n")
+                first, text = self.review("Y")
+                found = self.verify_finds_it()
+                self.put(folder / "STOP_AT", "\n")
+                code, out = self.review("Y")
+                self.assertEqual((code, self.cards()), (0, ["Device"] * 3), out)
+                self.assertNotEqual(first, 0, text)
+                self.assertTrue(found)
+                said = " ".join(text.split())
+                self.assertIn("The change of the sound card is not complete.", said)
+                self.assertIn("finish and install again. Until then do not transmit", said)
+                self.assertNotIn("was not changed", said)
+                self.assertTrue(self.recorded())
+                self.assertFalse(self.verify_finds_it())
+        last = [s for s in steps if s.startswith("install ")][-1]
+        self.assertTrue(last.endswith("gale-key.conf"), steps)
+        self.assertGreater(steps.index(last), steps.index("systemctl daemon-reload"))
+
+    def test_a_command_that_fails_at_each_step_and_a_second_try(self):
+        self.stop_and_repair("fail")
+
+    def test_a_command_that_ran_and_failed_at_each_step_and_a_second_try(self):
+        self.stop_and_repair("late")
+
+    def test_control_c_at_each_step_and_a_second_try(self):
+        self.stop_and_repair("int")
+
+    def stopped_change(self, at=3):
+        folder = self.sudo()
+        self.choose_card(self.number("Device"), "Y")
+        self.put(folder / "STOP_AT", f"late {at}\n")  # the radio table is written, and no other file
+        code, out = self.review("Y")
+        self.assertEqual((code, self.cards()), (2, ["Device", "CODEC", "CODEC"]), out)
+        self.put(folder / "STOP_AT", "\n")
+
+    def test_the_earlier_card_again_after_a_change_that_stopped(self):
+        before = self.installed()
+        self.stopped_change()
+        self.write(self.files)
+        code, out = self.review("Y")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.installed(), before)
+        self.assertFalse(sv.main(["not-in-use", self.state]))
+
+    def test_a_third_card_set_by_hand_is_refused(self):
+        for stopped in (False, True):
+            if stopped:
+                self.write(self.files)
+                self.stopped_change()
+            else:
+                self.choose_card(self.number("Device"), "Y")
+            start = self.installed()
+            for n, path in enumerate((self.etc + "/radios.json", self.etc + "/gale-key.conf", self.unit_file)):
+                with self.subTest(stopped=stopped, path=os.path.basename(path)):
+                    self.put(path, start[n].replace("CODEC", "Third").replace("Device", "Third"))
+                    before = self.installed()
+                    code, out = self.review()
+                    self.assertEqual(code, 2, out)
+                    self.assertIn("by hand", out)
+                    self.assertEqual(self.installed(), before)
+                    self.put(path, start[n])
+
+    def test_the_password_is_asked_before_the_first_change(self):
+        folder = self.sudo()
+        self.put(folder / "NO_PASSWORD", "")
+        with contextlib.redirect_stdout(io.StringIO()):
+            old = dict(self.files, **{"book.csv": HEAD + ROW})
+            sv.core(old, self.state)
+        self.address = ["TESTA1"]  # given on the station; the setup has none, so the apply would clear it
+        self.write({"book.csv": HEAD, OWN: "TESTA\n"})
+        self.choose_card(self.number("Device"), "Y")
+        before, live = self.installed(), dict(self.live)
+        self.assertEqual(set(live), {"FAR"})
+        self.commands.clear()
+        code, out = self.review("2", "Y")
+        self.assertEqual(code, 2, out)
+        self.assertEqual((self.live, self.address, self.installed()), (live, ["TESTA1"], before))
+        self.assertEqual({"book_remove", "identity_set"} & set(self.commands), set())
+        self.assertIn("needs your password. Nothing was changed.", " ".join(out.split()))
+        self.assertIn("asked", (folder / "asked").read_text())
+        self.assertIsNone(sv.open_card_change(self.state))
+        code, out = self.review("1", "Y")  # the station's address goes into the setup files: not before the password
+        self.assertEqual(code, 2, out)
+        self.assertEqual(Path(self.top, OWN).read_text(), "TESTA\n")
+        os.unlink(folder / "NO_PASSWORD")
+        code, out = self.review("2", "Y")
+        self.assertIn(code, (0, 10), out)  # 10: the message core must restart for the address
+        self.assertEqual((self.live, self.cards()), ({}, ["Device"] * 3), out)
+
+    def steps_named(self, text):
+        said = " ".join(text.split())
+        for words in ("DO NOT TRANSMIT ON THE AIR", "transmit level", "RADIO screen", gs.TEST_TX, "must pass"):
+            self.assertIn(words, said)
+        self.assertEqual([ln for ln in text.split("\n") if len(ln) > 80], [])
+
+    def finish(self, install):
+        editor = self.editor(system=ri.System(self.root), installed=lambda: self.installed()[0],
+                             key_conf=lambda: self.installed()[1], install=install)
+        editor.unit = lambda name: {"LoadState": "loaded", "ActiveState": "inactive", "UnitFileState": "disabled"}
+        editor.screen.choose = lambda prompt, items, **kw: 0
+        del self.out[:]
+        try:
+            return editor.finish()
+        finally:
+            self.said = self.text()
+
+    def test_the_review_and_the_end_name_the_steps_before_the_air(self):
+        self.choose_card(self.number("Device"), "Y")
+        reviews = []
+
+        def install(argv):
+            code, out = self.review("Y")
+            reviews.append(out)
+            return code
+        self.assertEqual(self.finish(install), 0, self.text())
+        self.steps_named(reviews[0][:reviews[0].index("Type Y to apply")])
+        self.steps_named(self.said)
+        self.finish(install)  # no change of the card: no word of it
+        self.assertNotIn("DO NOT TRANSMIT ON THE AIR", self.said)
+
+    def test_the_end_names_the_steps_also_after_control_c_in_a_later_stage(self):
+        self.choose_card(self.number("Device"), "Y")
+
+        def install(argv):
+            self.review("Y")
+            raise gs.Interrupted
+        with self.assertRaises(gs.Interrupted):
+            self.finish(install)
+        self.steps_named(self.said)
+
+    def test_the_end_says_that_the_change_is_not_complete(self):
+        self.stopped_change()
+        self.assertNotEqual(self.finish(lambda argv: 1), 0)
+        said = " ".join(self.said.split())
+        self.assertIn("The change of the sound card is not complete.", said)
+        self.assertNotIn("The radio now uses", said)
+        found = op.problems(sv.built(self.top)[0], self.state, self.api, folder=self.top, system=ri.System(self.root),
+                            run=lambda argv: "--verify" not in argv or not self.verify_finds_it())
+        self.assertIn("not complete", " ".join(found))
+
+    def rows_offered(self):
+        return [label for label, _, _ in self.editor(installed=lambda: self.installed()[0]).items()]
+
+    def test_not_offered_for_a_radio_on_a_raspberry_pi(self):
+        self.put(self.etc + "/radios.json", json.dumps(HEAD_RADIO))
+        self.assertNotIn("Radio sound card", self.rows_offered())
+        self.write({"radios.json": json.dumps(HEAD_RADIO)})
+        with patch.object(sv, "check", return_value=[]):
+            self.assertNotIn("Radio sound card", self.rows_offered())
+
+    def test_not_offered_with_no_transmitter(self):
+        self.write({"radios.json": "{}\n"})
+        os.unlink(Path(self.top, "gale-key.conf"))
+        os.unlink(Path(self.top, "core-settings.conf"))
+        self.assertNotIn("Radio sound card", self.rows_offered())  # the files name none
+        self.put(self.etc + "/radios.json", "{}\n")
+        self.assertNotIn("Radio sound card", self.rows_offered())  # and none is installed
+
     def test_offered_only_for_a_radio_that_the_installer_installed(self):
         def offered():
-            return "Radio sound card" in [label for label, _, _ in self.editor(
-                installed=lambda: self.installed()[0]).items()]
+            return "Radio sound card" in self.rows_offered()
         self.assertTrue(offered())
         os.unlink(os.path.join(self.state, "radio-side.done"))
         self.assertFalse(offered())

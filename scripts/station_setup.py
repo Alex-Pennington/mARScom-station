@@ -89,7 +89,8 @@ def problems(files, state, api, run=checked, folder=VALUES, boot=False, notes=No
         errors.append("Controller stopped. Check the radio interface. Then restart the computer and check again.")
     if not run(["bash", gs.INSTALL, "--verify"]):
         # --verify leaves this file when the version of the release folder is the cause.
-        errors.append((sv.read_text(os.path.join(state, "version.cause")) or "").strip() or
+        errors.append(" ".join(sv.CARD_OPEN) if sv.open_card_change(state) is not None else
+                      (sv.read_text(os.path.join(state, "version.cause")) or "").strip() or
                       "Installed files or services differ. Run the installer again and check the station call.")
     if len(errors) > absent:
         return errors
@@ -629,13 +630,15 @@ class Editor(gs.Setup):
         if "core-channels.csv" in files:
             rows = sv.rows(files["core-channels.csv"], "core-channels.csv", sv.CHANNEL_COLUMNS, ("name", "service"))
             self.screen.say(f"Channels to apply  {self.channels_text(rows)}")
-        before = self.card_of(self.key_conf())
-        code = super().finish()
-        after = self.card_of(self.key_conf())
-        if before and after != before:
-            self.screen.say("", f"The radio now uses the sound card {after}. Restart the computer. Then confirm DUMMY "
-                            "LOAD again on the STEPS screen.")
-        return code
+        before, stopped = self.card_of(self.key_conf()), sv.open_card_change(self.state) is not None
+        try:
+            return super().finish()
+        finally:  # also after Ctrl+C in a later stage of the installation
+            after = self.card_of(self.key_conf())
+            if sv.open_card_change(self.state) is not None:
+                self.screen.say("", *sv.CARD_OPEN)
+            elif before and (stopped or after != before):
+                self.screen.say("", f"The radio now uses the sound card {after}.", *review.CARD_STEPS)
 
 
 def operate(args, screen):

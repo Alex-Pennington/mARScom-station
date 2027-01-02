@@ -18,6 +18,12 @@ import station_values as sv  # noqa: E402
 # The hash of the files that the last reviewed apply installed. The operator may change them in the review.
 RECEIPT = "reviewed-values.sha256"
 CALL_CONFLICT = "The station has a different call. Reopen setup and keep the active call."
+# What the person must do after another sound card: its levels are not those of the earlier card.
+CARD_STEPS = ("DO NOT TRANSMIT ON THE AIR before these steps are done, in this order:",
+              "  1. Connect the radio to a dummy load. Restart the computer.",
+              "  2. Set the receive level and the transmit level on the RADIO screen.",
+              "  3. On the STEPS screen, confirm DUMMY LOAD again.",
+              '  4. In Station Setup, select "Test the transmitter into the dummy load". It must pass.')
 
 
 def contacts(files):
@@ -91,8 +97,9 @@ def radio_host(state_dir):
 
 
 def card_change(files, state_dir):
-    """(old, new) when the setup names another sound card than the installed radio has, and nothing else of the
-    radio differs; else None. Only a radio that this installation installed is changed."""
+    """(old, new) when the setup names another sound card than the installed radio has, or an earlier change is not
+    complete, and nothing else of the radio differs; else None. Only a radio that this installation installed is
+    changed."""
     if not os.path.exists(os.path.join(state_dir, "radio-side.done")):
         return None
     have, mine = sv.installed_table(), files.get("radios.json", "{}")
@@ -100,12 +107,15 @@ def card_change(files, state_dir):
         return None
     old = sv.key_values(sv.read_text(os.path.join(sv.ETC, "gale-key.conf")) or "", "gale-key.conf").get("audio-card")
     new = sv.key_values(files.get("gale-key.conf", ""), "gale-key.conf").get("audio-card")
-    if not old or not new or old == new:
+    earlier = sv.open_card_change(state_dir)
+    if not old or not new or old == new and earlier is None:
         return None
+    if old == new:
+        old = next((c for c in earlier if c != new), new)
     try:
         table = json.loads(have)
         for row in table.get("patchConnectionsTable") or []:
-            if row.get("patchPortB") == f"audio:{old}":
+            if str(row.get("patchPortB")).startswith("audio:"):  # sound_card() refuses a card that a person set
                 row["patchPortB"] = f"audio:{new}"
         return (old, new) if table == json.loads(mine) else None
     except (ValueError, AttributeError):
@@ -188,6 +198,8 @@ class Review:
             show = COVER.get(sv.kind_of(rel), Review.other_line)
             if show:
                 show(self, rel)
+        if self.card is None and sv.open_card_change(state_dir) is not None:
+            self.lines += sv.CARD_OPEN
         self.book()
         self.identities()
         if any(r.get("transmit") for r in radio_rows(files.get("radios.json"))):
@@ -346,7 +358,9 @@ class Review:
                     except sv.Refused as e:
                         self.conflicts.append(f"{e}.")
                 self.lines.append(f"Change the sound card of the radio: {change[0]} to {change[1]}")
-                self.lines.append("Then restart the computer, and confirm DUMMY LOAD again on the STEPS screen.")
+                if sv.open_card_change(os.path.dirname(self.state.path)) is not None:
+                    self.lines.append("An earlier change of the sound card is not complete. This completes it.")
+                self.lines += CARD_STEPS
             elif old is None:
                 self.lines.append(f"Set for the radio: {facts}")
             elif all(now.get(k, "").lower() == v.lower() for k, v in new.items()):
@@ -520,6 +534,11 @@ class Review:
             self.replace[rel] = text
             self.lines.append(f"{'Remove' if wanted is None else 'Replace'} the installed {t} {kind}")
 
+    def password(self):
+        """The change of the sound card needs the password. Call it before the first change of this apply."""
+        if self.card:
+            ask_password(radio_host(os.path.dirname(self.state.path)))
+
     def apply(self, confirm):
         if self.conflicts or self.asks:
             raise sv.Refused(" ".join(self.conflicts + [q for q, *_ in self.asks.values()]))
@@ -528,6 +547,7 @@ class Review:
                              "your changes again.")
         if not confirm():
             raise sv.Refused("cancelled. Station values were not applied. Reopen setup to continue.")
+        self.password()
         state_dir = os.path.dirname(self.state.path)
         fresh = Review(self.files, state_dir, self.api, self.use_setup)
         if (self.snapshot != fresh.snapshot or self.status != fresh.status or self.state.old != fresh.state.old
@@ -557,22 +577,24 @@ class Review:
         return 10 if self.replace else result
 
 
+def ask_password(host):
+    """sudo asks at the terminal now, when it needs a password. The later commands cannot ask."""
+    def ready():
+        return not subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode
+    if not host.root and not ready() and (subprocess.run(["sudo", "-v"]).returncode or not ready()):
+        raise sv.Refused("the change of the sound card needs your password. Nothing was changed. Apply again.")
+
+
 def set_card(state_dir, new, write=True):
-    """Write the installed files for the sound card new; write=False only examines them. sudo asks at the terminal
-    when it needs a password."""
+    """Write the installed files for the sound card new; write=False only examines them."""
     host = radio_host(state_dir)
     import station_radio
-    if not write:
-        station_radio.sound_card(host, new, write=False)
-        return
-    if not host.root and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
-        if subprocess.run(["sudo", "-v"]).returncode:
-            raise sv.Refused("the change of the sound card needs your password. Apply again")
     try:
-        unit = station_radio.sound_card(host, new)
-    except host.ri.Failed as e:
-        raise sv.Refused(f"the sound card was not changed: {e}") from None
-    sv.record_file(state_dir, f"{host.ri.UNITS}/gale-rx.service", unit)
+        station_radio.sound_card(host, new, write)
+    except (host.ri.Failed, OSError, subprocess.SubprocessError, KeyboardInterrupt):
+        if sv.open_card_change(state_dir) is None:
+            raise
+        raise sv.Refused(" ".join(sv.CARD_OPEN)) from None
 
 
 # How the review shows each kind of station file (sv.PLACES). None: book() and identities() show it.
@@ -636,6 +658,7 @@ def main(top, state_dir):
             if answer.strip().upper() != "Y":
                 return False
             if changes:
+                plan.password()  # the save below is the first change of this run
                 import guided_setup  # its save checks the new folder, then exchanges the two folders in one step
                 guided_setup.Folder(top).save(changes)
             return True

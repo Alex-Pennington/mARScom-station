@@ -968,8 +968,20 @@ def record_file(state, path, text):
     for i, line in enumerate(lines):
         if line.startswith("file ") and line.endswith(f"  {path}"):
             lines[i] = f"file {hashlib.sha256(text.encode()).hexdigest()}  {path}"
-    with open(record, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    replace_private(record, "\n".join(lines))
+
+
+# The sound cards of a change that is not complete, one on each line. The change makes this file before its first
+# write and removes it after it read back that each place names the new card.
+CARD_CHANGE = "sound-card.change"
+CARD_OPEN = ("The change of the sound card is not complete. The station can be on two sound cards.",
+             "Open Station Setup, finish and install again. Until then do not transmit, also not into a dummy load.")
+
+
+def open_card_change(state_dir):
+    """The cards of a change of the sound card that is not complete, or None."""
+    text = read_text(os.path.join(state_dir, CARD_CHANGE))
+    return None if text is None else text.split()
 
 
 def read_kept(path):
@@ -992,7 +1004,8 @@ def call_is_kept(now, want):
 
 
 def not_in_use(state_dir):
-    """(the station has another call than the files gave, lines for a person): what the last installation left out.
+    """(the station has another call than the files gave, or a change of the sound card is not complete; lines for a
+    person): what the last installation left out.
     The call is asked again now. The lines hold calls: they go to the terminal, not to a log."""
     kept = read_kept(os.path.join(state_dir, KEPT))
     out, want, other = [], (kept.pop("station call", None) or [""])[0], False
@@ -1009,6 +1022,9 @@ def not_in_use(state_dir):
             out += ["The call is the reason if this run ends with an error."]
     for kind, names in sorted(kept.items()):
         out += [f"{kind[:1].upper()}{kind[1:]}, {n}: the station keeps the value that was changed on it." for n in names]
+    if open_card_change(state_dir) is not None:
+        other = True
+        out += CARD_OPEN
     return other, out
 
 
@@ -1076,6 +1092,12 @@ def write_private(path, text):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+def replace_private(path, text):
+    """write_private in one step: a stop leaves the earlier file or the new one, never a part."""
+    write_private(path + ".new", text)
+    os.replace(path + ".new", path)
 
 
 def published_module(data, name):

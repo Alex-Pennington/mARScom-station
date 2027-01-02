@@ -649,34 +649,67 @@ def code(host):
     return RESTART if changed else DONE
 
 
+def card_files(host):
+    """The three installed files that name the radio's sound card, as (radio table, its audio row, the controller's
+    unit, gale-key.conf, the cards that they name in this order). Raises Refused for a file that the installer did not
+    write so."""
+    def text(path):
+        return sv.read_text(host.path(path)) or ""
+    try:
+        table = json.loads(text(f"{host.ri.ETC}/radios.json"))
+        radio = (transmit_row({"radios.json": json.dumps(table)}) or {}).get("radio")
+        rows = [p for p in table.get("patchConnectionsTable") or []
+                if p.get("patchPortA") == f"{radio}:data" and str(p.get("patchPortB")).startswith("audio:")]
+    except (ValueError, AttributeError):
+        radio, rows = None, []
+    unit, conf = host.ri.rx_unit_update(text(f"{host.ri.UNITS}/gale-rx.service")), text(f"{host.ri.ETC}/gale-key.conf")
+    card = sv.key_values(conf, "gale-key.conf").get("audio-card")
+    if unit is None or not radio or len(rows) != 1 or not card:
+        raise sv.Refused(BY_HAND)
+    in_unit = re.search(r"(?m)^Environment=GALE_RX_AUDIO_CARD=(.*)$", unit).group(1)
+    return table, rows[0], unit, conf, (rows[0]["patchPortB"].split(":", 1)[1], in_unit, card)
+
+
+BY_HAND = ("a file of the installed radio was changed by hand, so the sound card is not changed. Ask the person who "
+           "supports your station")
+
+
 def sound_card(host, new, write=True):
-    """Give the installed radio another sound card: the patch row of the radio table, gale-key.conf and the
-    controller's unit. Nothing is started, stopped or restarted, and no port is opened. Returns the new unit's
-    text. Raises Refused before the first write; write=False only examines the files."""
+    """Give the installed radio another sound card: the patch row of the radio table, the controller's unit and, after
+    systemd read that unit, gale-key.conf. Nothing is started, stopped or restarted, and no port is opened.
+
+    It can stop at any point and be done again: a place may name the new card, or a card of the change that stopped.
+    Another card is the work of a person, and is refused before the first write. write=False only examines the files.
+    A change is complete, and the file of sv.CARD_CHANGE goes, only after all places were read back."""
+    table, row, unit, conf, cards = card_files(host)
+    earlier = sv.open_card_change(host.state_dir)
+    known = {new, *([cards[2]] if earlier is None else earlier)}
+    if len(set(cards)) > 1 and not set(cards) <= known:
+        raise sv.Refused(BY_HAND)
+    if not write:
+        return
+    row["patchPortB"] = f"audio:{new}"
+    unit = unit.replace(f"GALE_RX_AUDIO_CARD={cards[1]}\n", f"GALE_RX_AUDIO_CARD={new}\n")
+    unit = unit.replace(f"/proc/asound/{cards[1]}/id", f"/proc/asound/{new}/id")
     unit_path = f"{host.ri.UNITS}/gale-rx.service"
-    table_path, conf_path = f"{host.ri.ETC}/radios.json", f"{host.ri.ETC}/gale-key.conf"
-    old_unit = sv.read_text(host.path(unit_path)) or ""
-    unit = host.ri.rx_unit_update(old_unit)
-    table = json.loads(sv.read_text(host.path(table_path)) or "{}")
-    conf = sv.read_text(host.path(conf_path)) or ""
-    old = sv.key_values(conf, "gale-key.conf").get("audio-card")
-    radio = (transmit_row({"radios.json": json.dumps(table)}) or {}).get("radio")
-    rows = [p for p in table.get("patchConnectionsTable") or []
-            if p.get("patchPortA") == f"{radio}:data" and p.get("patchPortB") == f"audio:{old}"]
-    if unit is None or not old or not radio or len(rows) != 1:
-        raise sv.Refused("a file of the installed radio was changed by hand, so the sound card is not changed. Ask the "
-                         "person who supports your station")
-    rows[0]["patchPortB"] = f"audio:{new}"
-    unit = unit.replace(f"GALE_RX_AUDIO_CARD={old}\n", f"GALE_RX_AUDIO_CARD={new}\n")
-    unit = unit.replace(f"/proc/asound/{old}/id", f"/proc/asound/{new}/id")
     plan = host.plan()
-    plan.file(table_path, host.ri.jdump(table), 0o644)
-    plan.file(conf_path, re.sub(r"(?m)^audio-card *=.*$", f"audio-card = {new}", conf).encode(), 0o644)
+    plan.file(f"{host.ri.ETC}/radios.json", host.ri.jdump(table), 0o644)  # first: it voids the DUMMY LOAD step
     plan.file(unit_path, unit.encode(), 0o644)
     plan.cmd(["systemctl", "daemon-reload"])
-    if write:
-        host.apply(plan)
-    return unit
+    plan.file(f"{host.ri.ETC}/gale-key.conf",
+              re.sub(r"(?m)^audio-card *=.*$", f"audio-card = {new}", conf).encode(), 0o644)
+    is_open = os.path.join(host.state_dir, sv.CARD_CHANGE)
+    sv.replace_private(is_open, "\n".join(sorted({*known, *cards})) + "\n")
+    # Before the unit itself: after a stop the record and the unit differ, and install.sh --verify says so.
+    sv.record_file(host.state_dir, unit_path, unit)
+    host.apply(plan)
+    try:
+        agree = set(card_files(host)[-1]) == {new}
+    except sv.Refused:
+        agree = False
+    if not agree:
+        raise host.ri.Failed("the installed files do not all name the new sound card")
+    os.unlink(is_open)
 
 
 def main(argv):
