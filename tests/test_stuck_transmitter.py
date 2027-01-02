@@ -6,7 +6,7 @@ plain file) and the player are simulated.
 
   python3 -I tests/test_stuck_transmitter.py       (in the assembled station tree)
 
-It runs as RestartChain of tests/test_setup_never_keys.py does, and borrows its helpers: only with GALE_CHAIN_MODEM and
+It runs as CutChain of tests/test_setup_never_keys.py does, and borrows its helpers: only with GALE_CHAIN_MODEM and
 GALE_CHAIN_WEB set, and never in a T0 unit. The full send with nothing done to it is that class's test_cut_1_control.
 
 LIMITS OF THE PROOF. "PTT off" is what the fake port's file records. A real port also drops both lines by HUPCL at its
@@ -32,7 +32,7 @@ sys.path[:0] = [HERE, os.path.join(REPO, "tools"), os.path.join(REPO, "scripts")
 import test_setup_never_keys as SNK  # noqa: E402  imported as a module: its tests are not collected a second time
 import gale_key  # noqa: E402
 
-Chain = SNK.RestartChain
+Chain = SNK.CutChain
 
 
 def installed_unit():
@@ -86,7 +86,7 @@ class StuckTransmitter(SNK.NoKey):
         cls.unit_file = installed_unit()
         cls.key_unit = []
         cls.enterClassContext(mock.patch.object(rt_stand, "subprocess", KeyUnit(cls)))
-        Chain.__dict__["setUpClass"].__func__(cls)
+        SNK.StationChain.__dict__["setUpClass"].__func__(cls)
 
     def setUp(self):
         self.assertEqual((gale_key.UNKEY_BUDGET_S, gale_key.KEY_MARGIN_S, gale_key.WATCHDOG_MARGIN_S),

@@ -7,7 +7,7 @@ radios, the PTT port, the sound devices and, in the third case, the tuner's hard
 
   python3 -I tests/test_emcon_ends_links.py       (in the assembled station tree)
 
-It runs only with GALE_CHAIN_MODEM and GALE_CHAIN_WEB set, as RestartChain of tests/test_setup_never_keys.py does."""
+It runs only with GALE_CHAIN_MODEM and GALE_CHAIN_WEB set, as CutChain of tests/test_setup_never_keys.py does."""
 import os
 import pathlib
 import subprocess
@@ -24,7 +24,7 @@ import ale_ctl  # noqa: E402
 import gale_rx  # noqa: E402
 import joint_web11 as JW  # noqa: E402  the operator's acts on a link: the book, ALE ANSWER, the call
 
-Chain = SNK.RestartChain
+Chain = SNK.CutChain
 
 
 @unittest.skipUnless(os.environ.get("GALE_CHAIN_MODEM") and os.environ.get("GALE_CHAIN_WEB"),
