@@ -44,8 +44,7 @@ class EmconEndsLinks(SNK.NoKey):
     # last_activity + twa_ms; Twa, MIL-STD-188-141B A.5.5.3.5.2).
     TWA_S = 30
     # Nothing keys after the release, watched this long. It is over every time after which one of the programs
-    # acts by itself: the
-    # ALE wait Twa 30 s (MIL-STD-188-141B A.5.5.3.5.2, ale-link) and the TWAS wait after it, 10 s (tools/ale_ctl.py
+    # acts by itself: the ALE wait Twa 30 s (MIL-STD-188-141B A.5.5.3.5.2, ale-link) and the TWAS wait after it, 10 s (tools/ale_ctl.py
     # TWAS_WAIT_S); the node's link time limit on the stand, 60 s (tests/rt_stand.py S5066_STAND); the wait of the
     # controller's tuner child, 40 s (tools/gale_rx.py CORE_TIMEOUT_S).
     WATCH_S = 75
@@ -88,7 +87,8 @@ class EmconEndsLinks(SNK.NoKey):
         return [r["claim"] for r in self.status()["radios"] if (r.get("claim") or {}).get("to") == self.x]
 
     def made(self):
-        return [p for p in self.status()["arq"].get("physical") or [] if p.get("state") == "made" and not p.get("ended")]
+        links = self.status()["arq"].get("physical") or []
+        return [p for p in links if p.get("state") == "made" and not p.get("ended")]
 
     def controller_log(self):
         return pathlib.Path(self.a.p("priv/gale-rx.log")).read_text().splitlines()
