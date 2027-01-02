@@ -20,8 +20,10 @@ The data store: STORE_REL under the root. "Mounted" is a stand-in mountpoint fir
 which answers yes for a directory holding .fake-mounted. A stand-in rsync that damages one
 copied file shows the copy's check at work.
 """
+import grp
 import json
 import os
+import shlex
 import shutil
 import signal
 import socket
@@ -2256,48 +2258,107 @@ class Store(Base):
         self.assertEqual(self.opt(args, "--captures"), self.f.p(MOUNT_REL + "/greybeard-ale/other/captures"))
 
 
-# The installer that put Gangleri's core in place (its launcher says so): its unit and launcher
-# are the layout to move from.
-GANGLERI_INSTALLER = "e696a9b"
+# The layout to move from: a core from before the data store, whose launcher has L= and no DB=,
+# with its data in L/core. setUp writes that layout itself; no old installer is run.
+#
+# Where each part comes from. The installer that made this layout is not in this repository
+# or in the public history of greybeard-ale-public, which begins with a later installer.
+#   From public code:
+#     - the launcher names its data as L=, then L/core, with no DB=: scripts/install_core.sh,
+#       installed_db() and its comment "a launcher from before DB=";
+#     - the launcher's header lines, PORT=, CONF=, CORE=, FIXED=(--db-dir ... and cd "$L":
+#       core_launch() in the same script, with L/core where it now writes DB;
+#     - the system unit, its User=, Nice=, CPUQuota= and Restart= lines, mode 644, and the
+#       relative link in multi-user.target.wants: core_unit() and the switch, the same script;
+#       the store's lines are left out, as on a host without a store;
+#     - launcher and core mode 755, appliance.conf.default and appliance.conf mode 644.
+#   Not knowable from public code, so a station of that age may differ:
+#     - the old launcher's body and options beyond the lines above, and the old unit's other
+#       lines and its comments;
+#     - the modes of the directories, of own_address.txt and of the data files (made here with
+#       the umask; rsync -a keeps whatever they are);
+#     - the database version and the contents of every data file. The bytes here are stand-ins:
+#       the installer copies and compares bytes and reads no schema.
+OLD_LAUNCHER = """#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# The MARS message core (appliance-core) for gale-term on this host: unit
+# appliance-core.service, as {user}. Written by greybeard-ale
+# scripts/install_gale_term.sh (test fixture).
+L={data}
+PORT={port}
+CONF=$L/appliance.conf
+CORE={lib}/appliance-core
+FIXED=(--db-dir "$L/core" --captures "$L/captures" --outbox "$L/core/outbox" --api-port "$PORT")
+cd "$L" || exit 1
+mkdir -p "$L/core" "$L/captures"
+OWN=$(awk 'NF {{print toupper($1); exit}}' "$L/own_address.txt")
+ARGS=(--config "$CONF" "${{FIXED[@]}}" --station "$OWN")
+exec "$CORE" "${{ARGS[@]}}"
+"""
+OLD_UNIT = """[Unit]
+Description=MARS message core (queue, acks, station book, nets, log)
+ConditionPathExists={lib}/appliance-core
+
+[Service]
+User={user}
+Group={group}
+Environment=HOME={home} LANG=C.UTF-8
+ExecStart={lib}/appliance-core-launch
+NotifyAccess=all
+Nice=10
+CPUQuota=25%
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+"""
 
 
 class Migration(Base):
-    """An old core laid out exactly as Gangleri's is: installed by GANGLERI_INSTALLER's own
-    install_gale_term.sh --core (a system unit appliance-core.service with User=, enabled; a
-    launcher with L= and no DB= that execs the core, so the core is MainPID), running on its
-    data under --dir. Then the install that moves it to the store. Fake systemd runs the cores;
-    the stand-in listens on its ports."""
+    """An old core as OLD_LAUNCHER and OLD_UNIT lay it out (see above): a system unit
+    appliance-core.service with User=, enabled; a launcher with L= and no DB= that execs the
+    core, so the core is MainPID, running on its data under --dir. Then the install that moves
+    it to the store. Fake systemd runs the cores; the stand-in listens on its ports."""
 
     @classmethod
     def setUpClass(cls):
-        if subprocess.run(["git", "-C", REPO, "cat-file", "-e", GANGLERI_INSTALLER + "^{commit}"],
-                          capture_output=True).returncode:
-            raise unittest.SkipTest(f"Historical installer commit {GANGLERI_INSTALLER} is absent from this checkout")
         super().setUpClass()
-        # GANGLERI_INSTALLER's scripts and tools as a repo of their own (its installer sends
-        # tools/ from its repo's HEAD).
-        cls.oldrepo = tempfile.mkdtemp(prefix="install_core.gangleri-installer.", dir=TMP)
-        arch = subprocess.run(["git", "-C", REPO, "archive", GANGLERI_INSTALLER, "scripts", "tools"],
-                              capture_output=True, check=True).stdout
-        subprocess.run(["tar", "-x", "-C", cls.oldrepo], input=arch, check=True)
-        g = ["git", "-C", cls.oldrepo, "-c", "user.name=test", "-c", "user.email=test@invalid"]
-        for c in (["init", "-q"], ["add", "scripts", "tools"], ["commit", "-q", "-m", "gangleri installer"]):
-            subprocess.run(g + c, check=True, capture_output=True)
-        # The historical installer requires the settings header on the first line of --check.
-        # Keep the current core's service diagnostics in all fixtures used by the new installer.
-        cls.oldcore = make_core_repo(stand_in(check_err=""))
-        cls.oldbuild = tempfile.mkdtemp(prefix="install_core.build-old.", dir=TMP)
+        build = tempfile.mkdtemp(prefix="install_core.build-old.", dir=TMP)
+        cls.oldbin = os.path.join(build, "appliance-core")
+        with open(cls.oldbin + ".cpp", "w") as fh:
+            fh.write(stand_in())
+        subprocess.run(["g++", "-std=c++17", "-o", cls.oldbin, cls.oldbin + ".cpp"], check=True, capture_output=True)
+
+    def put(self, path, text, mode=None):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+        if mode:
+            os.chmod(path, mode)
+
+    def make_old_core(self):
+        """The old layout on the fake host, enabled and started."""
+        lib = self.f.p(LIBREL)
+        who = dict(user=os.environ.get("USER", ""), group=grp.getgrgid(os.getgid()).gr_name, home=HOME, lib=lib)
+        os.makedirs(lib, exist_ok=True)
+        shutil.copy(self.oldbin, os.path.join(lib, "appliance-core"))
+        os.chmod(os.path.join(lib, "appliance-core"), 0o755)
+        self.put(os.path.join(lib, "appliance-core-launch"),
+                 OLD_LAUNCHER.format(data=shlex.quote(self.data().rstrip("/")), port=self.api, **who), 0o755)
+        self.put(os.path.join(lib, "appliance.conf.default"), "# settings\n", 0o644)
+        self.put(self.data("appliance.conf"), "# settings\n", 0o644)
+        self.put(self.data("own_address.txt"), STATION + "\n")
+        self.put(self.f.p(UNIT), OLD_UNIT.format(**who), 0o644)
+        os.makedirs(os.path.dirname(self.f.p(WANTS)), exist_ok=True)
+        os.symlink("../appliance-core.service", self.f.p(WANTS))
+        subprocess.run(["systemctl", "restart", "appliance-core.service"], env=self.sd.env, check=True)
 
     def setUp(self):
         super().setUp()
         self.sd = FakeSystemd(self.f)
-        # The old core, as Gangleri's: GANGLERI_INSTALLER's install_gale_term.sh --core.
-        env = self.env()
-        r = subprocess.run(["bash", os.path.join(self.oldrepo, "scripts", "install_gale_term.sh"), "testhost",
-                            "--local", "--root", self.f.root, "--no-tx", "--no-codec2", "--build-dir", self.oldbuild,
-                            "--core", self.oldcore, "--core-ref", "HEAD", "--own-address", STATION,
-                            "--core-port", str(self.api)], capture_output=True, text=True, env=env, timeout=600)
-        self.ok(r)
+        self.make_old_core()
         self.assertEqual(self.opt(self.running_args(), "--db-dir"), self.data("core"))
         d = self.data("core")
         for rel, body in ((f"{STATION}.db", b"SQLite format 3\0messages"), (f"{STATION}.db-wal", b"wal"),
@@ -2324,9 +2385,9 @@ class Migration(Base):
         self.assertEqual(self.snapshot(self.data("core")), self.old_data)
         self.assertNotIn("RequiresMountsFor", self.read(self.f.p(UNIT)))
 
-    def test_fixture_is_gangleris_layout(self):
-        """What Gangleri runs (read there): a system unit with User= and no drop-in, enabled; a
-        launcher with L= and no DB=; the core exec'd as MainPID with --db-dir L/core."""
+    def test_fixture_is_the_old_layout(self):
+        """The fixture itself: a system unit with User=, enabled; a launcher with L= and no DB=;
+        the core exec'd as MainPID with --db-dir L/core."""
         unit = self.read(self.f.p(UNIT))
         self.assertIn("ExecStart=" + self.lib("appliance-core-launch") + "\n", unit)
         self.assertIn("User=%s\n" % os.environ.get("USER", ""), unit)
@@ -2519,7 +2580,7 @@ class Migration(Base):
 
     def test_late_failure_rolls_back(self):
         """A failure at the last step (the DEPLOYED record cannot be written) rolls back too."""
-        if os.path.exists(self.lib("appliance-core.DEPLOYED")):  # Gangleri's installer writes none
+        if os.path.exists(self.lib("appliance-core.DEPLOYED")):
             os.remove(self.lib("appliance-core.DEPLOYED"))
         os.makedirs(self.lib("appliance-core.DEPLOYED"))
         r = self.refused(self.run_core(systemctl=True), "cannot write")
@@ -2628,7 +2689,7 @@ class Migration(Base):
         self.assertEqual(self.opt(self.running_args(), "--db-dir"), self.store("core"))
 
     def test_rollback_step_that_fails_is_mixed_state(self):
-        if os.path.exists(self.lib("appliance-core.DEPLOYED")):  # Gangleri's installer writes none
+        if os.path.exists(self.lib("appliance-core.DEPLOYED")):
             os.remove(self.lib("appliance-core.DEPLOYED"))
         os.makedirs(self.lib("appliance-core.DEPLOYED"))
         r = self.run_core(systemctl=True, extra_path=(self.badcp,))
@@ -2700,7 +2761,7 @@ class Migration(Base):
         self.assertEqual(self.snapshot(self.data("core")), self.old_data)
 
     def test_launcher_without_db_line(self):
-        """A launcher from before DB= (Gangleri's, from install_gale_term.sh): the old data is L/core."""
+        """A launcher from before DB=, with no core running: the old data is L/core."""
         self.sd.stop()
         text = self.read(self.lib("appliance-core-launch"))
         with open(self.lib("appliance-core-launch"), "w") as fh:
