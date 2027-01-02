@@ -52,14 +52,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libsndfile1 libsqlite3-dev
       - name: Assemble the station tree
         run: |
-          base() {
-            git init -q "$2"
-            git -C "$2" fetch -q --depth=1 "https://github.com/Alex-Pennington/$1.git" "$3"
-            git -C "$2" checkout -q FETCH_HEAD
-          }
-          base greybeard-ale-public g 76d5c2b940365713f88582571730d332f2f2e8e6
-          base phoenix_nest_mars p f1e2d4024907cf46389875acc77d6846b5e70cc2
-          bash index/prepare-suite.sh "$PWD/suite" "$PWD/g" "$PWD/p"
+          bash index/prepare-suite.sh "$PWD/suite"
           if [ "${{ matrix.tree }}" != pins ]; then
             cp -r change/tools change/tests change/scripts change/plans suite/station/
             # The harness tests judge a clean tree, as the assembled one is.
